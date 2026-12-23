@@ -1,0 +1,235 @@
+/// Unified `service ebpf.Kernel` implementation backed by real Linux `bpf()` syscalls.
+///
+/// Allows any userspace program written against `ebpf.EbpfLoader` and `ebpf.Ebpf` to run
+/// unchanged under either `provide { ebpf.Kernel.Vm }` (pure-Blood VM) or
+/// `provide { ebpf_linux.KernelLinux }` (live Linux kernel).
+namespace ebpf_linux
+
+priv struct LoadedLinuxProg {
+    priv section: str
+    priv prog_type: ebpf.ProgType
+}
+
+priv struct LinuxKernelState {
+    priv maps: Map<i32, OwnedMap>
+    priv progs: Map<i32, LoadedLinuxProg>
+    priv links: Map<u64, i32>
+    priv next_link: u64
+}
+
+priv fn new_linux_kernel_mutex() -> std.sync.Mutex<LinuxKernelState> {
+    std.sync.Mutex.new<LinuxKernelState>(LinuxKernelState {
+        maps: Map.new<i32, OwnedMap>(),
+        progs: Map.new<i32, LoadedLinuxProg>(),
+        links: Map.new<u64, i32>(),
+        next_link: 1u64,
+    })
+}
+
+/// Thread-safe `service ebpf.Kernel` layer backed by Linux `bpf()` syscalls, persistent
+/// ringbuf `mmap` mappings, and owned link FDs for XDP, TCX, kprobe, tracepoint, and fentry/fexit.
+pub layer KernelLinux: ebpf.Kernel needs { Sys, std.os.Libc } {
+    let state: std.sync.Mutex<LinuxKernelState> = new_linux_kernel_mutex()
+
+    fn map_create(def: ebpf.MapDef) -> i32 fails { ebpf.Error } {
+        if !std.os.linux() { fail kernel_error("BPF_MAP_CREATE", -95, "") }
+        let raw = Sys.create(def.map_type.id(), def.key_size, def.value_size, def.max_entries, def.flags)
+        if raw < 0 { fail kernel_error("BPF_MAP_CREATE (${def.name})", raw, "") }
+        let ring = 0u64
+        if def.map_type is .RingBuf {
+            let rc = Sys.ring_open(raw, def.max_entries, mut ring)
+            if rc < 0 {
+                std.os.close_quiet(move std.os.from_raw(raw))
+                fail kernel_error("mmap ring buffer (${def.name})", rc, "")
+            }
+        }
+        let owned = OwnedMap { fd: raw, def: def.clone(), ring }
+        state.with { mut st => st.maps.insert(raw, owned.clone()) }
+        raw
+    }
+
+    fn map_lookup(fd: i32, key: [u8]) -> Option<Vec<u8>> fails { ebpf.Error } {
+        let info: Option<OwnedMap> = state.with { st => st.maps.get_cloned(fd) }
+        let .Some(m) = info else { fail ebpf.Error.KernelError { code: 9i32, reason: "unknown map fd $fd" } }
+        if m.def.map_type is .RingBuf {
+            fail ebpf.Error.KernelError { code: 22i32, reason: "cannot lookup ring buffer map ${m.def.name}" }
+        }
+        check_width(m.def.key_size, key.len())?
+        let vsz = m.def.value_size.to_u64()
+        let out = Vec.filled<u8>(vsz, 0u8)
+        let rc = Sys.lookup(fd, key, mut out.slice_mut(0u64, vsz))
+        if rc == -2 { return .None }
+        if rc < 0 { fail kernel_error("BPF_MAP_LOOKUP_ELEM (${m.def.name})", rc, "") }
+        .Some(move out)
+    }
+
+    fn map_update(fd: i32, key: [u8], value: [u8], flags: u64) fails { ebpf.Error } {
+        let info: Option<OwnedMap> = state.with { st => st.maps.get_cloned(fd) }
+        let .Some(m) = info else { fail ebpf.Error.KernelError { code: 9i32, reason: "unknown map fd $fd" } }
+        check_width(m.def.key_size, key.len())?
+        check_width(m.def.value_size, value.len())?
+        let rc = Sys.update(fd, key, value, flags)
+        if rc < 0 { fail kernel_error("BPF_MAP_UPDATE_ELEM (${m.def.name})", rc, "") }
+    }
+
+    fn map_delete(fd: i32, key: [u8]) fails { ebpf.Error } {
+        let info: Option<OwnedMap> = state.with { st => st.maps.get_cloned(fd) }
+        let .Some(m) = info else { fail ebpf.Error.KernelError { code: 9i32, reason: "unknown map fd $fd" } }
+        check_width(m.def.key_size, key.len())?
+        let rc = Sys.delete(fd, key)
+        if rc < 0 { fail kernel_error("BPF_MAP_DELETE_ELEM (${m.def.name})", rc, "") }
+    }
+
+    fn map_close(fd: i32) {
+        let removed: Option<OwnedMap> = state.with { mut st => st.maps.remove(fd) }
+        if removed is .Some(m) {
+            if m.ring != 0u64 { Sys.ring_close(m.ring) }
+            std.os.close_quiet(move std.os.from_raw(m.fd))
+        }
+    }
+
+    fn prog_load(prog: ebpf.CompiledProgram) -> i32 fails { ebpf.Error } {
+        let attach_type = 0u32
+        let attach_btf_id = prog.attach_btf_id
+        if prog.prog_type is .Tracing {
+            if prog.section.starts_with("fentry/") {
+                attach_type = BPF_TRACE_FENTRY
+            } else if prog.section.starts_with("fexit/") {
+                attach_type = BPF_TRACE_FEXIT
+            } else {
+                fail ebpf.Error.MalformedElf { reason: "unsupported tracing section ${prog.section}" }
+            }
+            if attach_btf_id == 0u32 {
+                fail ebpf.Error.MalformedBtf { reason: "fentry/fexit requires target BTF attached to EbpfLoader" }
+            }
+        }
+        let raw = load_code_raw(prog, prog.prog_type.id(), attach_type, attach_btf_id)?
+        let meta = LoadedLinuxProg { section: prog.section.clone(), prog_type: prog.prog_type }
+        state.with { mut st => st.progs.insert(raw, meta.clone()) }
+        raw
+    }
+
+    fn prog_close(fd: i32) {
+        let removed: Option<LoadedLinuxProg> = state.with { mut st => st.progs.remove(fd) }
+        if removed is .Some {
+            std.os.close_quiet(move std.os.from_raw(fd))
+        }
+    }
+
+    fn prog_run(fd: i32, ctx: [u8], packet: [u8]) -> ebpf.VmResult fails { ebpf.Error } {
+        let _ = ctx
+        let exists: bool = state.with { st => st.progs.get_cloned(fd) is .Some }
+        if !exists { fail ebpf.Error.KernelError { code: 9i32, reason: "unknown program fd $fd" } }
+        if !std.os.linux() { fail kernel_error("BPF_PROG_TEST_RUN", -95, "") }
+        let cap: u64 = packet.len() + 256u64
+        let out = Vec.filled<u8>(cap, 0u8)
+        let out_len = 0u32
+        let action = 0u32
+        let rc = Sys.run_out(fd, packet, mut out.slice_mut(0u64, cap), mut out_len, mut action)
+        if rc < 0 { fail kernel_error("BPF_PROG_TEST_RUN", rc, "") }
+        let n = if out_len.to_u64() <= cap { out_len.to_u64() } else { cap }
+        let trimmed: Vec<u8> = Vec.with_capacity<u8>(n)
+        for i in 0u64..n { trimmed.push(out[i]) }
+        ebpf.VmResult { r0: action.to_u64(), steps: 1u64, ctx: [], packet: trimmed }
+    }
+
+    fn prog_attach(fd: i32, target: str) -> u64 fails { ebpf.Error } {
+        let meta_opt: Option<LoadedLinuxProg> = state.with { st => st.progs.get_cloned(fd) }
+        let .Some(meta) = meta_opt else { fail ebpf.Error.KernelError { code: 9i32, reason: "unknown program fd $fd" } }
+        if !std.os.linux() { fail kernel_error("prog_attach", -95, "") }
+        let link_fd: i32 = match meta.prog_type {
+            .Xdp => {
+                let (dev, native): (str, i32) = if target.starts_with("driver:") {
+                    (target[7u64..target.len()].clone(), 1i32)
+                } else {
+                    (target.clone(), 0i32)
+                }
+                let dev_b = std.bytes.of_str(dev)
+                Sys.attach(fd, dev_b.view_of(), native)
+            },
+            .SchedCls => {
+                let (dev, hook): (str, i32) = if target.starts_with("ingress:") {
+                    (target[8u64..target.len()].clone(), 2i32)
+                } else if target.starts_with("egress:") {
+                    (target[7u64..target.len()].clone(), 3i32)
+                } else if meta.section == "tc/egress" {
+                    (target.clone(), 3i32)
+                } else {
+                    (target.clone(), 2i32)
+                }
+                let dev_b = std.bytes.of_str(dev)
+                Sys.attach(fd, dev_b.view_of(), hook)
+            },
+            .Kprobe => {
+                let retprobe = meta.section.starts_with("kretprobe/")
+                let sym: str = if target != "" {
+                    target.clone()
+                } else if retprobe {
+                    meta.section[10u64..meta.section.len()].clone()
+                } else if meta.section.starts_with("kprobe/") {
+                    meta.section[7u64..meta.section.len()].clone()
+                } else {
+                    fail ebpf.Error.MalformedElf { reason: "missing kprobe target symbol" }
+                }
+                let sym_b = std.bytes.of_str(sym)
+                Sys.attach_kprobe(fd, sym_b.view_of(), if retprobe { 1i32 } else { 0i32 })
+            },
+            .Tracepoint => {
+                let tp: str = if target != "" {
+                    target.clone()
+                } else if meta.section.starts_with("tracepoint/") {
+                    meta.section[11u64..meta.section.len()].clone()
+                } else if meta.section.starts_with("tp/") {
+                    meta.section[3u64..meta.section.len()].clone()
+                } else {
+                    fail ebpf.Error.MalformedElf { reason: "missing tracepoint category/name" }
+                }
+                let .Some((cat, name)) = split_slash(tp) else {
+                    fail ebpf.Error.MalformedElf { reason: "expected category/name for tracepoint, got $tp" }
+                }
+                let cat_b = std.bytes.of_str(cat)
+                let name_b = std.bytes.of_str(name)
+                Sys.attach_tracepoint(fd, cat_b.view_of(), name_b.view_of())
+            },
+            .Tracing => Sys.attach_tracing(fd),
+            _ => fail ebpf.Error.KernelError { code: 95i32, reason: "unsupported program type for attach" },
+        }
+        if link_fd < 0 { fail kernel_error("attach ${meta.section}", link_fd, "") }
+        state.with { mut st =>
+            let id = st.next_link
+            st.next_link += 1u64
+            st.links.insert(id, link_fd)
+            id
+        }
+    }
+
+    fn prog_detach(link_id: u64) fails { ebpf.Error } {
+        let removed: Option<i32> = state.with { mut st => st.links.remove(link_id) }
+        let .Some(link_fd) = removed else {
+            fail ebpf.Error.KernelError { code: 2i32, reason: "unknown or inactive link $link_id" }
+        }
+        std.os.close_quiet(move std.os.from_raw(link_fd))
+    }
+
+    fn ringbuf_drain(fd: i32) -> Vec<Vec<u8>> fails { ebpf.Error } {
+        let info: Option<OwnedMap> = state.with { st => st.maps.get_cloned(fd) }
+        let .Some(m) = info else { fail ebpf.Error.KernelError { code: 9i32, reason: "unknown ringbuf fd $fd" } }
+        if !(m.def.map_type is .RingBuf) || m.ring == 0u64 {
+            fail ebpf.Error.MalformedElf { reason: "map ${m.def.name} is not a ring buffer" }
+        }
+        let out: Vec<Vec<u8>> = []
+        let cap: u64 = 4096u64
+        let scratch = Vec.filled<u8>(cap, 0u8)
+        let drained = 0u64
+        while drained < 256u64 {
+            let n = Sys.ring_drain_one(m.ring, mut scratch.slice_mut(0u64, cap))
+            if n == 0i32 { break }
+            if n < 0i32 { fail kernel_error("ringbuf_drain (${m.def.name})", n, "") }
+            let rec: Vec<u8> = Vec.with_capacity<u8>(n.to_u64())
+            for i in 0u64..n.to_u64() { rec.push(scratch[i]) }
+            out.push(move rec)
+            drained += 1u64
+        }
+        out
+    }
+}
