@@ -391,3 +391,127 @@ test "ObjectBuilder rejects NULs in section or license" {
     obj2.add_program(move b2.build()?)
     assert (try obj2.build_elf()) is .Err(.MalformedElf { .. })
 }
+
+test "Btf resolves nested structs, anonymous unions, typedefs, funcs, and CO-RE relocations" {
+    let b = ebpf.BtfBuilder.new()
+    let u32_id = b.add_int("u32", 4u32, false)
+    let u64_id = b.add_int("u64", 8u32, false)
+    let pid_t = b.add_typedef("pid_t", u32_id)
+    let anon_union = b.add_composite(ebpf.BTF_KIND_UNION, "", 8u32, [
+        ebpf.BtfMemberSpec { name: "pid", type_id: pid_t, bit_offset: 0u32 },
+        ebpf.BtfMemberSpec { name: "raw_ids", type_id: u64_id, bit_offset: 0u32 },
+    ])
+    let inner = b.add_composite(ebpf.BTF_KIND_STRUCT, "thread_info", 16u32, [
+        ebpf.BtfMemberSpec { name: "flags", type_id: u64_id, bit_offset: 64u32 },
+    ])
+    let task_id = b.add_composite(ebpf.BTF_KIND_STRUCT, "task_struct", 64u32, [
+        ebpf.BtfMemberSpec { name: "thread_info", type_id: inner, bit_offset: 0u32 },
+        ebpf.BtfMemberSpec { name: "", type_id: anon_union, bit_offset: 192u32 }, // byte 24
+        ebpf.BtfMemberSpec { name: "tgid", type_id: pid_t, bit_offset: 256u32 },  // byte 32
+    ])
+    let task_td = b.add_typedef("task_alias", task_id)
+    let _ = task_td
+    let proto = b.add_func_proto(u32_id, [u64_id])
+    let fn_id = b.add_func("do_sys_openat2", proto)
+    let raw_btf = b.finish()
+
+    let btf = ebpf.Btf.parse(raw_btf.view_of())?
+    assert btf.find_func_id("do_sys_openat2") == .Some(fn_id)
+    assert btf.find_func_id("no_such_func") is .None
+    assert btf.find_struct_size("task_struct") == .Some(64u32)
+    assert btf.find_struct_size("task_alias") == .Some(64u32)
+    // Anonymous union member inside task_struct
+    let .Some(pid_f) = btf.resolve_field("task_struct", "pid") else { assert false; return }
+    assert pid_f.byte_offset == 24u32 && pid_f.byte_size == 4u32
+    // Dotted nested struct path
+    let .Some(flags_f) = btf.resolve_field("task_alias", "thread_info.flags") else { assert false; return }
+    assert flags_f.byte_offset == 8u32 && flags_f.byte_size == 8u32
+    assert btf.resolve_field("task_struct", "missing_field") is .None
+
+    // Build ONE ELF using CO-RE globals and relocate it against two different BTF layouts.
+    let pb = ebpf.ProgramBuilder.new("core_prog", "kprobe/do_sys_openat2")
+    pb.ld_const_u64(.R0, "__core_off:task_struct:tgid", 0u64)
+    pb.ld_const_u64(.R1, "__core_size:task_struct", 0u64)
+    pb.ld_const_u64(.R2, "__core_exists:task_struct:pid", 0u64)
+    pb.ld_const_u64(.R3, "__core_exists:task_struct:nonexistent", 0u64)
+    pb.add64_reg(.R0, .R1)
+    pb.add64_reg(.R0, .R2)
+    pb.add64_reg(.R0, .R3)
+    pb.exit()
+    let ob = ebpf.ObjectBuilder.new()
+    ob.add_program(move pb.build()?)
+    ob.add_global_u64("__core_off:task_struct:tgid", 0u64)
+    ob.add_global_u64("__core_size:task_struct", 0u64)
+    ob.add_global_u64("__core_exists:task_struct:pid", 0u64)
+    ob.add_global_u64("__core_exists:task_struct:nonexistent", 0u64)
+    let elf = ob.build_elf()?
+
+    // Loading without BTF must fail cleanly.
+    let k0 = ebpf.VmKernel.new()
+    assert (try ebpf.EbpfLoader.new().load_elf_vm(mut k0, elf.view_of())) is .Err(.MalformedBtf { .. })
+
+    // Relocate against layout 1: tgid@32 + size(64) + exists(1) + missing(0) = 97.
+    let l1 = ebpf.EbpfLoader.new()
+    l1.parse_btf(raw_btf.view_of())?
+    let k1 = ebpf.VmKernel.new()
+    let app1 = l1.load_elf_vm(mut k1, elf.view_of())?
+    assert app1.test_run_vm(mut k1, "core_prog", [], [])?.r0 == 97u64
+
+    // Relocate the SAME ELF against layout 2: tgid@120 + size(256) + exists(0) + missing(0) = 376.
+    let b2 = ebpf.BtfBuilder.new()
+    let u32_2 = b2.add_int("u32", 4u32, false)
+    let _ = b2.add_composite(ebpf.BTF_KIND_STRUCT, "task_struct", 256u32, [
+        ebpf.BtfMemberSpec { name: "tgid", type_id: u32_2, bit_offset: 120u32 * 8u32 },
+    ])
+    let raw_btf2 = b2.finish()
+    let l2 = ebpf.EbpfLoader.new()
+    l2.parse_btf(raw_btf2.view_of())?
+    let k2 = ebpf.VmKernel.new()
+    let app2 = l2.load_elf_vm(mut k2, elf.view_of())?
+    assert app2.test_run_vm(mut k2, "core_prog", [], [])?.r0 == 376u64
+}
+
+test "VM executes GetCurrentTask, GetCurrentComm, and ProbeReadKernel (including EFAULT zeroing)" {
+    let pb = ebpf.ProgramBuilder.new("probe_vm", "kprobe/test")
+    // Call bpf_get_current_task -> R6
+    pb.call_helper(.GetCurrentTask)
+    pb.mov64_reg(.R6, .R0)
+    // bpf_probe_read_kernel([R10 - 8], 8, R6 + 16)
+    pb.mov64_reg(.R1, .R10)
+    pb.add64_imm(.R1, -8i32)
+    pb.mov64_imm(.R2, 8i32)
+    pb.mov64_reg(.R3, .R6)
+    pb.add64_imm(.R3, 16i32)
+    pb.call_helper(.ProbeReadKernel)
+    pb.ldx(.Dw, .R7, .R10, -8i16)
+    // Faulting read from address 0 must zero [R10 - 8] and return -EFAULT (-14).
+    pb.mov64_reg(.R1, .R10)
+    pb.add64_imm(.R1, -8i32)
+    pb.mov64_imm(.R2, 8i32)
+    pb.mov64_imm(.R3, 0i32)
+    pb.call_helper(.ProbeReadKernel)
+    pb.ldx(.Dw, .R8, .R10, -8i16)
+    // Read comm into [R10 - 24]
+    pb.mov64_reg(.R1, .R10)
+    pb.add64_imm(.R1, -24i32)
+    pb.mov64_imm(.R2, 16i32)
+    pb.call_helper(.GetCurrentComm)
+    pb.ldx(.B, .R0, .R10, -24i16) // first char 'b' = 98
+    pb.add64_reg(.R0, .R7)        // + 0x1234
+    pb.add64_reg(.R0, .R8)        // + 0 (zeroed on fault)
+    pb.exit()
+    let prog = pb.build()?
+
+    let kmem = Vec.filled<u8>(32u64, 0u8)
+    kmem[16u64] = 0x34u8
+    kmem[17u64] = 0x12u8
+    let (cw0, cw1) = ebpf.pack_comm("blood")
+    assert ebpf.Comm { w0: cw0, w1: cw1 }.as_str() == "blood"
+    let maps: Vec<ebpf.VmMap> = []
+    let res = ebpf.vm_exec(prog.insns.view_of(), [], kmem.view_of(), mut maps, ebpf.VmConfig {
+        current_task: ebpf.VM_PKT_BASE,
+        comm_w0: cw0,
+        comm_w1: cw1,
+    })?
+    assert res.r0 == 98u64 + 0x1234u64
+}

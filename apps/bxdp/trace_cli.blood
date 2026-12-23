@@ -1,0 +1,164 @@
+/// Userspace CLI demos and live runner for `kprobe`, `tracepoint`, `fentry`, and BTF CO-RE.
+namespace bxdp
+
+priv fn show_trace_event(e: TraceEvent) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let comm = ebpf.Comm { w0: e.comm_w0, w1: e.comm_w1 }.as_str()
+    std.sys.Stdio.write_out("TRACE pid=${e.pid} ppid=${e.ppid} uid=${e.uid} arg0=${e.arg0} comm=$comm count=${e.count}\n")?
+}
+
+priv fn build_synthetic_task_btf(tgid_off: u32, parent_off: u32) -> Vec<u8> {
+    let b = ebpf.BtfBuilder.new()
+    let u32_id = b.add_int("u32", 4u32, false)
+    let u64_id = b.add_int("u64", 8u32, false)
+    let ptr_id = b.add_ptr(u64_id)
+    let _ = b.add_composite(ebpf.BTF_KIND_STRUCT, "task_struct", 128u32, [
+        ebpf.BtfMemberSpec { name: "tgid", type_id: u32_id, bit_offset: tgid_off * 8u32 },
+        ebpf.BtfMemberSpec { name: "real_parent", type_id: ptr_id, bit_offset: parent_off * 8u32 },
+    ])
+    let proto = b.add_func_proto(u32_id, [u64_id])
+    let _ = b.add_func("do_sys_openat2", proto)
+    b.finish()
+}
+
+priv fn write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn write_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        buf[off + i] = ((v >> (i.to_u32() * 8u32)) & 0xFFu64).to_u8()
+    }
+}
+
+/// Runs a tracing `.bpf.o` (`kprobe`, `tracepoint`, or `fentry`) on the VM with synthetic BTF
+/// or live on Linux against `/sys/kernel/btf/vmlinux`.
+priv fn trace_demo(elf: [u8], mut loader: ebpf.EbpfLoader, kernel: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, ebpf_linux.Sys }
+    fails { ebpf.Error, std.sys.IoError, SampleMismatch } {
+    let obj = ebpf.parse_object(elf)?
+    if obj.programs.len() != 1u64 {
+        fail SampleMismatch { reason: "expected a single tracing program" }
+    }
+    let sec = obj.programs[0u64].section.clone()
+    if !kernel {
+        // Synthetic kernel BTF with non-zero offsets for task_struct.{tgid, real_parent}.
+        let btf_bytes = build_synthetic_task_btf(40u32, 64u32)
+        loader.parse_btf(btf_bytes.view_of())?
+        let k = ebpf.VmKernel.new()
+        let (cw0, cw1) = ebpf.pack_comm("blood-demo")
+        // Lay out two fake task_struct records in VM_PKT_BASE:
+        //   current_task @ +0   (tgid=4242, real_parent=VM_PKT_BASE+128)
+        //   parent_task  @ +128 (tgid=1337, real_parent=0)
+        let kmem = Vec.filled<u8>(256u64, 0u8)
+        write_u32_le(mut kmem, 40u64, 4242u32)
+        write_u64_le(mut kmem, 64u64, ebpf.VM_PKT_BASE + 128u64)
+        write_u32_le(mut kmem, 128u64 + 40u64, 1337u32)
+        k.set_config(ebpf.VmConfig {
+            pid_tgid: (4242u64 << 32u32) | 4242u64,
+            uid_gid: 1000u64,
+            current_task: ebpf.VM_PKT_BASE,
+            comm_w0: cw0,
+            comm_w1: cw1,
+        })
+        let app = loader.load_object_vm(mut k, obj)?
+        let ctx: Vec<u8> = if sec.starts_with("kprobe/") {
+            ebpf.kprobe_ctx([777u64])
+        } else if sec.starts_with("fentry/") {
+            ebpf.fentry_ctx([777u64])
+        } else {
+            let tp = Vec.filled<u8>(16u64, 0u8)
+            write_u32_le(mut tp, 8u64, 257u32)
+            tp
+        }
+        let pname = obj.programs[0u64].name.clone()
+        let _ = app.test_run_vm(mut k, pname, ctx.view_of(), kmem.view_of())?
+        let events = app.ringbuf_poll_vm<TraceEvent>(mut k, "trace_events")?
+        if events.len() != 1u64 {
+            fail SampleMismatch { reason: "expected 1 VM trace event, got ${events.len()}" }
+        }
+        let ev = events[0u64]
+        let expected_arg: u64 = if sec.starts_with("tracepoint/") || sec.starts_with("tp/") { 257u64 } else { 777u64 }
+        let comm = ebpf.Comm { w0: ev.comm_w0, w1: ev.comm_w1 }.as_str()
+        if ev.pid != 4242u64 || ev.ppid != 1337u64 || ev.uid != 1000u64 || ev.arg0 != expected_arg || comm != "blood-demo" || ev.count != 1u64 {
+            fail SampleMismatch { reason: "unexpected VM trace event: pid=${ev.pid} ppid=${ev.ppid} uid=${ev.uid} arg0=${ev.arg0} comm=$comm count=${ev.count}" }
+        }
+        std.sys.Stdio.write_out("VM $sec passed CO-RE checks: ")?
+        show_trace_event(ev)?
+        return
+    }
+
+    // Kernel path: read `/proc/self/stat` to get our own PID & PPID, auto-load `/sys/kernel/btf/vmlinux`,
+    // attach the live hook, trigger an `openat` syscall, and verify the kernel ringbuf event!
+    let stat_before = std.sys.Fs.read("/proc/self/stat")?
+    let (self_pid, self_ppid) = parse_proc_self_stat(std.text.from_utf8_lossy(stat_before.view_of()))?
+    loader.set_global_u64("target_pid", self_pid)
+
+    let tr = ebpf_linux.load_trace_auto_btf(obj, mut loader)?
+    defer ebpf_linux.Trace.close(move tr)
+    let link = tr.attach()?
+    defer std.os.close_quiet(move link)
+
+    // Trigger real `openat` -> `do_sys_openat2` -> `vfs_open` in this process.
+    let _ = std.sys.Fs.read("/proc/self/stat")?
+    let events = tr.events<TraceEvent>("trace_events", 1000)?
+    if events.len() == 0u64 {
+        fail SampleMismatch { reason: "no kernel trace events received for $sec" }
+    }
+    let matched = false
+    for ev in events {
+        show_trace_event(ev)?
+        if ev.pid == self_pid && ev.ppid == self_ppid && ev.count >= 1u64 {
+            matched = true
+        }
+    }
+    if !matched {
+        fail SampleMismatch { reason: "no trace event matched self pid=$self_pid ppid=$self_ppid" }
+    }
+    std.sys.Stdio.write_out("Linux $sec verified (pid=$self_pid ppid=$self_ppid)\n")?
+}
+
+priv fn parse_proc_self_stat(text: str) -> (u64, u64) fails { SampleMismatch } {
+    // Format: `<pid> (<comm>) <state> <ppid> ...` (find last `)` so comm with spaces works).
+    let rparen: Option<u64> = .None
+    for i in 0u64..text.len() {
+        if text.byte(i) == 41u8 { rparen = .Some(i) }
+    }
+    let .Some(rp) = rparen else { fail SampleMismatch { reason: "malformed /proc/self/stat" } }
+    let first_sp: u64 = 0u64
+    while first_sp < rp && text.byte(first_sp) != 32u8 { first_sp += 1u64 }
+    let pid = std.text.parse_u64(text[0u64..first_sp]) ?? fail SampleMismatch { reason: "invalid pid in /proc/self/stat" }
+    let rest = text[(rp + 2u64)..text.len()].clone()
+    let tail = rest.split(" ")
+    if tail.len() < 2u64 { fail SampleMismatch { reason: "truncated /proc/self/stat" } }
+    let ppid = std.text.parse_u64(tail[1u64]) ?? fail SampleMismatch { reason: "invalid ppid in /proc/self/stat" }
+    (pid, ppid)
+}
+
+priv fn trace_serve(elf: [u8], mut loader: ebpf.EbpfLoader)
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, ebpf_linux.Sys }
+    fails { ebpf.Error, std.sys.IoError, SampleMismatch } {
+    let obj = ebpf.parse_object(elf)?
+    let sec = if obj.programs.len() > 0u64 { obj.programs[0u64].section.clone() } else { "" }
+    let tr = ebpf_linux.load_trace_auto_btf(obj, mut loader)?
+    defer ebpf_linux.Trace.close(move tr)
+    let link = tr.attach()?
+    defer std.os.close_quiet(move link)
+    std.sys.Stdio.write_out("attached tracing program $sec\n")?
+    while true {
+        for ev in tr.events<TraceEvent>("trace_events", 500)? { show_trace_event(ev)? }
+    }
+}
+
+priv fn btf_inspect(struct_name: str, field_path: str, btf_path: str)
+    needs { std.sys.Stdio, std.sys.Fs } fails { ebpf.Error, std.sys.IoError, SampleMismatch } {
+    let bytes = std.sys.Fs.read(btf_path)?
+    let btf = ebpf.Btf.parse(bytes.view_of())?
+    let .Some(f) = btf.resolve_field(struct_name, field_path) else {
+        fail SampleMismatch { reason: "BTF field $struct_name.$field_path not found in $btf_path" }
+    }
+    let ssz = btf.find_struct_size(struct_name) ?? 0u32
+    std.sys.Stdio.write_out("BTF types=${btf.type_count()} $struct_name (size=$ssz): $field_path offset=${f.byte_offset} size=${f.byte_size}\n")?
+}

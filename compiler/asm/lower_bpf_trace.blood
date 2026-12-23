@@ -1,0 +1,399 @@
+/// Direct BIR -> eBPF lowering for Linux tracing intrinsics (`kprobe`, `kretprobe`,
+/// `tracepoint`, `fentry`, `fexit`) and BTF CO-RE load-time relocations.
+namespace compiler
+
+priv fn bpf_tracing_section(section: str) -> bool {
+    ebpf.prog_type_from_section(section) is .Kprobe | .Tracepoint | .RawTracepoint | .Tracing | .PerfEvent
+}
+
+priv fn bpf_probe_read_spec(name: Option<str>) -> Option<(bool, i32)> {
+    match name {
+        .Some("ebpf:ebpf.probe_read_kernel_u8") => .Some((true, 1i32)),
+        .Some("ebpf:ebpf.probe_read_kernel_u16") => .Some((true, 2i32)),
+        .Some("ebpf:ebpf.probe_read_kernel_u32") => .Some((true, 4i32)),
+        .Some("ebpf:ebpf.probe_read_kernel_u64") => .Some((true, 8i32)),
+        .Some("ebpf:ebpf.probe_read_user_u8") => .Some((false, 1i32)),
+        .Some("ebpf:ebpf.probe_read_user_u16") => .Some((false, 2i32)),
+        .Some("ebpf:ebpf.probe_read_user_u32") => .Some((false, 4i32)),
+        .Some("ebpf:ebpf.probe_read_user_u64") => .Some((false, 8i32)),
+        _ => .None,
+    }
+}
+
+priv fn bpf_tp_read_width(name: Option<str>) -> Option<u32> {
+    match name {
+        .Some("ebpf:ebpf.tp_u8") => .Some(1u32),
+        .Some("ebpf:ebpf.tp_u16") => .Some(2u32),
+        .Some("ebpf:ebpf.tp_u32") => .Some(4u32),
+        .Some("ebpf:ebpf.tp_u64") => .Some(8u32),
+        _ => .None,
+    }
+}
+
+priv fn bpf_is_core_intrinsic(name: Option<str>) -> bool {
+    name == .Some("ebpf:ebpf.core_offset") || name == .Some("ebpf:ebpf.core_size") || name == .Some("ebpf:ebpf.core_exists")
+}
+
+priv fn bpf_is_trace_intrinsic(name: Option<str>) -> bool {
+    if bpf_probe_read_spec(name) is .Some || bpf_tp_read_width(name) is .Some || bpf_is_core_intrinsic(name) {
+        return true
+    }
+    match name {
+        .Some("ebpf:ebpf.pid_tgid")
+        | .Some("ebpf:ebpf.uid_gid")
+        | .Some("ebpf:ebpf.cpu_id")
+        | .Some("ebpf:ebpf.current_task")
+        | .Some("ebpf:ebpf.current_comm")
+        | .Some("ebpf:ebpf.ctx_arg")
+        | .Some("ebpf:ebpf.ctx_ret") => true,
+        _ => false,
+    }
+}
+
+priv fn bpf_trace_call_uses_scalar_args(name: Option<str>) -> bool {
+    bpf_probe_read_spec(name) is .Some || bpf_tp_read_width(name) is .Some || name == .Some("ebpf:ebpf.ctx_arg")
+}
+
+priv fn bpf_uses_probe_read(m: BirModule, f: BirFunction) -> bool {
+    let reach = reachable_blocks(f)
+    for bi in 0u64..f.blocks.len() {
+        if !reach[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            if inst.op is .Call { callee, .. } && bpf_probe_read_spec(name_of(m, callee)) is .Some {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn bpf_is_comm_struct(m: BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    let .Struct { def } = m.types[ty.to_u64()] else { return false }
+    let .Some(idx) = struct_at(m, def) else { return false }
+    let st = m.structs[idx.to_u64()]
+    st.repr is .C && st.fields.len() == 2u64
+        && st.fields[0u64].name == "w0" && m.types[st.fields[0u64].ty.to_u64()] is .Scalar { scalar: .U64 }
+        && st.fields[1u64].name == "w1" && m.types[st.fields[1u64].ty.to_u64()] is .Scalar { scalar: .U64 }
+}
+
+priv fn bpf_resolve_str_arg(
+    arg: BirCallArg,
+    str_regs: Map<u32, str>,
+    str_slots: Map<u32, (str, u32)>,
+    mut consumed_regs: Set<u32>,
+    mut consumed_slots: Set<u32>,
+) -> Option<str> {
+    match arg {
+        .ByValue { reg, .. } => {
+            if str_regs.get_cloned(reg) is .Some(s) {
+                let _ = consumed_regs.insert(reg)
+                return .Some(s)
+            }
+            .None
+        },
+        .ByPlace { place, .. } => {
+            if place.projections.len() != 0u64 { return .None }
+            if str_slots.get_cloned(place.root) is .Some((s, reg)) {
+                let _ = consumed_slots.insert(place.root)
+                let _ = consumed_regs.insert(reg)
+                return .Some(s)
+            }
+            .None
+        },
+    }
+}
+
+/// Resolves compile-time `ebpf.core_offset` / `core_size` / `core_exists` string literal calls
+/// after inlining, returning `dst_reg -> CO-RE global symbol` and stripping the compile-time-only
+/// string temporary instructions/types so no `.Str` remains in the lowered BPF function.
+priv fn bpf_rewrite_core_calls(m: BirModule, mut f: BirFunction) -> Map<u32, str> fails { BpfLowerError } {
+    let core_syms = Map.new<u32, str>()
+    let reach = reachable_blocks(f)
+    let has_any = false
+    for bi in 0u64..f.blocks.len() {
+        if !reach[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            if inst.op is .Call { callee, .. } && bpf_is_core_intrinsic(name_of(m, callee)) {
+                has_any = true
+                break
+            }
+        }
+        if has_any { break }
+    }
+    if !has_any { return core_syms }
+
+    let consumed_regs = Set.new<u32>()
+    let consumed_slots = Set.new<u32>()
+    let core_dst_set = Set.new<u32>()
+
+    for bi in 0u64..f.blocks.len() {
+        if !reach[bi] { continue }
+        let str_regs = Map.new<u32, str>()
+        let str_slots = Map.new<u32, (str, u32)>()
+        let insts = f.blocks[bi].insts.clone()
+        for ii in 0u64..insts.len() {
+            let op = insts[ii].op.clone()
+            match op {
+                .StrConst { dst, value } => {
+                    str_regs.insert(dst, value.clone())
+                },
+                .StorePlace { place, src } => {
+                    if place.projections.len() == 0u64 {
+                        if str_regs.get_cloned(src) is .Some(s) {
+                            str_slots.insert(place.root, (s, src))
+                        } else {
+                            let _ = str_slots.remove(place.root)
+                        }
+                    }
+                },
+                .Call { dst, callee, args } => {
+                    let cname = name_of(m, callee)
+                    if !bpf_is_core_intrinsic(cname) { continue }
+                    let sym: str = if cname == .Some("ebpf:ebpf.core_offset") {
+                        if args.len() != 2u64 {
+                            fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_offset expects (struct_name, field_path)" }
+                        }
+                        let sname = bpf_resolve_str_arg(args[0u64], str_regs, str_slots, mut consumed_regs, mut consumed_slots) ?? fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_offset struct_name must be a string literal" }
+                        let fpath = bpf_resolve_str_arg(args[1u64], str_regs, str_slots, mut consumed_regs, mut consumed_slots) ?? fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_offset field_path must be a string literal" }
+                        if sname == "" || fpath == "" {
+                            fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_offset arguments must be non-empty" }
+                        }
+                        "__core_off:$sname:$fpath"
+                    } else if cname == .Some("ebpf:ebpf.core_exists") {
+                        if args.len() != 2u64 {
+                            fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_exists expects (struct_name, field_path)" }
+                        }
+                        let sname = bpf_resolve_str_arg(args[0u64], str_regs, str_slots, mut consumed_regs, mut consumed_slots) ?? fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_exists struct_name must be a string literal" }
+                        let fpath = bpf_resolve_str_arg(args[1u64], str_regs, str_slots, mut consumed_regs, mut consumed_slots) ?? fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_exists field_path must be a string literal" }
+                        if sname == "" || fpath == "" {
+                            fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_exists arguments must be non-empty" }
+                        }
+                        "__core_exists:$sname:$fpath"
+                    } else {
+                        if args.len() != 1u64 {
+                            fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_size expects (type_name)" }
+                        }
+                        let tname = bpf_resolve_str_arg(args[0u64], str_regs, str_slots, mut consumed_regs, mut consumed_slots) ?? fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_size type_name must be a string literal" }
+                        if tname == "" {
+                            fail BpfLowerError.UnsupportedOp { reason: "ebpf.core_size argument must be non-empty" }
+                        }
+                        "__core_size:$tname"
+                    }
+                    core_syms.insert(dst, sym)
+                    let _ = core_dst_set.insert(dst)
+                    // Strip string arguments so no `.Str` slot/reg remains referenced by this Call.
+                    insts[ii] = BirInst {
+                        ownership: insts[ii].ownership.clone(),
+                        origin: insts[ii].origin,
+                        op: .Call { dst, callee, args: [] },
+                        body_start: insts[ii].body_start,
+                        body_len: insts[ii].body_len,
+                    }
+                },
+                _ => (),
+            }
+        }
+        f.blocks[bi].insts = insts
+    }
+
+    // Remove the dead compile-time-only string literal setup/drop ops.
+    for bi in 0u64..f.blocks.len() {
+        if !reach[bi] { continue }
+        let kept: Vec<BirInst> = Vec.with_capacity<BirInst>(f.blocks[bi].insts.len())
+        for inst in f.blocks[bi].insts {
+            let skip = match inst.op {
+                .StrConst { dst, .. } => consumed_regs.contains(dst),
+                .StorePlace { place, src } => place.projections.len() == 0u64 && consumed_slots.contains(place.root) && consumed_regs.contains(src),
+                .DropSlot { slot } => consumed_slots.contains(slot),
+                _ => false,
+            }
+            if !skip { kept.push(inst.clone()) }
+        }
+        f.blocks[bi].insts = kept
+    }
+
+    // Verify no remaining instruction uses consumed_regs/consumed_slots, then clear their `.Str`
+    // types to `f.return_type` (a valid scalar type) so stack planning skips them cleanly.
+    let still_used_regs = Set.new<u32>()
+    let still_used_slots = Set.new<u32>()
+    for bi in 0u64..f.blocks.len() {
+        if !reach[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            let reads: Vec<u32> = []
+            op_push_reads(inst.op, mut reads)
+            for r in reads { let _ = still_used_regs.insert(r) }
+            match inst.op {
+                .LoadPlace { place, .. } | .StorePlace { place, .. } => { let _ = still_used_slots.insert(place.root) },
+                .TakeSlot { slot, .. } => { let _ = still_used_slots.insert(slot) },
+                .Call { args, .. } => {
+                    for a in args {
+                        if a is .ByPlace { place, .. } { let _ = still_used_slots.insert(place.root) }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    let dummy_ty = f.return_type
+    for ri in 0u64..f.reg_types.len() {
+        let r = ri.to_u32()
+        if consumed_regs.contains(r) && !still_used_regs.contains(r) {
+            f.reg_types[ri] = dummy_ty
+        }
+    }
+    for si in 0u64..f.slots.len() {
+        let s = si.to_u32()
+        if consumed_slots.contains(s) && !still_used_slots.contains(s) {
+            f.slots[si] = BirSlot { id: f.slots[si].id, name: f.slots[si].name.clone(), ty: dummy_ty, kind: f.slots[si].kind }
+        }
+    }
+
+    let _ = core_dst_set
+    core_syms
+}
+
+priv fn bpf_x86_pt_regs_arg_offset(idx: u64) -> Option<i16> {
+    match idx {
+        0u64 => .Some(112i16), // rdi
+        1u64 => .Some(104i16), // rsi
+        2u64 => .Some(96i16),  // rdx
+        3u64 => .Some(88i16),  // rcx
+        4u64 => .Some(72i16),  // r8
+        5u64 => .Some(64i16),  // r9
+        _ => .None,
+    }
+}
+
+/// Lowers one tracing or CO-RE intrinsic call, returning `true` if handled.
+priv fn bpf_try_lower_trace_call(
+    mut resources: BpfResources,
+    mut pb: ebpf.ProgramBuilder,
+    m: BirModule,
+    f: BirFunction,
+    fr: BpfFrame,
+    cfg: BpfLowerConfig,
+    core_syms: Map<u32, str>,
+    dst: u32,
+    callee: u32,
+    args: Vec<BirCallArg>,
+) -> bool fails { BpfLowerError } {
+    let name = name_of(m, callee)
+    if bpf_is_core_intrinsic(name) {
+        let sym = core_syms.get_cloned(dst) ?? fail BpfLowerError.UnsupportedOp { reason: "unresolved CO-RE intrinsic" }
+        bpf_claim_global(mut resources, sym, 0u64)?
+        pb.ld_const_u64(.R0, sym, 0u64)
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return true
+    }
+
+    if name == .Some("ebpf:ebpf.pid_tgid") {
+        if args.len() != 0u64 { fail BpfLowerError.UnsupportedOp { reason: "pid_tgid takes no arguments" } }
+        pb.call_helper(.GetCurrentPidTgid)
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return true
+    }
+    if name == .Some("ebpf:ebpf.uid_gid") {
+        if args.len() != 0u64 { fail BpfLowerError.UnsupportedOp { reason: "uid_gid takes no arguments" } }
+        pb.call_helper(.GetCurrentUidGid)
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return true
+    }
+    if name == .Some("ebpf:ebpf.cpu_id") {
+        if args.len() != 0u64 { fail BpfLowerError.UnsupportedOp { reason: "cpu_id takes no arguments" } }
+        pb.call_helper(.GetSmpProcessorId)
+        pb.mov32_reg(.R0, .R0)
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return true
+    }
+    if name == .Some("ebpf:ebpf.current_task") {
+        if args.len() != 0u64 { fail BpfLowerError.UnsupportedOp { reason: "current_task takes no arguments" } }
+        pb.call_helper(.GetCurrentTask)
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return true
+    }
+    if name == .Some("ebpf:ebpf.current_comm") {
+        if args.len() != 0u64 { fail BpfLowerError.UnsupportedOp { reason: "current_comm takes no arguments" } }
+        if !bpf_is_comm_struct(m, f.reg_types[dst.to_u64()]) {
+            fail BpfLowerError.UnsupportedOp { reason: "current_comm requires ebpf.Comm destination" }
+        }
+        let base = fr.reg_offs[dst.to_u64()]
+        pb.st_imm(.Dw, .R10, base, 0i32)
+        pb.st_imm(.Dw, .R10, (base.to_i32() + 8i32).to_i16(), 0i32)
+        pb.mov64_reg(.R1, .R10)
+        pb.add64_imm(.R1, base.to_i32())
+        pb.mov64_imm(.R2, 16i32)
+        pb.call_helper(.GetCurrentComm)
+        return true
+    }
+
+    if name == .Some("ebpf:ebpf.ctx_arg") {
+        let pt = ebpf.prog_type_from_section(cfg.section)
+        if !(pt is .Kprobe | .Tracing) || cfg.section.starts_with("kretprobe/") {
+            fail BpfLowerError.ForbiddenInEbpf { reason: "ctx_arg requires a kprobe, fentry, or fexit section" }
+        }
+        if args.len() != 1u64 { fail BpfLowerError.UnsupportedOp { reason: "ctx_arg expects one constant index" } }
+        let .ByValue { reg, .. } = args[0u64] else { fail BpfLowerError.UnsupportedOp { reason: "ctx_arg expects a scalar index" } }
+        let .Some(idx) = fr.immediates[reg.to_u64()] else {
+            fail BpfLowerError.UnsupportedOp { reason: "ctx_arg index must be a compile-time constant (0..=5)" }
+        }
+        let off: i16 = if pt is .Tracing {
+            if idx > 5u64 { fail BpfLowerError.UnsupportedOp { reason: "ctx_arg index out of range (0..=5)" } }
+            (idx * 8u64).to_i16()
+        } else {
+            bpf_x86_pt_regs_arg_offset(idx) ?? fail BpfLowerError.UnsupportedOp { reason: "ctx_arg index out of range (0..=5)" }
+        }
+        pb.ldx(.Dw, .R0, .R9, off)
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return true
+    }
+    if name == .Some("ebpf:ebpf.ctx_ret") {
+        if !cfg.section.starts_with("kretprobe/") {
+            fail BpfLowerError.ForbiddenInEbpf { reason: "ctx_ret requires a kretprobe section" }
+        }
+        if args.len() != 0u64 { fail BpfLowerError.UnsupportedOp { reason: "ctx_ret takes no arguments" } }
+        pb.ldx(.Dw, .R0, .R9, 80i16) // x86_64 pt_regs.ax
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return true
+    }
+
+    if bpf_tp_read_width(name) is .Some(width) {
+        let pt = ebpf.prog_type_from_section(cfg.section)
+        if !(pt is .Tracepoint | .RawTracepoint) {
+            fail BpfLowerError.ForbiddenInEbpf { reason: "tp_u* reads require a tracepoint section" }
+        }
+        if args.len() != 1u64 { fail BpfLowerError.UnsupportedOp { reason: "tp_u* expects one constant byte offset" } }
+        let .ByValue { reg, .. } = args[0u64] else { fail BpfLowerError.UnsupportedOp { reason: "tp_u* expects a scalar offset" } }
+        let .Some(off_u64) = fr.immediates[reg.to_u64()] else {
+            fail BpfLowerError.UnsupportedOp { reason: "tp_u* offset must be a compile-time constant" }
+        }
+        if off_u64 > 32760u64 { fail BpfLowerError.UnsupportedOp { reason: "tp_u* offset out of range" } }
+        let sz = ebpf.size_from_bytes(width) ?? fail BpfLowerError.UnsupportedOp { reason: "invalid tracepoint width" }
+        pb.ldx(sz, .R0, .R9, off_u64.to_i16())
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return true
+    }
+
+    if bpf_probe_read_spec(name) is .Some((is_kernel, width)) {
+        if !bpf_tracing_section(cfg.section) {
+            fail BpfLowerError.ForbiddenInEbpf { reason: "probe_read_* requires a tracing section (kprobe/tracepoint/fentry/fexit)" }
+        }
+        if args.len() != 1u64 { fail BpfLowerError.UnsupportedOp { reason: "probe_read_* expects one address argument" } }
+        let .ByValue { reg, .. } = args[0u64] else { fail BpfLowerError.UnsupportedOp { reason: "probe_read_* expects a scalar address" } }
+        if fr.probe_scratch == 0i16 {
+            fail BpfLowerError.UnsupportedOp { reason: "internal error: missing probe scratch slot" }
+        }
+        bpf_emit_load_reg(mut pb, fr, .R3, reg)?
+        pb.st_imm(.Dw, .R10, fr.probe_scratch, 0i32)
+        pb.mov64_reg(.R1, .R10)
+        pb.add64_imm(.R1, fr.probe_scratch.to_i32())
+        pb.mov64_imm(.R2, width)
+        pb.call_helper(if is_kernel { .ProbeReadKernel } else { .ProbeReadUser })
+        let sz = ebpf.size_from_bytes(width.to_u32()) ?? .Dw
+        pb.ldx(sz, .R0, .R10, fr.probe_scratch)
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return true
+    }
+
+    false
+}
