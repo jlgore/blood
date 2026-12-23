@@ -1,0 +1,602 @@
+/// Pure-Blood eBPF ELF64 (`EM_BPF = 247`, `ET_REL`) object writer and Aya-style ELF reader.
+///
+/// Emits standard `.bpf.o` objects containing program sections (`xdp`, `kprobe/...`, etc.),
+/// `maps` definitions (20-byte legacy `bpf_map_def`),
+/// `license`, `.rodata` globals, `.BTF`, `.symtab`, `.strtab`, `.shstrtab`, and `.rel.<sec>`
+/// relocation sections (`R_BPF_64_64 = 1`, `R_BPF_64_32 = 10`).
+namespace ebpf
+
+/// ELF `e_machine` for Linux eBPF (`EM_BPF`).
+pub const EM_BPF: u16 = 247u16
+
+/// eBPF ELF relocation types (`R_BPF_64_64` for `LD_IMM64` map/data refs, `R_BPF_64_32` for calls).
+pub const R_BPF_64_64: u32 = 1u32
+pub const R_BPF_64_32: u32 = 10u32
+
+priv const SHT_PROGBITS: u32 = 1u32
+priv const SHT_SYMTAB: u32 = 2u32
+priv const SHT_STRTAB: u32 = 3u32
+priv const SHT_REL: u32 = 9u32
+
+priv const SHF_WRITE: u64 = 1u64
+priv const SHF_ALLOC: u64 = 2u64
+priv const SHF_EXECINSTR: u64 = 4u64
+
+priv const STB_GLOBAL: u8 = 1u8
+priv const STT_OBJECT: u8 = 1u8
+priv const STT_FUNC: u8 = 2u8
+
+/// Fixed size of a `bpf_map_def` entry in the `maps` ELF section (5 x `u32`: type, key_size,
+/// value_size, max_entries, map_flags).
+pub const MAP_DEF_BYTES: u64 = 20u64
+
+/// One named 64-bit `.rodata` global constant stored in an `EbpfObject`.
+@derive(Eq, Show)
+pub struct GlobalDef {
+    pub name: str
+    pub value: u64
+}
+
+/// Complete decoded or assembled eBPF object file (programs, maps, globals, license, optional BTF).
+@derive(Eq, Show)
+pub struct EbpfObject {
+    pub license: str
+    pub programs: Vec<CompiledProgram>
+    pub maps: Vec<MapDef>
+    pub globals: Vec<GlobalDef>
+    pub btf: Vec<u8>
+}
+
+/// Builder for an `EM_BPF` ELF64 relocatable object (`.bpf.o`).
+pub struct ObjectBuilder {
+    priv license: str
+    priv programs: Vec<CompiledProgram>
+    priv maps: Vec<MapDef>
+    priv globals: Vec<GlobalDef>
+    priv btf: Vec<u8>
+}
+
+pub fn ObjectBuilder.new() -> ObjectBuilder {
+    ObjectBuilder {
+        license: "GPL",
+        programs: [],
+        maps: [],
+        globals: [],
+        btf: [],
+    }
+}
+
+pub fn ObjectBuilder.set_license(mut o: ObjectBuilder, license: str) {
+    o.license = license.clone()
+}
+
+pub fn ObjectBuilder.add_program(mut o: ObjectBuilder, move prog: CompiledProgram) {
+    o.programs.push(move prog)
+}
+
+pub fn ObjectBuilder.add_map(mut o: ObjectBuilder, move map_def: MapDef) {
+    o.maps.push(move map_def)
+}
+
+pub fn ObjectBuilder.add_global_u64(mut o: ObjectBuilder, name: str, value: u64) {
+    o.globals.push(GlobalDef { name: name.clone(), value })
+}
+
+pub fn ObjectBuilder.set_btf(mut o: ObjectBuilder, move btf_bytes: Vec<u8>) {
+    o.btf = move btf_bytes
+}
+
+priv struct ElfSecSpec {
+    priv name: str
+    priv sh_type: u32
+    priv sh_flags: u64
+    priv sh_link: u32
+    priv sh_info: u32
+    priv sh_addralign: u64
+    priv sh_entsize: u64
+    priv data: Vec<u8>
+}
+
+priv struct ElfSymSpec {
+    priv name: str
+    priv st_info: u8
+    priv shndx: u16
+    priv value: u64
+    priv size: u64
+}
+
+priv fn push_strtab(mut sink: binfmt.ByteSink, s: str) -> u32 {
+    let off = sink.len().to_u32()
+    let raw = std.bytes.of_str(s)
+    sink.push_bytes(raw.view_of())
+    sink.push_u8(0u8)
+    off
+}
+
+// Every relocation is keyed by symbol name. Reject ambiguous keys before
+// serializing, including names that would truncate in an ELF string table.
+priv fn register_symbol(mut symbols: Map<str, u32>, name: str, index: u32) fails { Error } {
+    if name == "" || symbols.get_cloned(name) is .Some {
+        fail Error.MalformedElf { reason: "empty or duplicate ELF symbol: $name" }
+    }
+    for i in 0..name.len() {
+        if name.byte(i) == 0 { fail Error.MalformedElf { reason: "NUL in ELF symbol" } }
+    }
+    symbols.insert(name.clone(), index)
+}
+
+priv fn check_elf_cstr(text: str, allow_empty: bool, label: str) fails { Error } {
+    if !allow_empty && text == "" {
+        fail Error.MalformedElf { reason: "empty ELF $label" }
+    }
+    for i in 0..text.len() {
+        if text.byte(i) == 0 { fail Error.MalformedElf { reason: "NUL in ELF $label" } }
+    }
+}
+
+/// Serializes `o` into a valid ELF64 little-endian `ET_REL` `EM_BPF` object file.
+pub fn ObjectBuilder.build_elf(move o: ObjectBuilder) -> Vec<u8> fails { Error } {
+    check_elf_cstr(o.license, true, "license")?
+    let sections: Vec<ElfSecSpec> = []
+    // Section 0: SHT_NULL
+    sections.push(ElfSecSpec { name: "", sh_type: 0u32, sh_flags: 0u64, sh_link: 0u32, sh_info: 0u32, sh_addralign: 0u64, sh_entsize: 0u64, data: [] })
+
+    let syms: Vec<ElfSymSpec> = []
+    // Symbol 0: STN_UNDEF
+    syms.push(ElfSymSpec { name: "", st_info: 0u8, shndx: 0u16, value: 0u64, size: 0u64 })
+    let sym_indices = Map.new<str, u32>()
+
+    // Program sections (one per CompiledProgram)
+    let prog_shndx: Vec<u32> = []
+    for prog in o.programs {
+        check_elf_cstr(prog.section, false, "section name")?
+        let idx: u32 = sections.len().to_u32()
+        prog_shndx.push(idx)
+        let bytes = encode_insns(prog.insns.view_of())
+        let sz = bytes.len()
+        sections.push(ElfSecSpec {
+            name: prog.section.clone(),
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+            sh_link: 0u32,
+            sh_info: 0u32,
+            sh_addralign: 8u64,
+            sh_entsize: 0u64,
+            data: move bytes,
+        })
+        let sidx: u32 = syms.len().to_u32()
+        syms.push(ElfSymSpec {
+            name: prog.name.clone(),
+            st_info: (STB_GLOBAL << 4u8) | STT_FUNC,
+            shndx: idx.to_u16(),
+            value: 0u64,
+            size: sz,
+        })
+        register_symbol(mut sym_indices, prog.name, sidx)?
+    }
+
+    // `maps` section (each MapDef encoded as 20-byte bpf_map_def)
+    if o.maps.len() > 0u64 {
+        let maps_shndx: u32 = sections.len().to_u32()
+        let msink = binfmt.ByteSink.with_capacity(o.maps.len() * MAP_DEF_BYTES)
+        for i in 0u64..o.maps.len() {
+            let m = o.maps[i]
+            let off: u64 = i * MAP_DEF_BYTES
+            msink.push_u32_le(m.map_type.id())
+            msink.push_u32_le(m.key_size)
+            msink.push_u32_le(m.value_size)
+            msink.push_u32_le(m.max_entries)
+            msink.push_u32_le(m.flags)
+            let sidx: u32 = syms.len().to_u32()
+            syms.push(ElfSymSpec {
+                name: m.name.clone(),
+                st_info: (STB_GLOBAL << 4u8) | STT_OBJECT,
+                shndx: maps_shndx.to_u16(),
+                value: off,
+                size: MAP_DEF_BYTES,
+            })
+            register_symbol(mut sym_indices, m.name, sidx)?
+        }
+        sections.push(ElfSecSpec {
+            name: "maps",
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_WRITE,
+            sh_link: 0u32,
+            sh_info: 0u32,
+            sh_addralign: 4u64,
+            sh_entsize: 0u64,
+            data: msink.into_vec(),
+        })
+    }
+
+    // `.rodata` section for patchable 64-bit globals
+    if o.globals.len() > 0u64 {
+        let ro_shndx: u32 = sections.len().to_u32()
+        let rsink = binfmt.ByteSink.with_capacity(o.globals.len() * 8u64)
+        for i in 0u64..o.globals.len() {
+            let g = o.globals[i]
+            let off: u64 = i * 8u64
+            rsink.push_u64_le(g.value)
+            let sidx: u32 = syms.len().to_u32()
+            syms.push(ElfSymSpec {
+                name: g.name.clone(),
+                st_info: (STB_GLOBAL << 4u8) | STT_OBJECT,
+                shndx: ro_shndx.to_u16(),
+                value: off,
+                size: 8u64,
+            })
+            register_symbol(mut sym_indices, g.name, sidx)?
+        }
+        sections.push(ElfSecSpec {
+            name: ".rodata",
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC,
+            sh_link: 0u32,
+            sh_info: 0u32,
+            sh_addralign: 8u64,
+            sh_entsize: 0u64,
+            data: rsink.into_vec(),
+        })
+    }
+
+    // `license` section
+    let lic_sink = binfmt.ByteSink.with_capacity(o.license.len() + 1u64)
+    let lic_raw = std.bytes.of_str(o.license)
+    lic_sink.push_bytes(lic_raw.view_of())
+    lic_sink.push_u8(0u8)
+    sections.push(ElfSecSpec {
+        name: "license",
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC,
+        sh_link: 0u32,
+        sh_info: 0u32,
+        sh_addralign: 1u64,
+        sh_entsize: 0u64,
+        data: lic_sink.into_vec(),
+    })
+
+    // Optional `.BTF` section
+    if o.btf.len() > 0u64 {
+        sections.push(ElfSecSpec {
+            name: ".BTF",
+            sh_type: SHT_PROGBITS,
+            sh_flags: 0u64,
+            sh_link: 0u32,
+            sh_info: 0u32,
+            sh_addralign: 4u64,
+            sh_entsize: 0u64,
+            data: move o.btf,
+        })
+    }
+
+    // `.rel.<sec>` sections for every program with relocations.
+    // We record their placeholder `sh_link = 0` now and patch `sh_link = symtab_shndx` once `.symtab` is appended.
+    let rel_section_indices: Vec<u64> = []
+    for pi in 0u64..o.programs.len() {
+        let prog = o.programs[pi]
+        if prog.relocs.len() == 0u64 { continue }
+        let rsink = binfmt.ByteSink.with_capacity(prog.relocs.len() * 16u64)
+        for r in prog.relocs {
+            let .Some(sidx) = sym_indices.get_cloned(r.symbol) else {
+                fail Error.MissingSymbol { name: r.symbol.clone() }
+            }
+            let r_type: u32 = match r.kind {
+                .MapFd | .MapValue | .RodataConst => R_BPF_64_64,
+                .SubprogCall => R_BPF_64_32,
+            }
+            let r_offset: u64 = r.insn_index * 8u64
+            let r_info: u64 = (sidx.to_u64() << 32u32) | r_type.to_u64()
+            rsink.push_u64_le(r_offset)
+            rsink.push_u64_le(r_info)
+        }
+        rel_section_indices.push(sections.len())
+        sections.push(ElfSecSpec {
+            name: ".rel${prog.section}",
+            sh_type: SHT_REL,
+            sh_flags: 0u64,
+            sh_link: 0u32,
+            sh_info: prog_shndx[pi],
+            sh_addralign: 8u64,
+            sh_entsize: 16u64,
+            data: rsink.into_vec(),
+        })
+    }
+
+    // Build `.strtab` and `.symtab`.
+    let strtab = binfmt.ByteSink.with_capacity(128u64)
+    strtab.push_u8(0u8)
+    let symtab = binfmt.ByteSink.with_capacity(syms.len() * 24u64)
+    for sym in syms {
+        let name_off: u32 = if sym.name == "" { 0u32 } else { push_strtab(mut strtab, sym.name) }
+        symtab.push_u32_le(name_off)
+        symtab.push_u8(sym.st_info)
+        symtab.push_u8(0u8)
+        symtab.push_u16_le(sym.shndx)
+        symtab.push_u64_le(sym.value)
+        symtab.push_u64_le(sym.size)
+    }
+
+    let symtab_shndx: u32 = sections.len().to_u32()
+    let strtab_shndx: u32 = symtab_shndx + 1u32
+    let shstrtab_shndx: u32 = symtab_shndx + 2u32
+
+    for ri in rel_section_indices {
+        sections[ri].sh_link = symtab_shndx
+    }
+
+    sections.push(ElfSecSpec {
+        name: ".symtab",
+        sh_type: SHT_SYMTAB,
+        sh_flags: 0u64,
+        sh_link: strtab_shndx,
+        sh_info: 1u32, // first non-local symbol index
+        sh_addralign: 8u64,
+        sh_entsize: 24u64,
+        data: symtab.into_vec(),
+    })
+    sections.push(ElfSecSpec {
+        name: ".strtab",
+        sh_type: SHT_STRTAB,
+        sh_flags: 0u64,
+        sh_link: 0u32,
+        sh_info: 0u32,
+        sh_addralign: 1u64,
+        sh_entsize: 0u64,
+        data: strtab.into_vec(),
+    })
+
+    // Build `.shstrtab` covering all sections including itself.
+    let shstrtab = binfmt.ByteSink.with_capacity(128u64)
+    shstrtab.push_u8(0u8)
+    let sh_name_offs: Vec<u32> = Vec.with_capacity<u32>(sections.len() + 1u64)
+    for sec in sections {
+        let off: u32 = if sec.name == "" { 0u32 } else { push_strtab(mut shstrtab, sec.name) }
+        sh_name_offs.push(off)
+    }
+    let shstr_self_off = push_strtab(mut shstrtab, ".shstrtab")
+    sh_name_offs.push(shstr_self_off)
+    sections.push(ElfSecSpec {
+        name: ".shstrtab",
+        sh_type: SHT_STRTAB,
+        sh_flags: 0u64,
+        sh_link: 0u32,
+        sh_info: 0u32,
+        sh_addralign: 1u64,
+        sh_entsize: 0u64,
+        data: shstrtab.into_vec(),
+    })
+
+    // Lay out file: 64B header + aligned section payloads + section header table.
+    let out = binfmt.ByteSink.with_capacity(1024u64)
+    // Reserve 64-byte ELF header (patched once `e_shoff` is known).
+    out.zeros(64u64)
+    let sh_offsets: Vec<u64> = Vec.with_capacity<u64>(sections.len())
+    for sec in sections {
+        if sec.sh_type == 0u32 {
+            sh_offsets.push(0u64)
+            continue
+        }
+        let align: u64 = if sec.sh_addralign > 1u64 { sec.sh_addralign } else { 1u64 }
+        let rem: u64 = out.len() % align
+        if rem != 0u64 { out.zeros(align - rem) }
+        sh_offsets.push(out.len())
+        out.push_bytes(sec.data.view_of())
+    }
+    let rem_sh: u64 = out.len() % 8u64
+    if rem_sh != 0u64 { out.zeros(8u64 - rem_sh) }
+    let e_shoff: u64 = out.len()
+
+    // Write section headers (64 bytes each).
+    for i in 0u64..sections.len() {
+        let sec = sections[i]
+        out.push_u32_le(sh_name_offs[i])
+        out.push_u32_le(sec.sh_type)
+        out.push_u64_le(sec.sh_flags)
+        out.push_u64_le(0u64) // sh_addr
+        out.push_u64_le(sh_offsets[i])
+        out.push_u64_le(sec.data.len())
+        out.push_u32_le(sec.sh_link)
+        out.push_u32_le(sec.sh_info)
+        out.push_u64_le(sec.sh_addralign)
+        out.push_u64_le(sec.sh_entsize)
+    }
+
+    // Build and patch the 64-byte ELF64 header at offset 0.
+    let hdr = binfmt.ByteSink.with_capacity(64u64)
+    hdr.push_u8(0x7Fu8); hdr.push_u8(0x45u8); hdr.push_u8(0x4Cu8); hdr.push_u8(0x46u8)
+    hdr.push_u8(2u8) // ELFCLASS64
+    hdr.push_u8(1u8) // ELFDATA2LSB
+    hdr.push_u8(1u8) // EV_CURRENT
+    hdr.push_u8(0u8) // ELFOSABI_NONE
+    hdr.zeros(8u64)
+    hdr.push_u16_le(binfmt.ET_REL)
+    hdr.push_u16_le(EM_BPF)
+    hdr.push_u32_le(1u32) // e_version
+    hdr.push_u64_le(0u64) // e_entry
+    hdr.push_u64_le(0u64) // e_phoff
+    hdr.push_u64_le(e_shoff)
+    hdr.push_u32_le(0u32) // e_flags
+    hdr.push_u16_le(64u16) // e_ehsize
+    hdr.push_u16_le(0u16)  // e_phentsize
+    hdr.push_u16_le(0u16)  // e_phnum
+    hdr.push_u16_le(64u16) // e_shentsize
+    hdr.push_u16_le(sections.len().to_u16())
+    hdr.push_u16_le(shstrtab_shndx.to_u16())
+    let hdr_bytes = hdr.into_vec()
+    let _ = out.patch_bytes(0u64, hdr_bytes.view_of())
+    out.into_vec()
+}
+
+priv struct ParsedSym {
+    priv name: str
+    priv shndx: u16
+    priv value: u64
+    priv size: u64
+}
+
+/// Parses an ELF64 `EM_BPF` relocatable object file (`.bpf.o`) into an `EbpfObject`.
+pub fn parse_object(bytes: [u8]) -> EbpfObject fails { Error } {
+    let .Some(elf) = binfmt.parse_elf64(bytes) else {
+        fail Error.MalformedElf { reason: "not a valid ELF64 little-endian object" }
+    }
+    if elf.ehdr.e_type != binfmt.ET_REL {
+        fail Error.MalformedElf { reason: "expected ET_REL relocatable object" }
+    }
+    if elf.ehdr.e_machine != EM_BPF {
+        fail Error.MalformedElf { reason: "expected EM_BPF (247) machine type" }
+    }
+
+    // Collect section names.
+    let sec_names: Vec<str> = Vec.with_capacity<str>(elf.shdrs.len())
+    for i in 0u64..elf.shdrs.len() {
+        let name = binfmt.section_name(bytes, elf, i) ?? ""
+        sec_names.push(name)
+    }
+
+    // Parse `.symtab` + linked `.strtab`.
+    let syms: Vec<ParsedSym> = []
+    for i in 0u64..elf.shdrs.len() {
+        let sh = elf.shdrs[i]
+        if sh.sh_type != SHT_SYMTAB { continue }
+        let .Some(sbytes) = binfmt.section_bytes(bytes, elf, i) else {
+            fail Error.MalformedElf { reason: "invalid .symtab section" }
+        }
+        let str_idx: u64 = sh.sh_link.to_u64()
+        let .Some(strbytes) = binfmt.section_bytes(bytes, elf, str_idx) else {
+            fail Error.MalformedElf { reason: "invalid .strtab section linked from .symtab" }
+        }
+        let entsz: u64 = if sh.sh_entsize >= 24u64 { sh.sh_entsize } else { 24u64 }
+        if entsz != 24u64 || sbytes.len() % entsz != 0 { fail Error.MalformedElf { reason: "invalid ELF64 symbol table stride or size" } }
+        let at: u64 = 0u64
+        while at + 24u64 <= sbytes.len() {
+            let st_name = std.bytes.load_u32_le(sbytes, at)
+            let st_shndx = std.bytes.load_u16_le(sbytes, at + 6u64)
+            let st_value = std.bytes.load_u64_le(sbytes, at + 8u64)
+            let st_size = std.bytes.load_u64_le(sbytes, at + 16u64)
+            let name = binfmt.cstr(strbytes, st_name.to_u64(), strbytes.len()) ?? ""
+            syms.push(ParsedSym { name, shndx: st_shndx, value: st_value, size: st_size })
+            at += entsz
+        }
+        break
+    }
+
+    // Extract license, BTF, maps, and `.rodata` globals.
+    let license: str = ""
+    let btf: Vec<u8> = []
+    let maps: Vec<MapDef> = []
+    let globals: Vec<GlobalDef> = []
+    let map_sec_idx: Option<u16> = .None
+    let rodata_sec_idx: Option<u16> = .None
+
+    for i in 0u64..elf.shdrs.len() {
+        let name = sec_names[i]
+        if name == "license" {
+            if binfmt.section_bytes(bytes, elf, i) is .Some(lbytes) {
+                license = binfmt.cstr(lbytes, 0u64, lbytes.len()) ?? ""
+            }
+        } else if name == ".BTF" {
+            if binfmt.section_bytes(bytes, elf, i) is .Some(bbytes) {
+                for b in bbytes { btf.push(b) }
+            }
+        } else if name == "maps" {
+            map_sec_idx = .Some(i.to_u16())
+            let .Some(mbytes) = binfmt.section_bytes(bytes, elf, i) else {
+                fail Error.MalformedElf { reason: "invalid maps section" }
+            }
+            for sym in syms {
+                if sym.shndx == i.to_u16() && sym.name != "" && sym.value <= mbytes.len() && MAP_DEF_BYTES <= mbytes.len() - sym.value {
+                    let mt_id = std.bytes.load_u32_le(mbytes, sym.value)
+                    let .Some(mt) = map_type_from_id(mt_id) else {
+                        fail Error.MalformedElf { reason: "unsupported BPF map type ${mt_id} for ${sym.name}" }
+                    }
+                    maps.push(MapDef {
+                        name: sym.name.clone(),
+                        map_type: mt,
+                        key_size: std.bytes.load_u32_le(mbytes, sym.value + 4u64),
+                        value_size: std.bytes.load_u32_le(mbytes, sym.value + 8u64),
+                        max_entries: std.bytes.load_u32_le(mbytes, sym.value + 12u64),
+                        flags: std.bytes.load_u32_le(mbytes, sym.value + 16u64),
+                    })
+                }
+            }
+        } else if name == ".rodata" {
+            rodata_sec_idx = .Some(i.to_u16())
+            let .Some(rbytes) = binfmt.section_bytes(bytes, elf, i) else {
+                fail Error.MalformedElf { reason: "invalid .rodata section" }
+            }
+            for sym in syms {
+                if sym.shndx == i.to_u16() && sym.name != "" && sym.value <= rbytes.len() && 8u64 <= rbytes.len() - sym.value {
+                    let val = std.bytes.load_u64_le(rbytes, sym.value)
+                    globals.push(GlobalDef { name: sym.name.clone(), value: val })
+                }
+            }
+        }
+    }
+
+    // Collect relocations grouped by target section index (`sh_info`).
+    let programs: Vec<CompiledProgram> = []
+    for i in 0u64..elf.shdrs.len() {
+        let sh = elf.shdrs[i]
+        if sh.sh_type != SHT_PROGBITS || (sh.sh_flags & SHF_EXECINSTR) == 0u64 { continue }
+        let sec_name = sec_names[i].clone()
+        let .Some(pbytes) = binfmt.section_bytes(bytes, elf, i) else {
+            fail Error.MalformedElf { reason: "invalid executable section ${sec_name}" }
+        }
+        let insns = decode_insns(pbytes)?
+        let prog_name: str = sec_name.clone()
+        for sym in syms {
+            if sym.shndx == i.to_u16() && sym.value == 0u64 && sym.name != "" {
+                prog_name = sym.name.clone()
+                break
+            }
+        }
+        let relocs: Vec<Reloc> = []
+        for ri in 0u64..elf.shdrs.len() {
+            let rsh = elf.shdrs[ri]
+            if rsh.sh_type != SHT_REL || rsh.sh_info != i.to_u32() { continue }
+            let .Some(rbytes) = binfmt.section_bytes(bytes, elf, ri) else {
+                fail Error.MalformedElf { reason: "invalid SHT_REL section" }
+            }
+            let at: u64 = 0u64
+            if rbytes.len() % 16u64 != 0u64 { fail Error.MalformedElf { reason: "truncated relocation" } }
+            while at + 16u64 <= rbytes.len() {
+                let r_offset = std.bytes.load_u64_le(rbytes, at)
+                let r_info = std.bytes.load_u64_le(rbytes, at + 8u64)
+                let sym_idx: u64 = r_info >> 32u32
+                let r_type: u32 = (r_info & 0xFFFF_FFFFu64).to_u32()
+                if r_offset % 8u64 != 0u64 || r_offset >= pbytes.len() { fail Error.MalformedElf { reason: "invalid relocation offset" } }
+                if r_type != R_BPF_64_32 && r_type != R_BPF_64_64 { fail Error.MalformedElf { reason: "unknown relocation type" } }
+                if sym_idx == 0u64 || sym_idx >= syms.len() {
+                    fail Error.MalformedElf { reason: "relocation symbol index out of bounds" }
+                }
+                let target_sym = syms[sym_idx]
+                let kind: RelocKind = if r_type == R_BPF_64_32 {
+                    .SubprogCall
+                } else if map_sec_idx is .Some(msh) && target_sym.shndx == msh {
+                    .MapFd
+                } else if rodata_sec_idx is .Some(rsh_i) && target_sym.shndx == rsh_i {
+                    .RodataConst
+                } else {
+                    .MapValue
+                }
+                relocs.push(Reloc {
+                    insn_index: r_offset / 8u64,
+                    symbol: target_sym.name.clone(),
+                    kind,
+                    addend: 0i32,
+                })
+                at += 16u64
+            }
+        }
+        programs.push(CompiledProgram {
+            name: prog_name,
+            section: sec_name,
+            prog_type: prog_type_from_section(sec_name),
+            insns,
+            relocs,
+            license: license.clone(),
+        })
+    }
+
+    EbpfObject { license, programs, maps, globals, btf }
+}

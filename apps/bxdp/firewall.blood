@@ -1,0 +1,112 @@
+namespace bxdp
+
+@derive(Copy, ebpf.Global)
+pub struct ServicePort { pub port: u64 = 9000u64 }
+
+/// Zero or absent means unrestricted. Seed Attempts and Buckets first.
+@derive(Copy, ebpf.KernelMap)
+@ebpf.KernelMap(name: "limits", kind: "hash", entries: 1024)
+pub struct Limits { pub key: u32, pub value: u64 }
+
+@derive(Copy, ebpf.KernelMap)
+@ebpf.KernelMap(name: "attempts", kind: "hash", entries: 1024)
+pub struct Attempts { pub key: u32, pub value: u64 }
+
+/// Virtual finish time in kernel monotonic nanoseconds. Zero starts full.
+@derive(Copy, ebpf.KernelMap)
+@ebpf.KernelMap(name: "buckets", kind: "hash", entries: 1024)
+pub struct Buckets { pub key: u32, pub value: u64 }
+
+/// GCRA token bucket over `Buckets`: low 32 bits are packets/second, high 32 bits
+/// are burst capacity (zero defaults to one second of burst). Returns 1 if admitted.
+@overflow(wrap)
+pub fn Buckets.consume(key: u32, policy: u64) -> u64 {
+    let rate = policy & 0xffffffffu64
+    if rate == 0u64 || rate > 1000000000u64 { return 0u64 }
+    let entry = Buckets.try_get(key)
+    if !entry.found { return 0u64 }
+    let now = ebpf.ktime_ns()
+    let burst = policy >> 32u32
+    let capacity = if burst == 0u64 { rate } else { burst }
+    let interval = (999999999u64 / rate) + 1u64
+    let deadline = now + (capacity - 1u64) * interval
+    let finish = entry.value
+    let tries = 0u64
+    while tries < 4u64 {
+        if finish > deadline { return 0u64 }
+        let base = if finish >= now { finish } else { now }
+        let res = Buckets.cas(key, finish, base + interval)
+        if !res.found { return 0u64 }
+        if res.value == finish { return 1u64 }
+        finish = res.value
+        tries += 1u64
+    }
+    0u64
+}
+
+@repr(C)
+@derive(Copy, Eq, ebpf.Struct, ebpf.Ring)
+@ebpf.Ring(name: "drops", bytes: 65536)
+pub struct DropEvent {
+    pub source: u64
+    pub count: u64
+    pub limit: u64
+}
+
+@repr(C)
+@derive(Copy, Eq, ebpf.Struct, ebpf.Ring)
+@ebpf.Ring(name: "flow_events", bytes: 65536)
+pub struct FlowEvent {
+    pub client: u64
+    pub server: u64
+    pub client_port: u64
+    pub server_port: u64
+    pub transition: u64
+}
+
+/// Per-source UDP token bucket for one service. Attempts include drops.
+/// A missing counter on a configured source fails closed.
+pub fn firewall() -> u32 {
+    let cursor = ebpf.Cursor {}
+    let eth = ebpf.net.Ethernet.take(mut cursor)
+    if !eth.valid || eth.ether_type != 0x0800u16 { return 2u32 }
+    let ip = ebpf.net.Ipv4.take(mut cursor)
+    if !ip.valid || ip.protocol != 17u8 { return 2u32 }
+    if ip.version_ihl < 0x45u8 { return 2u32 }
+    if ip.version_ihl > 0x4fu8 { return 2u32 }
+    if (ip.fragment & 0x3fffu16) != 0u16 { return 2u32 }
+    let header = (ip.version_ihl.to_u16() & 15u16) << 2u16
+    if ip.total_length < header + 8u16 { return 2u32 }
+    if ip.total_length.to_u64() + 14u64 > ebpf.xdp_len() { return 2u32 }
+    cursor.offset = header.to_u64() + 14u64
+    let udp = ebpf.net.Udp.take(mut cursor)
+    if !udp.valid || udp.length != ip.total_length - header { return 2u32 }
+    let port = ServicePort.get()
+    let reply = udp.destination.to_u64() != port
+    if reply {
+        if udp.source.to_u64() != port { return 2u32 }
+    } else {
+        let limit = Limits.get(ip.source)
+        if limit != 0u64 {
+            let count = Attempts.add(ip.source, 1u64)
+            if count == 0u64 || Buckets.consume(ip.source, limit) == 0u64 {
+                let _ = DropEvent.emit(DropEvent { source: ip.source.to_u64(), count, limit })
+                return 1u32
+            }
+        }
+    }
+    let key = if reply {
+        ebpf.net.UdpFlow { client: ip.destination, server: ip.source, client_port: udp.destination, server_port: udp.source }
+    } else {
+        ebpf.net.UdpFlow { client: ip.source, server: ip.destination, client_port: udp.source, server_port: udp.destination }
+    }
+    let direction = if reply { 1u64 } else { 0u64 }
+    let transition = key.observe(direction)
+    if transition != 0u64 {
+        let _ = FlowEvent.emit(FlowEvent {
+            client: key.client.to_u64(), server: key.server.to_u64(),
+            client_port: key.client_port.to_u64(), server_port: key.server_port.to_u64(), transition,
+        })
+    }
+    2u32
+}

@@ -1,0 +1,157 @@
+namespace bxdp
+
+priv fn burst_size(policy: u64) -> u64 {
+    let capacity = policy >> 32u32
+    if capacity == 0 { policy } else { capacity }
+}
+
+priv fn source_key(text: str) -> Option<u32> {
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let key = 0u32
+    for part in parts {
+        let value = std.text.parse_u64(part) ?? return .None
+        if value > 255 || "$value" != part { return .None }
+        key = (key << 8u32) | value.to_u32()
+    }
+    .Some(key)
+}
+
+priv fn source_address(key: u64) -> str {
+    "${key >> 24u32}.${(key >> 16u32) & 255}.${(key >> 8u32) & 255}.${key & 255}"
+}
+
+/// Require an explicit clear so truncating a file never disables the firewall.
+priv fn parse_rules(text: str) -> Map<u32, u64> fails { SampleMismatch } {
+    let rules = Map.new<u32, u64>()
+    if text.trim() == "clear" { return rules }
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line == "" || line.starts_with("#") { continue }
+        let parts = std.text.split_whitespace(line)
+        let error = SampleMismatch { reason: "expected IPv4, packets/second (1..1000000000) and optional positive u32 burst at line ${i + 1}" }
+        if parts.len() != 2 && parts.len() != 3 { fail error }
+        let key = source_key(parts[0]) ?? fail error
+        let rate = std.text.parse_u64(parts[1]) ?? fail error
+        if rate == 0 || rate > 1000000000 || "$rate" != parts[1] { fail error }
+        if rules.contains(key) { fail SampleMismatch { reason: "duplicate address at line ${i + 1}" } }
+        let burst = 0u64
+        if parts.len() == 3 {
+            burst = std.text.parse_u64(parts[2]) ?? fail error
+            if burst == 0 || burst > 4294967295 || "$burst" != parts[2] { fail error }
+        }
+        rules.insert(key, (burst << 32u32) | rate)
+        if rules.len() > 1024 { fail SampleMismatch { reason: "maximum 1024 rules" } }
+    }
+    if rules.len() == 0 { fail SampleMismatch { reason: "empty policy, use clear to remove all rules" } }
+    rules
+}
+
+priv fn apply_rules(prog: ebpf_linux.Xdp, rules: Map<u32, u64>) needs { ebpf_linux.Sys } fails { ebpf.Error } {
+    // Remove limits before counters. Seed new counters before publishing limits.
+    for key in prog.keys_u32("limits")? {
+        if !rules.contains(key) { prog.map_remove("limits", key)? }
+    }
+    for name in ["attempts", "buckets"] {
+        for key in prog.keys_u32(name)? {
+            if !rules.contains(key) { prog.map_remove(name, key)? }
+        }
+        for key in rules.keys_view() {
+            if prog.map_get<u32, u64>(name, key)? is .None {
+                prog.map_insert(name, key, 0u64)?
+            }
+        }
+    }
+    for key in rules.keys_view() {
+        if rules.get_cloned(key) is .Some(rate) { prog.map_insert("limits", key, rate)? }
+    }
+}
+
+priv fn check_firewall(obj: ebpf.EbpfObject) fails { SampleMismatch } {
+    let wrong = SampleMismatch { reason: "serve requires the bxdp.firewall object" }
+    if obj.programs.len() != 1 || obj.programs[0].name != "firewall" || obj.maps.len() != 6 { fail wrong }
+    for m in obj.maps {
+        if m.name == "udp_flows" {
+            if !(m.map_type is .LruHash) || m.key_size != 12 || m.value_size != 8 || m.max_entries != 4096 { fail wrong }
+        } else if m.name == "drops" || m.name == "flow_events" {
+            if !(m.map_type is .RingBuf) || m.max_entries != 65536 { fail wrong }
+        } else if (m.name != "limits" && m.name != "attempts" && m.name != "buckets") || !(m.map_type is .Hash)
+            || m.key_size != 4 || m.value_size != 8 || m.max_entries != 1024 { fail wrong }
+    }
+}
+
+priv fn read_policy(path: str) -> str needs { std.sys.Fs } fails { SampleMismatch } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 131072) ?? fail SampleMismatch { reason: "expected a readable regular rules file up to 128 KiB at $path" }
+    std.text.from_utf8(bytes.into_vec()) ?? fail SampleMismatch { reason: "invalid UTF-8 in $path" }
+}
+
+priv fn drain_flows(prog: ebpf_linux.Xdp) needs { std.sys.Stdio, ebpf_linux.Sys } fails { ebpf.Error, std.sys.IoError } {
+    while true {
+        let batch = prog.ringbuf_poll<FlowEvent>("flow_events")?
+        if batch.len() == 0 { break }
+        for event in batch { show_flow(event)? }
+    }
+}
+
+priv fn drain_drops(prog: ebpf_linux.Xdp) needs { std.sys.Stdio, ebpf_linux.Sys } fails { ebpf.Error, std.sys.IoError } {
+    while true {
+        let batch = prog.ringbuf_poll<DropEvent>("drops")?
+        if batch.len() == 0 { break }
+        for event in batch {
+            let rate = event.limit & 0xffffffffu64
+            let burst = burst_size(event.limit)
+            std.sys.Stdio.write_out("XDP_DROP source=${source_address(event.source)} attempts=${event.count} rate=$rate burst=$burst\n")?
+        }
+    }
+}
+
+priv fn serve(elf: [u8], loader: ebpf.EbpfLoader, device: str, directory: str, path: str, port: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ebpf_linux.Sys }
+    fails { SampleMismatch, ebpf.Error, std.sys.IoError } {
+    let obj = ebpf.parse_object(elf)?
+    check_firewall(obj)?
+    let policy = read_policy(path)?
+    let rules = parse_rules(policy)?
+    let prog = ebpf_linux.load_pinned(obj, loader, directory)?
+    defer ebpf_linux.Xdp.close(move prog)
+    apply_rules(prog, rules)?
+    let link = prog.attach(device, .Generic)?
+    defer std.os.close_quiet(move link)
+    std.sys.Stdio.write_out("attached device=$device port=$port rules=${rules.len()} pins=$directory\n")?
+    drain_flows(prog)?
+    drain_drops(prog)?
+    let reload = std.sys.Clock.now()
+    let warned = false
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= reload {
+            reload = now + 250_000_000u64
+            try {
+                let text = read_policy(path)?
+                if text != policy {
+                    let updated = parse_rules(text)?
+                    apply_rules(prog, updated)?
+                    rules = updated
+                    policy = text
+                    std.sys.Stdio.write_out("reloaded rules=${rules.len()}\n")?
+                }
+                warned = false
+            } catch {
+                SampleMismatch { reason } => {
+                    if !warned { std.sys.Stdio.eprintln("keeping previous policy: $reason") }
+                    warned = true
+                }
+                err => fail err
+            }
+        }
+        let (has_drops, has_flows) = prog.wait_rings("drops", "flow_events", 100)?
+        if has_flows { drain_flows(prog)? }
+        if has_drops { drain_drops(prog)? }
+    }
+}
+
+priv fn show_flow(event: FlowEvent) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let label = if event.transition == 1 { "NEW" } else { "REPLIED" }
+    std.sys.Stdio.write_out("UDP $label client=${source_address(event.client)}:${event.client_port} server=${source_address(event.server)}:${event.server_port}\n")?
+}

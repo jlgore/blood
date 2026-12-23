@@ -1,0 +1,215 @@
+namespace ebpf_linux
+
+// The linear Xdp owner closes this entire table, including on partial load.
+priv struct OwnedMap {
+    priv fd: i32
+    priv def: ebpf.MapDef
+    priv ring: u64 = 0u64
+}
+
+priv fn close_maps(maps: Vec<OwnedMap>) needs { Sys, std.os.Libc } {
+    for m in maps {
+        if m.ring != 0u64 { Sys.ring_close(m.ring) }
+        std.os.close_quiet(move std.os.from_raw(m.fd))
+    }
+}
+
+priv fn validate_object(obj: ebpf.EbpfObject, tc: bool = false) fails { ebpf.Error } {
+    let expected = if tc { ebpf.ProgType.SchedCls } else { ebpf.ProgType.Xdp }
+    if obj.programs.len() != 1 || obj.programs[0].prog_type != expected ||
+        ebpf.prog_type_from_section(obj.programs[0].section) != expected {
+        fail ebpf.Error.MalformedElf { reason: "unexpected packet program type or count" }
+    }
+    let names = Set.new<str>()
+    for m in obj.maps {
+        if m.name == "" || names.contains(m.name) || m.max_entries == 0 {
+            fail ebpf.Error.MalformedElf { reason: "invalid or duplicate map ${m.name}" }
+        }
+        let _ = names.insert(m.name.clone())
+        if m.map_type is .RingBuf {
+            if m.key_size != 0 || m.value_size != 0 || (m.max_entries & (m.max_entries - 1)) != 0 {
+                fail ebpf.Error.MalformedElf { reason: "invalid ring buffer ${m.name}" }
+            }
+        } else if !(m.map_type is .Hash | .Array | .LruHash) || m.key_size == 0 || m.value_size == 0 ||
+            (m.map_type is .Array && m.key_size != 4) {
+            fail ebpf.Error.MalformedElf { reason: "unsupported map or invalid dimensions for ${m.name}" }
+        }
+    }
+    let prog = obj.programs[0]
+    ebpf.preverify_insns(prog.insns.view_of())?
+    let sites = Set.new<u64>()
+    for r in prog.relocs {
+        if r.insn_index >= prog.insns.len() || sites.contains(r.insn_index) || r.addend != 0 ||
+            !prog.insns[r.insn_index].is_ld_imm64() {
+            fail ebpf.Error.MalformedElf { reason: "invalid relocation for ${r.symbol}" }
+        }
+        if r.kind is .MapFd && !names.contains(r.symbol) { fail ebpf.Error.MissingMap { name: r.symbol.clone() } }
+        if !(r.kind is .MapFd | .RodataConst) { fail ebpf.Error.MalformedElf { reason: "unsupported packet program relocation" } }
+        let _ = sites.insert(r.insn_index)
+    }
+    for i in 0..prog.insns.len() {
+        let insn = prog.insns[i]
+        if insn.is_ld_imm64() && insn.src != 0 && (insn.src != ebpf.BPF_PSEUDO_MAP_FD || !sites.contains(i)) {
+            fail ebpf.Error.MalformedElf { reason: "unresolved pseudo load" }
+        }
+    }
+}
+
+/// Load one Blood XDP object. Each load creates independent kernel maps.
+pub fn load_object(obj: ebpf.EbpfObject, loader: ebpf.EbpfLoader = ebpf.EbpfLoader.new()) -> Xdp needs { Sys, std.os.Libc } fails { ebpf.Error } {
+    load_maps(obj, loader, .None)?
+}
+
+/// Reuse compatible pins or create missing ones in a private bpffs directory.
+/// The Xdp handle holds the directory lock until close. Pins survive close.
+pub fn load_pinned(obj: ebpf.EbpfObject, loader: ebpf.EbpfLoader, path: str) -> Xdp needs { Sys, std.os.Libc } fails { ebpf.Error } {
+    load_maps(obj, loader, .Some(path.clone()))?
+}
+
+priv fn load_maps(obj: ebpf.EbpfObject, loader: ebpf.EbpfLoader, path: Option<str>, tc: bool = false) -> Xdp needs { Sys, std.os.Libc } fails { ebpf.Error } {
+    validate_object(obj, tc)?
+    if !std.os.linux() { fail kernel_error("XDP", -95, "") }
+    let directory = -1i32
+    if path is .Some(dir) {
+        let bytes = std.bytes.of_str(dir)
+        bytes.push(0)
+        directory = Sys.directory(bytes.view_of())
+        if directory < 0 { fail kernel_error("open and lock private bpffs directory $dir", directory, "") }
+    }
+    let maps: Vec<OwnedMap> = []
+    let fds = Map.new<str, i32>()
+    let fd = try {
+        for m in obj.maps {
+            let raw = if directory >= 0 {
+                let name = std.bytes.of_str(m.name)
+                Sys.pinned(directory, name.view_of(), m.map_type.id(), m.key_size, m.value_size, m.max_entries, m.flags)
+            } else { Sys.create(m.map_type.id(), m.key_size, m.value_size, m.max_entries, m.flags) }
+            if raw < 0 { fail kernel_error("create or reopen map ${m.name}", raw, "") }
+            let ring = 0u64
+            if m.map_type is .RingBuf {
+                let rc = Sys.ring_open(raw, m.max_entries, mut ring)
+                if rc < 0 {
+                    std.os.close_quiet(move std.os.from_raw(raw))
+                    fail kernel_error("mmap ring buffer ${m.name}", rc, "")
+                }
+            }
+            maps.push(OwnedMap { fd: raw, def: m.clone(), ring })
+            fds.insert(m.name.clone(), raw)
+        }
+        let prog = loader.specialize(obj, fds)?
+        load_code(prog)?
+    } catch {
+        err => {
+            close_maps(maps)
+            if directory >= 0 { std.os.close_quiet(move std.os.from_raw(directory)) }
+            fail err
+        }
+    }
+    Xdp { fd, maps, directory }
+}
+
+priv fn Xdp.find_map(p: Xdp, name: str, ring: bool) -> OwnedMap fails { ebpf.Error } {
+    for m in p.maps {
+        if m.def.name == name {
+            if (m.def.map_type is .RingBuf) != ring {
+                fail ebpf.Error.MalformedElf { reason: "wrong map kind for $name" }
+            }
+            return m.clone()
+        }
+    }
+    fail ebpf.Error.MissingMap { name: name.clone() }
+}
+
+priv fn check_width(expected: u32, actual: u64) fails { ebpf.Error } {
+    if expected.to_u64() != actual { fail ebpf.Error.InvalidSize { expected: expected.to_u64(), actual } }
+}
+
+pub fn Xdp.map_get<K: ebpf.Struct, V: ebpf.Struct>(p: Xdp, name: str, key: K) -> Option<V> needs { Sys } fails { ebpf.Error } {
+    let m = p.find_map(name, false)?
+    let k = ebpf.Struct.to_ebpf_bytes(key)
+    check_width(m.def.key_size, k.len())?
+    let size = ebpf.size_of<V>().to_u64()
+    check_width(m.def.value_size, size)?
+    let out = Vec.filled<u8>(size, 0u8)
+    let rc = Sys.lookup(m.fd, k.view_of(), mut out.slice_mut(0, size))
+    if rc == -2 { return .None }
+    if rc < 0 { fail kernel_error("BPF_MAP_LOOKUP_ELEM ($name)", rc, "") }
+    .Some(ebpf.Struct.from_ebpf_bytes(out.view_of())?)
+}
+
+pub fn Xdp.map_insert<K: ebpf.Struct, V: ebpf.Struct>(p: Xdp, name: str, key: K, value: V, flags: u64 = 0) needs { Sys } fails { ebpf.Error } {
+    let m = p.find_map(name, false)?
+    let k = ebpf.Struct.to_ebpf_bytes(key)
+    let v = ebpf.Struct.to_ebpf_bytes(value)
+    check_width(m.def.key_size, k.len())?
+    check_width(m.def.value_size, v.len())?
+    let rc = Sys.update(m.fd, k.view_of(), v.view_of(), flags)
+    if rc < 0 { fail kernel_error("BPF_MAP_UPDATE_ELEM ($name)", rc, "") }
+}
+
+pub fn Xdp.map_remove<K: ebpf.Struct>(p: Xdp, name: str, key: K) needs { Sys } fails { ebpf.Error } {
+    let m = p.find_map(name, false)?
+    let k = ebpf.Struct.to_ebpf_bytes(key)
+    check_width(m.def.key_size, k.len())?
+    let rc = Sys.delete(m.fd, k.view_of())
+    if rc < 0 { fail kernel_error("BPF_MAP_DELETE_ELEM ($name)", rc, "") }
+}
+
+priv fn ringbuf_poll_into<T: ebpf.Struct>(p: Xdp, name: str, mut out_events: Vec<T>) -> u64 needs { Sys } fails { ebpf.Error } {
+    let m = p.find_map(name, true)?
+    let width = ebpf.size_of<T>()
+    let size = width.to_u64()
+    if size == 0 || size + 8 > m.def.max_entries.to_u64() {
+        fail ebpf.Error.InvalidSize { expected: m.def.max_entries.to_u64(), actual: size }
+    }
+    let cap = if size * 256 < m.def.max_entries.to_u64() { size * 256 } else { m.def.max_entries.to_u64() }
+    let out = Vec.filled<u8>(cap, 0u8)
+    let count = Sys.ring_drain(m.ring, width, mut out.slice_mut(0, cap))
+    if count < 0 { fail kernel_error("ring buffer ($name)", count, "") }
+    for i in 0..count.to_u64() {
+        out_events.push(ebpf.Struct.from_ebpf_bytes(out.view_of()[i * size..(i + 1) * size])?)
+    }
+    count.to_u64()
+}
+
+/// Nonblocking, single-consumer snapshot of up to 256 fixed-size events.
+pub fn Xdp.ringbuf_poll<T: ebpf.Struct>(p: Xdp, name: str) -> Vec<T> needs { Sys } fails { ebpf.Error } {
+    let events: Vec<T> = []
+    let _ = ringbuf_poll_into<T>(p, name, mut events)?
+    events
+}
+
+/// Snapshot a u32-keyed map before mutating it. Bound iteration if another
+/// writer deletes the current key and the kernel restarts the walk.
+pub fn Xdp.keys_u32(p: Xdp, name: str) -> Vec<u32> needs { Sys } fails { ebpf.Error } {
+    let m = p.find_map(name, false)?
+    check_width(m.def.key_size, 4)?
+    let keys: Vec<u32> = []
+    let key = 0u32
+    while keys.len() <= m.def.max_entries.to_u64() {
+        let value = 0u32
+        let rc = Sys.next_key(m.fd, if keys.len() == 0 { 1i32 } else { 0i32 }, key, mut value)
+        if rc == -2 { return keys }
+        if rc < 0 { fail kernel_error("BPF_MAP_GET_NEXT_KEY ($name)", rc, "") }
+        keys.push(value)
+        key = value
+    }
+    fail kernel_error("unstable map ($name)", -16, "")
+}
+
+pub fn Xdp.wait_ring(p: Xdp, name: str, timeout_ms: i32) -> bool needs { Sys } fails { ebpf.Error } {
+    let m = p.find_map(name, true)?
+    if !std.os.linux() { fail kernel_error("poll ($name)", -95, "") }
+    let rc = Sys.wait_ring(m.fd, timeout_ms)
+    if rc < 0 { fail kernel_error("poll ($name)", rc, "") }
+    rc > 0
+}
+
+pub fn Xdp.wait_rings(p: Xdp, first: str, second: str, timeout_ms: i32) -> (bool, bool) needs { Sys } fails { ebpf.Error } {
+    let a = p.find_map(first, true)?
+    let b = p.find_map(second, true)?
+    if !std.os.linux() { fail kernel_error("poll ($first, $second)", -95, "") }
+    let rc = Sys.wait_rings(a.fd, b.fd, timeout_ms)
+    if rc < 0 { fail kernel_error("poll ($first, $second)", rc, "") }
+    ((rc & 1) != 0, (rc & 2) != 0)
+}
