@@ -79,6 +79,24 @@ int32_t blood_xdp_test(int32_t fd, const uint8_t *data, uint64_t len, uint32_t *
     return result;
 }
 
+int32_t blood_xdp_test_out(int32_t fd, const uint8_t *data, uint64_t len,
+                           uint8_t *out, uint64_t cap, uint32_t *out_len, uint32_t *action) {
+    if (len > UINT32_MAX || cap > UINT32_MAX) return -E2BIG;
+    union bpf_attr attr = {0};
+    attr.test.prog_fd = fd;
+    attr.test.data_in = (uintptr_t)data;
+    attr.test.data_size_in = (uint32_t)len;
+    attr.test.data_out = (uintptr_t)out;
+    attr.test.data_size_out = (uint32_t)cap;
+    attr.test.repeat = 1;
+    int32_t result = bpf_call(BPF_PROG_TEST_RUN, &attr);
+    if (!result) {
+        *action = attr.test.retval;
+        *out_len = attr.test.data_size_out;
+    }
+    return result;
+}
+
 int32_t blood_xdp_attach(int32_t fd, const uint8_t *name, uint64_t len, int32_t native) {
     if (!len || len >= IF_NAMESIZE || memchr(name, 0, len)) return -EINVAL;
     char dev[IF_NAMESIZE] = {0};
