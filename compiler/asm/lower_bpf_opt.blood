@@ -1,0 +1,394 @@
+/// Lightweight BIR and lowering optimizations for the direct eBPF backend:
+/// - intra-block `StorePlace -> LoadPlace` forwarding and `Copy` constant propagation
+/// - dead local-slot store elimination
+/// - single-use next-instruction `R0` pass-through analysis (`forwarded`)
+/// - fused `.Binary` comparison + `.Branch` detection and inversion helpers
+namespace compiler
+
+priv fn bpf_is_noop_op(op: BirOp) -> bool {
+    op is .ContractBegin | .ContractEnd | .UnwindBegin | .UnwindEnd | .DropSlot
+}
+
+priv fn bpf_is_r0_scalar(m: BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Bool | .View { .. } | .Mut { .. } => true,
+        .Scalar { scalar } => !is_float(scalar),
+        _ => false,
+    }
+}
+
+priv fn bpf_place_leaf_ty(f: BirFunction, place: BirPlace) -> Option<u32> {
+    let ri = place.root.to_u64()
+    if ri >= f.slots.len() { return .None }
+    let cur = f.slots[ri].ty
+    for proj in place.projections {
+        match proj {
+            .Field { field_ty, .. } => cur = field_ty,
+            _ => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+priv fn bpf_invert_jmp(op: ebpf.JmpOp) -> Option<ebpf.JmpOp> {
+    match op {
+        .Jeq => .Some(.Jne),
+        .Jne => .Some(.Jeq),
+        .Jlt => .Some(.Jge),
+        .Jge => .Some(.Jlt),
+        .Jle => .Some(.Jgt),
+        .Jgt => .Some(.Jle),
+        .Jslt => .Some(.Jsge),
+        .Jsge => .Some(.Jslt),
+        .Jsle => .Some(.Jsgt),
+        .Jsgt => .Some(.Jsle),
+        _ => .None,
+    }
+}
+
+priv fn bpf_swap_jmp(op: ebpf.JmpOp) -> Option<ebpf.JmpOp> {
+    match op {
+        .Jeq => .Some(.Jeq),
+        .Jne => .Some(.Jne),
+        .Jlt => .Some(.Jgt),
+        .Jgt => .Some(.Jlt),
+        .Jle => .Some(.Jge),
+        .Jge => .Some(.Jle),
+        .Jslt => .Some(.Jsgt),
+        .Jsgt => .Some(.Jslt),
+        .Jsle => .Some(.Jsge),
+        .Jsge => .Some(.Jsle),
+        _ => .None,
+    }
+}
+
+priv fn bpf_i32_imm(fr: BpfFrame, vreg: u32) -> Option<i32> {
+    let idx = vreg.to_u64()
+    if idx >= fr.immediates.len() { return .None }
+    let .Some(bits) = fr.immediates[idx] else { return .None }
+    let s = bits.to_i64()
+    if s >= -2147483648i64 && s <= 2147483647i64 { .Some(s.to_i32()) } else { .None }
+}
+
+/// Simplifies inlined and straight-line BIR before stack planning:
+/// 1. Forwards intra-block whole-slot `StorePlace` -> `LoadPlace` into `Copy` (or `Const`).
+/// 2. Propagates single-def scalar/bool `Const` literals through `Copy`.
+/// 3. Drops whole-slot `StorePlace` writes to `Local` slots that are never read.
+priv fn bpf_opt_bir(m: BirModule, mut f: BirFunction) {
+    let reach = reachable_blocks(f)
+    let const_lits = Map.new<u32, BirLiteral>()
+    let reg_defs = Vec.filled<u32>(f.reg_types.len(), 0u32)
+
+    // Count virtual-register definitions and collect scalar/bool constants across reachable blocks.
+    for bi in 0u64..f.blocks.len() {
+        if !reach[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            let (da, db) = op_defs(inst.op)
+            for d in [da, db] {
+                if d is .Some(r) && r.to_u64() < reg_defs.len() { reg_defs[r.to_u64()] += 1u32 }
+            }
+            if inst.op is .Const { dst, value } {
+                let is_fp = value is .Scalar { scalar, .. } && is_float(scalar)
+                if !is_fp { const_lits.insert(dst, value.clone()) }
+            }
+        }
+    }
+
+    // Pass 1: intra-block whole-slot StorePlace -> LoadPlace forwarding and Copy-of-Const folding.
+    for bi in 0u64..f.blocks.len() {
+        if !reach[bi] { continue }
+        let slot_val = Map.new<u32, u32>()
+        let insts = f.blocks[bi].insts.clone()
+        for ii in 0u64..insts.len() {
+            let op = insts[ii].op.clone()
+            match op {
+                .StorePlace { place, src } => {
+                    if place.projections.len() == 0u64 && src.to_u64() < reg_defs.len() && reg_defs[src.to_u64()] == 1u32 {
+                        slot_val.insert(place.root, src)
+                    } else {
+                        let _ = slot_val.remove(place.root)
+                    }
+                },
+                .LoadPlace { dst, place } => {
+                    if place.projections.len() == 0u64 {
+                        let root_i = place.root.to_u64()
+                        if slot_val.get_cloned(place.root) is .Some(src_reg) &&
+                            root_i < f.slots.len() &&
+                            dst.to_u64() < f.reg_types.len() && src_reg.to_u64() < f.reg_types.len() &&
+                            f.slots[root_i].ty == f.reg_types[src_reg.to_u64()] &&
+                            f.reg_types[dst.to_u64()] == f.reg_types[src_reg.to_u64()] {
+                            let new_op: BirOp = if reg_defs[src_reg.to_u64()] == 1u32 && const_lits.get_cloned(src_reg) is .Some(lit) {
+                                const_lits.insert(dst, lit.clone())
+                                .Const { dst, value: lit }
+                            } else {
+                                .Copy { dst, src: src_reg }
+                            }
+                            insts[ii] = BirInst {
+                                ownership: insts[ii].ownership.clone(),
+                                origin: insts[ii].origin,
+                                op: new_op,
+                                body_start: insts[ii].body_start,
+                                body_len: insts[ii].body_len,
+                            }
+                        }
+                    }
+                },
+                .Copy { dst, src } => {
+                    if dst.to_u64() < f.reg_types.len() && src.to_u64() < f.reg_types.len() &&
+                        f.reg_types[dst.to_u64()] == f.reg_types[src.to_u64()] &&
+                        reg_defs[src.to_u64()] == 1u32 && const_lits.get_cloned(src) is .Some(lit) {
+                        const_lits.insert(dst, lit.clone())
+                        insts[ii] = BirInst {
+                            ownership: insts[ii].ownership.clone(),
+                            origin: insts[ii].origin,
+                            op: .Const { dst, value: lit },
+                            body_start: insts[ii].body_start,
+                            body_len: insts[ii].body_len,
+                        }
+                    }
+                },
+                .TakeSlot { slot, .. } => {
+                    let _ = slot_val.remove(slot)
+                },
+                .Call { args, .. } => {
+                    for a in args {
+                        if a is .ByPlace { place, .. } { let _ = slot_val.remove(place.root) }
+                    }
+                },
+                _ => (),
+            }
+        }
+        f.blocks[bi].insts = insts
+    }
+
+    // Pass 2: remove whole-slot StorePlace writes to Local slots that are never read.
+    let slot_reads = Vec.filled<u32>(f.slots.len(), 0u32)
+    for bi in 0u64..f.blocks.len() {
+        if !reach[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            match inst.op {
+                .LoadPlace { place, .. } => if place.root.to_u64() < slot_reads.len() { slot_reads[place.root.to_u64()] += 1u32 },
+                .TakeSlot { slot, .. } => if slot.to_u64() < slot_reads.len() { slot_reads[slot.to_u64()] += 1u32 },
+                .StorePlace { place, .. } if place.projections.len() > 0u64 => {
+                    if place.root.to_u64() < slot_reads.len() { slot_reads[place.root.to_u64()] += 1u32 }
+                },
+                .Call { args, .. } => {
+                    for a in args {
+                        if a is .ByPlace { place, .. } && place.root.to_u64() < slot_reads.len() {
+                            slot_reads[place.root.to_u64()] += 1u32
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    for bi in 0u64..f.blocks.len() {
+        if !reach[bi] { continue }
+        let kept: Vec<BirInst> = Vec.with_capacity<BirInst>(f.blocks[bi].insts.len())
+        for inst in f.blocks[bi].insts {
+            if inst.op is .StorePlace { place, .. } && place.projections.len() == 0u64 {
+                let si = place.root.to_u64()
+                if si < f.slots.len() && (f.slots[si].kind is .Local | .Temp) && slot_reads[si] == 0u32 {
+                    continue
+                }
+            }
+            kept.push(inst.clone())
+        }
+        f.blocks[bi].insts = kept
+    }
+    let _ = m
+}
+
+priv fn bpf_is_elided_op(op: BirOp, immediates: Vec<Option<u64>>) -> bool {
+    if bpf_is_noop_op(op) { return true }
+    if op is .Const { dst, value } {
+        if value is .Unit { return true }
+        if dst.to_u64() < immediates.len() && immediates[dst.to_u64()] is .Some { return true }
+    }
+    false
+}
+
+priv fn bpf_last_real_inst(bb: BirBlock, immediates: Vec<Option<u64>>) -> Option<u64> {
+    let i = bb.insts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !bpf_is_elided_op(bb.insts[i].op, immediates) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bpf_next_real_inst(bb: BirBlock, after: u64, immediates: Vec<Option<u64>>) -> Option<u64> {
+    let i = after + 1u64
+    while i < bb.insts.len() {
+        if !bpf_is_elided_op(bb.insts[i].op, immediates) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bpf_op_produces_in_r0(m: BirModule, f: BirFunction, cfg: BpfLowerConfig, op: BirOp) -> Option<u32> fails { BpfLowerError } {
+    match op {
+        .Const { dst, .. } | .LoadConstDef { dst, .. } | .Unary { dst, .. } | .Binary { dst, .. }
+        | .Cast { dst, .. } | .MonotonicNs { dst } | .TargetLinux { dst }
+        | .RtLoadU8 { dst, .. } | .RtLoadU64 { dst, .. }
+        | .Copy { dst, .. } | .BlackBox { dst, .. } | .ExtractField { dst, .. } => {
+            if dst.to_u64() < f.reg_types.len() && bpf_is_r0_scalar(m, f.reg_types[dst.to_u64()]) {
+                .Some(dst)
+            } else {
+                .None
+            }
+        },
+        .LoadPlace { dst, place } => {
+            if dst.to_u64() < f.reg_types.len() && bpf_is_r0_scalar(m, f.reg_types[dst.to_u64()]) {
+                if bpf_place_leaf_ty(f, place) is .Some(pty) && bpf_is_r0_scalar(m, pty) {
+                    return .Some(dst)
+                }
+            }
+            .None
+        },
+        .TakeSlot { dst, slot } => {
+            let si = slot.to_u64()
+            if dst.to_u64() < f.reg_types.len() && si < f.slots.len() &&
+                bpf_is_r0_scalar(m, f.reg_types[dst.to_u64()]) && bpf_is_r0_scalar(m, f.slots[si].ty) {
+                .Some(dst)
+            } else {
+                .None
+            }
+        },
+        .Call { dst, callee, args } => {
+            if dst.to_u64() >= f.reg_types.len() || !bpf_is_r0_scalar(m, f.reg_types[dst.to_u64()]) {
+                return .None
+            }
+            let name = name_of(m, callee)
+            if name == .Some("ebpf:ebpf.ktime_ns") || name == .Some("ebpf:ebpf.tc_len") || bpf_packet_width(name) is .Some {
+                return .Some(dst)
+            }
+            let take = args.len() == 1u64 && args[0u64] is .ByPlace { convention: .Inout, .. }
+            if bpf_header_size(m, callee, take) is .Some { return .None }
+            if bpf_resource(m, callee)? is .Some(res) {
+                if res.op.ends_with("_try_get") || res.op.ends_with("_cas") { return .None }
+                return .Some(dst)
+            }
+            if bpf_resolve_helper_id(m, cfg, callee) is .Some { return .Some(dst) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn bpf_inst_consumes_from_r0(m: BirModule, f: BirFunction, op: BirOp, v: u32) -> bool {
+    match op {
+        .Copy { dst, src } | .BlackBox { dst, src, .. } => {
+            src == v && dst.to_u64() < f.reg_types.len() && bpf_is_r0_scalar(m, f.reg_types[dst.to_u64()])
+        },
+        .StorePlace { place, src } => {
+            src == v && v.to_u64() < f.reg_types.len() && bpf_is_r0_scalar(m, f.reg_types[v.to_u64()]) &&
+                bpf_place_leaf_ty(f, place) is .Some(pty) && bpf_is_r0_scalar(m, pty)
+        },
+        .MakeStruct { fields, .. } | .MakeTuple { elems: fields, .. } => {
+            fields.len() > 0u64 && fields[0u64] == v && v.to_u64() < f.reg_types.len() &&
+                bpf_is_r0_scalar(m, f.reg_types[v.to_u64()])
+        },
+        .Unary { src, .. } | .Cast { src, .. } => src == v,
+        .Binary { lhs, rhs, .. } => lhs == v || rhs == v,
+        .RtLoadU8 { base, .. } | .RtLoadU64 { base, .. }
+        | .RtStoreU8 { base, .. } | .RtStoreU64 { base, .. }
+        | .RtAtomicAddI64 { base, .. } => base == v,
+        .Call { callee, args, .. } => {
+            if bpf_packet_width(name_of(m, callee)) is .Some(w) && w != 0i32 && args.len() == 1u64 {
+                return args[0u64] is .ByValue { reg, .. } && reg == v
+            }
+            if args.len() == 1u64 && bpf_header_size(m, callee, false) is .Some {
+                return args[0u64] is .ByValue { reg, .. } && reg == v
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Computes:
+/// - `forwarded[v]`: single-def, single-use scalar reg consumed directly from `R0` by the next instruction/terminator
+/// - `fused_cmp[bi]`: index of a trailing `.Binary` comparison fused directly into `f.blocks[bi].term` (`.Branch`)
+priv fn bpf_analyze_forwarding(
+    m: BirModule,
+    f: BirFunction,
+    cfg: BpfLowerConfig,
+    immediates: Vec<Option<u64>>,
+) -> (Vec<bool>, Vec<Option<u64>>) fails { BpfLowerError } {
+    let nr = f.reg_types.len()
+    let nb = f.blocks.len()
+    let defs = Vec.filled<u32>(nr, 0u32)
+    let uses = Vec.filled<u32>(nr, 0u32)
+    let reach = reachable_blocks(f)
+
+    for bi in 0u64..nb {
+        if !reach[bi] { continue }
+        let bb = f.blocks[bi]
+        for inst in bb.insts {
+            let (da, db) = op_defs(inst.op)
+            for d in [da, db] {
+                if d is .Some(r) && r.to_u64() < nr { defs[r.to_u64()] += 1u32 }
+            }
+            let reads: Vec<u32> = []
+            op_push_reads(inst.op, mut reads)
+            for r in reads {
+                if r.to_u64() < nr { uses[r.to_u64()] += 1u32 }
+            }
+        }
+        match bb.term {
+            .Branch { cond, .. } => if cond.to_u64() < nr { uses[cond.to_u64()] += 1u32 },
+            .Return { value, .. } => if value.to_u64() < nr { uses[value.to_u64()] += 1u32 },
+            .Switch { discr, .. } => if discr.to_u64() < nr { uses[discr.to_u64()] += 1u32 },
+            _ => (),
+        }
+    }
+
+    let forwarded = Vec.filled<bool>(nr, false)
+    let fused_cmp = Vec.filled<Option<u64>>(nb, .None)
+
+    for bi in 0u64..nb {
+        if !reach[bi] { continue }
+        let bb = f.blocks[bi]
+        if bb.term is .Branch { cond, .. } && cond.to_u64() < nr && defs[cond.to_u64()] == 1u32 && uses[cond.to_u64()] == 1u32 {
+            if bpf_last_real_inst(bb, immediates) is .Some(last_ii) {
+                if bb.insts[last_ii].op is .Binary { dst, operand_ty, op, .. } && dst == cond {
+                    if operand_ty.to_u64() < m.types.len() && (m.types[operand_ty.to_u64()] is .Bool | .Scalar { .. }) {
+                        let signed = m.types[operand_ty.to_u64()] is .Scalar { scalar } && is_signed_int(scalar)
+                        if bpf_cmp_jmp_op(op, signed) is .Some {
+                            fused_cmp[bi] = .Some(last_ii)
+                            forwarded[cond.to_u64()] = true
+                        }
+                    }
+                }
+            }
+        }
+        for ii in 0u64..bb.insts.len() {
+            if fused_cmp[bi] == .Some(ii) { continue }
+            let .Some(v) = bpf_op_produces_in_r0(m, f, cfg, bb.insts[ii].op)? else { continue }
+            let vi = v.to_u64()
+            if vi >= nr || defs[vi] != 1u32 || uses[vi] != 1u32 || immediates[vi] is .Some { continue }
+            if !bpf_is_r0_scalar(m, f.reg_types[vi]) { continue }
+            match bpf_next_real_inst(bb, ii, immediates) {
+                .Some(next_ii) => {
+                    if bpf_inst_consumes_from_r0(m, f, bb.insts[next_ii].op, v) {
+                        forwarded[vi] = true
+                    }
+                },
+                .None => {
+                    let ok = match bb.term {
+                        .Branch { cond, .. } => cond == v,
+                        .Return { value, .. } => value == v,
+                        .Switch { discr, .. } => discr == v,
+                        _ => false,
+                    }
+                    if ok { forwarded[vi] = true }
+                },
+            }
+        }
+    }
+
+    (forwarded, fused_cmp)
+}

@@ -1,0 +1,418 @@
+# Experimental eBPF for Blood
+
+Build an instruction stream at runtime or lower a function from a linked Blood
+BIR module. Both paths can produce little-endian eBPF ELF objects and run them
+in the in-process simulator. No kernel privileges are needed.
+
+## Specialize a program at load time
+
+This Blood test assembles one program and changes its return value without
+rebuilding the instruction stream. It uses the direct VM API.
+
+```blood
+namespace example
+
+test "specialize a return value" {
+    let b = ebpf.ProgramBuilder.new("action", "xdp")
+    b.ld_const_u64(.R0, "action_code", 1u64)
+    b.exit()
+    let prog = b.build()?
+    let obj = ebpf.EbpfObject {
+        license: "GPL", programs: [move prog], maps: [], globals: [], btf: [],
+    }
+    let kernel = ebpf.VmKernel.new()
+    let loader = ebpf.EbpfLoader.new()
+    loader.set_global_u64("action_code", 2u64)
+    let app = loader.load_object_vm(mut kernel, obj)?
+    let result = app.test_run_vm(mut kernel, "action", [], [])?
+    assert result.r0 == 2u64
+}
+```
+
+For a filter with state, see [the packet example](ebpf_tests.blood).
+It derives field offsets and byte codecs from two `@repr(C)` structs,
+specializes the blocked port, counts drops by source IP and drains events.
+Its context contains synthetic metadata. Linux XDP supplies a different layout.
+
+## Run a stateful UDP firewall
+
+For live traffic, see the [persistent daemon and reload instructions](../../apps/bxdp/README.md).
+
+The [XDP program](../../apps/bxdp/firewall.blood) applies a per-source
+token bucket on one UDP destination port. The [demo](../../apps/bxdp/firewall_demo.blood)
+loads the object once, updates its typed hash maps between packets, and
+checks the verdict, counter and drop events after every packet.
+
+From the repository root, with the branch compiler and CLI built below, run
+
+```sh
+mkdir -p target/bpf-example
+target/blood-bpf build bxdp.firewall --target bpfel --bpf-section xdp -o target/bpf-example/firewall.bpf.o
+target/bxdp firewall-demo target/bpf-example/firewall.bpf.o
+target/bxdp firewall-demo target/bpf-example/firewall.bpf.o --global port=5353
+```
+
+The default backend runs synthetic frames in the VM. In a privileged Linux
+guest, add `--kernel` before any `--global` arguments to use kernel maps,
+the ring buffer and `BPF_PROG_TEST_RUN`. Neither mode attaches an interface.
+
+The load-time global `port` defaults to 9000. The three policy maps use the source IPv4
+address as a host-order `u32` key (192.0.2.1 is `0xc0000201`). To enable a
+rule, seed `attempts` and `buckets` with zero before setting a positive `limits` entry.
+A missing or zero limit passes traffic without counting. A positive limit
+with no counter drops matching packets and reports count zero. The first
+demo case deliberately exercises that configuration.
+
+Every matching attempt increments the counter atomically, including drops.
+The demo exhausts a two-packet burst, increases capacity to three without
+resetting the bucket, then disables and resets the rule. Its packet sequence
+assumes less than 500 ms between the first admission and the last drop.
+The VM uses a fixed clock. The Linux backend uses real elapsed time.
+A full ring can lose events without changing the verdict.
+Each policy map holds up to 1,024 configured sources.
+
+The demo also checks the [UDP flow tracker](flow.blood). The
+`ebpf.net.UdpFlow` key is a 12-byte C-layout tuple in host order.
+`key.observe(direction)` records an admitted request (0) or a reverse
+packet (1) in the separate `udp_flows` LRU map. It returns 1 for NEW,
+2 for REPLIED and 0 otherwise. The value stores the last monotonic
+timestamp in nanoseconds with the low bit reserved for reply state.
+Updates use a bounded compare-and-exchange loop. See the
+[daemon guide](../../apps/bxdp/README.md#udp-connection-tracking) for
+the idle timeout, directional limitations and event semantics.
+
+`Buckets.consume(key, policy)` is a plain Blood function in [firewall.blood](../../apps/bxdp/firewall.blood)
+built on `Buckets.try_get`, `Buckets.cas`, and `ebpf.ktime_ns()`. Use a
+dedicated u64 value per bucket, initialized to zero. The low 32 bits of
+the policy specify packets per second and the high 32 bits specify capacity
+(zero selects one second of burst). A successful reservation returns one.
+An absent key, invalid rate, empty bucket or exhausted retry budget returns
+zero. Each successful compare-and-exchange advances the virtual finish time by
+one rounded-up token interval from the later of now and the stored time,
+never reserving more than the burst horizon beyond now.
+
+The firewall passes VLAN, IPv6, fragmented IPv4,
+non-UDP, truncated and length-inconsistent traffic and skips checksum
+validation. Loading the ELF alone starts with empty maps and permits all
+traffic. The demo's rules disappear when it exits.
+
+## TC classifiers and TCP tracking
+
+See [the two-hook TCP example](../../apps/bxdp/README.md#track-tcp-on-tc-ingress-and-egress)
+for build, VM, kernel and live commands. The Linux API loads a parsed
+classifier with `ebpf_linux.load_tc(obj, loader)`. Call `tc.attach` with
+`.Ingress` or `.Egress` and keep each returned link descriptor open.
+Close the links and then call `ebpf_linux.Tc.close(move tc)`.
+
+The same typed headers and packet reads work in XDP and TC. For TC,
+the compiler reads packet pointers from Linux `__sk_buff`. Direct reads
+are limited to the linear region. Use `ebpf.tc_len()` for the full skb
+length and `ebpf.tc_ctx(frame.len())` for a linear VM test packet.
+
+## Read XDP packets
+
+The [UDP example](../../apps/bxdp/packet.blood) reads Ethernet, IPv4 and
+UDP headers. It drops unfragmented IPv4 UDP traffic to port 9000 with
+consistent lengths, including packets with IPv4 options. It passes other
+traffic, including VLAN frames and truncated packets. It does not validate
+checksums or interpret option contents.
+
+From the repository root, use the branch compiler and CLI built below.
+
+```sh
+mkdir -p target/bpf-example
+target/blood-bpf build bxdp.udp_filter --target bpfel --bpf-section xdp -o target/bpf-example/udp.bpf.o
+target/blood-bpf build bxdp.vlan_filter --target bpfel --bpf-section xdp -o target/bpf-example/vlan.bpf.o
+target/bxdp packet-demo target/bpf-example/udp.bpf.o target/bpf-example/vlan.bpf.o
+```
+
+The demo runs the compiled ELF in the VM with all IPv4 header sizes,
+malformed frames and every truncated prefix. It needs no privileges.
+For a kernel check in a privileged Linux guest, run
+`target/bxdp verify target/bpf-example/udp.bpf.o`. Neither command attaches
+the filter to an interface.
+
+Offsets are unsigned byte counts from the start of the Ethernet frame.
+`ebpf.xdp_len()` returns the linear packet length. `ebpf.xdp_u8(offset)`,
+`ebpf.xdp_be16(offset)` and `ebpf.xdp_be32(offset)` return a zero-extended
+`u64` in host order. A read past the packet or beyond the first 65,535 bytes
+returns `ebpf.XDP_MISSING` (2^32). Check for that value before narrowing or
+masking a result. The compiler restricts these calls to XDP and TC classifiers,
+bounds the offset before pointer addition, checks the end of the full read
+against `data_end`, and uses byte loads for unaligned fields.
+
+Direct host calls model an empty frame. To run generated code in the VM,
+pass `ebpf.xdp_ctx(frame.len())` as the context and the same frame as the
+packet to `test_run_vm`.
+
+### Chain fixed headers
+
+The [protocol library](protocol.blood) provides `ebpf.net.Ethernet`,
+`Vlan`, `Ipv4`, `Ipv6`, `Tcp`, `Udp` and `Icmp`. Each type supports both
+absolute reads and cursor reads. The same methods work on custom headers.
+
+```blood
+let cursor = ebpf.Cursor {}
+let eth = ebpf.net.Ethernet.take(mut cursor)
+if !eth.valid { return 2u32 }
+if eth.ether_type != 0x0800u16 { return 2u32 }
+let ip = ebpf.net.Ipv4.take(mut cursor)
+if !ip.valid { return 2u32 }
+```
+
+A cursor starts at byte zero unless initialized with an explicit `offset`.
+A successful `take` advances it to the end of the fixed header. Failure
+returns an invalid, zeroed result and leaves the cursor unchanged.
+Check `valid` before continuing. A successful read establishes byte
+availability only. Validate lengths, protocol identifiers and fragmentation
+before interpreting the next header. For example, IPv4 IHL and TCP data
+offset include options in units of four bytes.
+
+The second example, `bxdp.vlan_filter`, matches one 802.1Q tag followed by
+IPv6 and either TCP destination port 9000 or an ICMPv6 echo request.
+It passes stacked tags and IPv6 extension headers. The shared `Icmp`
+reader covers the first eight bytes, with a type-specific final word.
+
+
+### Derive a typed reader
+
+Declare fixed fields in wire order. Blood computes the packed size at
+compile time and converts network-order fields to host integers. The
+ordinary in-memory layout of the decoded struct can include padding and
+field reordering.
+
+```blood
+@derive(Copy, ebpf.Header)
+pub struct Udp {
+    pub source: u16
+    pub destination: u16
+    pub length: u16
+    pub checksum: u16
+}
+```
+
+Use `Udp.read(offset)` at the transport header offset in a real frame.
+It returns `Udp.Decoded` with the declared fields, `valid: bool`, and
+`next: u32` (the absolute byte offset immediately after the fixed header).
+A single range check covers the header before any packet bytes are read.
+On failure all fields are zero and `valid` is false. Check it before
+using `next`. Host calls also return the invalid result.
+
+The derive accepts nonempty structs of plain, required `u8`, `u16` and `u32` fields.
+The names `valid` and `next` are reserved. The backend supports the
+`xdp` section and the same 65,535-byte range as scalar reads. The decoded
+values and other locals must fit the BPF stack. Variable-length options,
+protocol lengths and checksums remain the caller's responsibility.
+The UDP example uses `eth.next` and IPv4 IHL to locate the transport header.
+
+## Compile Blood code
+
+With a compiler built from this branch, put this function in a Blood package.
+
+```blood
+namespace app
+pub fn filter() -> u32 { 2u32 }
+```
+
+From that package directory, run
+
+```sh
+blood build app.filter --target bpfel --bpf-section xdp -o filter.bpf.o
+readelf -h -S -s filter.bpf.o
+```
+
+The entry returns XDP_PASS. Use a qualified function name as with other
+Blood builds. The default section is `socket` and the default output is
+`filter.bpf.o` for this entry. Set `--bpf-license TEXT` to supply the ELF
+license string. It defaults to empty. Use `--json` for a machine-readable
+build report. The CLI accepts zero parameters or a single `u64` context
+and a `u32`, `i32`, `u64` or `i64` return value. It emits one program.
+Use the library for explicit helper bindings.
+
+[The source test](../../compiler/check/ebpf_tests.blood) uses the compiler's
+in-memory test workspace to parse, check and link a Blood function. It passes
+the module and entry ID to `compiler.lower_bpf_elf`, then compares the eBPF
+result with the Blood evaluator. For raw instructions, initialize `let used = compiler.BpfResources.new()` and call
+`compiler.lower_bpf_fn(m, m.entry, cfg, mut used)?`. The returned program
+uses the map definitions in `used.maps` and defaults in `used.globals`.
+Both library functions require linked BIR.
+
+The backend supports a subset of BIR with a 512-byte stack budget. Block-local
+temporaries share stack space across basic blocks, narrow unsigned registers
+pack to their width, and single-definition scalar literals rematerialize without
+a stack slot. Checked arithmetic traps return the configured `trap_return` value
+(zero by default). Signed division, signed remainder and checked i64
+multiplication are refused.
+
+## Declare maps, globals and events in Blood
+
+[The pass-only XDP example](../../apps/bxdp/example.blood) uses three
+derivers from `ebpf`. Blood checks each declaration at compile time and
+generates typed accessors. The backend emits metadata and relocations for
+resources used by the entry function. Matching declarations share a symbol.
+Conflicting definitions, duplicate program names and embedded NULs are errors.
+
+```blood
+@derive(Copy, ebpf.KernelMap)
+@ebpf.KernelMap(name: "counts", kind: "array", entries: 1)
+pub struct Counts { pub key: u32, pub value: u64 }
+
+@derive(Copy, ebpf.Global)
+pub struct Tag { pub tag: u64 = 7u64 }
+
+@repr(C)
+@derive(Copy, Eq, ebpf.Struct, ebpf.Ring)
+@ebpf.Ring(name: "events", bytes: 65536)
+pub struct PacketEvent { pub tag: u64, pub count: u64 }
+
+pub fn sample_filter() -> u32 {
+    let count = Counts.add(0u32, 1u64)
+    let _ = PacketEvent.emit(PacketEvent { tag: Tag.get(), count })
+    2u32
+}
+```
+
+- `KernelMap` supports `array`, `hash`, and `lru_hash` maps with `u64` values
+  (`u32` keys for arrays; `u32`, `u64`, or `@repr(C)` struct keys for hash and
+  LRU hash maps). `get(key)` returns zero for a missing key; `try_get(key)`
+  returns `ebpf.MapRead { found, value }`; `set(key, value)` upserts (`BPF_ANY`);
+  `create(key, value)` inserts only when absent (`BPF_NOEXIST`); `add(key, delta)`
+  atomically increments an existing value; `cas(key, expected, desired)`
+  atomically compare-exchanges an existing entry and returns `ebpf.MapRead`.
+  Ordinary Blood helper functions called from the entry point are inlined
+  automatically during BPF lowering, and `ebpf.ktime_ns()` exposes the kernel
+  monotonic clock.
+- `Global` uses one `u64` field with a literal default. Its field name
+  is the symbol passed to `--global`. Host calls to `Tag.get()` return
+  the default. Use map and event accessors only in BPF code.
+- `Ring` accepts a `@repr(C)` record of `u64` fields within the 512-byte
+  stack budget. Use a power-of-two ring capacity in bytes divisible by
+  the kernel page size. Deriving `ebpf.Struct` on the same record supplies
+  the userspace codec. Both `emit` and `set` return the raw helper status
+  as `u64` (zero on success). The example passes packets even if the ring
+  fills and the kernel drops an event.
+
+Build from the repository root with Clang and Linux UAPI headers with TCX definitions installed.
+Run the last command in a disposable Linux guest with BPF privileges.
+
+```sh
+mkdir -p target/bpf-example
+blood build --dev blood.drive.main -o target/blood-bpf
+blood build --dev bxdp.main -o target/bxdp
+target/blood-bpf build bxdp.sample_filter --target bpfel --bpf-section xdp --bpf-license MIT -o target/bpf-example/sample.bpf.o
+sudo target/bxdp demo target/bpf-example/sample.bpf.o --global tag=123
+```
+
+The object form of `demo` expects the example's `counts` and `events` maps.
+It seeds key zero with 40 and checks that two test runs return XDP_PASS
+and produce events with tag 123 and counts 41 and 42. It skips the extra
+userspace hash check from the built-in demo.
+
+## Run the examples
+
+From the repository root with Blood on PATH, run
+
+```sh
+blood test --engine vm pkg/ebpf/ compiler/asm/lower_bpf_tests.blood
+blood test --engine native compiler/check/ebpf_tests.blood
+```
+
+The second command needs Clang for the host test binary. The eBPF emitter
+itself uses Blood. The native tests still run eBPF in the simulator.
+
+## Linux kernel loading and XDP
+
+Build the Linux loader from the repository root with a Blood compiler,
+Clang and Linux UAPI headers with TCX definitions installed.
+
+```sh
+blood build --dev bxdp.main -o target/bxdp
+```
+
+From the repository root, use an object compiled with `--bpf-section xdp`.
+The following example assumes the object is named `filter.bpf.o`. Run in
+a disposable Linux guest with permission to load BPF and administer its
+network. Only use trusted objects. An attached program can drop traffic.
+
+```sh
+sudo ./target/bxdp verify filter.bpf.o
+sudo ./target/bxdp test filter.bpf.o
+sudo ./target/bxdp attach filter.bpf.o lo
+```
+
+- `verify` loads the program with `BPF_PROG_LOAD`, reports verifier output
+  on failure, then closes the program descriptor on success.
+- `test` uses `BPF_PROG_TEST_RUN` with a 64-byte zero-filled packet. Supply
+  a raw Ethernet frame file as the last argument to use your own input.
+  The example above returns `XDP_PASS (2)`. Neither command attaches a program.
+- `attach` uses `BPF_LINK_CREATE` in generic mode. Add `--driver` to explicitly
+  request native driver mode. There is no automatic mode fallback or replacement.
+  Inspect the interface in another terminal with `ip -details link show lo`.
+  Press Enter, close stdin or stop the process to release the link. Check
+  the interface again to confirm detachment. This foreground command needs
+  an open stdin to stay attached.
+
+The [native package](../ebpf_linux/xdp.blood) also accepts a runtime-built
+`ebpf.CompiledProgram` via `ebpf_linux.load_xdp`. Provide `ebpf_linux.Sys`
+and `std.os.Libc`. Close the program with `defer ebpf_linux.Xdp.close(move prog)`
+and its independent link with `defer std.os.close_quiet(move link)`.
+
+## Kernel maps, specialization and events
+
+From the repository root, exercise all three features without attaching to a
+network interface. The demo makes two kernel test runs against one loaded
+program. It requires privileges to load XDP and create BPF maps.
+
+```sh
+sudo ./target/bxdp demo --global tag=123
+```
+
+Expected output
+
+```text
+XDP_PASS tag=123 count=41
+XDP_PASS tag=123 count=42
+```
+
+[The demo](../../apps/bxdp/demo.blood) builds one ELF object at runtime.
+It initializes an array counter to 40. Each run increments the counter
+and emits a reflected `PacketEvent` record. Blood drains the events, writes
+them into a hash map, reads them back and deletes the entry. The demo
+also checks that a wrong-sized update fails and that a wrong-sized
+ring read leaves the events available. Without the override the tag is 7.
+
+Append `--global NAME=VALUE` to `verify`, `test`, `attach` or `demo`.
+Repeat it for multiple symbols. Values are decimal unsigned 64-bit integers.
+An unknown override fails. Each override replaces the corresponding
+`ld_const_u64` immediates on a copy before verification. The ELF file
+remains unchanged. For mutable state after loading, update a map.
+
+Use `ebpf_linux.load_object(obj, loader)` or
+`ebpf_linux.load_elf(bytes, loader)` with an `ebpf.EbpfLoader` configured
+via `set_global_u64`. Each load owns a fresh set of descriptors. Close the
+linear XDP handle with `defer ebpf_linux.Xdp.close(move prog)`. Map references
+held by an attached program live until the link is released.
+
+- `prog.map_insert("counts", 0u32, 40u64)?` creates or updates a key.
+  An optional fourth argument supplies Linux update flags.
+- `prog.map_get<u32, u64>("counts", 0u32)?` returns an option.
+  The loader checks byte widths before a syscall. Same-sized types must
+  still agree on their layout. Use `@repr(C)` and `@derive(ebpf.Struct)`
+  for shared records.
+- `prog.map_remove("samples", 0u32)?` deletes a hash entry. Array slots
+  are permanent and can be reset by writing a zero value.
+- `prog.ringbuf_poll<PacketEvent>("events")?` reads up to 256 committed
+  fixed-size records without blocking. Use one consumer per ring and
+  poll again for more records. Ring mappings are held open until `close`.
+  Ring size is specified in bytes and must be a power of two and a
+  multiple of the kernel page size. Set key and value sizes to zero.
+
+## Limits
+
+Linux loads one XDP program or TC classifier per Blood object. Supported map kinds are
+hash, LRU hash, array and ring buffer. Declare maps with `ObjectBuilder.add_map`
+and refer to them with `ProgramBuilder.ld_map_fd`. Pair `add_global_u64`
+with `ld_const_u64` for patchable constants. Ordinary Blood literals do
+not become patch slots automatically. The loader uses Blood's legacy map
+records and immediate relocations. It does not implement arbitrary external
+ELF loading, map-value relocations, subprogram calls or CO-RE. Use trusted inputs.

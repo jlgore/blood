@@ -1,0 +1,393 @@
+/// Tests for `pkg/ebpf`: ISA wire encoding, dynamic builder + pre-verifier, `@derive(ebpf.Struct)`
+/// C-ABI reflection, BTF encoding/decoding, `EM_BPF` ELF64 round-trip, and an end-to-end Aya-style
+/// XDP packet filter running on `ebpf.Kernel.Vm`.
+namespace ebpf_tests
+
+@repr(C)
+@derive(Copy, Eq, ebpf.Struct)
+pub struct PacketMeta {
+    pub src_ip: u32
+    pub dst_ip: u32
+    pub src_port: u16
+    pub dst_port: u16
+    pub proto: u8
+    pub _pad: [u8; 3]
+}
+
+@repr(C)
+@derive(Copy, Eq, ebpf.Struct)
+pub struct DropEvent {
+    pub src_ip: u32
+    pub dst_port: u16
+    pub _pad: [u8; 2]
+    pub ts_ns: u64
+}
+
+test "ISA 8-byte little-endian encoding and decoding round-trip" {
+    let insns: Vec<ebpf.Insn> = [
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | ebpf.AluOp.Mov.code(), ebpf.Reg.R0.code(), 0u8, 0i16, ebpf.XDP_PASS),
+        ebpf.Insn.raw(ebpf.BPF_JMP | ebpf.JmpOp.Exit.code(), 0u8, 0u8, 0i16, 0i32),
+    ]
+    let bytes = ebpf.encode_insns(insns.view_of())
+    assert bytes.len() == 16u64
+    // mov64 r0, 2 -> code=0xb7, regs=0x00, off=0, imm=2
+    assert bytes[0u64] == 0xB7u8
+    assert bytes[1u64] == 0x00u8
+    assert bytes[4u64] == 2u8
+    // exit -> code=0x95
+    assert bytes[8u64] == 0x95u8
+    let back = ebpf.decode_insns(bytes.view_of())?
+    assert back == insns
+    let txt = ebpf.disasm(back.view_of())
+    assert txt.contains("mov64 r0, 2")
+    assert txt.contains("exit")
+}
+
+test "@derive(ebpf.Struct) computes exact C-ABI offsets, BTF layout, and byte codec" {
+    let f = PacketMeta.fields()
+    assert f.src_ip.offset == 0u32 && f.src_ip.size == 4u32 && !f.src_ip.signed
+    assert f.dst_ip.offset == 4u32 && f.dst_ip.size == 4u32
+    assert f.src_port.offset == 8u32 && f.src_port.size == 2u32
+    assert f.dst_port.offset == 10u32 && f.dst_port.size == 2u32
+    assert f.proto.offset == 12u32 && f.proto.size == 1u32
+    assert f._pad.offset == 13u32 && f._pad.size == 3u32
+    assert PacketMeta.ebpf_size() == 16u32
+    assert PacketMeta.ebpf_align() == 4u32
+
+    // DropEvent has 8-byte alignment for ts_ns at offset 8.
+    let df = DropEvent.fields()
+    assert df.src_ip.offset == 0u32
+    assert df.dst_port.offset == 4u32
+    assert df._pad.offset == 6u32
+    assert df.ts_ns.offset == 8u32
+    assert DropEvent.ebpf_size() == 16u32
+    assert DropEvent.ebpf_align() == 8u32
+
+    // Byte round-trip
+    let meta = PacketMeta {
+        src_ip: 0x0A00_0001u32,
+        dst_ip: 0x0A00_0002u32,
+        src_port: 54321u16,
+        dst_port: 443u16,
+        proto: 6u8,
+        _pad: [0u8, 0u8, 0u8],
+    }
+    let raw = meta.to_ebpf_bytes()
+    assert raw.len() == 16u64
+    let decoded = PacketMeta.from_ebpf_bytes(raw.view_of())?
+    assert decoded == meta
+}
+
+test "BTF encoder and decoder round-trip derived struct layout" {
+    let btf = ebpf.BtfBuilder.new()
+    let sid = btf.add_struct(PacketMeta.ebpf_layout())
+    assert sid > 0u32
+    let bytes = btf.finish()
+    let hdr = ebpf.parse_btf_header(bytes.view_of())?
+    assert hdr.magic == ebpf.BTF_MAGIC
+    assert hdr.version == ebpf.BTF_VERSION
+    let types = ebpf.parse_btf_types(bytes.view_of())?
+    let found_struct = for t in types {
+        if t.kind == ebpf.BTF_KIND_STRUCT && t.name == "PacketMeta" {
+            assert t.size_or_type == 16u32
+            assert t.vlen == 6u32
+            break true
+        }
+    } else { false }
+    assert found_struct
+}
+
+test "static pre-verifier rejects R10 writes, out-of-bounds stack, and missing exit" {
+    // 1. Writing R10 (read-only frame pointer)
+    let b1 = ebpf.ProgramBuilder.new("bad_r10", "xdp")
+    b1.mov64_imm(.R10, 0i32)
+    b1.exit()
+    let res1: Result<ebpf.CompiledProgram, ebpf.Error> = try b1.build()
+    assert res1.is_err()
+
+    // 2. Stack store past -512 bytes
+    let b2 = ebpf.ProgramBuilder.new("bad_stack", "xdp")
+    b2.st_imm(.Dw, .R10, -520i16, 0i32)
+    b2.exit()
+    let res2: Result<ebpf.CompiledProgram, ebpf.Error> = try b2.build()
+    assert res2.is_err()
+
+    // 3. Program without exit
+    let b3 = ebpf.ProgramBuilder.new("no_exit", "xdp")
+    b3.mov64_imm(.R0, 0i32)
+    let res3: Result<ebpf.CompiledProgram, ebpf.Error> = try b3.build()
+    assert res3.is_err()
+}
+
+/// Builds an XDP packet filter using `@derive(ebpf.Struct)` field offsets (`PacketMeta.fields()`),
+/// a runtime-patchable `blocked_port` global constant, a HashMap `drop_counts` (`u32 -> u64`),
+/// and a RingBuf `drop_events` (`DropEvent`).
+priv fn build_xdp_port_filter() -> ebpf.CompiledProgram fails { ebpf.Error } {
+    let f = PacketMeta.fields()
+    let df = DropEvent.fields()
+    let b = ebpf.ProgramBuilder.new("xdp_port_filter", "xdp")
+    let pass_lbl = b.label()
+    let create_entry_lbl = b.label()
+    let emit_event_lbl = b.label()
+
+    // r6 = ctx->data (offset 0 in xdp_ctx_64), r7 = ctx->data_end (offset 8)
+    b.ldx(.Dw, .R6, .R1, 0i16)
+    b.ldx(.Dw, .R7, .R1, 8i16)
+
+    // Bounds check: if data + sizeof(PacketMeta) > data_end, pass
+    b.mov64_reg(.R2, .R6)
+    b.add64_imm(.R2, PacketMeta.ebpf_size().to_i32())
+    b.jmp_reg(.Jgt, .R2, .R7, pass_lbl)
+
+    // Load pkt.dst_port using compile-time derived offset and compare with runtime global `blocked_port`
+    b.load_field(.R3, .R6, 0i16, f.dst_port)?
+    b.ld_const_u64(.R4, "blocked_port", 0u64)
+    b.jmp_reg(.Jne, .R3, .R4, pass_lbl)
+
+    // Matched blocked port! Store pkt.src_ip on stack at [r10 - 8] as map key.
+    b.load_field(.R8, .R6, 0i16, f.src_ip)?
+    b.stx(.W, .R10, -8i16, .R8)
+
+    // r0 = bpf_map_lookup_elem(&drop_counts, &key)
+    b.ld_map_fd(.R1, "drop_counts")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -8i32)
+    b.call_helper(.MapLookupElem)
+    b.jmp_imm(.Jeq, .R0, 0i32, create_entry_lbl)
+
+    // Entry exists: atomic_add64 [r0 + 0], 1
+    b.mov64_imm(.R1, 1i32)
+    b.atomic_add64(.R0, 0i16, .R1)
+    b.ja(emit_event_lbl)
+
+    // Entry absent: insert initial count = 1 via bpf_map_update_elem
+    b.bind(create_entry_lbl)
+    b.mov64_imm(.R1, 1i32)
+    b.stx(.Dw, .R10, -16i16, .R1)
+    b.ld_map_fd(.R1, "drop_counts")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -8i32)
+    b.mov64_reg(.R3, .R10)
+    b.add64_imm(.R3, -16i32)
+    b.mov64_imm(.R4, 0i32) // BPF_ANY
+    b.call_helper(.MapUpdateElem)
+
+    // Emit DropEvent into `drop_events` ringbuf using derived DropEvent.fields()
+    b.bind(emit_event_lbl)
+    b.st_imm(.Dw, .R10, -32i16, 0i32)
+    b.st_imm(.Dw, .R10, -24i16, 0i32)
+    b.store_field(.R10, -32i16, df.src_ip, .R8)?
+    b.load_field(.R3, .R6, 0i16, f.dst_port)?
+    b.store_field(.R10, -32i16, df.dst_port, .R3)?
+    b.call_helper(.KtimeGetNs)
+    b.store_field(.R10, -32i16, df.ts_ns, .R0)?
+
+    b.ld_map_fd(.R1, "drop_events")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -32i32)
+    b.mov64_imm(.R3, DropEvent.ebpf_size().to_i32())
+    b.mov64_imm(.R4, 0i32)
+    b.call_helper(.RingbufOutput)
+
+    // Return XDP_DROP
+    b.mov64_imm(.R0, ebpf.XDP_DROP)
+    b.exit()
+
+    // Return XDP_PASS
+    b.bind(pass_lbl)
+    b.mov64_imm(.R0, ebpf.XDP_PASS)
+    b.exit()
+
+    b.build()?
+}
+
+test "end-to-end Aya-style ELF64 build, dynamic global specialization, XDP VM run, maps & ringbuf" {
+    let prog = build_xdp_port_filter()?
+    let btf = ebpf.BtfBuilder.new()
+    let _ = btf.add_struct(PacketMeta.ebpf_layout())
+    let _ = btf.add_struct(DropEvent.ebpf_layout())
+
+    let obj_b = ebpf.ObjectBuilder.new()
+    obj_b.set_license("Dual MIT/GPL")
+    obj_b.add_program(move prog)
+    obj_b.add_map(ebpf.MapDef {
+        name: "drop_counts",
+        map_type: .Hash,
+        key_size: ebpf.size_of<u32>(),
+        value_size: ebpf.size_of<u64>(),
+        max_entries: 64u32,
+    })
+    obj_b.add_map(ebpf.MapDef {
+        name: "drop_events",
+        map_type: .RingBuf,
+        key_size: 0u32,
+        value_size: 0u32,
+        max_entries: 4096u32,
+    })
+    obj_b.add_global_u64("blocked_port", 80u64)
+    obj_b.set_btf(btf.finish())
+
+    // Emit standard EM_BPF ELF64 `.bpf.o` bytes
+    let elf_bytes = obj_b.build_elf()?
+    assert elf_bytes.len() > 64u64
+
+    // Load via Aya-style EbpfLoader into VmKernel, dynamically overriding
+    // `blocked_port` from 80 -> 443 at load time!
+    let k = ebpf.VmKernel.new()
+    let loader = ebpf.EbpfLoader.new()
+    loader.set_global_u64("blocked_port", 443u64)
+    let app = loader.load_elf_vm(mut k, elf_bytes.view_of())?
+    assert app.license == "Dual MIT/GPL"
+
+    let link = app.attach_vm(mut k, "xdp_port_filter", "eth0")?
+
+    let pkt_pass = PacketMeta {
+        src_ip: 0xC0A8_010Au32,
+        dst_ip: 0xC0A8_0101u32,
+        src_port: 40000u16,
+        dst_port: 80u16,
+        proto: 6u8,
+        _pad: [0u8, 0u8, 0u8],
+    }.to_ebpf_bytes()
+
+    let pkt_drop = PacketMeta {
+        src_ip: 0xC0A8_010Au32,
+        dst_ip: 0xC0A8_0101u32,
+        src_port: 40001u16,
+        dst_port: 443u16,
+        proto: 6u8,
+        _pad: [0u8, 0u8, 0u8],
+    }.to_ebpf_bytes()
+
+    let ctx = ebpf.xdp_ctx_64(PacketMeta.ebpf_size().to_u64())
+
+    // Port 80 should PASS (default was 80, dynamically overridden to 443)
+    let r_pass = app.test_run_vm(mut k, "xdp_port_filter", ctx.view_of(), pkt_pass.view_of())?
+    assert r_pass.r0 == ebpf.XDP_PASS.to_u64()
+
+    // Port 443 should DROP twice and increment the per-IP BPF HashMap counter to 2!
+    let r_drop1 = app.test_run_vm(mut k, "xdp_port_filter", ctx.view_of(), pkt_drop.view_of())?
+    assert r_drop1.r0 == ebpf.XDP_DROP.to_u64()
+
+    let r_drop2 = app.test_run_vm(mut k, "xdp_port_filter", ctx.view_of(), pkt_drop.view_of())?
+    assert r_drop2.r0 == ebpf.XDP_DROP.to_u64()
+
+    // Inspect typed BPF HashMap from userspace!
+    let count: Option<u64> = app.map_get_vm<u32, u64>(k, "drop_counts", 0xC0A8_010Au32)?
+    assert count == .Some(2u64)
+
+    // Inspect typed RingBuf events emitted by the XDP program!
+    let events: Vec<DropEvent> = app.ringbuf_poll_vm<DropEvent>(mut k, "drop_events")?
+    assert events.len() == 2u64
+    assert events[0u64].src_ip == 0xC0A8_010Au32
+    assert events[0u64].dst_port == 443u16
+    assert events[0u64].ts_ns == 1_000_000_000u64
+
+    app.detach_vm(mut k, link)?
+}
+
+test "loader refuses unresolved subprogram calls and invalid patch offsets" {
+    let b = ebpf.ProgramBuilder.new("entry", "socket")
+    b.ld_const_u64(.R0, "limit", 42u64)
+    b.exit()
+    let prog = b.build()?
+    prog.relocs[0].insn_index = 0xffffffffffffffffu64
+    let patch: Result<u64, ebpf.Error> = try prog.patch_const_u64("limit", 17u64)
+    assert patch is .Err(.VerifyFailed { .. })
+    prog.relocs[0].insn_index = 0
+    prog.relocs[0].kind = .SubprogCall
+    let obj = ebpf.EbpfObject { license: "GPL", programs: [move prog], maps: [], globals: [], btf: [] }
+    let k = ebpf.VmKernel.new()
+    let loader = ebpf.EbpfLoader.new()
+    let loaded: Result<ebpf.Ebpf, ebpf.Error> = try loader.load_object_vm(mut k, obj)
+    assert loaded is .Err(.VerifyFailed { .. })
+}
+
+test "specializing one template patches every occurrence and preserves defaults" {
+    let b = ebpf.ProgramBuilder.new("sample", "xdp")
+    b.ld_map_fd(.R1, "counts")
+    b.ld_const_u64(.R2, "tag", 0)
+    b.ld_const_u64(.R0, "tag", 0)
+    b.exit()
+    let obj = ebpf.EbpfObject {
+        license: "MIT", maps: [], btf: [], programs: [b.build()?],
+        globals: [ebpf.GlobalDef { name: "tag", value: 7 }],
+    }
+    let loader = ebpf.EbpfLoader.new()
+    let fds = Map.new<str, i32>()
+    assert (try loader.specialize(obj, fds)) is .Err(.MissingMap { .. })
+    fds.insert("counts", 17)
+    let defaults = loader.specialize(obj, fds)?
+    assert defaults.insns[0].imm == 17 && defaults.insns[2].imm == 7
+    loader.set_global_u64("tag", 0x1234567800000009u64)
+    let tuned = loader.specialize(obj, fds)?
+    assert tuned.insns[2].imm == 9 && tuned.insns[3].imm == 0x12345678
+    assert tuned.insns[4].imm == 9 && tuned.insns[5].imm == 0x12345678
+    assert obj.programs[0].insns[2].imm == 0
+    loader.set_global_u64("typo", 11)
+    assert (try loader.specialize(obj, fds)) is .Err(.MissingSymbol { .. })
+    // load_object_vm must reject unknown global overrides consistently with specialize.
+    let k = ebpf.VmKernel.new()
+    assert (try loader.load_object_vm(mut k, obj)) is .Err(.MissingSymbol { .. })
+}
+
+test "pre-verifier rejects atomic fetch writing R10 and invalid JMP32 opcodes" {
+    let bad_atomic: Vec<ebpf.Insn> = [
+        ebpf.Insn.raw(ebpf.BPF_STX | ebpf.BPF_ATOMIC | ebpf.BPF_DW, 1u8, 10u8, 0i16, ebpf.BPF_ATOMIC_ADD | ebpf.BPF_ATOMIC_FETCH),
+        ebpf.Insn.raw(ebpf.BPF_JMP | ebpf.JmpOp.Exit.code(), 0u8, 0u8, 0i16, 0i32),
+    ]
+    assert (try ebpf.preverify_insns(bad_atomic.view_of())) is .Err(.VerifyFailed { .. })
+
+    let bad_jmp32: Vec<ebpf.Insn> = [
+        ebpf.Insn.raw(ebpf.BPF_JMP32 | ebpf.JmpOp.Call.code(), 0u8, 0u8, 0i16, 5i32),
+        ebpf.Insn.raw(ebpf.BPF_JMP | ebpf.JmpOp.Exit.code(), 0u8, 0u8, 0i16, 0i32),
+    ]
+    assert (try ebpf.preverify_insns(bad_jmp32.view_of())) is .Err(.VerifyFailed { .. })
+}
+
+test "BTF deduplicates primitive int types and rejects unknown kinds" {
+    let btf = ebpf.BtfBuilder.new()
+    let _ = btf.add_struct(PacketMeta.ebpf_layout())
+    let _ = btf.add_struct(DropEvent.ebpf_layout())
+    let bytes = btf.finish()
+    let types = ebpf.parse_btf_types(bytes.view_of())?
+    let u32_count = 0u64
+    for t in types {
+        if t.kind == ebpf.BTF_KIND_INT && t.name == "u32" { u32_count += 1 }
+    }
+    assert u32_count == 1u64
+
+    // Craft a BTF blob with an unknown kind (31) and verify parse_btf_types rejects it.
+    let bad = binfmt.ByteSink.with_capacity(64u64)
+    bad.push_u16_le(ebpf.BTF_MAGIC)
+    bad.push_u8(ebpf.BTF_VERSION)
+    bad.push_u8(0u8)
+    bad.push_u32_le(ebpf.BTF_HEADER_SIZE)
+    bad.push_u32_le(0u32)
+    bad.push_u32_le(12u32)
+    bad.push_u32_le(12u32)
+    bad.push_u32_le(1u32)
+    bad.push_u32_le(0u32)
+    bad.push_u32_le(31u32 << 24u32)
+    bad.push_u32_le(0u32)
+    bad.push_u8(0u8)
+    let raw = bad.into_vec()
+    assert (try ebpf.parse_btf_types(raw.view_of())) is .Err(.MalformedBtf { .. })
+}
+
+test "ObjectBuilder rejects NULs in section or license" {
+    let b = ebpf.ProgramBuilder.new("ok", "xdp")
+    b.mov64_imm(.R0, 2)
+    b.exit()
+    let obj = ebpf.ObjectBuilder.new()
+    obj.set_license("GPL\0extra")
+    obj.add_program(move b.build()?)
+    assert (try obj.build_elf()) is .Err(.MalformedElf { .. })
+
+    let b2 = ebpf.ProgramBuilder.new("ok2", "")
+    b2.mov64_imm(.R0, 2)
+    b2.exit()
+    let obj2 = ebpf.ObjectBuilder.new()
+    obj2.add_program(move b2.build()?)
+    assert (try obj2.build_elf()) is .Err(.MalformedElf { .. })
+}
