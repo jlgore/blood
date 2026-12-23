@@ -67,9 +67,17 @@ Each listed source has one token bucket shared across CPUs. XDP reads
 the kernel monotonic clock on each matching packet. It consumes one token
 when available and drops the packet otherwise. Idle time fills the bucket
 up to its capacity. Unlisted traffic passes. The attempt count is cumulative
-and includes drops. The daemon never resets counters on a timer. A stalled
-daemon can delay rule changes and lose telemetry when the ring fills,
-but the kernel continues enforcing the current policy while attached.
+and includes drops. The daemon never resets counters on a timer.
+
+`serve` sends stdout and stderr to separate writer threads through bounded
+Linux socket queues. Policy reloads continue if either sink stalls. When a
+queue fills, the daemon skips the rest of the current event batch or the
+individual status message. About once per second it reports nonzero counts
+on stderr as `bxdp: log queue skipped events=N messages=M`. Counts accumulate
+until the report enters the stderr queue. They exclude events lost in the
+kernel ring and queued lines lost on shutdown or a writer error. A broken
+output stream requires a restart to restore logging. Use the attempts map
+for packet counts. Log delivery is best effort.
 
 The refill interval rounds up to whole nanoseconds. Rates near a billion
 packets per second can therefore be appreciably lower than requested.
@@ -205,3 +213,29 @@ A fresh SYN can reuse a terminal tuple. Active state expires lazily after
 120 idle seconds. The observer infers state from flags without checking
 sequence numbers or checksums. Missing packets, LRU eviction, contention
 and ring overflow can leave gaps. Use these events for diagnostics only.
+
+## Differential checks
+
+Run the compiler tests without kernel privileges. They generate 512 arithmetic
+programs and 512 switches across signed and unsigned 8, 16, 32 and 64-bit
+integers. Each seed selects the same program on every run.
+
+```sh
+blood test compiler/eval/ebpf_differential_tests.blood
+```
+
+After building the firewall, run the following in a disposable Linux guest
+with permission to load XDP programs. It uses `BPF_PROG_TEST_RUN` without
+attaching to an interface or pinning maps.
+
+```sh
+target/bxdp firewall-diff target/bpf-example/firewall.bpf.o
+target/bxdp firewall-diff target/bpf-example/firewall.bpf.o --global port=8123
+```
+
+Each run sends 2,048 deterministic frames through the same ELF in the VM and
+Linux. It compares verdicts, the tracked source's attempt counter and the
+contents of both event rings after every packet. The tracked bucket starts
+exhausted so differences in clock speed cannot change its verdict. This does
+not exercise refill timing. To replay a failure, use the same port and run
+from the start so the maps have the same history at the reported packet index.
