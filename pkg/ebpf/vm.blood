@@ -1,0 +1,699 @@
+/// Pure-Blood eBPF virtual machine interpreter.
+///
+/// Executes eBPF bytecode in memory with tagged virtual address spaces (512B stack, context,
+/// packet data, and live in-memory map value entries) — zero `unsafe`, zero FFI, and zero root
+/// privileges needed to run and test dynamically compiled eBPF programs.
+namespace ebpf
+
+/// Tagged virtual address bases used by the pure-Blood eBPF VM.
+pub const VM_STACK_BASE: u64 = 0x0001_0000_0000_0000u64
+pub const VM_STACK_TOP: u64 = 0x0001_0000_0000_0200u64
+pub const VM_CTX_BASE: u64 = 0x0002_0000_0000_0000u64
+pub const VM_PKT_BASE: u64 = 0x0003_0000_0000_0000u64
+pub const VM_MAPVAL_BASE: u64 = 0x0004_0000_0000_0000u64
+priv const VM_REGION_MASK: u64 = 0xFFFF_0000_0000_0000u64
+priv const VM_MAPFD_TAG: u64 = 0x0005_0000_0000_0000u64
+
+/// One in-memory BPF map hosted by the VM (supports Hash, Array, PerCpuArray, RingBuf, etc.).
+pub struct VmMap {
+    pub fd: i32
+    pub def: MapDef
+    /// Keys and values stored in insertion order so map pointers remain stable during one VM run.
+    pub keys: Vec<Vec<u8>>
+    pub values: Vec<Vec<u8>>
+    /// RingBuf / PerfEvent output records captured by `bpf_ringbuf_output`.
+    pub events: Vec<Vec<u8>>
+    priv recency: Vec<u64> = []
+    priv tick: u64 = 0
+}
+
+/// Creates a new in-memory `VmMap` for `def` at file descriptor `fd`.
+pub fn VmMap.new(fd: i32, def: MapDef) -> VmMap {
+    let keys: Vec<Vec<u8>> = []
+    let values: Vec<Vec<u8>> = []
+    if def.map_type is .Array || def.map_type is .PerCpuArray {
+        let cap: u64 = def.max_entries.to_u64()
+        let vsz: u64 = def.value_size.to_u64()
+        let i: u64 = 0u64
+        while i < cap {
+            let k: Vec<u8> = []
+            let sink = binfmt.ByteSink.with_capacity(4u64)
+            sink.push_u32_le(i.to_u32())
+            k = sink.into_vec()
+            let v: Vec<u8> = Vec.with_capacity<u8>(vsz)
+            for _ in 0u64..vsz { v.push(0u8) }
+            keys.push(move k)
+            values.push(move v)
+            i += 1u64
+        }
+    }
+    VmMap { fd, def: def.clone(), keys, values, events: [] }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Finds the entry index matching `key`, or `None`.
+pub fn VmMap.find_entry(m: VmMap, key: [u8]) -> Option<u64> {
+    if m.def.map_type is .Array || m.def.map_type is .PerCpuArray {
+        if key.len() != 4u64 { return .None }
+        let idx: u64 = std.bytes.load_u32_le(key, 0u64).to_u64()
+        if idx < m.values.len() { return .Some(idx) }
+        return .None
+    }
+    for i in 0u64..m.keys.len() {
+        if bytes_eq(m.keys[i].view_of(), key) { return .Some(i) }
+    }
+    .None
+}
+
+/// Looks up a copy of the value bytes for `key`.
+pub fn VmMap.lookup(m: VmMap, key: [u8]) -> Option<Vec<u8>> {
+    let .Some(idx) = m.find_entry(key) else { return .None }
+    .Some(m.values[idx].clone())
+}
+
+priv fn VmMap.touch(mut m: VmMap, index: u64) {
+    if m.def.map_type is .LruHash {
+        m.tick += 1
+        m.recency[index] = m.tick
+    }
+}
+
+/// Inserts or updates `(key, value)` honoring `BPF_ANY` / `BPF_NOEXIST` / `BPF_EXIST`.
+pub fn VmMap.update(mut m: VmMap, key: [u8], value: [u8], flags: u64) -> i64 {
+    if key.len() != m.def.key_size.to_u64() || value.len() != m.def.value_size.to_u64() {
+        return -22i64 // -EINVAL
+    }
+    if m.def.map_type is .Array || m.def.map_type is .PerCpuArray {
+        let idx: u64 = std.bytes.load_u32_le(key, 0u64).to_u64()
+        if idx >= m.values.len() { return -7i64 } // -E2BIG
+        if flags == BPF_NOEXIST { return -17i64 } // -EEXIST
+        let copy: Vec<u8> = []
+        for b in value { copy.push(b) }
+        m.values[idx] = move copy
+        return 0i64
+    }
+    let existing = m.find_entry(key)
+    match existing {
+        .Some(idx) => {
+            if flags == BPF_NOEXIST { return -17i64 } // -EEXIST
+            let copy: Vec<u8> = []
+            for b in value { copy.push(b) }
+            m.values[idx] = move copy
+            m.touch(idx)
+            0i64
+        }
+        .None => {
+            if flags == BPF_EXIST { return -2i64 } // -ENOENT
+            let full = m.keys.len() >= m.def.max_entries.to_u64()
+            if full && (!(m.def.map_type is .LruHash) || m.keys.len() == 0) { return -7i64 }
+            let kcopy: Vec<u8> = []
+            for b in key { kcopy.push(b) }
+            let vcopy: Vec<u8> = []
+            for b in value { vcopy.push(b) }
+            if full {
+                let oldest = 0u64
+                for i in 1..m.recency.len() {
+                    if m.recency[i] < m.recency[oldest] { oldest = i }
+                }
+                m.keys[oldest] = move kcopy
+                m.values[oldest] = move vcopy
+                m.touch(oldest)
+                return 0i64
+            }
+            if m.def.map_type is .LruHash {
+                m.tick += 1
+                m.recency.push(m.tick)
+            }
+            m.keys.push(move kcopy)
+            m.values.push(move vcopy)
+            0i64
+        }
+    }
+}
+
+/// Deletes `key` from a hash map; returns `0` on success, `-2` (`-ENOENT`) if absent.
+pub fn VmMap.delete(mut m: VmMap, key: [u8]) -> i64 {
+    if m.def.map_type is .Array || m.def.map_type is .PerCpuArray { return -22i64 }
+    let .Some(idx) = m.find_entry(key) else { return -2i64 }
+    let last: u64 = m.keys.len() - 1u64
+    if idx != last {
+        m.keys[idx] = m.keys[last].clone()
+        m.values[idx] = m.values[last].clone()
+    }
+    if m.def.map_type is .LruHash {
+        m.recency[idx] = m.recency[last]
+        let _ = try m.recency.pop()
+    }
+    let _ = try m.keys.pop()
+    let _ = try m.values.pop()
+    0i64
+}
+
+/// Configurable execution context for the eBPF VM.
+@derive(Copy)
+pub struct VmConfig {
+    pub max_steps: u64 = 1_000_000u64
+    pub ktime_ns: u64 = 1_000_000_000u64
+    pub prandom_seed: u32 = 0x1234_5678u32
+    pub cpu_id: u32 = 0u32
+    pub pid_tgid: u64 = 4_294_967_297_000u64
+    pub uid_gid: u64 = 0u64
+}
+
+// A separate read-only virtual range fits the 32-bit fields of Linux xdp_md.
+priv const VM_XDP_BASE: u64 = 0x10000000u64
+
+/// Linux-layout xdp_md for direct packet reads in the VM.
+pub fn xdp_ctx(pkt_len: u64) -> Vec<u8> {
+    let sink = binfmt.ByteSink.with_capacity(24u64)
+    sink.push_u32_le(VM_XDP_BASE.to_u32())
+    sink.push_u32_le((VM_XDP_BASE + (if pkt_len > 0xefffffffu64 { 0xefffffffu64 } else { pkt_len })).to_u32())
+    sink.push_u32_le(VM_XDP_BASE.to_u32())
+    sink.push_u32_le(0u32)
+    sink.push_u32_le(0u32)
+    sink.push_u32_le(0u32)
+    sink.into_vec()
+}
+
+/// Legacy synthetic context with two 64-bit VM pointers.
+pub fn xdp_ctx_64(pkt_len: u64) -> Vec<u8> {
+    let sink = binfmt.ByteSink.with_capacity(16u64)
+    sink.push_u64_le(VM_PKT_BASE)
+    sink.push_u64_le(VM_PKT_BASE + pkt_len)
+    sink.into_vec()
+}
+
+/// Result of running a program in the pure-Blood eBPF VM.
+pub struct VmResult {
+    pub r0: u64
+    pub steps: u64
+    pub ctx: Vec<u8>
+    pub packet: Vec<u8>
+}
+
+priv fn vm_find_map_index(maps: Vec<VmMap>, fd: i32) -> Option<u64> {
+    for i in 0u64..maps.len() {
+        if maps[i].fd == fd { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vm_read_mem(
+    stack: Vec<u8>,
+    ctx: Vec<u8>,
+    pkt: Vec<u8>,
+    maps: Vec<VmMap>,
+    addr: u64,
+    size: u64,
+    pc: u64,
+) -> u64 fails { Error } {
+    let seg: u64 = addr & VM_REGION_MASK
+    let off: u64 = addr & 0x0000_FFFF_FFFF_FFFFu64
+    if seg == VM_STACK_BASE {
+        return vm_load_le(stack.view_of(), off, size, pc)?
+    }
+    if seg == VM_CTX_BASE {
+        return vm_load_le(ctx.view_of(), off, size, pc)?
+    }
+    if addr >= VM_XDP_BASE && addr <= 0xffffffffu64 {
+        return vm_load_le(pkt.view_of(), addr - VM_XDP_BASE, size, pc)?
+    }
+    if seg == VM_PKT_BASE {
+        return vm_load_le(pkt.view_of(), off, size, pc)?
+    }
+    if seg == VM_MAPVAL_BASE {
+        let map_idx: u64 = (off >> 32u32) & 0xFFFFu64
+        let entry_idx: u64 = (off >> 16u32) & 0xFFFFu64
+        let byte_off: u64 = off & 0xFFFFu64
+        if map_idx >= maps.len() || entry_idx >= maps[map_idx].values.len() {
+            fail Error.VmFault { pc, reason: "map value pointer out of bounds" }
+        }
+        return vm_load_le(maps[map_idx].values[entry_idx].view_of(), byte_off, size, pc)?
+    }
+    fail Error.VmFault { pc, reason: "invalid memory read address" }
+}
+
+priv fn vm_write_mem(
+    mut stack: Vec<u8>,
+    mut ctx: Vec<u8>,
+    mut pkt: Vec<u8>,
+    mut maps: Vec<VmMap>,
+    addr: u64,
+    size: u64,
+    val: u64,
+    pc: u64,
+) fails { Error } {
+    let seg: u64 = addr & VM_REGION_MASK
+    let off: u64 = addr & 0x0000_FFFF_FFFF_FFFFu64
+    if seg == VM_STACK_BASE {
+        vm_store_le(mut stack, off, size, val, pc)?
+        return
+    }
+    if seg == VM_CTX_BASE {
+        vm_store_le(mut ctx, off, size, val, pc)?
+        return
+    }
+    if seg == VM_PKT_BASE {
+        vm_store_le(mut pkt, off, size, val, pc)?
+        return
+    }
+    if seg == VM_MAPVAL_BASE {
+        let map_idx: u64 = (off >> 32u32) & 0xFFFFu64
+        let entry_idx: u64 = (off >> 16u32) & 0xFFFFu64
+        let byte_off: u64 = off & 0xFFFFu64
+        if map_idx >= maps.len() || entry_idx >= maps[map_idx].values.len() {
+            fail Error.VmFault { pc, reason: "map value write pointer out of bounds" }
+        }
+        vm_store_le(mut maps[map_idx].values[entry_idx], byte_off, size, val, pc)?
+        return
+    }
+    fail Error.VmFault { pc, reason: "invalid memory write address" }
+}
+
+priv fn vm_read_bytes(
+    stack: Vec<u8>,
+    ctx: Vec<u8>,
+    pkt: Vec<u8>,
+    maps: Vec<VmMap>,
+    addr: u64,
+    len: u64,
+    pc: u64,
+) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        let b: u64 = vm_read_mem(stack, ctx, pkt, maps, addr + i, 1u64, pc)?
+        out.push(b.to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn vm_load_le(buf: [u8], off: u64, size: u64, pc: u64) -> u64 fails { Error } {
+    if off > buf.len() || size > buf.len() - off {
+        fail Error.VmFault { pc, reason: "memory read out of bounds" }
+    }
+    match size {
+        1u64 => buf[off].to_u64(),
+        2u64 => std.bytes.load_u16_le(buf, off).to_u64(),
+        4u64 => std.bytes.load_u32_le(buf, off).to_u64(),
+        8u64 => std.bytes.load_u64_le(buf, off),
+        _ => fail Error.VmFault { pc, reason: "invalid memory read width" },
+    }
+}
+
+@overflow(wrap)
+priv fn vm_store_le(mut buf: Vec<u8>, off: u64, size: u64, val: u64, pc: u64) fails { Error } {
+    if off > buf.len() || size > buf.len() - off {
+        fail Error.VmFault { pc, reason: "memory write out of bounds" }
+    }
+    let i: u64 = 0u64
+    while i < size {
+        buf[off + i] = ((val >> (i.to_u32() * 8u32)) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn bswap_bits(v: u64, bits: i32) -> u64 {
+    if bits == 16i32 {
+        let b0 = v & 0xFFu64
+        let b1 = (v >> 8u32) & 0xFFu64
+        return (b0 << 8u32) | b1
+    }
+    if bits == 32i32 {
+        let b0 = v & 0xFFu64
+        let b1 = (v >> 8u32) & 0xFFu64
+        let b2 = (v >> 16u32) & 0xFFu64
+        let b3 = (v >> 24u32) & 0xFFu64
+        return (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+    }
+    if bits == 64i32 {
+        let out: u64 = 0u64
+        let i: u32 = 0u32
+        while i < 8u32 {
+            let byte = (v >> (i * 8u32)) & 0xFFu64
+            out = out | (byte << ((7u32 - i) * 8u32))
+            i += 1u32
+        }
+        return out
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn vm_eval_alu64(op: u8, dst: u64, src: u64) -> u64 {
+    match op {
+        0x00u8 => dst + src,
+        0x10u8 => dst - src,
+        0x20u8 => dst * src,
+        0x30u8 => if src == 0u64 { 0u64 } else { dst / src },
+        0x40u8 => dst | src,
+        0x50u8 => dst & src,
+        0x60u8 => dst << (src & 63u64).to_u32(),
+        0x70u8 => dst >> (src & 63u64).to_u32(),
+        0x80u8 => 0u64 - dst,
+        0x90u8 => if src == 0u64 { dst } else { dst % src },
+        0xA0u8 => dst ^ src,
+        0xB0u8 => src,
+        0xC0u8 => (dst.to_i64() >> (src & 63u64).to_i64()).to_u64(),
+        _ => dst,
+    }
+}
+
+@overflow(wrap)
+priv fn vm_eval_alu32(op: u8, dst64: u64, src64: u64) -> u64 {
+    let dst: u32 = (dst64 & 0xFFFF_FFFFu64).to_u32()
+    let src: u32 = (src64 & 0xFFFF_FFFFu64).to_u32()
+    let res: u32 = match op {
+        0x00u8 => dst + src,
+        0x10u8 => dst - src,
+        0x20u8 => dst * src,
+        0x30u8 => if src == 0u32 { 0u32 } else { dst / src },
+        0x40u8 => dst | src,
+        0x50u8 => dst & src,
+        0x60u8 => dst << (src & 31u32),
+        0x70u8 => dst >> (src & 31u32),
+        0x80u8 => 0u32 - dst,
+        0x90u8 => if src == 0u32 { dst } else { dst % src },
+        0xA0u8 => dst ^ src,
+        0xB0u8 => src,
+        0xC0u8 => (dst.to_i32() >> (src & 31u32).to_i32()).to_u32(),
+        _ => dst,
+    }
+    res.to_u64()
+}
+
+@overflow(wrap)
+priv fn vm_eval_cmp64(op: u8, a: u64, b: u64) -> bool {
+    match op {
+        0x10u8 => a == b,
+        0x20u8 => a > b,
+        0x30u8 => a >= b,
+        0x40u8 => (a & b) != 0u64,
+        0x50u8 => a != b,
+        0x60u8 => a.to_i64() > b.to_i64(),
+        0x70u8 => a.to_i64() >= b.to_i64(),
+        0xA0u8 => a < b,
+        0xB0u8 => a <= b,
+        0xC0u8 => a.to_i64() < b.to_i64(),
+        0xD0u8 => a.to_i64() <= b.to_i64(),
+        _ => false,
+    }
+}
+
+@overflow(wrap)
+priv fn vm_eval_cmp32(op: u8, a64: u64, b64: u64) -> bool {
+    let a: u32 = (a64 & 0xFFFF_FFFFu64).to_u32()
+    let b: u32 = (b64 & 0xFFFF_FFFFu64).to_u32()
+    match op {
+        0x10u8 => a == b,
+        0x20u8 => a > b,
+        0x30u8 => a >= b,
+        0x40u8 => (a & b) != 0u32,
+        0x50u8 => a != b,
+        0x60u8 => a.to_i32() > b.to_i32(),
+        0x70u8 => a.to_i32() >= b.to_i32(),
+        0xA0u8 => a < b,
+        0xB0u8 => a <= b,
+        0xC0u8 => a.to_i32() < b.to_i32(),
+        0xD0u8 => a.to_i32() <= b.to_i32(),
+        _ => false,
+    }
+}
+
+/// Runs `insns` on the pure-Blood eBPF VM against `ctx`, `packet`, and live `maps`.
+/// `r1` starts at `VM_CTX_BASE` (or `0` when `ctx` is empty), and `r10` starts at `VM_STACK_TOP`.
+@overflow(wrap)
+pub fn vm_exec(
+    insns: [Insn],
+    ctx_in: [u8],
+    pkt_in: [u8],
+    mut maps: Vec<VmMap>,
+    cfg: VmConfig,
+) -> VmResult fails { Error } {
+    preverify_insns(insns)?
+    let regs: Vec<u64> = Vec.with_capacity<u64>(11u64)
+    for _ in 0u64..11u64 { regs.push(0u64) }
+    regs[1u64] = if ctx_in.len() > 0u64 { VM_CTX_BASE } else { 0u64 }
+    regs[10u64] = VM_STACK_TOP
+
+    let stack: Vec<u8> = Vec.with_capacity<u8>(512u64)
+    for _ in 0u64..512u64 { stack.push(0u8) }
+    let ctx: Vec<u8> = Vec.with_capacity<u8>(ctx_in.len())
+    for b in ctx_in { ctx.push(b) }
+    let pkt: Vec<u8> = Vec.with_capacity<u8>(pkt_in.len())
+    for b in pkt_in { pkt.push(b) }
+
+    let rng: u32 = cfg.prandom_seed
+    let pc: u64 = 0u64
+    let steps: u64 = 0u64
+    let n: u64 = insns.len()
+
+    while pc < n {
+        if steps >= cfg.max_steps {
+            fail Error.VmFault { pc, reason: "step budget exceeded" }
+        }
+        steps += 1u64
+        let insn = insns[pc]
+        let cls: u8 = insn.code & 0x07u8
+        let op: u8 = insn.code & 0xF0u8
+        let is_reg: bool = (insn.code & BPF_X) != 0u8
+        let d: u64 = insn.dst.to_u64()
+        let s: u64 = insn.src.to_u64()
+
+        if insn.is_ld_imm64() {
+            if pc + 1u64 >= n { fail Error.VmFault { pc, reason: "truncated LD_IMM64" } }
+            let next = insns[pc + 1u64]
+            if insn.src == BPF_PSEUDO_MAP_FD {
+                regs[d] = VM_MAPFD_TAG | insn.imm.to_u32().to_u64()
+            } else {
+                let lo: u64 = insn.imm.to_u32().to_u64()
+                let hi: u64 = next.imm.to_u32().to_u64()
+                regs[d] = lo | (hi << 32u32)
+            }
+            pc += 2u64
+            continue
+        }
+
+        if cls == BPF_ALU64 {
+            if op == 0xD0u8 {
+                fail Error.VmFault { pc, reason: "unsupported ALU64 endian op" }
+            }
+            let rhs: u64 = if is_reg { regs[s] } else { insn.imm.to_i64().to_u64() }
+            regs[d] = vm_eval_alu64(op, regs[d], rhs)
+            pc += 1u64
+            continue
+        }
+
+        if cls == BPF_ALU {
+            if op == 0xD0u8 {
+                // BPF_END: on little-endian host, TO_BE byte-swaps, TO_LE truncates.
+                if is_reg {
+                    regs[d] = bswap_bits(regs[d], insn.imm)
+                } else if insn.imm == 16i32 {
+                    regs[d] = regs[d] & 0xFFFFu64
+                } else if insn.imm == 32i32 {
+                    regs[d] = regs[d] & 0xFFFF_FFFFu64
+                }
+            } else {
+                let rhs: u64 = if is_reg { regs[s] } else { insn.imm.to_i64().to_u64() }
+                regs[d] = vm_eval_alu32(op, regs[d], rhs)
+            }
+            pc += 1u64
+            continue
+        }
+
+        if cls == BPF_LDX {
+            if (insn.code & 0xE0u8) != BPF_MEM {
+                fail Error.VmFault { pc, reason: "unsupported LDX memory mode" }
+            }
+            let sz: u64 = vm_size_bytes(insn.code & 0x18u8)
+            let addr: u64 = (regs[s].to_i64() + insn.off.to_i64()).to_u64()
+            regs[d] = vm_read_mem(stack, ctx, pkt, maps, addr, sz, pc)?
+            pc += 1u64
+            continue
+        }
+
+        if cls == BPF_STX {
+            let mode: u8 = insn.code & 0xE0u8
+            let sz: u64 = vm_size_bytes(insn.code & 0x18u8)
+            let addr: u64 = (regs[d].to_i64() + insn.off.to_i64()).to_u64()
+            if mode == BPF_ATOMIC {
+                let cur: u64 = vm_read_mem(stack, ctx, pkt, maps, addr, sz, pc)?
+                let src_val: u64 = regs[s]
+                let aop: i32 = insn.imm
+                let next_val: u64 = if aop == BPF_ATOMIC_ADD || aop == (BPF_ATOMIC_ADD | BPF_ATOMIC_FETCH) {
+                    cur + src_val
+                } else if aop == BPF_ATOMIC_OR || aop == (BPF_ATOMIC_OR | BPF_ATOMIC_FETCH) {
+                    cur | src_val
+                } else if aop == BPF_ATOMIC_AND || aop == (BPF_ATOMIC_AND | BPF_ATOMIC_FETCH) {
+                    cur & src_val
+                } else if aop == BPF_ATOMIC_XOR || aop == (BPF_ATOMIC_XOR | BPF_ATOMIC_FETCH) {
+                    cur ^ src_val
+                } else if aop == BPF_ATOMIC_XCHG {
+                    src_val
+                } else if aop == BPF_ATOMIC_CMPXCHG {
+                    let expected = if sz == 4u64 { regs[0u64] & 0xFFFF_FFFFu64 } else { regs[0u64] }
+                    let cur_masked = if sz == 4u64 { cur & 0xFFFF_FFFFu64 } else { cur }
+                    regs[0u64] = cur_masked
+                    if cur_masked == expected { src_val } else { cur }
+                } else {
+                    fail Error.VmFault { pc, reason: "unsupported atomic op" }
+                }
+                if aop != BPF_ATOMIC_CMPXCHG && (aop & BPF_ATOMIC_FETCH) != 0i32 {
+                    regs[s] = if sz == 4u64 { cur & 0xFFFF_FFFFu64 } else { cur }
+                }
+                vm_write_mem(mut stack, mut ctx, mut pkt, mut maps, addr, sz, next_val, pc)?
+            } else if mode == BPF_MEM {
+                vm_write_mem(mut stack, mut ctx, mut pkt, mut maps, addr, sz, regs[s], pc)?
+            } else {
+                fail Error.VmFault { pc, reason: "unsupported STX memory mode" }
+            }
+            pc += 1u64
+            continue
+        }
+
+        if cls == BPF_ST {
+            if (insn.code & 0xE0u8) != BPF_MEM {
+                fail Error.VmFault { pc, reason: "unsupported ST memory mode" }
+            }
+            let sz: u64 = vm_size_bytes(insn.code & 0x18u8)
+            let addr: u64 = (regs[d].to_i64() + insn.off.to_i64()).to_u64()
+            vm_write_mem(mut stack, mut ctx, mut pkt, mut maps, addr, sz, insn.imm.to_i64().to_u64(), pc)?
+            pc += 1u64
+            continue
+        }
+
+        if cls == BPF_JMP || cls == BPF_JMP32 {
+            if op == 0x90u8 {
+                if cls == BPF_JMP32 { fail Error.VmFault { pc, reason: "invalid BPF_JMP32 exit" } }
+                return VmResult { r0: regs[0u64], steps, ctx, packet: pkt }
+            }
+            if op == 0x00u8 {
+                if cls == BPF_JMP32 { fail Error.VmFault { pc, reason: "invalid BPF_JMP32 ja" } }
+                pc = (pc.to_i64() + 1i64 + insn.off.to_i64()).to_u64()
+                continue
+            }
+            if op == 0x80u8 {
+                if cls == BPF_JMP32 { fail Error.VmFault { pc, reason: "invalid BPF_JMP32 call" } }
+                if insn.src != 0u8 { fail Error.VmFault { pc, reason: "subprogram calls are not supported in VM" } }
+                regs[0u64] = vm_call_helper(insn.imm, regs, stack, ctx, pkt, mut maps, cfg, mut rng, pc)?
+                // Caller-saved r1..r5 are clobbered by BPF calling convention.
+                regs[1u64] = 0u64; regs[2u64] = 0u64; regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
+                pc += 1u64
+                continue
+            }
+            let rhs: u64 = if is_reg { regs[s] } else { insn.imm.to_i64().to_u64() }
+            let taken: bool = if cls == BPF_JMP32 {
+                vm_eval_cmp32(op, regs[d], rhs)
+            } else {
+                vm_eval_cmp64(op, regs[d], rhs)
+            }
+            if taken {
+                pc = (pc.to_i64() + 1i64 + insn.off.to_i64()).to_u64()
+            } else {
+                pc += 1u64
+            }
+            continue
+        }
+
+        fail Error.VmFault { pc, reason: "unsupported instruction class" }
+    }
+    fail Error.VmFault { pc, reason: "fell off end of instruction stream" }
+}
+
+priv fn vm_size_bytes(sz_bits: u8) -> u64 {
+    match sz_bits {
+        0x10u8 => 1u64,
+        0x08u8 => 2u64,
+        0x00u8 => 4u64,
+        0x18u8 => 8u64,
+        _ => 8u64,
+    }
+}
+
+@overflow(wrap)
+priv fn vm_call_helper(
+    id: i32,
+    regs: Vec<u64>,
+    stack: Vec<u8>,
+    ctx: Vec<u8>,
+    pkt: Vec<u8>,
+    mut maps: Vec<VmMap>,
+    cfg: VmConfig,
+    mut rng: u32,
+    pc: u64,
+) -> u64 fails { Error } {
+    if id == 1i32 {
+        // bpf_map_lookup_elem(map_fd, key_ptr) -> val_ptr | 0
+        let fd: i32 = (regs[1u64] & 0xFFFF_FFFFu64).to_u32().to_i32()
+        let .Some(mi) = vm_find_map_index(maps, fd) else { return 0u64 }
+        let ksz: u64 = maps[mi].def.key_size.to_u64()
+        let key = vm_read_bytes(stack, ctx, pkt, maps, regs[2u64], ksz, pc)?
+        let .Some(ei) = maps[mi].find_entry(key.view_of()) else { return 0u64 }
+        maps[mi].touch(ei)
+        if mi > 0xFFFFu64 || ei > 0xFFFFu64 {
+            fail Error.VmFault { pc, reason: "map or entry index exceeds VM pointer encoding" }
+        }
+        return VM_MAPVAL_BASE | (mi << 32u32) | (ei << 16u32)
+    }
+    if id == 2i32 {
+        // bpf_map_update_elem(map_fd, key_ptr, val_ptr, flags) -> i64
+        let fd: i32 = (regs[1u64] & 0xFFFF_FFFFu64).to_u32().to_i32()
+        let .Some(mi) = vm_find_map_index(maps, fd) else { return (-9i64).to_u64() }
+        let ksz: u64 = maps[mi].def.key_size.to_u64()
+        let vsz: u64 = maps[mi].def.value_size.to_u64()
+        let key = vm_read_bytes(stack, ctx, pkt, maps, regs[2u64], ksz, pc)?
+        let val = vm_read_bytes(stack, ctx, pkt, maps, regs[3u64], vsz, pc)?
+        return maps[mi].update(key.view_of(), val.view_of(), regs[4u64]).to_u64()
+    }
+    if id == 3i32 {
+        // bpf_map_delete_elem(map_fd, key_ptr) -> i64
+        let fd: i32 = (regs[1u64] & 0xFFFF_FFFFu64).to_u32().to_i32()
+        let .Some(mi) = vm_find_map_index(maps, fd) else { return (-9i64).to_u64() }
+        let ksz: u64 = maps[mi].def.key_size.to_u64()
+        let key = vm_read_bytes(stack, ctx, pkt, maps, regs[2u64], ksz, pc)?
+        return maps[mi].delete(key.view_of()).to_u64()
+    }
+    if id == 5i32 { return cfg.ktime_ns }
+    if id == 7i32 {
+        // Deterministic xorshift32 for reproducible VM tests.
+        let x: u32 = if rng == 0u32 { 0x9E37_79B9u32 } else { rng }
+        x = x ^ (x << 13u32)
+        x = x ^ (x >> 17u32)
+        x = x ^ (x << 5u32)
+        rng = x
+        return x.to_u64()
+    }
+    if id == 8i32 { return cfg.cpu_id.to_u64() }
+    if id == 14i32 { return cfg.pid_tgid }
+    if id == 15i32 { return cfg.uid_gid }
+    if id == 130i32 {
+        // bpf_ringbuf_output(map_fd, data_ptr, size, flags) -> 0 | -err
+        let fd: i32 = (regs[1u64] & 0xFFFF_FFFFu64).to_u32().to_i32()
+        let .Some(mi) = vm_find_map_index(maps, fd) else { return (-9i64).to_u64() }
+        let data = vm_read_bytes(stack, ctx, pkt, maps, regs[2u64], regs[3u64], pc)?
+        maps[mi].events.push(move data)
+        return 0u64
+    }
+    fail Error.VmFault { pc, reason: "unsupported BPF helper #${id}" }
+}
+
+/// Linear TC test packet. Mirror the UAPI offsets for len, data and data_end.
+pub fn tc_ctx(pkt_len: u64) -> Vec<u8> {
+    let sink = binfmt.ByteSink.with_capacity(84u64)
+    let size = if pkt_len > 0xefffffffu64 { 0xefffffffu64 } else { pkt_len }
+    sink.push_u32_le(size.to_u32())
+    for _ in 0u64..18u64 { sink.push_u32_le(0u32) }
+    sink.push_u32_le(VM_XDP_BASE.to_u32())
+    sink.push_u32_le((VM_XDP_BASE + size).to_u32())
+    sink.into_vec()
+}
