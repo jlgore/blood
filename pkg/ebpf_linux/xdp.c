@@ -74,7 +74,8 @@ int32_t blood_xdp_load(const uint8_t *code, uint64_t size,
 
 int32_t blood_xdp_test(int32_t fd, const uint8_t *data, uint64_t len, uint32_t *action) {
     if (len > UINT32_MAX) return -E2BIG;
-    union bpf_attr attr = {0};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
     attr.test.prog_fd = fd;
     attr.test.data_in = (uintptr_t)data;
     attr.test.data_size_in = len;
@@ -91,7 +92,8 @@ int32_t blood_xdp_attach(int32_t fd, const uint8_t *name, uint64_t len, int32_t 
     unsigned index = if_nametoindex(dev);
     if (!index) return errno ? -errno : -ENODEV;
     // A link never replaces an existing XDP program. The last close detaches it.
-    union bpf_attr attr = {0};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
     attr.link_create.prog_fd = fd;
     attr.link_create.target_ifindex = index;
     if (native == 2 || native == 3) {
@@ -107,7 +109,8 @@ int32_t blood_xdp_attach(int32_t fd, const uint8_t *name, uint64_t len, int32_t 
 
 int32_t blood_xdp_map_create(uint32_t type, uint32_t key, uint32_t value,
                              uint32_t entries, uint32_t flags) {
-    union bpf_attr attr = {0};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
     attr.map_type = type;
     attr.key_size = key;
     attr.value_size = value;
@@ -116,12 +119,14 @@ int32_t blood_xdp_map_create(uint32_t type, uint32_t key, uint32_t value,
     return bpf_call(BPF_MAP_CREATE, &attr);
 }
 
-// Only the Blood owner of the descriptor can call these. It checks both
-// encoded widths against the definition used for BPF_MAP_CREATE.
+// C only validates klen > 0 / vlen > 0 here and relies on the Blood caller
+// (ebpf_linux.check_width on the descriptor owner) to enforce exact map
+// key/value widths before the FFI call.
 int32_t blood_xdp_lookup(int32_t fd, const uint8_t *key, uint64_t klen,
                          uint8_t *out, uint64_t vlen) {
     if (!klen || !vlen) return -EINVAL;
-    union bpf_attr attr = {0};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
     attr.map_fd = fd;
     attr.key = (uintptr_t)key;
     attr.value = (uintptr_t)out;
@@ -131,7 +136,8 @@ int32_t blood_xdp_lookup(int32_t fd, const uint8_t *key, uint64_t klen,
 int32_t blood_xdp_update(int32_t fd, const uint8_t *key, uint64_t klen,
                          const uint8_t *value, uint64_t vlen, uint64_t flags) {
     if (!klen || !vlen) return -EINVAL;
-    union bpf_attr attr = {0};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
     attr.map_fd = fd;
     attr.key = (uintptr_t)key;
     attr.value = (uintptr_t)value;
@@ -141,7 +147,8 @@ int32_t blood_xdp_update(int32_t fd, const uint8_t *key, uint64_t klen,
 
 int32_t blood_xdp_delete(int32_t fd, const uint8_t *key, uint64_t klen) {
     if (!klen) return -EINVAL;
-    union bpf_attr attr = {0};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
     attr.map_fd = fd;
     attr.key = (uintptr_t)key;
     return bpf_call(BPF_MAP_DELETE_ELEM, &attr);
@@ -258,7 +265,8 @@ int32_t blood_xdp_pinned(int32_t dir, const uint8_t *name, uint64_t len,
         memchr(name, 0, len)) return -EINVAL;
     char path[320];
     snprintf(path, sizeof(path), "/proc/self/fd/%d/%.*s", dir, (int)len, (const char *)name);
-    union bpf_attr attr = {0};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
     attr.pathname = (uintptr_t)path;
     int fd = bpf_call(BPF_OBJ_GET, &attr);
     if (fd == -ENOENT) {
@@ -270,8 +278,10 @@ int32_t blood_xdp_pinned(int32_t dir, const uint8_t *name, uint64_t len,
         return fd;
     }
     if (fd < 0) return fd;
-    struct bpf_map_info info = {0};
-    union bpf_attr query = {0};
+    struct bpf_map_info info;
+    memset(&info, 0, sizeof(info));
+    union bpf_attr query;
+    memset(&query, 0, sizeof(query));
     query.info.bpf_fd = fd;
     query.info.info_len = sizeof(info);
     query.info.info = (uintptr_t)&info;
@@ -285,7 +295,8 @@ int32_t blood_xdp_pinned(int32_t dir, const uint8_t *name, uint64_t len,
 }
 
 int32_t blood_xdp_next_u32(int32_t fd, int32_t first, uint32_t key, uint32_t *out) {
-    union bpf_attr attr = {0};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
     attr.map_fd = fd;
     attr.key = first ? 0 : (uintptr_t)&key;
     attr.next_key = (uintptr_t)out;
@@ -316,7 +327,8 @@ int32_t blood_xdp_wait2(int32_t fd0, int32_t fd1, int32_t timeout) {
 
 static int32_t attach_perf_event_fd(int32_t prog_fd, int perf_fd) {
     if (perf_fd < 0) return -errno;
-    union bpf_attr attr = {0};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
     attr.link_create.prog_fd = prog_fd;
     attr.link_create.target_fd = perf_fd;
     attr.link_create.attach_type = BPF_PERF_EVENT;
@@ -335,7 +347,8 @@ static int32_t attach_perf_event_fd(int32_t prog_fd, int perf_fd) {
 }
 
 int32_t blood_xdp_attach_raw_tp(int32_t prog_fd, const uint8_t *name, uint64_t len) {
-    union bpf_attr attr = {0};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
     char tp[256] = {0};
     if (len > 0) {
         if (len >= sizeof(tp) || memchr(name, 0, len)) return -EINVAL;
@@ -347,7 +360,8 @@ int32_t blood_xdp_attach_raw_tp(int32_t prog_fd, const uint8_t *name, uint64_t l
 }
 
 int32_t blood_xdp_attach_tracepoint(int32_t prog_fd, uint64_t tp_id) {
-    struct perf_event_attr pe = {0};
+    struct perf_event_attr pe;
+    memset(&pe, 0, sizeof(pe));
     pe.type = PERF_TYPE_TRACEPOINT;
     pe.size = sizeof(pe);
     pe.config = tp_id;
@@ -360,7 +374,8 @@ int32_t blood_xdp_attach_kprobe(int32_t prog_fd, uint32_t pmu_type,
     if (!len || len >= 256 || memchr(symbol, 0, len)) return -EINVAL;
     char sym[256] = {0};
     memcpy(sym, symbol, len);
-    struct perf_event_attr pe = {0};
+    struct perf_event_attr pe;
+    memset(&pe, 0, sizeof(pe));
     pe.type = pmu_type;
     pe.size = sizeof(pe);
     pe.config = is_retprobe ? 1ULL : 0ULL;

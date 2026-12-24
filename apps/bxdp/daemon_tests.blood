@@ -58,3 +58,453 @@ test "saturated daemon output counts skipped records and retries loss reports" {
         assert buf.view_of()[0..n] == expected
     }
 }
+
+test "check_firewall accepts a firewall object with a leading .text subprogram" {
+    let sub = ebpf.ProgramBuilder.new("helper", ".text")
+    sub.mov64_imm(.R0, ebpf.XDP_PASS)
+    sub.exit()
+    let fw = ebpf.ProgramBuilder.new("firewall", "xdp")
+    fw.call_subprog_sym("helper")
+    fw.exit()
+    let maps: Vec<ebpf.MapDef> = [
+        ebpf.MapDef { name: "limits", map_type: .Hash, key_size: 4, value_size: 8, max_entries: 1024 },
+        ebpf.MapDef { name: "attempts", map_type: .Hash, key_size: 4, value_size: 8, max_entries: 1024 },
+        ebpf.MapDef { name: "buckets", map_type: .Hash, key_size: 4, value_size: 8, max_entries: 1024 },
+        ebpf.MapDef { name: "drops", map_type: .RingBuf, key_size: 0, value_size: 0, max_entries: 65536 },
+        ebpf.MapDef { name: "udp_flows", map_type: .LruHash, key_size: 12, value_size: 8, max_entries: 4096 },
+        ebpf.MapDef { name: "flow_events", map_type: .RingBuf, key_size: 0, value_size: 0, max_entries: 65536 },
+    ]
+    let obj = ebpf.EbpfObject { programs: [sub.build()?, fw.build()?], maps, globals: [], license: "MIT", btf: [] }
+    assert obj.programs[0].section == ".text"
+    check_firewall(obj)?
+    let extra = ebpf.ProgramBuilder.new("other", "xdp")
+    extra.mov64_imm(.R0, ebpf.XDP_PASS)
+    extra.exit()
+    obj.programs.push(extra.build()?)
+    assert (try check_firewall(obj)) is .Err(_)
+}
+
+priv fn drain_nonblocking(reader: std.os.Fd) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let out = ""
+    let buf = Vec.zeroed_u8(512)
+    while true {
+        let got: std.os.Attempt<u64> = try {
+            std.os.Attempt.Done { value: std.os.recv(reader, mut buf.slice_mut(0, 512))? }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN {
+                std.os.Attempt.Again
+            } else {
+                std.os.Attempt.Err { code }
+            }
+        }
+        match got {
+            .Done { value: n } => {
+                if n == 0 { break }
+                out.push(std.text.from_utf8_lossy(buf.view_of()[0..n]))
+            }
+            .Again => break
+            .Err { code } => fail std.os.Errno { code }
+        }
+    }
+    out
+}
+
+priv struct SimMaps {
+    priv limits: Map<u32, u64>
+    priv attempts: Map<u32, u64>
+    priv buckets: Map<u32, u64>
+    priv max_entries: u64 = 1024u64
+    priv ops: Vec<str>
+    priv writes: u64 = 0
+    priv apply_attempts: u64 = 0
+    priv fail_on_write: Option<u64> = .None
+    priv fail_after_trigger: bool = false
+    priv fail_always: bool = false
+    priv fail_err: ebpf.Error = ebpf.Error.KernelError { code: 16, reason: "injected map error" }
+    priv rollback_err: ebpf.Error = ebpf.Error.KernelError { code: 12, reason: "injected rollback error" }
+}
+
+priv fn sim_maps_new() -> SimMaps {
+    SimMaps {
+        limits: Map.new<u32, u64>(),
+        attempts: Map.new<u32, u64>(),
+        buckets: Map.new<u32, u64>(),
+        ops: [],
+    }
+}
+
+priv fn sim_maps_keys(m: Map<u32, u64>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in m.keys_view() { out.push(k) }
+    out
+}
+
+priv fn sim_maps_op(mut sim: SimMaps, op: RuleMapOp) -> Result<RuleMapReply, ebpf.Error> {
+    match op {
+        .Keys { map } => match map {
+            .Limits => .Ok(.Keys(sim_maps_keys(sim.limits)))
+            .Attempts => .Ok(.Keys(sim_maps_keys(sim.attempts)))
+            .Buckets => .Ok(.Keys(sim_maps_keys(sim.buckets)))
+        }
+        .Exists { map, key } => match map {
+            .Limits => .Ok(.Present(sim.limits.contains(key)))
+            .Attempts => .Ok(.Present(sim.attempts.contains(key)))
+            .Buckets => .Ok(.Present(sim.buckets.contains(key)))
+        }
+        .Insert { map, key, value } => {
+            sim.writes += 1
+            if sim.fail_always { return .Err(sim.rollback_err.clone()) }
+            if sim.fail_on_write is .Some(n) && sim.writes == n {
+                sim.fail_on_write = .None
+                if sim.fail_after_trigger { sim.fail_always = true }
+                return .Err(sim.fail_err.clone())
+            }
+            sim.ops.push("insert:${rule_map_name(map)}:$key")
+            match map {
+                .Limits => {
+                    if !sim.limits.contains(key) && sim.limits.len() >= sim.max_entries {
+                        return .Err(ebpf.Error.KernelError { code: 7, reason: "limits map full (E2BIG)" })
+                    }
+                    sim.limits.insert(key, value)
+                }
+                .Attempts => {
+                    if !sim.attempts.contains(key) && sim.attempts.len() >= sim.max_entries {
+                        return .Err(ebpf.Error.KernelError { code: 7, reason: "attempts map full (E2BIG)" })
+                    }
+                    sim.attempts.insert(key, value)
+                }
+                .Buckets => {
+                    if !sim.buckets.contains(key) && sim.buckets.len() >= sim.max_entries {
+                        return .Err(ebpf.Error.KernelError { code: 7, reason: "buckets map full (E2BIG)" })
+                    }
+                    sim.buckets.insert(key, value)
+                }
+            }
+            .Ok(.Done)
+        }
+        .Remove { map, key } => {
+            sim.writes += 1
+            if sim.fail_always { return .Err(sim.rollback_err.clone()) }
+            if sim.fail_on_write is .Some(n) && sim.writes == n {
+                sim.fail_on_write = .None
+                if sim.fail_after_trigger { sim.fail_always = true }
+                return .Err(sim.fail_err.clone())
+            }
+            sim.ops.push("remove:${rule_map_name(map)}:$key")
+            match map {
+                .Limits => { let _ = sim.limits.remove(key) }
+                .Attempts => { let _ = sim.attempts.remove(key) }
+                .Buckets => { let _ = sim.buckets.remove(key) }
+            }
+            .Ok(.Done)
+        }
+    }
+}
+
+priv fn sim_maps_apply(mut sim: SimMaps, rules: Map<u32, u64>) -> Result<(), ebpf.Error> {
+    sim.apply_attempts += 1
+    try reconcile_rules(rules) { op => sim_maps_op(mut sim, op) }
+}
+
+test "reconcile_rules seeds counters and publishes limits before deleting obsolete entries" {
+    let old_key = 0xc0000201u32
+    let new_key = 0xc0000202u32
+    let sim = sim_maps_new()
+    sim.limits.insert(old_key, 5u64)
+    sim.attempts.insert(old_key, 42u64)
+    sim.buckets.insert(old_key, 99u64)
+
+    // Updating old_key while adding new_key preserves existing counters and seeds new ones first.
+    let both = parse_rules("192.0.2.1 7\n192.0.2.2 10\n")?
+    sim_maps_apply(mut sim, both)?
+    assert sim.attempts.get_cloned(old_key) == .Some(42u64)
+    assert sim.buckets.get_cloned(old_key) == .Some(99u64)
+    assert sim.attempts.get_cloned(new_key) == .Some(0u64)
+    assert sim.buckets.get_cloned(new_key) == .Some(0u64)
+    assert sim.limits.get_cloned(old_key) == .Some(7u64)
+    assert sim.limits.get_cloned(new_key) == .Some(10u64)
+
+    // Replacing old_key with a third key must seed counters -> insert limits -> remove obsolete limits -> remove obsolete counters.
+    let third_key = 0xc0000203u32
+    sim.ops = []
+    let replacement = parse_rules("192.0.2.3 20\n")?
+    sim_maps_apply(mut sim, replacement)?
+    assert sim.ops.len() == 9
+    assert sim.ops[0] == "insert:attempts:$third_key"
+    assert sim.ops[1] == "insert:buckets:$third_key"
+    assert sim.ops[2] == "insert:limits:$third_key"
+    assert sim.ops[3].starts_with("remove:limits:")
+    assert sim.ops[4].starts_with("remove:limits:")
+    assert sim.ops[5].starts_with("remove:attempts:")
+    assert sim.ops[6].starts_with("remove:attempts:")
+    assert sim.ops[7].starts_with("remove:buckets:")
+    assert sim.ops[8].starts_with("remove:buckets:")
+    assert sim.limits.len() == 1 && sim.limits.get_cloned(third_key) == .Some(20u64)
+    assert sim.attempts.len() == 1 && sim.attempts.get_cloned(third_key) == .Some(0u64)
+    assert sim.buckets.len() == 1 && sim.buckets.get_cloned(third_key) == .Some(0u64)
+}
+
+test "reconcile_rules respects 1024-entry map capacity across single swaps, rotations, and full pin replacement" {
+    let sim = sim_maps_new()
+    // 1. Fill all three maps to capacity (1,024 entries: keys 1..=1024).
+    let initial = Map.new<u32, u64>()
+    for i in 1u32..=1024u32 {
+        initial.insert(i, 5u64)
+        sim.limits.insert(i, 5u64)
+        sim.attempts.insert(i, i.to_u64())
+        sim.buckets.insert(i, i.to_u64() * 10u64)
+    }
+
+    // 2. Replace 1 address (1 -> 2001) at full 1,024 capacity without hitting E2BIG.
+    let swap_one = initial.clone()
+    let _ = swap_one.remove(1u32)
+    swap_one.insert(2001u32, 9u64)
+    sim_maps_apply(mut sim, swap_one)?
+    assert sim.limits.len() == 1024 && sim.attempts.len() == 1024 && sim.buckets.len() == 1024
+    assert !sim.limits.contains(1u32) && !sim.attempts.contains(1u32) && !sim.buckets.contains(1u32)
+    assert sim.limits.get_cloned(2001u32) == .Some(9u64)
+    assert sim.attempts.get_cloned(2001u32) == .Some(0u64)
+    // Untouched entries keep their counters.
+    assert sim.attempts.get_cloned(2u32) == .Some(2u64)
+
+    // 3. Rotate 600 of 1,024 entries (old ∪ new = 1,624 > 1,024).
+    let rotated = Map.new<u32, u64>()
+    for i in 601u32..=1024u32 { rotated.insert(i, 7u64) }
+    for i in 3001u32..=3600u32 { rotated.insert(i, 8u64) }
+    sim_maps_apply(mut sim, rotated)?
+    assert sim.limits.len() == 1024 && sim.attempts.len() == 1024 && sim.buckets.len() == 1024
+    assert sim.attempts.get_cloned(601u32) == .Some(601u64)
+    assert sim.limits.get_cloned(3600u32) == .Some(8u64)
+
+    // 4. Replace all 1,024 entries with 1,024 completely disjoint keys (e.g. startup with leftover pins).
+    let disjoint = Map.new<u32, u64>()
+    for i in 5001u32..=6024u32 { disjoint.insert(i, 12u64) }
+    sim_maps_apply(mut sim, disjoint)?
+    assert sim.limits.len() == 1024 && sim.attempts.len() == 1024 && sim.buckets.len() == 1024
+    assert !sim.limits.contains(601u32) && !sim.attempts.contains(3600u32)
+    assert sim.limits.get_cloned(5001u32) == .Some(12u64)
+    assert sim.limits.get_cloned(6024u32) == .Some(12u64)
+}
+
+test "reload_policy keeps previous policy on parse and kernel errors, deduplicates by reason, and recovers" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, Output, std.sys.MemFs } {
+        let (out, out_reader) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move out)
+        defer std.os.close_quiet(move out_reader)
+        let (err_log, err_reader) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move err_log)
+        defer std.os.close_quiet(move err_reader)
+
+        let path = "/rules"
+        let initial = "192.0.2.1 5\n"
+        std.sys.Fs.write(path, std.bytes.of_str(initial))?
+        let state = ReloadState { policy: initial.clone(), rules: parse_rules(initial)? }
+        let lost = LogLoss {}
+        let apply_calls = 0u64
+
+        // Malformed policy fails before applying maps and deduplicates identical errors.
+        std.sys.Fs.write(path, std.bytes.of_str("not-a-rule\n"))?
+        reload_policy(path, mut state, out, err_log, mut lost) { _ => { apply_calls += 1; .Ok(()) } }
+        reload_policy(path, mut state, out, err_log, mut lost) { _ => { apply_calls += 1; .Ok(()) } }
+        assert apply_calls == 0
+        assert state.policy == initial
+        assert state.rules.get_cloned(0xc0000201u32) == .Some(5u64)
+        assert state.last_warn != "" && !state.map_dirty
+        assert drain_nonblocking(out_reader)? == ""
+        let parse_warn = drain_nonblocking(err_reader)?
+        assert parse_warn.starts_with("keeping previous policy: ")
+        assert parse_warn.split("\n").len() == 2
+
+        // A changed error reason logs again instead of being suppressed by dedupe.
+        std.sys.Fs.write(path, std.bytes.of_str("# only comments\n"))?
+        reload_policy(path, mut state, out, err_log, mut lost) { _ => { apply_calls += 1; .Ok(()) } }
+        assert apply_calls == 0
+        assert drain_nonblocking(err_reader)? == "keeping previous policy: empty policy, use clear to remove all rules\n"
+
+        // Reverting to the active policy clears last_warn without touching maps.
+        std.sys.Fs.write(path, std.bytes.of_str(initial))?
+        reload_policy(path, mut state, out, err_log, mut lost) { _ => { apply_calls += 1; .Ok(()) } }
+        assert apply_calls == 0
+        assert state.last_warn == "" && !state.map_dirty
+        assert drain_nonblocking(err_reader)? == ""
+
+        // Transient ebpf.Error triggers immediate rollback; clean rollback keeps map_dirty false.
+        let updated = "192.0.2.2 10\n"
+        std.sys.Fs.write(path, std.bytes.of_str(updated))?
+        let kernel_err = ebpf.Error.KernelError { code: 16, reason: "BPF_MAP_UPDATE_ELEM (limits): resource busy (errno 16)" }
+        reload_policy(path, mut state, out, err_log, mut lost) { rules =>
+            apply_calls += 1
+            if rules.contains(0xc0000202u32) { .Err(kernel_err.clone()) } else { .Ok(()) }
+        }
+        reload_policy(path, mut state, out, err_log, mut lost) { rules =>
+            apply_calls += 1
+            if rules.contains(0xc0000202u32) { .Err(kernel_err.clone()) } else { .Ok(()) }
+        }
+        assert apply_calls == 4
+        assert state.policy == initial
+        assert state.rules.get_cloned(0xc0000201u32) == .Some(5u64)
+        assert state.last_warn != "" && !state.map_dirty
+        assert drain_nonblocking(out_reader)? == ""
+        assert drain_nonblocking(err_reader)? == "keeping previous policy: BPF_MAP_UPDATE_ELEM (limits): resource busy (errno 16)\n"
+
+        // Subsequent successful reload applies the new policy and clears last_warn.
+        reload_policy(path, mut state, out, err_log, mut lost) { _ => { apply_calls += 1; .Ok(()) } }
+        assert apply_calls == 5
+        assert state.policy == updated
+        assert state.rules.len() == 1
+        assert state.rules.get_cloned(0xc0000202u32) == .Some(10u64)
+        assert state.last_warn == "" && !state.map_dirty
+        assert drain_nonblocking(out_reader)? == "reloaded rules=1\n"
+        assert drain_nonblocking(err_reader)? == ""
+        assert lost.events == 0 && lost.messages == 0
+    }
+}
+
+test "reload_policy rolls back mid-apply failure, flags dirty rollback failure, and reconciles despite malformed file" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, Output, std.sys.MemFs } {
+        let (out, out_reader) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move out)
+        defer std.os.close_quiet(move out_reader)
+        let (err_log, err_reader) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move err_log)
+        defer std.os.close_quiet(move err_reader)
+
+        let path = "/rules"
+        let old_key = 0xc0000201u32
+        let new_key = 0xc0000202u32
+        let initial = "192.0.2.1 5\n"
+        let updated = "192.0.2.2 10\n"
+        std.sys.Fs.write(path, std.bytes.of_str(initial))?
+
+        let sim = sim_maps_new()
+        sim.limits.insert(old_key, 5u64)
+        sim.attempts.insert(old_key, 42u64)
+        sim.buckets.insert(old_key, 99u64)
+        let state = ReloadState { policy: initial.clone(), rules: parse_rules(initial)? }
+        let lost = LogLoss {}
+
+        // 1. Fail on write #4 (removing old_key from limits, after new_key was seeded & published).
+        // Rollback runs immediately and restores the previous map state cleanly.
+        std.sys.Fs.write(path, std.bytes.of_str(updated))?
+        sim.fail_on_write = .Some(4u64)
+        sim.fail_after_trigger = false
+        sim.fail_err = ebpf.Error.KernelError { code: 16, reason: "delete limit busy" }
+        reload_policy(path, mut state, out, err_log, mut lost) { rules => sim_maps_apply(mut sim, rules) }
+        assert sim.apply_attempts == 2
+        assert !state.map_dirty
+        assert sim.limits.len() == 1 && sim.limits.get_cloned(old_key) == .Some(5u64)
+        assert sim.attempts.len() == 1 && sim.attempts.get_cloned(old_key) == .Some(42u64)
+        assert sim.buckets.len() == 1 && sim.buckets.get_cloned(old_key) == .Some(99u64)
+        assert !sim.limits.contains(new_key) && !sim.attempts.contains(new_key) && !sim.buckets.contains(new_key)
+        assert drain_nonblocking(err_reader)? == "keeping previous policy: delete limit busy\n"
+
+        // 2. Fail on write #3 (inserting new_key limit) AND fail rollback -> map_dirty=true, honest warning.
+        sim.writes = 0
+        sim.fail_on_write = .Some(3u64)
+        sim.fail_after_trigger = true
+        sim.fail_err = ebpf.Error.KernelError { code: 28, reason: "insert limit enospc" }
+        sim.rollback_err = ebpf.Error.KernelError { code: 5, reason: "rollback eio" }
+        reload_policy(path, mut state, out, err_log, mut lost) { rules => sim_maps_apply(mut sim, rules) }
+        assert sim.apply_attempts == 4
+        assert state.map_dirty
+        // Counters for new_key were seeded before failure and remain dirty because rollback failed.
+        assert sim.attempts.contains(new_key) && sim.buckets.contains(new_key)
+        assert sim.limits.get_cloned(old_key) == .Some(5u64)
+        assert drain_nonblocking(err_reader)? == "policy reconciliation pending after kernel update error (insert limit enospc; rollback failed: rollback eio)\n"
+
+        // 3. Changing the kernel error reason logs a new warning; repeating the same error is deduplicated.
+        sim.rollback_err = ebpf.Error.KernelError { code: 12, reason: "still enomem" }
+        reload_policy(path, mut state, out, err_log, mut lost) { rules => sim_maps_apply(mut sim, rules) }
+        assert drain_nonblocking(err_reader)? == "policy reconciliation pending after kernel update error (still enomem; rollback failed: still enomem)\n"
+        reload_policy(path, mut state, out, err_log, mut lost) { rules => sim_maps_apply(mut sim, rules) }
+        assert drain_nonblocking(err_reader)? == ""
+
+        // 4. While map_dirty is true, a malformed rules file still attempts to reconcile state.rules!
+        std.sys.Fs.write(path, std.bytes.of_str("malformed-line\n"))?
+        let before_malformed = sim.apply_attempts
+        reload_policy(path, mut state, out, err_log, mut lost) { rules => sim_maps_apply(mut sim, rules) }
+        assert sim.apply_attempts == before_malformed + 1
+        assert state.map_dirty
+        let dirty_parse_warn = drain_nonblocking(err_reader)?
+        assert dirty_parse_warn.starts_with("policy reconciliation pending after policy error (")
+        assert dirty_parse_warn.contains("rollback failed: still enomem")
+
+        // 5. Once kernel recovers, even with the file still malformed, dirty maps reconcile cleanly back to state.rules.
+        sim.fail_always = false
+        reload_policy(path, mut state, out, err_log, mut lost) { rules => sim_maps_apply(mut sim, rules) }
+        assert sim.apply_attempts == before_malformed + 2
+        assert !state.map_dirty
+        assert sim.limits.len() == 1 && sim.limits.get_cloned(old_key) == .Some(5u64)
+        assert sim.attempts.len() == 1 && sim.attempts.get_cloned(old_key) == .Some(42u64)
+        assert sim.buckets.len() == 1 && sim.buckets.get_cloned(old_key) == .Some(99u64)
+        assert drain_nonblocking(err_reader)?.starts_with("keeping previous policy: ")
+
+        // 6. Now that maps are clean, further ticks with the same malformed file do not touch maps or re-warn.
+        reload_policy(path, mut state, out, err_log, mut lost) { rules => sim_maps_apply(mut sim, rules) }
+        assert sim.apply_attempts == before_malformed + 2
+        assert drain_nonblocking(err_reader)? == ""
+        assert drain_nonblocking(out_reader)? == ""
+        assert lost.events == 0 && lost.messages == 0
+    }
+}
+
+test "drain_tcp_events formats lines and never blocks on a saturated pipe" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, Output } {
+        let (out, reader) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move out)
+        defer std.os.close_quiet(move reader)
+        let lost = LogLoss {}
+
+        let sample: Vec<TcpEvent> = [
+            TcpEvent { client: 0xc0000201u64, server: 0xc000020au64, client_port: 45000u64, server_port: 9000u64, state: 1u64 },
+            TcpEvent { client: 0xc0000201u64, server: 0xc000020au64, client_port: 45000u64, server_port: 9000u64, state: 3u64 },
+            TcpEvent { client: 0xc0000201u64, server: 0xc000020au64, client_port: 45000u64, server_port: 9000u64, state: 7u64 },
+        ]
+        drain_tcp_events(sample, out, mut lost)
+        assert lost.events == 0 && lost.messages == 0
+        assert drain_nonblocking(reader)? ==
+            "TCP SYN client=192.0.2.1:45000 server=192.0.2.10:9000\nTCP ESTABLISHED client=192.0.2.1:45000 server=192.0.2.10:9000\nTCP RESET client=192.0.2.1:45000 server=192.0.2.10:9000\n"
+
+        // Saturate the socket queue completely, then drain 50 TCP events without blocking.
+        for _ in 0u64..65536u64 {
+            if !offer_events(out, "x", 1, mut lost) { break }
+        }
+        assert lost.events == 1
+        lost = LogLoss {}
+
+        let burst: Vec<TcpEvent> = []
+        for i in 0u64..50u64 {
+            burst.push(TcpEvent { client: 0xc0000201u64, server: 0xc000020au64, client_port: 45000u64 + i, server_port: 9000u64, state: 1u64 })
+        }
+        drain_tcp_events(burst, out, mut lost)
+        assert lost.events == 50 && lost.messages == 0
+    }
+}
+
+test "shutdown signal watcher handles SIGINT and SIGTERM and closes cleanly" {
+    provide { std.sys.Signals.Test } {
+        {
+            let signals = open_shutdown_signals()?
+            defer { std.sys.Signals.close(move signals) ?? () }
+            assert std.sys.Signals.Test.open_count() == 1u64
+            assert std.sys.Signals.Test.is_watching(.Int)
+            assert std.sys.Signals.Test.is_watching(.Term)
+            assert !shutdown_requested(signals)?
+
+            std.sys.Signals.Test.inject(.Hup)
+            assert !shutdown_requested(signals)?
+
+            std.sys.Signals.Test.inject(.Int)
+            assert shutdown_requested(signals)?
+            assert !shutdown_requested(signals)?
+
+            std.sys.Signals.Test.inject(.Term)
+            assert shutdown_requested(signals)?
+            assert !shutdown_requested(signals)?
+        }
+        assert std.sys.Signals.Test.open_count() == 0u64
+    }
+}

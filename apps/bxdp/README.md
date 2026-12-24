@@ -56,10 +56,20 @@ file with the single word `clear`. The daemon checks for changes about
 every 250 ms. Missing, unreadable, empty, duplicate, malformed and oversized
 policies are rejected before updating maps. Startup requires a valid
 file. A rejected reload keeps the previous rules. Files must be regular
-UTF-8 files up to 128 KiB with at most 1,024 unique addresses. Symlinks
-at the final path component are rejected. Map updates are per entry.
-A kernel update error terminates the daemon and can leave a partial set
-of pins, which the next successful start reconciles from the rules file.
+UTF-8 files up to 128 KiB with at most 1,024 unique addresses. Symlinks at the final path component are rejected. Map updates are per entry:
+when old and new keys fit within the 1,024-entry map cap, the daemon seeds
+missing `attempts` and `buckets` counters first, publishes all active `limits`
+next, removes obsolete `limits` third, and removes obsolete counters last.
+When old and new keys together exceed 1,024 entries (for example, replacing an
+address in a full 1,024-rule policy), it first removes only the minimal
+obsolete entries needed to make room (orphaned counters, then obsolete
+`limits` before their counters) before seeding and publishing new entries. If
+a kernel update fails mid-way, the daemon immediately attempts to roll back
+the pinned maps to the previous policy while keeping the XDP link attached. If rollback succeeds, it logs a warning that the
+previous policy remains active; if rollback also fails, it logs that policy
+reconciliation is pending and retries reconciling the pinned maps on
+subsequent reload ticks (including if the rules file later becomes
+unreadable or malformed).
 
 ## State and telemetry
 

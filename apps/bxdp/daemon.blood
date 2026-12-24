@@ -48,29 +48,188 @@ priv fn parse_rules(text: str) -> Map<u32, u64> fails { SampleMismatch } {
     rules
 }
 
-priv fn apply_rules(prog: ebpf_linux.Xdp, rules: Map<u32, u64>) needs { ebpf_linux.Sys } fails { ebpf.Error } {
-    // Remove limits before counters. Seed new counters before publishing limits.
-    for key in prog.keys_u32("limits")? {
-        if !rules.contains(key) { prog.map_remove("limits", key)? }
+priv const MAX_FIREWALL_RULES: u64 = 1024u64
+
+@derive(Copy, Eq)
+priv enum RuleMap {
+    Limits
+    Attempts
+    Buckets
+}
+
+priv fn rule_map_name(map: RuleMap) -> str {
+    match map {
+        .Limits => "limits"
+        .Attempts => "attempts"
+        .Buckets => "buckets"
     }
-    for name in ["attempts", "buckets"] {
-        for key in prog.keys_u32(name)? {
-            if !rules.contains(key) { prog.map_remove(name, key)? }
-        }
-        for key in rules.keys_view() {
-            if prog.map_get<u32, u64>(name, key)? is .None {
-                prog.map_insert(name, key, 0u64)?
+}
+
+@derive(Copy)
+priv enum RuleMapOp {
+    Keys { map: RuleMap }
+    Exists { map: RuleMap, key: u32 }
+    Insert { map: RuleMap, key: u32, value: u64 }
+    Remove { map: RuleMap, key: u32 }
+}
+
+priv enum RuleMapReply {
+    Keys(Vec<u32>)
+    Present(bool)
+    Done
+}
+
+priv fn fetch_rule_keys(
+    map: RuleMap,
+    run: RuleMapOp -> Result<RuleMapReply, ebpf.Error>,
+) -> Vec<u32> fails { ebpf.Error } {
+    match run(.Keys { map })? {
+        .Keys(keys) => keys
+        .Present(_) | .Done => []
+    }
+}
+
+priv fn count_new_rule_keys(existing: Set<u32>, rules: Map<u32, u64>) -> u64 {
+    let added = 0u64
+    for key in rules.keys_view() {
+        if !existing.contains(key) { added += 1 }
+    }
+    added
+}
+
+priv fn excess_slots(existing: Set<u32>, rules: Map<u32, u64>) -> u64 {
+    let total = existing.len() + count_new_rule_keys(existing, rules)
+    if total > MAX_FIREWALL_RULES { total - MAX_FIREWALL_RULES } else { 0u64 }
+}
+
+priv fn reconcile_rules(
+    rules: Map<u32, u64>,
+    run: RuleMapOp -> Result<RuleMapReply, ebpf.Error>,
+) fails { ebpf.Error } {
+    let limit_keys = fetch_rule_keys(.Limits, run)?
+    let attempt_keys = fetch_rule_keys(.Attempts, run)?
+    let bucket_keys = fetch_rule_keys(.Buckets, run)?
+
+    let limit_set = Set.new<u32>()
+    for k in limit_keys { let _ = limit_set.insert(k) }
+    let attempt_set = Set.new<u32>()
+    for k in attempt_keys { let _ = attempt_set.insert(k) }
+    let bucket_set = Set.new<u32>()
+    for k in bucket_keys { let _ = bucket_set.insert(k) }
+
+    // 0. If old ∪ new exceeds the 1,024-entry map cap, free only the minimal obsolete
+    // slots needed (orphaned counters first, then obsolete limits before their counters).
+    let need_limits = excess_slots(limit_set, rules)
+    let need_attempts = excess_slots(attempt_set, rules)
+    let need_buckets = excess_slots(bucket_set, rules)
+
+    if need_attempts > 0 {
+        for key in attempt_keys {
+            if need_attempts == 0 { break }
+            if !rules.contains(key) && !limit_set.contains(key) && attempt_set.contains(key) {
+                let _ = run(.Remove { map: .Attempts, key })?
+                let _ = attempt_set.remove(key)
+                need_attempts -= 1
             }
         }
     }
-    for key in rules.keys_view() {
-        if rules.get_cloned(key) is .Some(rate) { prog.map_insert("limits", key, rate)? }
+    if need_buckets > 0 {
+        for key in bucket_keys {
+            if need_buckets == 0 { break }
+            if !rules.contains(key) && !limit_set.contains(key) && bucket_set.contains(key) {
+                let _ = run(.Remove { map: .Buckets, key })?
+                let _ = bucket_set.remove(key)
+                need_buckets -= 1
+            }
+        }
     }
+    if need_limits > 0 || need_attempts > 0 || need_buckets > 0 {
+        for key in limit_keys {
+            if need_limits == 0 && need_attempts == 0 && need_buckets == 0 { break }
+            if rules.contains(key) { continue }
+            if limit_set.contains(key) {
+                let _ = run(.Remove { map: .Limits, key })?
+                let _ = limit_set.remove(key)
+                if need_limits > 0 { need_limits -= 1 }
+            }
+            if attempt_set.contains(key) {
+                let _ = run(.Remove { map: .Attempts, key })?
+                let _ = attempt_set.remove(key)
+                if need_attempts > 0 { need_attempts -= 1 }
+            }
+            if bucket_set.contains(key) {
+                let _ = run(.Remove { map: .Buckets, key })?
+                let _ = bucket_set.remove(key)
+                if need_buckets > 0 { need_buckets -= 1 }
+            }
+        }
+    }
+
+    // 1. Seed missing counters first so new limits never fail closed on missing state.
+    for map in [RuleMap.Attempts, RuleMap.Buckets] {
+        for key in rules.keys_view() {
+            let present = match run(.Exists { map, key })? {
+                .Present(found) => found
+                .Keys(_) | .Done => false
+            }
+            if !present {
+                let _ = run(.Insert { map, key, value: 0u64 })?
+            }
+        }
+    }
+    // 2. Publish all active/new limits before deleting remaining obsolete entries.
+    for key in rules.keys_view() {
+        if rules.get_cloned(key) is .Some(rate) {
+            let _ = run(.Insert { map: .Limits, key, value: rate })?
+        }
+    }
+    // 3. Remove remaining obsolete limits once all active limits are in place.
+    for key in limit_keys {
+        if !rules.contains(key) && limit_set.contains(key) {
+            let _ = run(.Remove { map: .Limits, key })?
+            let _ = limit_set.remove(key)
+        }
+    }
+    // 4. Remove remaining obsolete counters last.
+    for key in attempt_keys {
+        if !rules.contains(key) && attempt_set.contains(key) {
+            let _ = run(.Remove { map: .Attempts, key })?
+            let _ = attempt_set.remove(key)
+        }
+    }
+    for key in bucket_keys {
+        if !rules.contains(key) && bucket_set.contains(key) {
+            let _ = run(.Remove { map: .Buckets, key })?
+            let _ = bucket_set.remove(key)
+        }
+    }
+}
+
+priv fn apply_rules(prog: ebpf_linux.Xdp, rules: Map<u32, u64>) needs { ebpf_linux.Sys } fails { ebpf.Error } {
+    reconcile_rules(rules) { op =>
+        match op {
+            .Keys { map } => try { RuleMapReply.Keys(prog.keys_u32(rule_map_name(map))?) }
+            .Exists { map, key } => try { RuleMapReply.Present(prog.map_get<u32, u64>(rule_map_name(map), key)? is .Some) }
+            .Insert { map, key, value } => try { prog.map_insert(rule_map_name(map), key, value)?; RuleMapReply.Done }
+            .Remove { map, key } => try { prog.map_remove(rule_map_name(map), key)?; RuleMapReply.Done }
+        }
+    }?
+}
+
+priv fn single_entry_program(obj: ebpf.EbpfObject) -> Option<ebpf.CompiledProgram> {
+    let found: Option<ebpf.CompiledProgram> = .None
+    for p in obj.programs {
+        if p.section == ".text" && p.prog_type is .Unspec && obj.programs.len() > 1u64 { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(p.clone())
+    }
+    found
 }
 
 priv fn check_firewall(obj: ebpf.EbpfObject) fails { SampleMismatch } {
     let wrong = SampleMismatch { reason: "serve requires the bxdp.firewall object" }
-    if obj.programs.len() != 1 || obj.programs[0].name != "firewall" || obj.maps.len() != 6 { fail wrong }
+    let entry = single_entry_program(obj) ?? fail wrong
+    if entry.name != "firewall" || obj.maps.len() != 6 { fail wrong }
     for m in obj.maps {
         if m.name == "udp_flows" {
             if !(m.map_type is .LruHash) || m.key_size != 12 || m.value_size != 8 || m.max_entries != 4096 { fail wrong }
@@ -119,13 +278,113 @@ priv fn drain_drops(prog: ebpf_linux.Xdp, out: std.os.Fd, mut lost: LogLoss) nee
     }
 }
 
+priv struct ReloadState {
+    priv policy: str
+    priv rules: Map<u32, u64>
+    priv last_warn: str = ""
+    priv map_dirty: bool = false
+}
+
+priv fn ebpf_error_reason(err: ebpf.Error) -> str {
+    match err {
+        .KernelError { reason, .. } => reason.clone()
+        other => std.text.show(other)
+    }
+}
+
+priv fn warn_once(err_log: std.os.Fd, mut last_warn: str, mut lost: LogLoss, message: str) needs { Output } {
+    if last_warn != message {
+        log_message(err_log, message, mut lost)
+        last_warn = message.clone()
+    }
+}
+
+priv fn reload_policy(
+    path: str,
+    mut state: ReloadState,
+    out: std.os.Fd,
+    err_log: std.os.Fd,
+    mut lost: LogLoss,
+    apply: Map<u32, u64> -> Result<(), ebpf.Error>,
+) needs { std.sys.Fs, Output } {
+    try {
+        let text = read_policy(path)?
+        if text != state.policy || state.map_dirty {
+            let updated = parse_rules(text)?
+            match apply(updated) {
+                .Ok(()) => {
+                    state.rules = updated
+                    state.policy = text
+                    state.map_dirty = false
+                    state.last_warn = ""
+                    log_message(out, "reloaded rules=${state.rules.len()}\n", mut lost)
+                }
+                .Err(err) => {
+                    let reason = ebpf_error_reason(err)
+                    match apply(state.rules) {
+                        .Ok(()) => {
+                            state.map_dirty = false
+                            warn_once(err_log, mut state.last_warn, mut lost, "keeping previous policy: $reason\n")
+                        }
+                        .Err(rb_err) => {
+                            state.map_dirty = true
+                            let rb_reason = ebpf_error_reason(rb_err)
+                            warn_once(
+                                err_log,
+                                mut state.last_warn,
+                                mut lost,
+                                "policy reconciliation pending after kernel update error ($reason; rollback failed: $rb_reason)\n",
+                            )
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        state.last_warn = ""
+    } catch {
+        SampleMismatch { reason } => {
+            if state.map_dirty {
+                match apply(state.rules) {
+                    .Ok(()) => {
+                        state.map_dirty = false
+                        warn_once(err_log, mut state.last_warn, mut lost, "keeping previous policy: $reason\n")
+                    }
+                    .Err(rb_err) => {
+                        let rb_reason = ebpf_error_reason(rb_err)
+                        warn_once(
+                            err_log,
+                            mut state.last_warn,
+                            mut lost,
+                            "policy reconciliation pending after policy error ($reason; rollback failed: $rb_reason)\n",
+                        )
+                    }
+                }
+            } else {
+                warn_once(err_log, mut state.last_warn, mut lost, "keeping previous policy: $reason\n")
+            }
+        }
+    }
+}
+
+priv fn open_shutdown_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+}
+
+priv fn shutdown_requested(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.try_recv(signals)? is .Some(_)
+}
+
 priv fn serve(elf: [u8], loader: ebpf.EbpfLoader, device: str, directory: str, path: str, port: u64)
-    needs { std.sys.Fs, Output, std.sys.Clock, std.os.Libc, ebpf_linux.Sys }
+    needs { std.sys.Fs, Output, std.sys.Clock, std.sys.Signals, std.os.Libc, ebpf_linux.Sys }
     fails { SampleMismatch, ebpf.Error, std.sys.IoError } {
     let obj = ebpf_linux.parse_object(elf)?
     check_firewall(obj)?
     let policy = read_policy(path)?
     let rules = parse_rules(policy)?
+    // Open before spawning output writer threads so they inherit the blocked signal mask.
+    let signals = open_shutdown_signals()?
+    defer { std.sys.Signals.close(move signals) ?? () }
     let prog = ebpf_linux.load_pinned(obj, loader, directory)?
     defer ebpf_linux.Xdp.close(move prog)
     apply_rules(prog, rules)?
@@ -136,13 +395,13 @@ priv fn serve(elf: [u8], loader: ebpf.EbpfLoader, device: str, directory: str, p
     let lost = LogLoss {}
     let link = prog.attach(device, .Generic)?
     defer std.os.close_quiet(move link)
-    log_message(out, "attached device=$device port=$port rules=${rules.len()} pins=$directory\n", mut lost)
+    let state = ReloadState { policy, rules }
+    log_message(out, "attached device=$device port=$port rules=${state.rules.len()} pins=$directory\n", mut lost)
     drain_flows(prog, out, mut lost)?
     drain_drops(prog, out, mut lost)?
     let reload = std.sys.Clock.now()
     let report = reload + 1_000_000_000u64
-    let warned = false
-    while true {
+    while !shutdown_requested(signals)? {
         let now = std.sys.Clock.now()
         if now >= report {
             report_loss(err_log, mut lost)
@@ -150,28 +409,16 @@ priv fn serve(elf: [u8], loader: ebpf.EbpfLoader, device: str, directory: str, p
         }
         if now >= reload {
             reload = now + 250_000_000u64
-            try {
-                let text = read_policy(path)?
-                if text != policy {
-                    let updated = parse_rules(text)?
-                    apply_rules(prog, updated)?
-                    rules = updated
-                    policy = text
-                    log_message(out, "reloaded rules=${rules.len()}\n", mut lost)
-                }
-                warned = false
-            } catch {
-                SampleMismatch { reason } => {
-                    if !warned { log_message(err_log, "keeping previous policy: $reason\n", mut lost) }
-                    warned = true
-                }
-                err => fail err
+            reload_policy(path, mut state, out, err_log, mut lost) { updated =>
+                try apply_rules(prog, updated)
             }
         }
+        if shutdown_requested(signals)? { break }
         let (has_drops, has_flows) = prog.wait_rings("drops", "flow_events", 100)?
         if has_flows { drain_flows(prog, out, mut lost)? }
         if has_drops { drain_drops(prog, out, mut lost)? }
     }
+    report_loss(err_log, mut lost)
 }
 
 priv fn flow_line(event: FlowEvent) -> str {

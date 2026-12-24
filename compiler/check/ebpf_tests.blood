@@ -38,6 +38,38 @@ test "Kernel.Vm specializes a dynamic program and tracks its simulated link" {
     }
 }
 
+test "Kernel.Vm load_object cleans up maps and programs on mid-load failure with positive errno" {
+    provide { ebpf.Kernel.Vm } {
+        let ok_b = ebpf.ProgramBuilder.new("good_prog", "xdp")
+        ok_b.ld_map_fd(.R1, "m1")
+        ok_b.mov64_imm(.R0, ebpf.XDP_PASS)
+        ok_b.exit()
+        let ok_prog = ok_b.build()?
+
+        let bad_b = ebpf.ProgramBuilder.new("bad_prog", "xdp")
+        bad_b.ld_map_fd(.R1, "missing_map")
+        bad_b.mov64_imm(.R0, ebpf.XDP_PASS)
+        bad_b.exit()
+        let bad_prog = bad_b.build()?
+
+        let obj = ebpf.EbpfObject {
+            license: "GPL",
+            programs: [move ok_prog, move bad_prog],
+            maps: [
+                ebpf.MapDef { name: "m1", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+                ebpf.MapDef { name: "m2", map_type: .Array, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+            ],
+            globals: [],
+            btf: [],
+        }
+        assert (try ebpf.EbpfLoader.new().load_object(obj)) is .Err(.MissingMap { .. })
+        // Maps (10, 11) and already-loaded program (12) must all have been closed via errdefer.
+        assert (try ebpf.Kernel.map_lookup(10i32, [0, 0, 0, 0])) is .Err(.KernelError { code: 9, .. })
+        assert (try ebpf.Kernel.map_lookup(11i32, [0, 0, 0, 0])) is .Err(.KernelError { code: 9, .. })
+        assert (try ebpf.Kernel.prog_run(12i32, [], [])) is .Err(.KernelError { code: 9, .. })
+    }
+}
+
 test "resource wrappers lower to one shared map, patchable immediate and ring" {
     // Mirror the single-call wrappers emitted by ebpf's derivers. The local
     // function names intentionally differ from the generated method names.
@@ -646,10 +678,12 @@ pub fn core_marker(_root: str, _field: str, kind: u64, _off: u64, width: u64, _t
 }
 pub fn read_tgid(task: u64) -> u64 { core_marker("task_struct", "tgid#probe", 0u64, 4u64, 4u64, 8u64) }
 @inline(never)
+@overflow(wrap)
 pub fn read_scaled(task: u64, mult: u64) -> u64 {
     read_tgid(task) * mult
 }
 @inline(never)
+@overflow(wrap)
 pub fn combine(task: u64, a: u64, b: u64) -> u64 {
     read_scaled(task, a) + read_scaled(task, b)
 }
@@ -691,10 +725,12 @@ test "BPF-to-BPF subprograms reject mutual recursion across @inline(never) helpe
     let m = access_module("""
 namespace ebpf;
 @inline(never)
+@overflow(wrap)
 pub fn ping(n: u64) -> u64 {
     if n == 0u64 { 0u64 } else { pong(n - 1u64) }
 }
 @inline(never)
+@overflow(wrap)
 pub fn pong(n: u64) -> u64 {
     if n == 0u64 { 1u64 } else { ping(n - 1u64) }
 }
@@ -703,4 +739,108 @@ pub fn entry() -> u64 { ping(3u64) }
     let cfg = compiler.BpfLowerConfig.new("entry", "socket")
     let res = try compiler.lower_bpf_elf(m, [(m.entry, cfg)], [], [], "GPL")
     assert res is .Err(_)
+}
+
+test "BPF lowering rejects traps in subprograms, transitive packet reads, and ungated CoreField probe reads" {
+    // 1. Checked overflow inside @inline(never) subprogram is rejected.
+    let m_trap = access_module("""
+namespace ebpf;
+@inline(never)
+pub fn checked_add(a: u64, b: u64) -> u64 { a + b }
+pub fn entry() -> u64 { checked_add(1u64, 2u64) }
+""")?
+    assert (try compiler.lower_bpf_elf(m_trap, [(m_trap.entry, compiler.BpfLowerConfig.new("entry", "xdp"))], [], [], "GPL")) is .Err(.ForbiddenInEbpf { .. })
+
+    // 2. Transitive packet read inside @inline(never) subprogram is rejected.
+    let m_pkt = check_k2_link([], """
+namespace ebpf;
+pub fn xdp_u8(_off: u64) -> u64 { 0u64 }
+pub fn leaf() -> u64 { xdp_u8(0u64) }
+@inline(never)
+pub fn sub() -> u64 { leaf() }
+pub fn entry() -> u64 { sub() }
+""", "ebpf.entry")?
+    for i in 0..m_pkt.names.len() {
+        if m_pkt.names[i].name == "app:ebpf.xdp_u8" { m_pkt.names[i].name = "ebpf:ebpf.xdp_u8" }
+    }
+    assert (try compiler.lower_bpf_elf(m_pkt, [(m_pkt.entry, compiler.BpfLowerConfig.new("entry", "xdp"))], [], [], "GPL")) is .Err(.ForbiddenInEbpf { .. })
+
+    // 3. CoreField(probe: true) rejected in packet-hook sections and non-GPL licenses, allowed in kprobe with Dual MIT/GPL.
+    let m_probe = access_module("""
+namespace ebpf;
+pub fn core_marker(_root: str, _field: str, kind: u64, _off: u64, width: u64, _total: u64) -> u64 {
+    if kind == 1u64 { width } else { 1u64 }
+}
+pub fn read_tgid(task: u64) -> u64 { core_marker("task_struct", "tgid#probe", 0u64, 4u64, 4u64, 8u64) }
+pub fn entry(task: u64) -> u64 { read_tgid(task) }
+""")?
+    assert (try compiler.lower_bpf_elf(m_probe, [(m_probe.entry, compiler.BpfLowerConfig.new("entry", "xdp"))], [], [], "GPL")) is .Err(.ForbiddenInEbpf { .. })
+    assert (try compiler.lower_bpf_elf(m_probe, [(m_probe.entry, compiler.BpfLowerConfig.new("entry", "tc/ingress"))], [], [], "GPL")) is .Err(.ForbiddenInEbpf { .. })
+    assert (try compiler.lower_bpf_elf(m_probe, [(m_probe.entry, compiler.BpfLowerConfig.new("entry", "kprobe/do_sys_openat2"))], [], [], "MIT")) is .Err(.ForbiddenInEbpf { .. })
+    assert (try compiler.lower_bpf_elf(m_probe, [(m_probe.entry, compiler.BpfLowerConfig.new("entry", "kprobe/do_sys_openat2"))], [], [], "Dual MIT/GPL")).is_ok()
+
+    // 4. TC checked overflow traps to TC_ACT_SHOT (2) in VM, not TC_ACT_OK (0).
+    let m_tc = check_k2_link([], """
+namespace app;
+pub fn entry() -> u64 {
+    let x = 0xffffffffffffffffu64
+    x + 1u64
+}
+""", "app.entry")?
+    let tc_elf = compiler.lower_bpf_elf(m_tc, [(m_tc.entry, compiler.BpfLowerConfig.new("entry", "tc/ingress"))], [], [], "GPL")?
+    let k = ebpf.VmKernel.new()
+    let app = ebpf.EbpfLoader.new().load_elf_vm(mut k, tc_elf.view_of())?
+    assert app.test_run_vm(mut k, "entry", [], [])?.r0 == ebpf.TC_ACT_SHOT.to_u64()
+
+    // 5. CoreField(probe: true) metadata queries (byte_size / exists) are allowed even in XDP with MIT license.
+    let m_meta = access_module("""
+namespace ebpf;
+pub fn core_marker(_root: str, _field: str, kind: u64, _off: u64, width: u64, _total: u64) -> u64 {
+    if kind == 1u64 { width } else { 1u64 }
+}
+pub fn tgid_size() -> u64 { core_marker("task_struct", "tgid#probe", 1u64, 4u64, 4u64, 8u64) }
+pub fn tgid_exists() -> u64 { core_marker("task_struct", "tgid#probe", 2u64, 4u64, 4u64, 8u64) }
+pub fn entry() -> u64 { tgid_size() + tgid_exists() }
+""")?
+    let meta_elf = compiler.lower_bpf_elf(m_meta, [(m_meta.entry, compiler.BpfLowerConfig.new("entry", "xdp"))], [], [], "MIT")?
+    let target = ebpf.BtfBuilder.new()
+    let _ = target.add_struct(ebpf.StructLayout {
+        name: "task_struct", size: 24, align: 4,
+        fields: [ebpf.FieldMeta { name: "tgid", offset: 16, size: 4, signed: false }],
+    })
+    let meta_obj = ebpf.parse_core_object(meta_elf.view_of(), target.finish().view_of())?
+    let km = ebpf.VmKernel.new()
+    let meta_app = ebpf.EbpfLoader.new().load_object_vm(mut km, meta_obj)?
+    assert meta_app.test_run_vm(mut km, "entry", [], [])?.r0 == 5u64
+}
+
+test "EbpfLoader.load_object rejects duplicate map and program names via Kernel.Vm" {
+    provide { ebpf.Kernel.Vm } {
+        let pb1 = ebpf.ProgramBuilder.new("p", "xdp")
+        pb1.mov64_imm(.R0, ebpf.XDP_PASS)
+        pb1.exit()
+        let p1 = pb1.build()?
+        let dup_map_obj = ebpf.EbpfObject {
+            license: "GPL",
+            programs: [p1.clone()],
+            maps: [
+                ebpf.MapDef { name: "dup", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+                ebpf.MapDef { name: "dup", map_type: .Array, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+            ],
+            globals: [],
+            btf: [],
+        }
+        assert (try ebpf.EbpfLoader.new().load_object(dup_map_obj)) is .Err(.MalformedElf { .. })
+
+        let dup_prog_obj = ebpf.EbpfObject {
+            license: "GPL",
+            programs: [p1.clone(), p1],
+            maps: [
+                ebpf.MapDef { name: "ok_map", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+            ],
+            globals: [],
+            btf: [],
+        }
+        assert (try ebpf.EbpfLoader.new().load_object(dup_prog_obj)) is .Err(.MalformedElf { .. })
+    }
 }
