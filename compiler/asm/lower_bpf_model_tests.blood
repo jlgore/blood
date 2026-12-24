@@ -1,0 +1,787 @@
+/// Seeded differential oracle & model tests for the direct BIR -> eBPF compiler,
+/// BIR simplifier (`bpf_opt_bir`), `R0` forwarding, fused compare-and-branch,
+/// liveness stack packing, and BIR function inliner (`bpf_inline_calls`).
+namespace compiler
+
+@overflow(wrap)
+priv fn bpf_ref_canon(sc: BirScalar, bits: u64) -> u64 {
+    canonical_scalar_bits(sc, bits)
+}
+
+priv fn bpf_pick_scalar(mut t: std.Tape) -> BirScalar {
+    match t.pick(8u64) {
+        0u64 => .U8,
+        1u64 => .U16,
+        2u64 => .U32,
+        3u64 => .U64,
+        4u64 => .I8,
+        5u64 => .I16,
+        6u64 => .I32,
+        _ => .I64,
+    }
+}
+
+priv fn bpf_scalar_ty_idx(sc: BirScalar) -> u32 {
+    match sc {
+        .U8 => 0u32,
+        .U16 => 1u32,
+        .U32 => 2u32,
+        .U64 => 3u32,
+        .I8 => 4u32,
+        .I16 => 5u32,
+        .I32 => 6u32,
+        .I64 => 7u32,
+        _ => 3u32,
+    }
+}
+
+priv fn bpf_all_scalar_types() -> Vec<BirTypeNode> {
+    [
+        .Scalar { scalar: .U8 },  // 0
+        .Scalar { scalar: .U16 }, // 1
+        .Scalar { scalar: .U32 }, // 2
+        .Scalar { scalar: .U64 }, // 3
+        .Scalar { scalar: .I8 },  // 4
+        .Scalar { scalar: .I16 }, // 5
+        .Scalar { scalar: .I32 }, // 6
+        .Scalar { scalar: .I64 }, // 7
+        .Bool,                    // 8
+    ]
+}
+
+priv fn bpf_pick_boundary_u64(mut t: std.Tape) -> u64 {
+    let edges: Vec<u64> = [
+        0u64, 1u64, 2u64, 3u64, 7u64, 8u64, 15u64, 16u64, 31u64, 32u64, 63u64, 64u64,
+        127u64, 128u64, 255u64, 256u64,
+        0x7fffu64, 0x8000u64, 0xffffu64,
+        0x7fffffffu64, 0x80000000u64, 0xffffffffu64,
+        0x1_0000_0000u64, 0x1_0000_0001u64,
+        0x7fffffffffffffffu64, 0x8000000000000000u64,
+        0xffffffff80000000u64, 0xfffffffffffffffeu64, 0xffffffffffffffffu64,
+    ]
+    if t.pick(3u64) != 0u64 {
+        edges[t.pick(edges.len())]
+    } else {
+        let lo = t.pick(0x100000000u64)
+        let hi = t.pick(0x100000000u64)
+        lo | (hi << 32u32)
+    }
+}
+
+@overflow(wrap)
+priv fn bpf_ref_bswap(sc: BirScalar, v: u64) -> u64 {
+    let w = bit_width(sc)
+    let raw: u64 = if w == 16u64 {
+        ((v & 0xffu64) << 8u32) | ((v >> 8u32) & 0xffu64)
+    } else if w == 32u64 {
+        ((v & 0xffu64) << 24u32)
+            | (((v >> 8u32) & 0xffu64) << 16u32)
+            | (((v >> 16u32) & 0xffu64) << 8u32)
+            | ((v >> 24u32) & 0xffu64)
+    } else if w == 64u64 {
+        let out = 0u64
+        for i in 0u32..8u32 {
+            out = out | (((v >> (i * 8u32)) & 0xffu64) << ((7u32 - i) * 8u32))
+        }
+        out
+    } else {
+        v
+    }
+    bpf_ref_canon(sc, raw)
+}
+
+@overflow(wrap)
+priv fn bpf_ref_eval_binary(sc: BirScalar, op: BirBinOp, a: u64, b: u64) -> u64 {
+    let w = bit_width(sc)
+    let signed = is_signed_int(sc)
+    match op {
+        .IntAddWrap => bpf_ref_canon(sc, a + b),
+        .IntSubWrap => bpf_ref_canon(sc, a - b),
+        .IntMulWrap => bpf_ref_canon(sc, a * b),
+        .IntDivNonZero => bpf_ref_canon(sc, if b == 0u64 { 0u64 } else { a / b }),
+        .IntRemNonZero => bpf_ref_canon(sc, if b == 0u64 { a } else { a % b }),
+        .BitAnd => bpf_ref_canon(sc, a & b),
+        .BitOr => bpf_ref_canon(sc, a | b),
+        .BitXor => bpf_ref_canon(sc, a ^ b),
+        .ShlWrap => {
+            let k = (b & (w - 1u64)).to_u32()
+            bpf_ref_canon(sc, a << k)
+        },
+        .ShrWrap => {
+            let k = (b & (w - 1u64)).to_u32()
+            if signed {
+                bpf_ref_canon(sc, (a.to_i64() >> k.to_i64()).to_u64())
+            } else {
+                bpf_ref_canon(sc, a >> k)
+            }
+        },
+        .Eq => if a == b { 1u64 } else { 0u64 },
+        .Ne => if a != b { 1u64 } else { 0u64 },
+        .Lt => if signed { if a.to_i64() < b.to_i64() { 1u64 } else { 0u64 } } else { if a < b { 1u64 } else { 0u64 } },
+        .Le => if signed { if a.to_i64() <= b.to_i64() { 1u64 } else { 0u64 } } else { if a <= b { 1u64 } else { 0u64 } },
+        .Gt => if signed { if a.to_i64() > b.to_i64() { 1u64 } else { 0u64 } } else { if a > b { 1u64 } else { 0u64 } },
+        .Ge => if signed { if a.to_i64() >= b.to_i64() { 1u64 } else { 0u64 } } else { if a >= b { 1u64 } else { 0u64 } },
+        _ => 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn bpf_ref_eval_cast(src_sc: BirScalar, dst_sc: BirScalar, kind: BirCastKind, v: u64) -> u64 {
+    let sbits = bit_width(src_sc)
+    let raw: u64 = match kind {
+        .IntExtendUnsigned => {
+            if sbits >= 64u64 { v } else { v & ((1u64 << sbits) - 1u64) }
+        },
+        .IntExtendSigned => {
+            if sbits >= 64u64 {
+                v
+            } else {
+                let sh = (64u64 - sbits).to_u32()
+                ((v << sh).to_i64() >> sh.to_i64()).to_u64()
+            }
+        },
+        _ => v,
+    }
+    bpf_ref_canon(dst_sc, raw)
+}
+
+test "differential oracle: random BIR ALU, shifts, casts, div, and slot forwarding match reference" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let types = bpf_all_scalar_types()
+
+    for _ in 0u64..12u64 {
+        let slots: Vec<BirSlot> = [
+            BirSlot { id: 0u32, name: "s0", ty: 3u32, kind: .Local },
+            BirSlot { id: 1u32, name: "s1", ty: 3u32, kind: .Temp },
+            BirSlot { id: 2u32, name: "s2", ty: 6u32, kind: .Local },
+        ]
+        let slot_vals: Vec<u64> = [0u64, 0u64, 0u64]
+        let slot_init: Vec<bool> = [false, false, false]
+        let reg_types: Vec<u32> = []
+        let reg_scs: Vec<BirScalar> = []
+        let reg_vals: Vec<u64> = []
+        let insts: Vec<BirInst> = []
+
+        // Seed 4 initial constants of diverse widths (some boundary, some random).
+        for _ in 0u64..4u64 {
+            let sc = bpf_pick_scalar(mut t)
+            let raw = bpf_pick_boundary_u64(mut t)
+            let canon = bpf_ref_canon(sc, raw)
+            let r = reg_types.len().to_u32()
+            reg_types.push(bpf_scalar_ty_idx(sc))
+            reg_scs.push(sc)
+            reg_vals.push(canon)
+            insts.push(bpf_test_inst(.Const { dst: r, value: .Scalar { scalar: sc, bits: raw } }))
+        }
+
+        let steps = 8u64 + t.pick(12u64)
+        for _ in 0u64..steps {
+            let kind = t.pick(6u64)
+            if kind == 0u64 || kind == 1u64 {
+                // Binary op (prefer recent register to heavily exercise R0 forwarding on lhs & rhs!).
+                let sc = bpf_pick_scalar(mut t)
+                let ty_i = bpf_scalar_ty_idx(sc)
+                let lhs_i = t.pick(reg_types.len())
+                let lhs_r = if reg_scs[lhs_i] == sc {
+                    lhs_i.to_u32()
+                } else {
+                    // Cast lhs_i to sc so operands have matching type.
+                    let c = reg_types.len().to_u32()
+                    let ck: BirCastKind = if is_signed_int(reg_scs[lhs_i]) { .IntExtendSigned } else { .IntExtendUnsigned }
+                    let cv = bpf_ref_eval_cast(reg_scs[lhs_i], sc, ck, reg_vals[lhs_i])
+                    reg_types.push(ty_i)
+                    reg_scs.push(sc)
+                    reg_vals.push(cv)
+                    insts.push(bpf_test_inst(.Cast { dst: c, src_ty: reg_types[lhs_i], dst_ty: ty_i, kind: ck, src: lhs_i.to_u32() }))
+                    c
+                }
+                // Half the time use an immediate Const as rhs (or lhs!) to stress immediate ALU/shift/div!
+                let rhs_r: u32 = if t.bool() {
+                    let raw = bpf_pick_boundary_u64(mut t)
+                    let canon = bpf_ref_canon(sc, raw)
+                    let c = reg_types.len().to_u32()
+                    reg_types.push(ty_i)
+                    reg_scs.push(sc)
+                    reg_vals.push(canon)
+                    insts.push(bpf_test_inst(.Const { dst: c, value: .Scalar { scalar: sc, bits: raw } }))
+                    c
+                } else {
+                    let ri = t.pick(reg_types.len())
+                    if reg_scs[ri] == sc {
+                        ri.to_u32()
+                    } else {
+                        let c = reg_types.len().to_u32()
+                        let cv = bpf_ref_eval_cast(reg_scs[ri], sc, .Bitcast, reg_vals[ri])
+                        reg_types.push(ty_i)
+                        reg_scs.push(sc)
+                        reg_vals.push(cv)
+                        insts.push(bpf_test_inst(.Cast { dst: c, src_ty: reg_types[ri], dst_ty: ty_i, kind: .Bitcast, src: ri.to_u32() }))
+                        c
+                    }
+                }
+                let op_pick = t.pick(10u64)
+                let bop: BirBinOp = match op_pick {
+                    0u64 => .IntAddWrap,
+                    1u64 => .IntSubWrap,
+                    2u64 => .IntMulWrap,
+                    3u64 => .BitAnd,
+                    4u64 => .BitOr,
+                    5u64 => .BitXor,
+                    6u64 => .ShlWrap,
+                    7u64 => .ShrWrap,
+                    8u64 => if !is_signed_int(sc) && reg_vals[rhs_r.to_u64()] != 0u64 { .IntDivNonZero } else { .IntAddWrap },
+                    _ => if !is_signed_int(sc) && reg_vals[rhs_r.to_u64()] != 0u64 { .IntRemNonZero } else { .IntSubWrap },
+                }
+                // Optionally swap lhs/rhs to test rhs-forwarded in R0!
+                let (a_r, b_r) = if t.bool() && !(bop is .IntDivNonZero | .IntRemNonZero) { (rhs_r, lhs_r) } else { (lhs_r, rhs_r) }
+                let dst = reg_types.len().to_u32()
+                let res_v = bpf_ref_eval_binary(sc, bop, reg_vals[a_r.to_u64()], reg_vals[b_r.to_u64()])
+                reg_types.push(ty_i)
+                reg_scs.push(sc)
+                reg_vals.push(res_v)
+                insts.push(bpf_test_inst(.Binary { dst, operand_ty: ty_i, op: bop, lhs: a_r, rhs: b_r }))
+            } else if kind == 2u64 {
+                // Unary op on the most recent register (stresses R0 forwarding).
+                let si = reg_types.len() - 1u64
+                let sc = reg_scs[si]
+                let ty_i = reg_types[si]
+                let uop: BirUnaryOp = match t.pick(3u64) {
+                    0u64 => .BitNot,
+                    1u64 => .IntNegWrap,
+                    _ => .SwapBytes,
+                }
+                let rv: u64 = match uop {
+                    .BitNot => bpf_ref_canon(sc, reg_vals[si] ^ 0xffffffffffffffffu64),
+                    .IntNegWrap => bpf_ref_canon(sc, 0u64.wrapping_sub(reg_vals[si])),
+                    _ => bpf_ref_bswap(sc, reg_vals[si]),
+                }
+                let dst = reg_types.len().to_u32()
+                reg_types.push(ty_i)
+                reg_scs.push(sc)
+                reg_vals.push(rv)
+                insts.push(bpf_test_inst(.Unary { dst, ty: ty_i, op: uop, src: si.to_u32() }))
+            } else if kind == 3u64 {
+                // Arbitrary scalar Cast across widths & signedness.
+                let si = t.pick(reg_types.len())
+                let dst_sc = bpf_pick_scalar(mut t)
+                let ck: BirCastKind = match t.pick(4u64) {
+                    0u64 => .IntExtendUnsigned,
+                    1u64 => .IntExtendSigned,
+                    2u64 => .IntTrunc,
+                    _ => .Bitcast,
+                }
+                let dst = reg_types.len().to_u32()
+                let rv = bpf_ref_eval_cast(reg_scs[si], dst_sc, ck, reg_vals[si])
+                reg_types.push(bpf_scalar_ty_idx(dst_sc))
+                reg_scs.push(dst_sc)
+                reg_vals.push(rv)
+                insts.push(bpf_test_inst(.Cast { dst, src_ty: reg_types[si], dst_ty: bpf_scalar_ty_idx(dst_sc), kind: ck, src: si.to_u32() }))
+            } else if kind == 4u64 {
+                // StorePlace + optional immediate LoadPlace (exercises StorePlace->LoadPlace forwarding & dead store drop).
+                let slot_i = t.pick(slots.len())
+                let target_sc: BirScalar = if slot_i == 2u64 { .I32 } else { .U64 }
+                let target_ty = bpf_scalar_ty_idx(target_sc)
+                let src_i = reg_types.len() - 1u64
+                let store_r: u32 = if reg_scs[src_i] == target_sc {
+                    src_i.to_u32()
+                } else {
+                    let c = reg_types.len().to_u32()
+                    let cv = bpf_ref_eval_cast(reg_scs[src_i], target_sc, .Bitcast, reg_vals[src_i])
+                    reg_types.push(target_ty)
+                    reg_scs.push(target_sc)
+                    reg_vals.push(cv)
+                    insts.push(bpf_test_inst(.Cast { dst: c, src_ty: reg_types[src_i], dst_ty: target_ty, kind: .Bitcast, src: src_i.to_u32() }))
+                    c
+                }
+                insts.push(bpf_test_inst(.StorePlace { place: BirPlace { root: slot_i.to_u32(), projections: [] }, src: store_r }))
+                slot_vals[slot_i] = reg_vals[store_r.to_u64()]
+                slot_init[slot_i] = true
+                if t.bool() {
+                    let ld = reg_types.len().to_u32()
+                    reg_types.push(target_ty)
+                    reg_scs.push(target_sc)
+                    reg_vals.push(slot_vals[slot_i])
+                    insts.push(bpf_test_inst(.LoadPlace { dst: ld, place: BirPlace { root: slot_i.to_u32(), projections: [] } }))
+                }
+            } else {
+                // LoadPlace from an initialized slot or Copy from a random reg.
+                let slot_i = t.pick(slots.len())
+                if slot_init[slot_i] {
+                    let target_sc: BirScalar = if slot_i == 2u64 { .I32 } else { .U64 }
+                    let ld = reg_types.len().to_u32()
+                    reg_types.push(bpf_scalar_ty_idx(target_sc))
+                    reg_scs.push(target_sc)
+                    reg_vals.push(slot_vals[slot_i])
+                    insts.push(bpf_test_inst(.LoadPlace { dst: ld, place: BirPlace { root: slot_i.to_u32(), projections: [] } }))
+                } else {
+                    let si = t.pick(reg_types.len())
+                    let cp = reg_types.len().to_u32()
+                    reg_types.push(reg_types[si])
+                    reg_scs.push(reg_scs[si])
+                    reg_vals.push(reg_vals[si])
+                    insts.push(bpf_test_inst(.Copy { dst: cp, src: si.to_u32() }))
+                }
+            }
+        }
+
+        // Mix the last register into a u64 return value.
+        let last_i = reg_types.len() - 1u64
+        let ret_r: u32 = if reg_scs[last_i] == .U64 {
+            last_i.to_u32()
+        } else {
+            let c = reg_types.len().to_u32()
+            let cv = bpf_ref_eval_cast(reg_scs[last_i], .U64, .Bitcast, reg_vals[last_i])
+            reg_types.push(3u32)
+            reg_scs.push(.U64)
+            reg_vals.push(cv)
+            insts.push(bpf_test_inst(.Cast { dst: c, src_ty: reg_types[last_i], dst_ty: 3u32, kind: .Bitcast, src: last_i.to_u32() }))
+            c
+        }
+        let expected = reg_vals[ret_r.to_u64()]
+        let bb0 = BirBlock { id: 0u32, label: "entry", insts, term: .Return { value: ret_r, origin: .None }, loop_origin: .None }
+        let f = bpf_test_fn(0u32, [], 3u32, slots, reg_types, [bb0])
+        let m = bpf_test_module(types, [BirFunctionEntry { def: 0u32, function: f }], [], [])
+        let resources = BpfResources.new()
+        let prog = lower_bpf_fn(m, 0u32, BpfLowerConfig.new("fuzz_alu", "socket"), mut resources)?
+        let maps: Vec<ebpf.VmMap> = []
+        let got = ebpf.vm_exec(prog.insns.view_of(), [], [], mut maps, ebpf.VmConfig {})?.r0
+        assert got == expected
+    }
+}
+
+test "differential oracle: fused compare-and-branch across all ops, widths, and block orders" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let types = bpf_all_scalar_types()
+    let cmp_ops: Vec<BirBinOp> = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+
+    for _ in 0u64..24u64 {
+        let sc = bpf_pick_scalar(mut t)
+        let ty_i = bpf_scalar_ty_idx(sc)
+        let cop = cmp_ops[t.pick(cmp_ops.len())]
+        let a_raw = bpf_pick_boundary_u64(mut t)
+        let b_mode = t.pick(3u64)
+        let b_raw = if b_mode == 0u64 {
+            a_raw
+        } else if b_mode == 1u64 {
+            a_raw.wrapping_add(if t.bool() { 1u64 } else { 0xffffffffffffffffu64 })
+        } else {
+            bpf_pick_boundary_u64(mut t)
+        }
+        let a_val = bpf_ref_canon(sc, a_raw)
+        let b_val = bpf_ref_canon(sc, b_raw)
+        let want_true = bpf_ref_eval_binary(sc, cop, a_val, b_val) != 0u64
+
+        // Vary operand sourcing (slot-loaded vs immediate) and block layout (then_bb=1 vs else_bb=1 vs neither).
+        let a_from_slot = t.bool()
+        let b_from_slot = t.bool()
+        let layout = t.pick(3u64) // 0: then=1,else=2; 1: then=2,else=1; 2: then=2,else=3 (neither is next_bb!)
+
+        let slots: Vec<BirSlot> = [
+            BirSlot { id: 0u32, name: "sa", ty: ty_i, kind: .Local },
+            BirSlot { id: 1u32, name: "sb", ty: ty_i, kind: .Local },
+        ]
+        // Use a live global or dummy loop/block to prevent constant-folding slot values away if desired:
+        // block 0 stores into slots and jumps to block 1 (breaks intra-block StorePlace->LoadPlace!).
+        let reg_types: Vec<u32> = [
+            ty_i, // r0: a const
+            ty_i, // r1: b const
+            ty_i, // r2: a operand in bb1
+            ty_i, // r3: b operand in bb1
+            8u32, // r4: cmp cond (bool)
+            3u32, // r5: 111 (true ret)
+            3u32, // r6: 222 (false ret)
+        ]
+        let bb0_insts: Vec<BirInst> = [
+            bpf_test_inst(.Const { dst: 0u32, value: .Scalar { scalar: sc, bits: a_raw } }),
+            bpf_test_inst(.Const { dst: 1u32, value: .Scalar { scalar: sc, bits: b_raw } }),
+        ]
+        if a_from_slot { bb0_insts.push(bpf_test_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 0u32 })) }
+        if b_from_slot { bb0_insts.push(bpf_test_inst(.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 1u32 })) }
+        let bb0 = BirBlock { id: 0u32, label: "init", insts: bb0_insts, term: .Jump { target: 1u32 }, loop_origin: .None }
+
+        let bb1_insts: Vec<BirInst> = []
+        let lhs_r = if a_from_slot {
+            bb1_insts.push(bpf_test_inst(.LoadPlace { dst: 2u32, place: BirPlace { root: 0u32, projections: [] } }))
+            2u32
+        } else { 0u32 }
+        let rhs_r = if b_from_slot {
+            bb1_insts.push(bpf_test_inst(.LoadPlace { dst: 3u32, place: BirPlace { root: 1u32, projections: [] } }))
+            3u32
+        } else { 1u32 }
+        bb1_insts.push(bpf_test_inst(.Binary { dst: 4u32, operand_ty: ty_i, op: cop, lhs: lhs_r, rhs: rhs_r }))
+
+        let (then_id, else_id): (u32, u32) = if layout == 0u64 {
+            (2u32, 3u32)
+        } else if layout == 1u64 {
+            (3u32, 2u32)
+        } else {
+            (3u32, 4u32)
+        }
+        let bb1 = BirBlock { id: 1u32, label: "cmp", insts: bb1_insts, term: .Branch { cond: 4u32, then_bb: then_id, else_bb: else_id, weights: .None }, loop_origin: .None }
+        let bb_t = BirBlock {
+            id: then_id, label: "t",
+            insts: [bpf_test_inst(.Const { dst: 5u32, value: .Scalar { scalar: .U64, bits: 111u64 } })],
+            term: .Return { value: 5u32, origin: .None }, loop_origin: .None,
+        }
+        let bb_f = BirBlock {
+            id: else_id, label: "f",
+            insts: [bpf_test_inst(.Const { dst: 6u32, value: .Scalar { scalar: .U64, bits: 222u64 } })],
+            term: .Return { value: 6u32, origin: .None }, loop_origin: .None,
+        }
+        let blocks: Vec<BirBlock> = if layout == 0u64 {
+            [bb0, bb1, bb_t, bb_f]
+        } else if layout == 1u64 {
+            [bb0, bb1, bb_f, bb_t]
+        } else {
+            let bb_pad = BirBlock { id: 2u32, label: "pad", insts: [], term: .Jump { target: 3u32 }, loop_origin: .None }
+            [bb0, bb1, bb_pad, bb_t, bb_f]
+        }
+        let f = bpf_test_fn(0u32, [], 3u32, slots, reg_types, blocks)
+        let m = bpf_test_module(types, [BirFunctionEntry { def: 0u32, function: f }], [], [])
+        let resources = BpfResources.new()
+        let prog = lower_bpf_fn(m, 0u32, BpfLowerConfig.new("fuzz_cmp", "socket"), mut resources)?
+        let maps: Vec<ebpf.VmMap> = []
+        let got = ebpf.vm_exec(prog.insns.view_of(), [], [], mut maps, ebpf.VmConfig {})?.r0
+        assert got == (if want_true { 111u64 } else { 222u64 })
+    }
+}
+
+test "differential oracle: inlined inout multi-block helpers in loops match reference" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let types: Vec<BirTypeNode> = [.Scalar { scalar: .U64 }, .Bool]
+
+    // Helper: fn step(inout acc: u64, x: u64) -> u64 { if (acc & 1) == 0 { acc = acc + x } else { acc = acc ^ x }; return acc }
+    let h_slots: Vec<BirSlot> = [
+        BirSlot { id: 0u32, name: "acc", ty: 0u32, kind: .ParamInout },
+        BirSlot { id: 1u32, name: "x", ty: 0u32, kind: .ParamValue },
+    ]
+    let h_regs: Vec<u32> = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    let h_bb0 = BirBlock {
+        id: 0u32, label: "h0", loop_origin: .None,
+        insts: [
+            bpf_test_inst(.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+            bpf_test_inst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 1u64 } }),
+            bpf_test_inst(.Binary { dst: 2u32, operand_ty: 0u32, op: .BitAnd, lhs: 0u32, rhs: 1u32 }),
+            bpf_test_inst(.Const { dst: 3u32, value: .Scalar { scalar: .U64, bits: 0u64 } }),
+            bpf_test_inst(.Binary { dst: 4u32, operand_ty: 0u32, op: .Eq, lhs: 2u32, rhs: 3u32 }),
+        ],
+        term: .Branch { cond: 4u32, then_bb: 1u32, else_bb: 2u32, weights: .None },
+    }
+    let h_bb1 = BirBlock {
+        id: 1u32, label: "h_even", loop_origin: .None,
+        insts: [
+            bpf_test_inst(.LoadPlace { dst: 5u32, place: BirPlace { root: 0u32, projections: [] } }),
+            bpf_test_inst(.LoadPlace { dst: 6u32, place: BirPlace { root: 1u32, projections: [] } }),
+            bpf_test_inst(.Binary { dst: 7u32, operand_ty: 0u32, op: .IntAddWrap, lhs: 5u32, rhs: 6u32 }),
+            bpf_test_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 7u32 }),
+        ],
+        term: .Jump { target: 3u32 },
+    }
+    let h_bb2 = BirBlock {
+        id: 2u32, label: "h_odd", loop_origin: .None,
+        insts: [
+            bpf_test_inst(.LoadPlace { dst: 8u32, place: BirPlace { root: 0u32, projections: [] } }),
+            bpf_test_inst(.LoadPlace { dst: 9u32, place: BirPlace { root: 1u32, projections: [] } }),
+            bpf_test_inst(.Binary { dst: 10u32, operand_ty: 0u32, op: .BitXor, lhs: 8u32, rhs: 9u32 }),
+            bpf_test_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 10u32 }),
+        ],
+        term: .Jump { target: 3u32 },
+    }
+    let h_bb3 = BirBlock {
+        id: 3u32, label: "h_ret", loop_origin: .None,
+        insts: [bpf_test_inst(.LoadPlace { dst: 11u32, place: BirPlace { root: 0u32, projections: [] } })],
+        term: .Return { value: 11u32, origin: .None },
+    }
+    let helper = bpf_test_fn(
+        1u32,
+        [
+            BirParam { name: "acc", slot: 0u32, ty: 0u32, convention: .Inout },
+            BirParam { name: "x", slot: 1u32, ty: 0u32, convention: .Read },
+        ],
+        0u32, h_slots, h_regs, [h_bb0, h_bb1, h_bb2, h_bb3],
+    )
+
+    for _ in 0u64..8u64 {
+        let init_acc = bpf_pick_boundary_u64(mut t)
+        let ncalls = 1u64 + t.pick(5u64)
+        let ref_acc = init_acc
+        let ref_sum = 0u64
+
+        let slots: Vec<BirSlot> = [BirSlot { id: 0u32, name: "acc", ty: 0u32, kind: .Local }]
+        let reg_types: Vec<u32> = [0u32, 0u32]
+        let insts: Vec<BirInst> = [
+            bpf_test_inst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: init_acc } }),
+            bpf_test_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 0u32 }),
+            bpf_test_inst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 0u64 } }),
+        ]
+        let sum_r = 1u32
+        for _ in 0u64..ncalls {
+            let x = bpf_pick_boundary_u64(mut t)
+            if (ref_acc & 1u64) == 0u64 { ref_acc = ref_acc.wrapping_add(x) } else { ref_acc = ref_acc ^ x }
+            ref_sum = ref_sum.wrapping_add(ref_acc)
+
+            let xr = reg_types.len().to_u32(); reg_types.push(0u32)
+            let cr = reg_types.len().to_u32(); reg_types.push(0u32)
+            let nr = reg_types.len().to_u32(); reg_types.push(0u32)
+            insts.push(bpf_test_inst(.Const { dst: xr, value: .Scalar { scalar: .U64, bits: x } }))
+            insts.push(bpf_test_inst(.Call { dst: cr, callee: 1u32, args: [
+                .ByPlace { place: BirPlace { root: 0u32, projections: [] }, convention: .Inout },
+                .ByValue { reg: xr, convention: .Read },
+            ] }))
+            insts.push(bpf_test_inst(.Binary { dst: nr, operand_ty: 0u32, op: .IntAddWrap, lhs: sum_r, rhs: cr }))
+            sum_r = nr
+        }
+        let bb0 = BirBlock { id: 0u32, label: "entry", insts, term: .Return { value: sum_r, origin: .None }, loop_origin: .None }
+        let entry = bpf_test_fn(0u32, [], 0u32, slots, reg_types, [bb0])
+        let m = bpf_test_module(types, [
+            BirFunctionEntry { def: 0u32, function: entry },
+            BirFunctionEntry { def: 1u32, function: helper.clone() },
+        ], [], [])
+        let resources = BpfResources.new()
+        let prog = lower_bpf_fn(m, 0u32, BpfLowerConfig.new("fuzz_inline", "socket"), mut resources)?
+        let maps: Vec<ebpf.VmMap> = []
+        let got = ebpf.vm_exec(prog.insns.view_of(), [], [], mut maps, ebpf.VmConfig {})?.r0
+        assert got == ref_sum
+    }
+}
+
+test "differential oracle: structs, projected StorePlace, ExtractField, and dead-store safety" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    // Struct S { a: u8, b: u16, c: u32, d: u64 } — mixes narrow, padded, and wide fields.
+    let types: Vec<BirTypeNode> = [
+        .Scalar { scalar: .U8 },   // 0
+        .Scalar { scalar: .U16 },  // 1
+        .Scalar { scalar: .U32 },  // 2
+        .Scalar { scalar: .U64 },  // 3
+        .Struct { def: 100u32 },   // 4
+    ]
+    let st_def = BirStructDef {
+        def: 100u32,
+        fields: [
+            BirField { name: "a", ty: 0u32 },
+            BirField { name: "b", ty: 1u32 },
+            BirField { name: "c", ty: 2u32 },
+            BirField { name: "d", ty: 3u32 },
+        ],
+        field_ranges: [.None, .None, .None, .None],
+        repr: .C { nopad: false },
+    }
+
+    for _ in 0u64..16u64 {
+        let a = t.pick(256u64)
+        let b = t.pick(65536u64)
+        let c = t.pick(0x100000000u64)
+        let d = bpf_pick_boundary_u64(mut t)
+
+        let slots: Vec<BirSlot> = [BirSlot { id: 0u32, name: "s", ty: 4u32, kind: .Local }]
+        let reg_types: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32]
+        let insts: Vec<BirInst> = [
+            bpf_test_inst(.Const { dst: 0u32, value: .Scalar { scalar: .U8, bits: a } }),
+            bpf_test_inst(.Const { dst: 1u32, value: .Scalar { scalar: .U16, bits: b } }),
+            bpf_test_inst(.Const { dst: 2u32, value: .Scalar { scalar: .U32, bits: c } }),
+            bpf_test_inst(.Const { dst: 3u32, value: .Scalar { scalar: .U64, bits: d } }),
+            bpf_test_inst(.MakeStruct { dst: 4u32, struct_hash: 100u32, fields: [0u32, 1u32, 2u32, 3u32] }),
+            bpf_test_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 4u32 }),
+        ]
+
+        // Apply 2..6 random whole-slot and projected field mutations + reads!
+        // Specifically stresses bpf_opt_bir invalidating slot_val on projected StorePlace!
+        let nmuts = 2u64 + t.pick(5u64)
+        for _ in 0u64..nmuts {
+            let fi = t.pick(5u64)
+            if fi == 0u64 {
+                a = t.pick(256u64)
+                let r = reg_types.len().to_u32(); reg_types.push(0u32)
+                insts.push(bpf_test_inst(.Const { dst: r, value: .Scalar { scalar: .U8, bits: a } }))
+                insts.push(bpf_test_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [.Field { field_idx: 0u64, field_ty: 0u32 }] }, src: r }))
+            } else if fi == 1u64 {
+                b = t.pick(65536u64)
+                let r = reg_types.len().to_u32(); reg_types.push(1u32)
+                insts.push(bpf_test_inst(.Const { dst: r, value: .Scalar { scalar: .U16, bits: b } }))
+                insts.push(bpf_test_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [.Field { field_idx: 1u64, field_ty: 1u32 }] }, src: r }))
+            } else if fi == 2u64 {
+                c = t.pick(0x100000000u64)
+                let r = reg_types.len().to_u32(); reg_types.push(2u32)
+                insts.push(bpf_test_inst(.Const { dst: r, value: .Scalar { scalar: .U32, bits: c } }))
+                insts.push(bpf_test_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [.Field { field_idx: 2u64, field_ty: 2u32 }] }, src: r }))
+            } else if fi == 3u64 {
+                d = bpf_pick_boundary_u64(mut t)
+                let r = reg_types.len().to_u32(); reg_types.push(3u32)
+                insts.push(bpf_test_inst(.Const { dst: r, value: .Scalar { scalar: .U64, bits: d } }))
+                insts.push(bpf_test_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [.Field { field_idx: 3u64, field_ty: 3u32 }] }, src: r }))
+            } else {
+                // Full reload + re-store
+                let ld = reg_types.len().to_u32(); reg_types.push(4u32)
+                insts.push(bpf_test_inst(.LoadPlace { dst: ld, place: BirPlace { root: 0u32, projections: [] } }))
+                insts.push(bpf_test_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: ld }))
+            }
+        }
+
+        // Load full struct and extract all 4 fields, combine into u64 hash!
+        let fin = reg_types.len().to_u32(); reg_types.push(4u32)
+        let fa = reg_types.len().to_u32(); reg_types.push(0u32)
+        let fb = reg_types.len().to_u32(); reg_types.push(1u32)
+        let fc = reg_types.len().to_u32(); reg_types.push(2u32)
+        let fd = reg_types.len().to_u32(); reg_types.push(3u32)
+        let ca = reg_types.len().to_u32(); reg_types.push(3u32)
+        let cb = reg_types.len().to_u32(); reg_types.push(3u32)
+        let cc = reg_types.len().to_u32(); reg_types.push(3u32)
+        let s1 = reg_types.len().to_u32(); reg_types.push(3u32)
+        let s2 = reg_types.len().to_u32(); reg_types.push(3u32)
+        let s3 = reg_types.len().to_u32(); reg_types.push(3u32)
+        insts.push(bpf_test_inst(.LoadPlace { dst: fin, place: BirPlace { root: 0u32, projections: [] } }))
+        insts.push(bpf_test_inst(.ExtractField { dst: fa, base_ty: 4u32, base: fin, field_idx: 0u64 }))
+        insts.push(bpf_test_inst(.ExtractField { dst: fb, base_ty: 4u32, base: fin, field_idx: 1u64 }))
+        insts.push(bpf_test_inst(.ExtractField { dst: fc, base_ty: 4u32, base: fin, field_idx: 2u64 }))
+        insts.push(bpf_test_inst(.ExtractField { dst: fd, base_ty: 4u32, base: fin, field_idx: 3u64 }))
+        insts.push(bpf_test_inst(.Cast { dst: ca, src_ty: 0u32, dst_ty: 3u32, kind: .IntExtendUnsigned, src: fa }))
+        insts.push(bpf_test_inst(.Cast { dst: cb, src_ty: 1u32, dst_ty: 3u32, kind: .IntExtendUnsigned, src: fb }))
+        insts.push(bpf_test_inst(.Cast { dst: cc, src_ty: 2u32, dst_ty: 3u32, kind: .IntExtendUnsigned, src: fc }))
+        insts.push(bpf_test_inst(.Binary { dst: s1, operand_ty: 3u32, op: .IntAddWrap, lhs: ca, rhs: cb }))
+        insts.push(bpf_test_inst(.Binary { dst: s2, operand_ty: 3u32, op: .IntAddWrap, lhs: s1, rhs: cc }))
+        insts.push(bpf_test_inst(.Binary { dst: s3, operand_ty: 3u32, op: .BitXor, lhs: s2, rhs: fd }))
+
+        let expected = (a.wrapping_add(b).wrapping_add(c)) ^ d
+        let bb0 = BirBlock { id: 0u32, label: "entry", insts, term: .Return { value: s3, origin: .None }, loop_origin: .None }
+        let f = bpf_test_fn(0u32, [], 3u32, slots, reg_types, [bb0])
+        let m = bpf_test_module(types, [BirFunctionEntry { def: 0u32, function: f }], [], [])
+        m.structs.push(st_def.clone())
+        let resources = BpfResources.new()
+        let prog = lower_bpf_fn(m, 0u32, BpfLowerConfig.new("fuzz_struct", "socket"), mut resources)?
+        let maps: Vec<ebpf.VmMap> = []
+        let got = ebpf.vm_exec(prog.insns.view_of(), [], [], mut maps, ebpf.VmConfig {})?.r0
+        assert got == expected
+    }
+}
+
+test "differential oracle: checked arithmetic and 64-bit Switch match reference and trap policy" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let types = bpf_all_scalar_types()
+    let trap_code: i32 = 999i32
+
+    // 1. Checked add/sub/mul/div/rem/shl/shr across boundary pairs.
+    for _ in 0u64..20u64 {
+        let sc = bpf_pick_scalar(mut t)
+        let ty_i = bpf_scalar_ty_idx(sc)
+        let w = bit_width(sc)
+        let signed = is_signed_int(sc)
+        let a = bpf_ref_canon(sc, bpf_pick_boundary_u64(mut t))
+        let b = bpf_ref_canon(sc, bpf_pick_boundary_u64(mut t))
+        let op_kind = t.pick(5u64)
+        let bop: BirBinOp = match op_kind {
+            0u64 => .IntAddChecked,
+            1u64 => .IntSubChecked,
+            2u64 => if signed && w == 64u64 { .IntAddChecked } else { .IntMulChecked },
+            3u64 => if signed { .IntAddChecked } else { .IntDivChecked },
+            _ => .ShlChecked,
+        }
+        // Compute exact reference (either Some(val) or None for trap).
+        let want: Option<u64> = match bop {
+            .IntAddChecked => {
+                if w < 64u64 {
+                    let raw = a.wrapping_add(b)
+                    let canon = bpf_ref_canon(sc, raw)
+                    if raw == canon { .Some(canon) } else { .None }
+                } else if signed {
+                    let s = a.wrapping_add(b)
+                    let ov = (((a ^ s) & (b ^ s)) & 0x8000000000000000u64) != 0u64
+                    if ov { .None } else { .Some(s) }
+                } else {
+                    let s = a.wrapping_add(b)
+                    if s < a { .None } else { .Some(s) }
+                }
+            },
+            .IntSubChecked => {
+                if w < 64u64 {
+                    let raw = a.wrapping_sub(b)
+                    let canon = bpf_ref_canon(sc, raw)
+                    if raw == canon { .Some(canon) } else { .None }
+                } else if signed {
+                    let d = a.wrapping_sub(b)
+                    let ov = (((a ^ b) & (a ^ d)) & 0x8000000000000000u64) != 0u64
+                    if ov { .None } else { .Some(d) }
+                } else {
+                    if a < b { .None } else { .Some(a.wrapping_sub(b)) }
+                }
+            },
+            .IntMulChecked => {
+                if w < 64u64 {
+                    let raw = a.wrapping_mul(b)
+                    let canon = bpf_ref_canon(sc, raw)
+                    if raw == canon { .Some(canon) } else { .None }
+                } else {
+                    let p = a.wrapping_mul(b)
+                    if b != 0u64 && p / b != a { .None } else { .Some(p) }
+                }
+            },
+            .IntDivChecked => {
+                if b == 0u64 { .None } else { .Some(bpf_ref_canon(sc, a / b)) }
+            },
+            _ => {
+                if b >= w { .None } else { .Some(bpf_ref_canon(sc, a << b.to_u32())) }
+            },
+        }
+
+        let bb0 = BirBlock {
+            id: 0u32, label: "entry", loop_origin: .None,
+            insts: [
+                bpf_test_inst(.Const { dst: 0u32, value: .Scalar { scalar: sc, bits: a } }),
+                bpf_test_inst(.Const { dst: 1u32, value: .Scalar { scalar: sc, bits: b } }),
+                bpf_test_inst(.Binary { dst: 2u32, operand_ty: ty_i, op: bop, lhs: 0u32, rhs: 1u32 }),
+                bpf_test_inst(.Cast { dst: 3u32, src_ty: ty_i, dst_ty: 3u32, kind: .Bitcast, src: 2u32 }),
+            ],
+            term: .Return { value: 3u32, origin: .None },
+        }
+        let f = bpf_test_fn(0u32, [], 3u32, [], [ty_i, ty_i, ty_i, 3u32], [bb0])
+        let m = bpf_test_module(types, [BirFunctionEntry { def: 0u32, function: f }], [], [])
+        let cfg = BpfLowerConfig.new("fuzz_chk", "socket")
+        cfg.trap_return = trap_code
+        let resources = BpfResources.new()
+        let prog = lower_bpf_fn(m, 0u32, cfg, mut resources)?
+        let maps: Vec<ebpf.VmMap> = []
+        let got = ebpf.vm_exec(prog.insns.view_of(), [], [], mut maps, ebpf.VmConfig {})?.r0
+        match want {
+            .Some(v) => assert got == v,
+            .None => assert got == trap_code.to_u64(),
+        }
+    }
+
+    // 2. 64-bit Switch with i32 and non-i32 cases + fall-through default_bb.
+    let case_vals: Vec<u64> = [0u64, 42u64, 0x80000000u64, 0x1_0000_0001u64, 0xffffffffffffffffu64]
+    for _ in 0u64..10u64 {
+        let pick_i = t.pick(7u64)
+        let discr = if pick_i < case_vals.len() { case_vals[pick_i] } else { bpf_pick_boundary_u64(mut t) }
+        let want: u64 = 99u64
+        for i in 0u64..case_vals.len() {
+            if discr == case_vals[i] { want = 10u64 + i; break }
+        }
+        let cases: Vec<BirSwitchCase> = [BirSwitchCase { case: case_vals[i], block: (i + 2u64).to_u32() } for i in 0u64..case_vals.len()]
+        let bb0 = BirBlock {
+            id: 0u32, label: "entry", loop_origin: .None,
+            insts: [bpf_test_inst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: discr } })],
+            term: .Switch { discr: 0u32, discr_ty: .U64, cases, default_bb: 1u32 },
+        }
+        let bb_def = BirBlock {
+            id: 1u32, label: "def", loop_origin: .None,
+            insts: [bpf_test_inst(.Const { dst: 1u32, value: .Scalar { scalar: .U64, bits: 99u64 } })],
+            term: .Return { value: 1u32, origin: .None },
+        }
+        let blocks: Vec<BirBlock> = [bb0, bb_def]
+        let reg_types: Vec<u32> = [3u32, 3u32]
+        for i in 0u64..case_vals.len() {
+            let r = reg_types.len().to_u32(); reg_types.push(3u32)
+            blocks.push(BirBlock {
+                id: (i + 2u64).to_u32(), label: "c$i", loop_origin: .None,
+                insts: [bpf_test_inst(.Const { dst: r, value: .Scalar { scalar: .U64, bits: 10u64 + i } })],
+                term: .Return { value: r, origin: .None },
+            })
+        }
+        let f = bpf_test_fn(0u32, [], 3u32, [], reg_types, blocks)
+        let m = bpf_test_module(types, [BirFunctionEntry { def: 0u32, function: f }], [], [])
+        let resources = BpfResources.new()
+        let prog = lower_bpf_fn(m, 0u32, BpfLowerConfig.new("fuzz_sw", "socket"), mut resources)?
+        let maps: Vec<ebpf.VmMap> = []
+        let got = ebpf.vm_exec(prog.insns.view_of(), [], [], mut maps, ebpf.VmConfig {})?.r0
+        assert got == want
+    }
+}

@@ -17,11 +17,11 @@ test "specialize a return value" {
     b.ld_const_u64(.R0, "action_code", 1u64)
     b.exit()
     let prog = b.build()?
-    let obj = ebpf.EbpfObject {
+    let obj = ebpf.Object {
         license: "GPL", programs: [move prog], maps: [], globals: [], btf: [],
     }
     let kernel = ebpf.VmKernel.new()
-    let loader = ebpf.EbpfLoader.new()
+    let loader = ebpf.Loader.new()
     loader.set_global_u64("action_code", 2u64)
     let app = loader.load_object_vm(mut kernel, obj)?
     let result = app.test_run_vm(mut kernel, "action", [], [])?
@@ -388,7 +388,7 @@ An unknown override fails. Each override replaces the corresponding
 remains unchanged. For mutable state after loading, update a map.
 
 Use `ebpf_linux.load_object(obj, loader)` or
-`ebpf_linux.load_elf(bytes, loader)` with an `ebpf.EbpfLoader` configured
+`ebpf_linux.load_elf(bytes, loader)` with an `ebpf.Loader` configured
 via `set_global_u64`. Each load owns a fresh set of descriptors. Close the
 linear XDP handle with `defer ebpf_linux.Xdp.close(move prog)`. Map references
 held by an attached program live until the link is released.
