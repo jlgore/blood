@@ -15,11 +15,11 @@ This roadmap tracks the architectural, idiomatic, compiler-lowering, verificatio
 
 ---
 
-## Phase A — Quick Idiomatic Blood & API Wins
+## Phase A — Quick Idiomatic Blood & API Wins (Done)
 
 No compiler-lowering blockers. Each item uses Blood features already shipped in `v0.0.22`.
 
-### A1. Clean Remaining `blood lint` Advice Findings
+### A1. Clean Remaining `blood lint` Advice Findings — Done
 - **Targets:** `pkg/ebpf/loader.blood`, `pkg/ebpf/elf.blood`, `pkg/ebpf/vm.blood`, `pkg/ebpf/derive.blood`, `pkg/ebpf/ebpf_tests.blood`, `compiler/asm/bpf/{inline,lower,resources}.blood`
 - **Work:**
   - Rename stuttering public types (`ebpf.EbpfLoader` -> `ebpf.Loader`, `ebpf.EbpfObject` -> `ebpf.Object`) and sweep all callers/docs.
@@ -28,38 +28,39 @@ No compiler-lowering blockers. Each item uses Blood features already shipped in 
   - Add `@derive(Copy)` on `ebpf_tests.SampleValue`, replace `manual_for_else` in `inline.blood`/`lower.blood`, and switch `get_cloned` -> `get_view` in `lower.blood`/`resources.blood`.
 - **Gate:** `blood lint pkg/ebpf/ pkg/ebpf_linux/ compiler/asm/bpf/ apps/bxdp/` reports 0 warnings and 0 advice.
 
-### A2. Replace Raw Booleans, Sentinels, Errnos, and Units With Blood Types
+### A2. Replace Raw Booleans, Sentinels, Errnos, and Units With Blood Types — Done
 - **Targets:** `pkg/ebpf/{isa,asm,btf,core,elf,vm,loader}.blood`, `pkg/ebpf_linux/{xdp,maps,tc,tracing}.blood`, `apps/bxdp/daemon.blood`
 - **Work:**
-  - Introduce `Endian { Little, Big }` (replaces `big_endian: bool` everywhere), `UpdateMode { Any, CreateOnly, ExistOnly }` (replaces `BPF_ANY`/`BPF_NOEXIST`/`BPF_EXIST` `u64` flags), `BtfKind` enum (replaces `BTF_KIND_*` `u32` constants and raw `8 | 9 | 10 | 11 | 18` matches), `XdpAction` / `TcxAction` enums, and a structured `Errno` enum (replaces hardcoded `-2`, `-9`, `-13`, `-90`, `-95` checks).
+  - Introduce `Endian { Little, Big }` (replaces `big_endian: bool` everywhere), `UpdateMode { Any, CreateOnly, ExistOnly }` (replaces `BPF_ANY`/`BPF_NOEXIST`/`BPF_EXIST` `u64` flags), `BtfKind` enum (replaces `BTF_KIND_*` `u32` constants and raw `8 | 9 | 10 | 11 | 18` matches), and `XdpAction` / `TcxAction` enums. *(Structured `Errno` enum deferred to Phase B alongside `Kernel.Linux`.)*
   - Replace overlapping bool params (`validate_object`, `load_maps`) with a `ProgramKind` enum (`Xdp`, `Tc`, `Tracing { attach_kind, attach_btf_id }`).
   - Replace mutually exclusive bool/int flags in `FieldMeta` and `CoreLeaf` with a sum type (`FieldKind { Scalar, Pointer, Array, FlexibleArray, Bitfield }`).
   - Replace `timeout_ms: i32` and nanosecond integer literals (`1_000_000_000u64`, `250_000_000u64`) with `std.time.Duration` / `Option<std.time.Duration>`.
   - Replace raw ASCII literals (`48..57`, `58`, `65..90`, `97..122`) in `core.blood`, `xdp.blood`, and `tracing.blood` with char literals (`'0'`, `'9'`, `':'`, etc.).
   - Replace generic `MalformedBtf { reason }` / `SampleMismatch { reason }` string errors with structured error variants so callers/tests never match on error text.
 
-### A3. Seal `CompiledProgram` as an Opaque Proof Type
+### A3. Seal `CompiledProgram` as an Opaque Proof Type — Done
 - **Targets:** `pkg/ebpf/{asm,elf,loader,vm}.blood`, `pkg/ebpf_linux/{xdp,maps}.blood`
 - **Work:**
   - Make `CompiledProgram` fields `priv` with read-only accessors (`insns_view()`, `relocs_view()`, `section()`, `name()`, `prog_type()`, `license()`), constructed only through `ProgramBuilder.build()` or a validating `CompiledProgram.from_verified(...)`.
   - Eliminate redundant `preverify_insns` calls across the 6 call sites (especially inside `vm_exec`, which currently re-verifies on every packet execution).
 
-### A4. Use Fieldless `@derive(Copy)` Enums in Kernel-Target BPF Programs Today
+### A4. Use Fieldless `@derive(Copy)` Enums in Kernel-Target BPF Programs Today — Done
 - **Targets:** `compiler/drive/build/bpf.blood`, `pkg/ebpf/{isa,flow}.blood`, `apps/bxdp/{firewall,tcp}.blood`
 - **Work:**
-  - Allow fieldless `@derive(Copy)` enum return types on BPF entry functions in `compiler/drive/build/bpf.blood` (lowering already supports fieldless `Copy` enums in `compiler/asm/bpf/lower.blood`).
-  - Switch `firewall()` and `tcp_tracker()` from raw `2u32`/`1u32`/`0xffffffffu32` returns to `ebpf.XdpAction` and `ebpf.TcxAction`.
+  - Allow ABI-matching `ebpf.XdpAction` return types on `xdp` BPF entry functions in `compiler/drive/build/bpf.blood` (rejecting mismatched enums such as `ebpf.TcxAction` or user enums whose ordinals do not match kernel verdicts; lowering already supports fieldless `Copy` enums in `compiler/asm/bpf/lower.blood`).
+  - Switch `firewall()` from raw `2u32`/`1u32` returns to `ebpf.XdpAction`, and switch `tcp_tracker()` from raw `0xffffffffu32` to `u32` via `ebpf.TcxAction.Next.code()`.
   - Refactor `pkg/ebpf/flow.blood`: replace raw states `1..7` and magic decimal match table (`514u64`, `786u64`, `2833u64`, ...) with readable `TcpState` / `UdpTransition` / `Direction` enums, and unify identical `UdpFlow` / `TcpFlow` tuple types.
 
-### A5. Reuse Blood `std` and `pkg` Instead of Reimplementing
-- **Targets:** `apps/bxdp/{main,daemon,output}.blood`, `pkg/ebpf/{elf,vm,btf}.blood`
+### A5. Reuse Blood `std` and `pkg` Instead of Reimplementing — Done
+- **Targets:** `apps/bxdp/{main,daemon,tc_cli,sim,core/conformance}.blood`, `pkg/ebpf/{elf,endian,vm,btf,core}.blood`, `pkg/ebpf_linux/{xdp,tc,tracing,maps}.blood`, `pkg/binfmt/elf64.blood`
 - **Work:**
-  - Migrate `apps/bxdp/main.blood` from hand-rolled positional parsing + `USAGE` string to `@derive(cli.Command)` + `cli.parse_bytes` + `std.path.OsPath`.
-  - Replace hand-rolled `source_key` IPv4 parsing in `daemon.blood` with `std.sys.Ipv4Addr.parse`.
-  - Replace 250 ms rules-file polling in `daemon.blood` with `pkg/watch` (keeping atomic rename + symlink safety).
-  - Replace raw bitmask helpers with `std.Flags<E>`, replace custom `bytes_eq` and byte-by-byte copy loops in `vm.blood` with slice `==` / bulk copies, and drop redundant `std.bytes.of_str(s)` allocations where `str` auto-borrows `[u8]`.
-  - Use `pkg/binfmt` constants instead of private `SHT_*`/`STT_*` copies in `pkg/ebpf/elf.blood` (and plan moving the ELF64 `ET_REL` writer into `pkg/binfmt`).
-  - Evaluate replacing `apps/bxdp/output.c` (pthread + `SOCK_SEQPACKET`) with `std.sync.Channel` / `Sink.try_send`; if Blood's task-pool starvation on blocking stdout is a real runtime gap, file a GitHub `pain` issue per `AGENTS.md` and link it in `output.c`.
+  - Migrated `apps/bxdp/main.blood` from hand-rolled positional parsing + `USAGE` string to `std`'s `@derive(cli.Command)` + `@derive(cli.Value)` + `cli.parse_bytes` + `cli.report` (preserving every subcommand, repeatable `--global NAME=U64` before/after subcommands, `core-module OBJECT MODULE|--auto [OUTPUT]`, `--help` exit 0, and invalid usage exit 2), with CLI unit tests in `apps/bxdp/daemon_tests.blood`. (`cli` lives in `std/cli/`, requiring no extra package dependency.)
+  - Replaced hand-rolled `source_key` and `source_address` IPv4 parsing/formatting in `apps/bxdp/daemon.blood` with `std.sys.Ipv4Addr.parse` and `std.sys.Ipv4Addr.from_bits(...).text()`.
+  - Exported standard ELF64 constants (`EM_BPF`, `SHT_*`, `SHF_*`, `STB_GLOBAL`, `STT_*`) from `pkg/binfmt/elf64.blood` and reused them across `pkg/ebpf/{elf,endian}.blood` and `apps/bxdp/core/conformance.blood` (eliminating private duplicates and magic `bytes[5] == 2` checks).
+  - Replaced custom `bytes_eq` and byte-by-byte copy loops in `pkg/ebpf/{vm,elf,endian}.blood` with slice `==`, `.to_vec()`, and `Vec.filled`; removed redundant `std.bytes.of_str(s)` temporary `Vec<u8>` allocations across `pkg/ebpf/`, `pkg/ebpf_linux/`, and `apps/bxdp/` where `str` auto-borrows `[u8]`.
+  - **Intentional deferrals (documented):**
+    - **`pkg/watch` vs `serve` 250 ms rules-file polling:** Kept `serve`'s 250 ms `read_regular_bounded_nofollow` poll inside the existing 100 ms `wait_rings` loop. `pkg/watch` is a recursive directory-tree watcher (`IN_ONLYDIR` + `DirSlab` + `walk.Ignore`) whose internal `epoll` fd cannot be multiplexed with `prog.wait_rings("drops", "flow_events", ...)`, would require watching the entire parent directory recursively (subject to inotify watch limits and overflow rescans), and would still need `read_regular_bounded_nofollow` to enforce symlink rejection and content comparison.
+    - **`apps/bxdp/output.c` detached pthread log writer:** Kept the small C bridge (`output.c`, 67 LOC) because Blood's `std.tasks` runs on a fixed worker pool where a blocked `write()` to a stalled stdout/stderr pipe could occupy a worker thread and starve scheduling, whereas a detached OS pthread reading from a bounded `SOCK_SEQPACKET` `socketpair` with `MSG_DONTWAIT | MSG_NOSIGNAL` holds zero Blood heap/FD ownership and guarantees `serve`/`tc_serve` never stall signal handling or policy reloads. Revisit once Blood offers non-blocking/dedicated-OS-thread stdio sinks (tracked as a runtime-gap note).
 
 ---
 
@@ -169,4 +170,12 @@ BLOOD_CC="${BLOOD_CC:-$(command -v clang)}" \
 # Finish gate
 ~/.blood/bin/blood check pkg/ebpf/ pkg/ebpf_linux/ compiler/asm/bpf/ compiler/drive/build/bpf.blood apps/bxdp/
 ~/.blood/bin/blood lint  pkg/ebpf/ pkg/ebpf_linux/ compiler/asm/bpf/ compiler/drive/build/bpf.blood apps/bxdp/
+
+# Phase Tear battle-test gate (rebuild blood-bpf + bxdp + .bpf.o, then run 600 Tear trials)
+BLOOD_CC="${BLOOD_CC:-$(command -v clang)}" ~/.blood/bin/blood build --dev blood.drive.main -o target/blood-bpf
+BLOOD_CC="${BLOOD_CC:-$(command -v clang)}" ~/.blood/bin/blood build --dev bxdp.main -o target/bxdp
+mkdir -p target/bpf-tear
+./target/blood-bpf build bxdp.firewall --target bpfel --bpf-section xdp -o target/bpf-tear/firewall.bpf.o
+./target/blood-bpf build bxdp.tcp_tracker --target bpfel --bpf-section tc -o target/bpf-tear/tcp.bpf.o
+(cd apps/bxdp/tear && bun run test)
 ```

@@ -17,11 +17,11 @@ test "specialize a return value" {
     b.ld_const_u64(.R0, "action_code", 1u64)
     b.exit()
     let prog = b.build()?
-    let obj = ebpf.EbpfObject {
+    let obj = ebpf.Object {
         license: "GPL", programs: [move prog], maps: [], globals: [], btf: [],
     }
     let kernel = ebpf.VmKernel.new()
-    let loader = ebpf.EbpfLoader.new()
+    let loader = ebpf.Loader.new()
     loader.set_global_u64("action_code", 2u64)
     let app = loader.load_object_vm(mut kernel, obj)?
     let result = app.test_run_vm(mut kernel, "action", [], [])?
@@ -73,9 +73,10 @@ Each policy map holds up to 1,024 configured sources.
 
 The demo also checks the [UDP flow tracker](flow.blood). The
 `ebpf.net.UdpFlow` key is a 12-byte C-layout tuple in host order.
-`key.observe(direction)` records an admitted request (0) or a reverse
-packet (1) in the separate `udp_flows` LRU map. It returns 1 for NEW,
-2 for REPLIED and 0 otherwise. The value stores the last monotonic
+`key.observe(direction)` records an admitted request (`ebpf.net.Direction.Client`)
+or a reverse packet (`.Server`) in the separate `udp_flows` LRU map. It returns
+`ebpf.net.UdpTransition` (`.New`, `.Replied`, or `.None`, whose `.code()` values
+are `1`, `2`, and `0`). The value stores the last monotonic
 timestamp in nanoseconds with the low bit reserved for reply state.
 Updates use a bounded compare-and-exchange loop. See the
 [daemon guide](../../apps/bxdp/README.md#udp-connection-tracking) for
@@ -227,7 +228,8 @@ Blood builds. The default section is `socket` and the default output is
 `filter.bpf.o` for this entry. Set `--bpf-license TEXT` to supply the ELF
 license string. It defaults to empty. Use `--json` for a machine-readable
 build report. The CLI accepts zero parameters or a single `u64` context
-and a `u32`, `i32`, `u64` or `i64` return value. It emits one program.
+and a `u32`, `i32`, `u64`, `i64`, or (on `xdp` sections) `ebpf.XdpAction` return
+value (for TCX, return `u32` via `ebpf.TcxAction.code()`). It emits one program.
 Use the library for explicit helper bindings.
 
 [The source test](../../compiler/check/ebpf_tests.blood) uses the compiler's
@@ -236,7 +238,8 @@ the module and entry ID to `compiler.lower_bpf_elf`, then compares the eBPF
 result with the Blood evaluator. For raw instructions, initialize `let used = compiler.BpfResources.new()` and call
 `compiler.lower_bpf_fn(m, m.entry, cfg, mut used)?`. The returned program
 uses the map definitions in `used.maps` and defaults in `used.globals`.
-Use `compiler.BpfResources.new(true)` when lowering raw instructions for big-endian execution.
+Use `compiler.BpfResources.new(.Big)` when lowering raw instructions for big-endian
+execution, or pass `ebpf.Endian.Big` as the final argument to `compiler.lower_bpf_elf`.
 Both library functions require linked BIR.
 When assembling raw programs with `ObjectBuilder`, call
 `used.emit_core(mut object)?` once after adding all programs to include
@@ -393,7 +396,7 @@ An unknown override fails. Each override replaces the corresponding
 remains unchanged. For mutable state after loading, update a map.
 
 Use `ebpf_linux.load_object(obj, loader)` or
-`ebpf_linux.load_elf(bytes, loader)` with an `ebpf.EbpfLoader` configured
+`ebpf_linux.load_elf(bytes, loader)` with an `ebpf.Loader` configured
 via `set_global_u64`. Each load owns a fresh set of descriptors. Close the
 linear XDP handle with `defer ebpf_linux.Xdp.close(move prog)`. Map references
 held by an attached program live until the link is released.
@@ -442,19 +445,19 @@ BTF, register nibbles and instruction operands for decoding, and uses
 MSB-first bit offsets for field shifts. Use `CompiledProgram.to_bpfeb_bytes`
 to serialize the relocated instructions in big-endian order. Build with
 `--target bpfel` or `--target bpfeb`. The final argument to
-`compiler.lower_bpf_elf` and `ObjectBuilder.build_elf` selects big-endian
-output when true. Supply little-endian BTF and BTF.ext to the builder.
-It converts both sections for output. For a standalone big-endian target
-BTF, use `BtfBuilder.finish(true)`.
+`compiler.lower_bpf_elf` and `ObjectBuilder.build_elf` takes an `ebpf.Endian`
+(`.Little` by default, or `.Big` for big-endian output). Supply little-endian
+BTF and BTF.ext to the builder. It converts both sections for output. For a
+standalone big-endian target BTF, use `BtfBuilder.finish(.Big)`.
 
 The VM loader keeps byte order per program and map, so both kinds can
-run in one `VmKernel`. For raw instructions set `VmConfig.big_endian` and
+run in one `VmKernel`. For raw instructions set `VmConfig.endian` and
 pass the same choice to `VmMap.new`. For big-endian contexts use
-`xdp_ctx(length, true)` or `tc_ctx(length, true)`. Packet bytes remain in
+`xdp_ctx(length, .Big)` or `tc_ctx(length, .Big)`. Packet bytes remain in
 wire order. Typed map and event operations convert scalar fields and
 preserve fixed byte arrays. Raw keys and values use the target byte order.
 The Linux XDP and TC loaders require the ELF byte order to match the
-running kernel. When assembling locally, pass `ebpf_linux.native_big_endian()`
+running kernel. When assembling locally, pass `ebpf_linux.native_endian()`
 to `ObjectBuilder.build_elf`. The loader serializes instructions in native
 order and converts typed map keys, values and ring records between the
 little-endian Struct codec and kernel order. Byte arrays and padding stay
