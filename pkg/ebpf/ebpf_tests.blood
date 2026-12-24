@@ -1,0 +1,1085 @@
+/// Tests for `pkg/ebpf`: ISA wire encoding, dynamic builder + pre-verifier, `@derive(ebpf.Struct)`
+/// C-ABI reflection, BTF encoding/decoding, `EM_BPF` ELF64 round-trip, and an end-to-end Aya-style
+/// XDP packet filter running on `ebpf.Kernel.Vm`.
+namespace ebpf_tests
+
+@repr(C)
+@derive(Copy, Eq, ebpf.Struct)
+pub struct PacketMeta {
+    pub src_ip: u32
+    pub dst_ip: u32
+    pub src_port: u16
+    pub dst_port: u16
+    pub proto: u8
+    pub _pad: [u8; 3]
+}
+
+@repr(C)
+@derive(Copy, Eq, ebpf.Struct)
+pub struct DropEvent {
+    pub src_ip: u32
+    pub dst_port: u16
+    pub _pad: [u8; 2]
+    pub ts_ns: u64
+}
+
+test "ISA 8-byte little-endian encoding and decoding round-trip" {
+    let insns: Vec<ebpf.Insn> = [
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | ebpf.AluOp.Mov.code(), ebpf.Reg.R0.code(), 0u8, 0i16, ebpf.XDP_PASS),
+        ebpf.Insn.raw(ebpf.BPF_JMP | ebpf.JmpOp.Exit.code(), 0u8, 0u8, 0i16, 0i32),
+    ]
+    let bytes = ebpf.encode_insns(insns.view_of())
+    assert bytes.len() == 16u64
+    // mov64 r0, 2 -> code=0xb7, regs=0x00, off=0, imm=2
+    assert bytes[0u64] == 0xB7u8
+    assert bytes[1u64] == 0x00u8
+    assert bytes[4u64] == 2u8
+    // exit -> code=0x95
+    assert bytes[8u64] == 0x95u8
+    let back = ebpf.decode_insns(bytes.view_of())?
+    assert back == insns
+    let txt = ebpf.disasm(back.view_of())
+    assert txt.contains("mov64 r0, 2")
+    assert txt.contains("exit")
+}
+
+test "@derive(ebpf.Struct) computes exact C-ABI offsets, BTF layout, and byte codec" {
+    let f = PacketMeta.fields()
+    assert f.src_ip.offset == 0u32 && f.src_ip.size == 4u32 && !f.src_ip.signed
+    assert f.dst_ip.offset == 4u32 && f.dst_ip.size == 4u32
+    assert f.src_port.offset == 8u32 && f.src_port.size == 2u32
+    assert f.dst_port.offset == 10u32 && f.dst_port.size == 2u32
+    assert f.proto.offset == 12u32 && f.proto.size == 1u32
+    assert f._pad.offset == 13u32 && f._pad.size == 3u32
+    assert PacketMeta.ebpf_size() == 16u32
+    assert PacketMeta.ebpf_align() == 4u32
+
+    // DropEvent has 8-byte alignment for ts_ns at offset 8.
+    let df = DropEvent.fields()
+    assert df.src_ip.offset == 0u32
+    assert df.dst_port.offset == 4u32
+    assert df._pad.offset == 6u32
+    assert df.ts_ns.offset == 8u32
+    assert DropEvent.ebpf_size() == 16u32
+    assert DropEvent.ebpf_align() == 8u32
+
+    // Byte round-trip
+    let meta = PacketMeta {
+        src_ip: 0x0A00_0001u32,
+        dst_ip: 0x0A00_0002u32,
+        src_port: 54321u16,
+        dst_port: 443u16,
+        proto: 6u8,
+        _pad: [0u8, 0u8, 0u8],
+    }
+    let raw = meta.to_ebpf_bytes()
+    assert raw.len() == 16u64
+    let decoded = PacketMeta.from_ebpf_bytes(raw.view_of())?
+    assert decoded == meta
+}
+
+test "BTF encoder and decoder round-trip derived struct layout" {
+    let btf = ebpf.BtfBuilder.new()
+    let sid = btf.add_struct(PacketMeta.ebpf_layout())
+    assert sid > 0u32
+    let bytes = btf.finish()
+    let hdr = ebpf.parse_btf_header(bytes.view_of())?
+    assert hdr.magic == ebpf.BTF_MAGIC
+    assert hdr.version == ebpf.BTF_VERSION
+    let types = ebpf.parse_btf_types(bytes.view_of())?
+    let found_struct = for t in types {
+        if t.kind == ebpf.BTF_KIND_STRUCT && t.name == "PacketMeta" {
+            assert t.size_or_type == 16u32
+            assert t.vlen == 6u32
+            break true
+        }
+    } else { false }
+    assert found_struct
+}
+
+test "static pre-verifier rejects R10 writes, out-of-bounds stack, and missing exit" {
+    // 1. Writing R10 (read-only frame pointer)
+    let b1 = ebpf.ProgramBuilder.new("bad_r10", "xdp")
+    b1.mov64_imm(.R10, 0i32)
+    b1.exit()
+    let res1: Result<ebpf.CompiledProgram, ebpf.Error> = try b1.build()
+    assert res1.is_err()
+
+    // 2. Stack store past -512 bytes
+    let b2 = ebpf.ProgramBuilder.new("bad_stack", "xdp")
+    b2.st_imm(.Dw, .R10, -520i16, 0i32)
+    b2.exit()
+    let res2: Result<ebpf.CompiledProgram, ebpf.Error> = try b2.build()
+    assert res2.is_err()
+
+    // 3. Program without exit
+    let b3 = ebpf.ProgramBuilder.new("no_exit", "xdp")
+    b3.mov64_imm(.R0, 0i32)
+    let res3: Result<ebpf.CompiledProgram, ebpf.Error> = try b3.build()
+    assert res3.is_err()
+}
+
+/// Builds an XDP packet filter using `@derive(ebpf.Struct)` field offsets (`PacketMeta.fields()`),
+/// a runtime-patchable `blocked_port` global constant, a HashMap `drop_counts` (`u32 -> u64`),
+/// and a RingBuf `drop_events` (`DropEvent`).
+priv fn build_xdp_port_filter() -> ebpf.CompiledProgram fails { ebpf.Error } {
+    let f = PacketMeta.fields()
+    let df = DropEvent.fields()
+    let b = ebpf.ProgramBuilder.new("xdp_port_filter", "xdp")
+    let pass_lbl = b.label()
+    let create_entry_lbl = b.label()
+    let emit_event_lbl = b.label()
+
+    // r6 = ctx->data (offset 0 in xdp_ctx_64), r7 = ctx->data_end (offset 8)
+    b.ldx(.Dw, .R6, .R1, 0i16)
+    b.ldx(.Dw, .R7, .R1, 8i16)
+
+    // Bounds check: if data + sizeof(PacketMeta) > data_end, pass
+    b.mov64_reg(.R2, .R6)
+    b.add64_imm(.R2, PacketMeta.ebpf_size().to_i32())
+    b.jmp_reg(.Jgt, .R2, .R7, pass_lbl)
+
+    // Load pkt.dst_port using compile-time derived offset and compare with runtime global `blocked_port`
+    b.load_field(.R3, .R6, 0i16, f.dst_port)?
+    b.ld_const_u64(.R4, "blocked_port", 0u64)
+    b.jmp_reg(.Jne, .R3, .R4, pass_lbl)
+
+    // Matched blocked port! Store pkt.src_ip on stack at [r10 - 8] as map key.
+    b.load_field(.R8, .R6, 0i16, f.src_ip)?
+    b.stx(.W, .R10, -8i16, .R8)
+
+    // r0 = bpf_map_lookup_elem(&drop_counts, &key)
+    b.ld_map_fd(.R1, "drop_counts")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -8i32)
+    b.call_helper(.MapLookupElem)
+    b.jmp_imm(.Jeq, .R0, 0i32, create_entry_lbl)
+
+    // Entry exists: atomic_add64 [r0 + 0], 1
+    b.mov64_imm(.R1, 1i32)
+    b.atomic_add64(.R0, 0i16, .R1)
+    b.ja(emit_event_lbl)
+
+    // Entry absent: insert initial count = 1 via bpf_map_update_elem
+    b.bind(create_entry_lbl)
+    b.mov64_imm(.R1, 1i32)
+    b.stx(.Dw, .R10, -16i16, .R1)
+    b.ld_map_fd(.R1, "drop_counts")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -8i32)
+    b.mov64_reg(.R3, .R10)
+    b.add64_imm(.R3, -16i32)
+    b.mov64_imm(.R4, 0i32) // BPF_ANY
+    b.call_helper(.MapUpdateElem)
+
+    // Emit DropEvent into `drop_events` ringbuf using derived DropEvent.fields()
+    b.bind(emit_event_lbl)
+    b.st_imm(.Dw, .R10, -32i16, 0i32)
+    b.st_imm(.Dw, .R10, -24i16, 0i32)
+    b.store_field(.R10, -32i16, df.src_ip, .R8)?
+    b.load_field(.R3, .R6, 0i16, f.dst_port)?
+    b.store_field(.R10, -32i16, df.dst_port, .R3)?
+    b.call_helper(.KtimeGetNs)
+    b.store_field(.R10, -32i16, df.ts_ns, .R0)?
+
+    b.ld_map_fd(.R1, "drop_events")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -32i32)
+    b.mov64_imm(.R3, DropEvent.ebpf_size().to_i32())
+    b.mov64_imm(.R4, 0i32)
+    b.call_helper(.RingbufOutput)
+
+    // Return XDP_DROP
+    b.mov64_imm(.R0, ebpf.XDP_DROP)
+    b.exit()
+
+    // Return XDP_PASS
+    b.bind(pass_lbl)
+    b.mov64_imm(.R0, ebpf.XDP_PASS)
+    b.exit()
+
+    b.build()?
+}
+
+test "end-to-end Aya-style ELF64 build, dynamic global specialization, XDP VM run, maps & ringbuf" {
+    let prog = build_xdp_port_filter()?
+    let btf = ebpf.BtfBuilder.new()
+    let _ = btf.add_struct(PacketMeta.ebpf_layout())
+    let _ = btf.add_struct(DropEvent.ebpf_layout())
+
+    let obj_b = ebpf.ObjectBuilder.new()
+    obj_b.set_license("Dual MIT/GPL")
+    obj_b.add_program(move prog)
+    obj_b.add_map(ebpf.MapDef {
+        name: "drop_counts",
+        map_type: .Hash,
+        key_size: ebpf.size_of<u32>(),
+        value_size: ebpf.size_of<u64>(),
+        max_entries: 64u32,
+    })
+    obj_b.add_map(ebpf.MapDef {
+        name: "drop_events",
+        map_type: .RingBuf,
+        key_size: 0u32,
+        value_size: 0u32,
+        max_entries: 4096u32,
+    })
+    obj_b.add_global_u64("blocked_port", 80u64)
+    obj_b.set_btf(btf.finish())
+
+    // Emit standard EM_BPF ELF64 `.bpf.o` bytes
+    let elf_bytes = obj_b.build_elf()?
+    assert elf_bytes.len() > 64u64
+
+    // Load via Aya-style EbpfLoader into VmKernel, dynamically overriding
+    // `blocked_port` from 80 -> 443 at load time!
+    let k = ebpf.VmKernel.new()
+    let loader = ebpf.EbpfLoader.new()
+    loader.set_global_u64("blocked_port", 443u64)
+    let app = loader.load_elf_vm(mut k, elf_bytes.view_of())?
+    assert app.license == "Dual MIT/GPL"
+
+    let link = app.attach_vm(mut k, "xdp_port_filter", "eth0")?
+
+    let pkt_pass = PacketMeta {
+        src_ip: 0xC0A8_010Au32,
+        dst_ip: 0xC0A8_0101u32,
+        src_port: 40000u16,
+        dst_port: 80u16,
+        proto: 6u8,
+        _pad: [0u8, 0u8, 0u8],
+    }.to_ebpf_bytes()
+
+    let pkt_drop = PacketMeta {
+        src_ip: 0xC0A8_010Au32,
+        dst_ip: 0xC0A8_0101u32,
+        src_port: 40001u16,
+        dst_port: 443u16,
+        proto: 6u8,
+        _pad: [0u8, 0u8, 0u8],
+    }.to_ebpf_bytes()
+
+    let ctx = ebpf.xdp_ctx_64(PacketMeta.ebpf_size().to_u64())
+
+    // Port 80 should PASS (default was 80, dynamically overridden to 443)
+    let r_pass = app.test_run_vm(mut k, "xdp_port_filter", ctx.view_of(), pkt_pass.view_of())?
+    assert r_pass.r0 == ebpf.XDP_PASS.to_u64()
+
+    // Port 443 should DROP twice and increment the per-IP BPF HashMap counter to 2!
+    let r_drop1 = app.test_run_vm(mut k, "xdp_port_filter", ctx.view_of(), pkt_drop.view_of())?
+    assert r_drop1.r0 == ebpf.XDP_DROP.to_u64()
+
+    let r_drop2 = app.test_run_vm(mut k, "xdp_port_filter", ctx.view_of(), pkt_drop.view_of())?
+    assert r_drop2.r0 == ebpf.XDP_DROP.to_u64()
+
+    // Inspect typed BPF HashMap from userspace!
+    let count: Option<u64> = app.map_get_vm<u32, u64>(k, "drop_counts", 0xC0A8_010Au32)?
+    assert count == .Some(2u64)
+
+    // Inspect typed RingBuf events emitted by the XDP program!
+    let events: Vec<DropEvent> = app.ringbuf_poll_vm<DropEvent>(mut k, "drop_events")?
+    assert events.len() == 2u64
+    assert events[0u64].src_ip == 0xC0A8_010Au32
+    assert events[0u64].dst_port == 443u16
+    assert events[0u64].ts_ns == 1_000_000_000u64
+
+    app.detach_vm(mut k, link)?
+}
+
+test "loader refuses unresolved subprogram calls and invalid patch offsets" {
+    let b = ebpf.ProgramBuilder.new("entry", "socket")
+    b.ld_const_u64(.R0, "limit", 42u64)
+    b.exit()
+    let prog = b.build()?
+    prog.relocs[0].insn_index = 0xffffffffffffffffu64
+    let patch: Result<u64, ebpf.Error> = try prog.patch_const_u64("limit", 17u64)
+    assert patch is .Err(.VerifyFailed { .. })
+    prog.relocs[0].insn_index = 0
+    prog.relocs[0].kind = .SubprogCall
+    let obj = ebpf.EbpfObject { license: "GPL", programs: [move prog], maps: [], globals: [], btf: [] }
+    let k = ebpf.VmKernel.new()
+    let loader = ebpf.EbpfLoader.new()
+    let loaded: Result<ebpf.Ebpf, ebpf.Error> = try loader.load_object_vm(mut k, obj)
+    assert loaded is .Err(.VerifyFailed { .. })
+}
+
+test "specializing one template patches every occurrence and preserves defaults" {
+    let b = ebpf.ProgramBuilder.new("sample", "xdp")
+    b.ld_map_fd(.R1, "counts")
+    b.ld_const_u64(.R2, "tag", 0)
+    b.ld_const_u64(.R0, "tag", 0)
+    b.exit()
+    let obj = ebpf.EbpfObject {
+        license: "MIT", maps: [], btf: [], programs: [b.build()?],
+        globals: [ebpf.GlobalDef { name: "tag", value: 7 }],
+    }
+    let loader = ebpf.EbpfLoader.new()
+    let fds = Map.new<str, i32>()
+    assert (try loader.specialize(obj, fds)) is .Err(.MissingMap { .. })
+    fds.insert("counts", 17)
+    let defaults = loader.specialize(obj, fds)?
+    assert defaults.insns[0].imm == 17 && defaults.insns[2].imm == 7
+    loader.set_global_u64("tag", 0x1234567800000009u64)
+    let tuned = loader.specialize(obj, fds)?
+    assert tuned.insns[2].imm == 9 && tuned.insns[3].imm == 0x12345678
+    assert tuned.insns[4].imm == 9 && tuned.insns[5].imm == 0x12345678
+    assert obj.programs[0].insns[2].imm == 0
+    loader.set_global_u64("typo", 11)
+    assert (try loader.specialize(obj, fds)) is .Err(.MissingSymbol { .. })
+    // load_object_vm must reject unknown global overrides consistently with specialize.
+    let k = ebpf.VmKernel.new()
+    assert (try loader.load_object_vm(mut k, obj)) is .Err(.MissingSymbol { .. })
+}
+
+test "pre-verifier rejects atomic fetch writing R10 and invalid JMP32 opcodes" {
+    let bad_atomic: Vec<ebpf.Insn> = [
+        ebpf.Insn.raw(ebpf.BPF_STX | ebpf.BPF_ATOMIC | ebpf.BPF_DW, 1u8, 10u8, 0i16, ebpf.BPF_ATOMIC_ADD | ebpf.BPF_ATOMIC_FETCH),
+        ebpf.Insn.raw(ebpf.BPF_JMP | ebpf.JmpOp.Exit.code(), 0u8, 0u8, 0i16, 0i32),
+    ]
+    assert (try ebpf.preverify_insns(bad_atomic.view_of())) is .Err(.VerifyFailed { .. })
+
+    let bad_jmp32: Vec<ebpf.Insn> = [
+        ebpf.Insn.raw(ebpf.BPF_JMP32 | ebpf.JmpOp.Call.code(), 0u8, 0u8, 0i16, 5i32),
+        ebpf.Insn.raw(ebpf.BPF_JMP | ebpf.JmpOp.Exit.code(), 0u8, 0u8, 0i16, 0i32),
+    ]
+    assert (try ebpf.preverify_insns(bad_jmp32.view_of())) is .Err(.VerifyFailed { .. })
+}
+
+test "BTF deduplicates primitive int types and rejects unknown kinds" {
+    let btf = ebpf.BtfBuilder.new()
+    let _ = btf.add_struct(PacketMeta.ebpf_layout())
+    let _ = btf.add_struct(DropEvent.ebpf_layout())
+    let bytes = btf.finish()
+    let types = ebpf.parse_btf_types(bytes.view_of())?
+    let u32_count = 0u64
+    for t in types {
+        if t.kind == ebpf.BTF_KIND_INT && t.name == "u32" { u32_count += 1 }
+    }
+    assert u32_count == 1u64
+
+    // Craft a BTF blob with an unknown kind (31) and verify parse_btf_types rejects it.
+    let bad = binfmt.ByteSink.with_capacity(64u64)
+    bad.push_u16_le(ebpf.BTF_MAGIC)
+    bad.push_u8(ebpf.BTF_VERSION)
+    bad.push_u8(0u8)
+    bad.push_u32_le(ebpf.BTF_HEADER_SIZE)
+    bad.push_u32_le(0u32)
+    bad.push_u32_le(12u32)
+    bad.push_u32_le(12u32)
+    bad.push_u32_le(1u32)
+    bad.push_u32_le(0u32)
+    bad.push_u32_le(31u32 << 24u32)
+    bad.push_u32_le(0u32)
+    bad.push_u8(0u8)
+    let raw = bad.into_vec()
+    assert (try ebpf.parse_btf_types(raw.view_of())) is .Err(.MalformedBtf { .. })
+}
+
+test "ObjectBuilder rejects NULs in section or license" {
+    let b = ebpf.ProgramBuilder.new("ok", "xdp")
+    b.mov64_imm(.R0, 2)
+    b.exit()
+    let obj = ebpf.ObjectBuilder.new()
+    obj.set_license("GPL\0extra")
+    obj.add_program(move b.build()?)
+    assert (try obj.build_elf()) is .Err(.MalformedElf { .. })
+
+    let b2 = ebpf.ProgramBuilder.new("ok2", "")
+    b2.mov64_imm(.R0, 2)
+    b2.exit()
+    let obj2 = ebpf.ObjectBuilder.new()
+    obj2.add_program(move b2.build()?)
+    assert (try obj2.build_elf()) is .Err(.MalformedElf { .. })
+}
+
+test "Big-endian ELF preserves globals, array keys, memory order and endian conversions in the VM" {
+    let b = ebpf.ProgramBuilder.new("order", "socket")
+    b.ldx(.W, .R0, .R1, 0)
+    b.endian(.R0, 32, true)
+    b.stx(.H, .R1, 4, .R0)
+    b.endian(.R0, 32, false)
+    b.exit()
+    let builder = ebpf.ObjectBuilder.new()
+    builder.add_program(b.build()?)
+    builder.add_global_u64("value", 0x1122334455667788)
+    builder.add_map(ebpf.MapDef { name: "values", map_type: .Array, key_size: 4, value_size: 4, max_entries: 2 })
+    builder.add_map(ebpf.MapDef { name: "events", map_type: .Array, key_size: 4, value_size: 16, max_entries: 2 })
+    let bytes = builder.build_elf(true)?
+    assert bytes[5] == 2
+    let obj = ebpf.parse_object(bytes.view_of())?
+    assert obj.big_endian
+    assert obj.globals[0].value == 0x1122334455667788
+    let kernel = ebpf.VmKernel.new()
+    let app = ebpf.EbpfLoader.new().load_object_vm(mut kernel, obj)?
+    let ctx: Vec<u8> = [1, 2, 3, 4, 0, 0]
+    let result = app.test_run_vm(mut kernel, "order", ctx.view_of(), [])?
+    assert result.r0 == 0x04030201
+    assert result.ctx[4] == 3
+    assert result.ctx[5] == 4
+    let key: Vec<u8> = [0, 0, 0, 1]
+    let value: Vec<u8> = [9, 8, 7, 6]
+    let fd = app.map_fd("values")?
+    kernel.map_update(fd, key.view_of(), value.view_of(), 0)?
+    assert app.map_get_vm<u32, u32>(kernel, "values", 1)? == .Some(0x09080706u32)
+    let event: Vec<u8> = [1, 2, 3, 4, 0, 80, 9, 8, 0, 0, 0, 0, 0, 0, 0, 7]
+    kernel.map_update(app.map_fd("events")?, key.view_of(), event.view_of(), 0)?
+    let expected = DropEvent { src_ip: 0x01020304, dst_port: 80, _pad: [9, 8], ts_ns: 7 }
+    assert app.map_get_vm<u32, DropEvent>(kernel, "events", 1)? == .Some(expected)
+    let map = ebpf.VmMap.new(10, obj.maps[0], true)
+    assert map.update(key.view_of(), value.view_of(), 0) == 0
+    assert map.lookup(key.view_of()) == .Some(value)
+    let xdp = ebpf.xdp_ctx(42, true)
+    assert std.bytes.load_u32_be(xdp.view_of(), 4) == 0x1000002a
+}
+
+test "Big-endian ring records swap scalars in place without touching adjacent events or byte arrays" {
+    let data: Vec<u8> = [99, 1, 2, 3, 4, 0, 80, 9, 8, 0, 0, 0, 0, 0, 0, 0, 7, 42]
+    let layout = ebpf.layout_of<DropEvent>()
+    assert (try layout.swap_bytes(mut data.slice_mut(1, 16))) is .Err(.InvalidSize { expected: 16, actual: 15 })
+    layout.swap_bytes(mut data.slice_mut(1, 17))?
+    assert data[0] == 99
+    assert data[17] == 42
+    let event: DropEvent = ebpf.Struct.from_ebpf_bytes(data.view_of()[1..17])?
+    assert event == DropEvent { src_ip: 0x01020304, dst_port: 80, _pad: [9, 8], ts_ns: 7 }
+}
+
+test "VM executes nested BPF-to-BPF subprogram calls with callee-saved regs and isolated stacks" {
+    let b = ebpf.ProgramBuilder.new("caller", "socket")
+    let sub_add = b.label()
+    let sub_mul = b.label()
+    // Caller stores 77 in its own stack [-8], keeps 100 in callee-saved R6, passes &slot in R2.
+    b.mov64_imm(.R6, 100)
+    b.st_imm(.Dw, .R10, -8i16, 77)
+    b.mov64_imm(.R1, 5)
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -8)
+    b.call_subprog(sub_add)
+    // Verify R6 and caller stack slot survived both nested calls.
+    b.ldx(.Dw, .R1, .R10, -8i16)
+    b.add64_reg(.R0, .R6)
+    b.add64_reg(.R0, .R1)
+    b.exit()
+
+    // sub_add(r1=x, r2=caller_slot_ptr): clobbers R6, writes its own [-8], calls sub_mul(x, 3), adds *r2.
+    b.bind(sub_add)
+    b.mov64_reg(.R6, .R2)
+    b.st_imm(.Dw, .R10, -8i16, 999)
+    b.mov64_imm(.R2, 3)
+    b.call_subprog(sub_mul)
+    b.ldx(.Dw, .R1, .R6, 0i16)
+    b.add64_reg(.R0, .R1)
+    b.exit()
+
+    // sub_mul(r1, r2) -> r1 * r2
+    b.bind(sub_mul)
+    b.mov64_reg(.R0, .R1)
+    b.alu64_reg(.Mul, .R0, .R2)
+    b.exit()
+
+    let prog = b.build()?
+    let maps: Vec<ebpf.VmMap> = []
+    let res = ebpf.vm_exec(prog.insns.view_of(), [], [], mut maps, ebpf.VmConfig {})?
+    // sub_mul(5, 3)=15 -> sub_add adds *caller_slot (77) = 92 -> caller adds R6 (100) + slot (77) = 269
+    assert res.r0 == 269u64
+}
+
+test "ELF .text subprogram relocations link, deduplicate, and resolve maps inside subprograms" {
+    let main_b = ebpf.ProgramBuilder.new("entry", "xdp")
+    main_b.mov64_imm(.R1, 0)
+    main_b.call_subprog_sym("bump_counter")
+    main_b.mov64_imm(.R1, 0)
+    main_b.call_subprog_sym("bump_counter")
+    main_b.exit()
+
+    let sub_b = ebpf.ProgramBuilder.new("bump_counter", ".text")
+    sub_b.stx(.W, .R10, -4i16, .R1)
+    sub_b.ld_map_fd(.R1, "counts")
+    sub_b.mov64_reg(.R2, .R10)
+    sub_b.add64_imm(.R2, -4)
+    sub_b.call_helper(.MapLookupElem)
+    let miss = sub_b.label()
+    sub_b.jmp_imm(.Jeq, .R0, 0, miss)
+    sub_b.ldx(.Dw, .R1, .R0, 0i16)
+    sub_b.add64_imm(.R1, 1)
+    sub_b.stx(.Dw, .R0, 0i16, .R1)
+    sub_b.mov64_reg(.R0, .R1)
+    sub_b.exit()
+    sub_b.bind(miss)
+    sub_b.mov64_imm(.R0, 0)
+    sub_b.exit()
+
+    let ob = ebpf.ObjectBuilder.new()
+    ob.add_program(main_b.build()?)
+    ob.add_program(sub_b.build()?)
+    ob.add_map(ebpf.MapDef { name: "counts", map_type: .Array, key_size: 4, value_size: 8, max_entries: 1 })
+    let elf = ob.build_elf()?
+
+    let k = ebpf.VmKernel.new()
+    let app = ebpf.EbpfLoader.new().load_elf_vm(mut k, elf.view_of())?
+    let res = app.test_run_vm(mut k, "entry", [], [])?
+    assert res.r0 == 2u64
+    assert app.map_get_vm<u32, u64>(k, "counts", 0u32)? == .Some(2u64)
+}
+
+test "preverifier rejects recursive BPF-to-BPF calls and call chains deeper than 8 frames" {
+    // Direct recursion: sub calls itself.
+    let rec = ebpf.ProgramBuilder.new("rec", "socket")
+    let f = rec.label()
+    rec.call_subprog(f)
+    rec.exit()
+    rec.bind(f)
+    rec.call_subprog(f)
+    rec.exit()
+    assert (try rec.build()) is .Err(.VerifyFailed { .. })
+
+    // 9 active frames (main + 8 nested callees) exceeds Linux MAX_CALL_FRAMES = 8.
+    let deep = ebpf.ProgramBuilder.new("deep", "socket")
+    let lbls: Vec<ebpf.Label> = []
+    for _ in 0u64..8u64 { lbls.push(deep.label()) }
+    deep.call_subprog(lbls[0])
+    deep.exit()
+    for i in 0u64..7u64 {
+        deep.bind(lbls[i])
+        deep.call_subprog(lbls[i + 1u64])
+        deep.exit()
+    }
+    deep.bind(lbls[7])
+    deep.mov64_imm(.R0, 1)
+    deep.exit()
+    assert (try deep.build()) is .Err(.VerifyFailed { .. })
+}
+
+test "VmMap delete and LRU eviction tombstone slots instead of aliasing held pointers" {
+    // 1. Hash map: deleting key 1 keeps held pointer to key 2 valid, and new key 3 respects max_entries.
+    let map_def = ebpf.MapDef { name: "h", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 2u32 }
+    let b = ebpf.ProgramBuilder.new("hash_stable", "socket")
+    let fail_lbl = b.label()
+    // Lookup key 1 -> r6, lookup key 2 -> r7
+    b.st_imm(.W, .R10, -4i16, 1i32)
+    b.ld_map_fd(.R1, "h")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -4i32)
+    b.call_helper(.MapLookupElem)
+    b.jmp_imm(.Jeq, .R0, 0i32, fail_lbl)
+    b.mov64_reg(.R6, .R0)
+
+    b.st_imm(.W, .R10, -4i16, 2i32)
+    b.ld_map_fd(.R1, "h")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -4i32)
+    b.call_helper(.MapLookupElem)
+    b.jmp_imm(.Jeq, .R0, 0i32, fail_lbl)
+    b.mov64_reg(.R7, .R0)
+
+    // Delete key 1
+    b.st_imm(.W, .R10, -4i16, 1i32)
+    b.ld_map_fd(.R1, "h")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -4i32)
+    b.call_helper(.MapDeleteElem)
+
+    // Insert key 3 = 300 (fits in max_entries = 2)
+    b.st_imm(.W, .R10, -4i16, 3i32)
+    b.st_imm(.Dw, .R10, -16i16, 300i32)
+    b.ld_map_fd(.R1, "h")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -4i32)
+    b.mov64_reg(.R3, .R10)
+    b.add64_imm(.R3, -16i32)
+    b.mov64_imm(.R4, 0i32)
+    b.call_helper(.MapUpdateElem)
+    b.jmp_imm(.Jne, .R0, 0i32, fail_lbl)
+
+    // Insert key 4 = 400 must fail with -7 (-E2BIG)
+    b.st_imm(.W, .R10, -4i16, 4i32)
+    b.st_imm(.Dw, .R10, -16i16, 400i32)
+    b.ld_map_fd(.R1, "h")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -4i32)
+    b.mov64_reg(.R3, .R10)
+    b.add64_imm(.R3, -16i32)
+    b.mov64_imm(.R4, 0i32)
+    b.call_helper(.MapUpdateElem)
+    b.jmp_imm(.Jne, .R0, -7i32, fail_lbl)
+
+    // Held pointer r7 must still read key 2's value (200)
+    b.ldx(.Dw, .R0, .R7, 0i16)
+    b.exit()
+    b.bind(fail_lbl)
+    b.mov64_imm(.R0, 999i32)
+    b.exit()
+
+    let p_stable = b.build()?
+    let _ = p_stable.patch_map_fd("h", 10i32)?
+    let m1 = ebpf.VmMap.new(10i32, map_def)
+    assert m1.update(ebpf.Struct.to_ebpf_bytes(1u32).view_of(), ebpf.Struct.to_ebpf_bytes(100u64).view_of(), 0u64) == 0i64
+    assert m1.update(ebpf.Struct.to_ebpf_bytes(2u32).view_of(), ebpf.Struct.to_ebpf_bytes(200u64).view_of(), 0u64) == 0i64
+    let maps1: Vec<ebpf.VmMap> = [move m1]
+    let res1 = ebpf.vm_exec(p_stable.insns.view_of(), [], [], mut maps1, ebpf.VmConfig {})?
+    assert res1.r0 == 200u64
+
+    // 2. Hash map: reading a held pointer to deleted key 1 after inserting key 3 faults instead of aliasing key 3.
+    let b2 = ebpf.ProgramBuilder.new("hash_dangling", "socket")
+    let f2 = b2.label()
+    b2.st_imm(.W, .R10, -4i16, 1i32)
+    b2.ld_map_fd(.R1, "h")
+    b2.mov64_reg(.R2, .R10)
+    b2.add64_imm(.R2, -4i32)
+    b2.call_helper(.MapLookupElem)
+    b2.jmp_imm(.Jeq, .R0, 0i32, f2)
+    b2.mov64_reg(.R6, .R0)
+    b2.st_imm(.W, .R10, -4i16, 1i32)
+    b2.ld_map_fd(.R1, "h")
+    b2.mov64_reg(.R2, .R10)
+    b2.add64_imm(.R2, -4i32)
+    b2.call_helper(.MapDeleteElem)
+    b2.st_imm(.W, .R10, -4i16, 3i32)
+    b2.st_imm(.Dw, .R10, -16i16, 300i32)
+    b2.ld_map_fd(.R1, "h")
+    b2.mov64_reg(.R2, .R10)
+    b2.add64_imm(.R2, -4i32)
+    b2.mov64_reg(.R3, .R10)
+    b2.add64_imm(.R3, -16i32)
+    b2.mov64_imm(.R4, 0i32)
+    b2.call_helper(.MapUpdateElem)
+    b2.ldx(.Dw, .R0, .R6, 0i16)
+    b2.exit()
+    b2.bind(f2)
+    b2.mov64_imm(.R0, 999i32)
+    b2.exit()
+
+    let p_dang = b2.build()?
+    let _ = p_dang.patch_map_fd("h", 10i32)?
+    let m2 = ebpf.VmMap.new(10i32, map_def)
+    assert m2.update(ebpf.Struct.to_ebpf_bytes(1u32).view_of(), ebpf.Struct.to_ebpf_bytes(100u64).view_of(), 0u64) == 0i64
+    assert m2.update(ebpf.Struct.to_ebpf_bytes(2u32).view_of(), ebpf.Struct.to_ebpf_bytes(200u64).view_of(), 0u64) == 0i64
+    let maps2: Vec<ebpf.VmMap> = [move m2]
+    assert (try ebpf.vm_exec(p_dang.insns.view_of(), [], [], mut maps2, ebpf.VmConfig {})) is .Err(.VmFault { .. })
+    // Even after a faulting vm_exec, defer compacts tombstones and restores host non-tombstone mode.
+    assert maps2[0].keys.len() == 2u64
+    assert maps2[0].delete(ebpf.Struct.to_ebpf_bytes(2u32).view_of()) == 0i64
+    assert maps2[0].keys.len() == 1u64
+
+    // 3. LRU hash map: evicting key 2 tombstones its slot so held pointer to key 2 faults instead of aliasing key 3.
+    let lru_def = ebpf.MapDef { name: "lru", map_type: .LruHash, key_size: 4u32, value_size: 8u32, max_entries: 2u32 }
+    let b3 = ebpf.ProgramBuilder.new("lru_dangling", "socket")
+    let f3 = b3.label()
+    // Lookup key 2 -> r6 (held)
+    b3.st_imm(.W, .R10, -4i16, 2i32)
+    b3.ld_map_fd(.R1, "lru")
+    b3.mov64_reg(.R2, .R10)
+    b3.add64_imm(.R2, -4i32)
+    b3.call_helper(.MapLookupElem)
+    b3.jmp_imm(.Jeq, .R0, 0i32, f3)
+    b3.mov64_reg(.R6, .R0)
+    // Touch key 1 so key 2 is LRU
+    b3.st_imm(.W, .R10, -4i16, 1i32)
+    b3.ld_map_fd(.R1, "lru")
+    b3.mov64_reg(.R2, .R10)
+    b3.add64_imm(.R2, -4i32)
+    b3.call_helper(.MapLookupElem)
+    b3.jmp_imm(.Jeq, .R0, 0i32, f3)
+    // Insert key 3 -> evicts key 2
+    b3.st_imm(.W, .R10, -4i16, 3i32)
+    b3.st_imm(.Dw, .R10, -16i16, 300i32)
+    b3.ld_map_fd(.R1, "lru")
+    b3.mov64_reg(.R2, .R10)
+    b3.add64_imm(.R2, -4i32)
+    b3.mov64_reg(.R3, .R10)
+    b3.add64_imm(.R3, -16i32)
+    b3.mov64_imm(.R4, 0i32)
+    b3.call_helper(.MapUpdateElem)
+    // Reading evicted pointer r6 must fault rather than reading 300
+    b3.ldx(.Dw, .R0, .R6, 0i16)
+    b3.exit()
+    b3.bind(f3)
+    b3.mov64_imm(.R0, 999i32)
+    b3.exit()
+
+    let p_lru = b3.build()?
+    let _ = p_lru.patch_map_fd("lru", 11i32)?
+    let m3 = ebpf.VmMap.new(11i32, lru_def)
+    assert m3.update(ebpf.Struct.to_ebpf_bytes(1u32).view_of(), ebpf.Struct.to_ebpf_bytes(100u64).view_of(), 0u64) == 0i64
+    assert m3.update(ebpf.Struct.to_ebpf_bytes(2u32).view_of(), ebpf.Struct.to_ebpf_bytes(200u64).view_of(), 0u64) == 0i64
+    let maps3: Vec<ebpf.VmMap> = [move m3]
+    assert (try ebpf.vm_exec(p_lru.insns.view_of(), [], [], mut maps3, ebpf.VmConfig {})) is .Err(.VmFault { .. })
+    assert maps3[0].lookup(ebpf.Struct.to_ebpf_bytes(2u32).view_of()) is .None
+    assert maps3[0].lookup(ebpf.Struct.to_ebpf_bytes(1u32).view_of()) == .Some(ebpf.Struct.to_ebpf_bytes(100u64))
+    assert maps3[0].lookup(ebpf.Struct.to_ebpf_bytes(3u32).view_of()) == .Some(ebpf.Struct.to_ebpf_bytes(300u64))
+}
+
+test "VM isolates callee R6-R9 across subprogram calls while preserving caller values" {
+    // 1. Subprogram reading caller's R9 (e.g. saved packet ctx) must fault as uninitialized.
+    let bad = ebpf.ProgramBuilder.new("leak_r9", "xdp")
+    let sub_bad = bad.label()
+    bad.mov64_reg(.R9, .R1)
+    bad.call_subprog(sub_bad)
+    bad.exit()
+    bad.bind(sub_bad)
+    bad.ldx(.W, .R0, .R9, 0i16)
+    bad.exit()
+    let bad_prog = bad.build()?
+    let ctx = ebpf.xdp_ctx(8u64)
+    let maps: Vec<ebpf.VmMap> = []
+    assert (try ebpf.vm_exec(bad_prog.insns.view_of(), ctx.view_of(), [0, 0, 0, 0, 0, 0, 0, 0], mut maps, ebpf.VmConfig {})) is .Err(.VmFault { .. })
+
+    // 2. Subprogram initializing its own R6-R9 succeeds and caller's R6-R9 are restored on EXIT.
+    let ok = ebpf.ProgramBuilder.new("preserve_r6_r9", "socket")
+    let sub_ok = ok.label()
+    ok.mov64_imm(.R6, 10i32)
+    ok.mov64_imm(.R7, 20i32)
+    ok.mov64_imm(.R8, 30i32)
+    ok.mov64_imm(.R9, 40i32)
+    ok.call_subprog(sub_ok)
+    ok.add64_reg(.R0, .R6)
+    ok.add64_reg(.R0, .R7)
+    ok.add64_reg(.R0, .R8)
+    ok.add64_reg(.R0, .R9)
+    ok.exit()
+    ok.bind(sub_ok)
+    ok.mov64_imm(.R6, 1i32)
+    ok.mov64_imm(.R7, 2i32)
+    ok.mov64_imm(.R8, 3i32)
+    ok.mov64_imm(.R9, 4i32)
+    ok.mov64_reg(.R0, .R6)
+    ok.add64_reg(.R0, .R7)
+    ok.add64_reg(.R0, .R8)
+    ok.add64_reg(.R0, .R9)
+    ok.exit()
+    let ok_prog = ok.build()?
+    let res = ebpf.vm_exec(ok_prog.insns.view_of(), [], [], mut maps, ebpf.VmConfig {})?
+    assert res.r0 == 110u64
+}
+
+test "VM supports packet writes through xdp_ctx and tc_ctx" {
+    let b = ebpf.ProgramBuilder.new("xdp_rewrite", "xdp")
+    let abort_lbl = b.label()
+    // Load data ([r1+0]) and data_end ([r1+4]) from Linux xdp_md layout (VM_XDP_BASE).
+    b.ldx(.W, .R2, .R1, 0i16)
+    b.ldx(.W, .R3, .R1, 4i16)
+    b.mov64_reg(.R4, .R2)
+    b.add64_imm(.R4, 8i32)
+    b.jmp_reg(.Jgt, .R4, .R3, abort_lbl)
+    // Rewrite byte 0 = 0xAB and u32 at offset 4 = 0x11223344
+    b.st_imm(.B, .R2, 0i16, 0xABi32)
+    b.mov64_imm(.R5, 0x1122_3344i32)
+    b.stx(.W, .R2, 4i16, .R5)
+    b.mov64_imm(.R0, ebpf.XDP_TX)
+    b.exit()
+    b.bind(abort_lbl)
+    b.mov64_imm(.R0, ebpf.XDP_ABORTED)
+    b.exit()
+
+    let prog = b.build()?
+    let pkt: Vec<u8> = [0, 1, 2, 3, 0, 0, 0, 0]
+    let ctx = ebpf.xdp_ctx(pkt.len())
+    let maps: Vec<ebpf.VmMap> = []
+    let res = ebpf.vm_exec(prog.insns.view_of(), ctx.view_of(), pkt.view_of(), mut maps, ebpf.VmConfig {})?
+    assert res.r0 == ebpf.XDP_TX.to_u64()
+    assert res.packet[0] == 0xABu8
+    assert res.packet[1] == 1u8
+    assert std.bytes.load_u32_le(res.packet.view_of(), 4u64) == 0x1122_3344u32
+
+    // TC context (data at offset 76) also permits in-bounds packet writes and faults out-of-bounds writes.
+    let bt = ebpf.ProgramBuilder.new("tc_rewrite", "tc")
+    bt.ldx(.W, .R2, .R1, 76i16)
+    bt.st_imm(.H, .R2, 2i16, 0x5678i32)
+    bt.mov64_imm(.R0, ebpf.TC_ACT_OK)
+    bt.exit()
+    let tc_prog = bt.build()?
+    let tc = ebpf.tc_ctx(8u64)
+    let tc_res = ebpf.vm_exec(tc_prog.insns.view_of(), tc.view_of(), pkt.view_of(), mut maps, ebpf.VmConfig {})?
+    assert tc_res.r0 == ebpf.TC_ACT_OK.to_u64()
+    assert std.bytes.load_u16_le(tc_res.packet.view_of(), 2u64) == 0x5678u16
+    assert (try ebpf.vm_exec(tc_prog.insns.view_of(), tc.view_of(), [0, 0], mut maps, ebpf.VmConfig {})) is .Err(.VmFault { .. })
+}
+
+test "pre-verifier and VM reject unknown ALU/JMP opcodes and handle diamond call graphs in linear time" {
+    let exit_insn = ebpf.Insn.raw(ebpf.BPF_JMP | ebpf.JmpOp.Exit.code(), 0u8, 0u8, 0i16, 0i32)
+    let bad_insns: Vec<ebpf.Insn> = [
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | 0xE0u8, 0u8, 0u8, 0i16, 1i32),
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | 0xF0u8, 0u8, 0u8, 0i16, 1i32),
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | 0xD0u8, 0u8, 0u8, 0i16, 24i32),
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_X | 0xD0u8, 0u8, 0u8, 0i16, 16i32),
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | 0x00u8, 0u8, 0u8, 1i16, 1i32),
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | 0xB0u8, 0u8, 0u8, 8i16, 1i32),
+        ebpf.Insn.raw(ebpf.BPF_ALU | ebpf.BPF_K | 0xE0u8, 0u8, 0u8, 0i16, 1i32),
+        ebpf.Insn.raw(ebpf.BPF_ALU | ebpf.BPF_TO_BE | 0xD0u8, 0u8, 0u8, 0i16, 24i32),
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_X | 0x80u8, 0u8, 1u8, 0i16, 0i32),
+        ebpf.Insn.raw(ebpf.BPF_JMP | ebpf.BPF_K | 0xE0u8, 0u8, 0u8, 0i16, 0i32),
+        ebpf.Insn.raw(ebpf.BPF_JMP32 | ebpf.BPF_K | 0xF0u8, 0u8, 0u8, 0i16, 0i32),
+        ebpf.Insn.raw(ebpf.BPF_JMP32 | ebpf.BPF_X | 0x00u8, 0u8, 0u8, 0i16, 0i32),
+        ebpf.Insn.raw(ebpf.BPF_JMP | ebpf.BPF_X | 0x90u8, 0u8, 0u8, 0i16, 0i32),
+        ebpf.Insn.raw(ebpf.BPF_LD | ebpf.BPF_W | ebpf.BPF_IMM, 0u8, 0u8, 0i16, 0i32),
+        ebpf.Insn.raw(ebpf.BPF_LDX | ebpf.BPF_MEMSX | ebpf.BPF_DW, 0u8, 1u8, 0i16, 0i32),
+        ebpf.Insn.raw(ebpf.BPF_LDX | ebpf.BPF_ATOMIC | ebpf.BPF_DW, 0u8, 1u8, 0i16, 0i32),
+        ebpf.Insn.raw(ebpf.BPF_STX | ebpf.BPF_ATOMIC | ebpf.BPF_B, 10u8, 1u8, -8i16, ebpf.BPF_ATOMIC_ADD),
+        ebpf.Insn.raw(ebpf.BPF_STX | ebpf.BPF_ATOMIC | ebpf.BPF_DW, 10u8, 1u8, -8i16, 0x99i32),
+    ]
+    let maps: Vec<ebpf.VmMap> = []
+    for bad in bad_insns {
+        let stream: Vec<ebpf.Insn> = [bad, exit_insn]
+        assert (try ebpf.preverify_insns(stream.view_of())) is .Err(.VerifyFailed { .. })
+        assert (try ebpf.vm_exec(stream.view_of(), [], [], mut maps, ebpf.VmConfig {})) is .Err(.VerifyFailed { .. } | .VmFault { .. })
+    }
+    // Reserved LD_IMM64 src_reg encodings (7..=15) must be rejected by preverify_insns.
+    let bad_ld64: Vec<ebpf.Insn> = [
+        ebpf.Insn.raw(ebpf.BPF_LD | ebpf.BPF_DW | ebpf.BPF_IMM, 0u8, 7u8, 0i16, 1i32),
+        ebpf.Insn.raw(0u8, 0u8, 0u8, 0i16, 0i32),
+        exit_insn,
+    ]
+    assert (try ebpf.preverify_insns(bad_ld64.view_of())) is .Err(.VerifyFailed { .. })
+
+    // Diamond call DAG: 7 levels with 6 calls per level (6^6 = 46,656 paths) verifies instantly via memoization.
+    let dag = ebpf.ProgramBuilder.new("diamond", "socket")
+    let levels: Vec<ebpf.Label> = []
+    for _ in 0u64..7u64 { levels.push(dag.label()) }
+    for _ in 0u64..6u64 { dag.call_subprog(levels[0]) }
+    dag.exit()
+    for i in 0u64..6u64 {
+        dag.bind(levels[i])
+        for _ in 0u64..6u64 { dag.call_subprog(levels[i + 1u64]) }
+        dag.exit()
+    }
+    dag.bind(levels[6])
+    dag.mov64_imm(.R0, 1i32)
+    dag.exit()
+    assert (try dag.build()).is_ok()
+}
+
+test "bpf_ringbuf_output rejects zero and oversized sizes without allocating" {
+    let rb_def = ebpf.MapDef { name: "rb", map_type: .RingBuf, key_size: 0u32, value_size: 0u32, max_entries: 64u32 }
+    // Helper builder that outputs `size` bytes from stack [-16] and returns the helper rc in r0.
+    let sizes: Vec<(u64, i64, u64)> = [
+        (0u64, -22i64, 0u64),
+        (65u64, -7i64, 0u64),
+        (0xFFFF_FFFF_FFFF_FFFFu64, -7i64, 0u64),
+        (8u64, 0i64, 1u64),
+    ]
+    for (sz, expected_rc, expected_events) in sizes {
+        let b = ebpf.ProgramBuilder.new("rb_check", "socket")
+        b.st_imm(.Dw, .R10, -16i16, 42i32)
+        b.ld_map_fd(.R1, "rb")
+        b.mov64_reg(.R2, .R10)
+        b.add64_imm(.R2, -16i32)
+        b.ld_imm64(.R3, sz)
+        b.mov64_imm(.R4, 0i32)
+        b.call_helper(.RingbufOutput)
+        b.exit()
+        let prog = b.build()?
+        let _ = prog.patch_map_fd("rb", 10i32)?
+        let maps: Vec<ebpf.VmMap> = [ebpf.VmMap.new(10i32, rb_def)]
+        let res = ebpf.vm_exec(prog.insns.view_of(), [], [], mut maps, ebpf.VmConfig {})?
+        assert res.r0 == expected_rc.to_u64()
+        assert maps[0].events.len() == expected_events
+    }
+}
+
+test "VmKernel uses positive errno codes and EbpfLoader cleans up on mid-load failure" {
+    let k = ebpf.VmKernel.new()
+    assert (try k.map_lookup(99i32, [0, 0, 0, 0])) is .Err(.KernelError { code: 9, .. })
+    assert (try k.map_update(99i32, [0, 0, 0, 0], [0, 0, 0, 0], 0u64)) is .Err(.KernelError { code: 9, .. })
+    assert (try k.map_delete(99i32, [0, 0, 0, 0])) is .Err(.KernelError { code: 9, .. })
+    assert (try k.prog_run(99i32, [], [])) is .Err(.KernelError { code: 9, .. })
+    assert (try k.prog_attach(99i32, "lo")) is .Err(.KernelError { code: 9, .. })
+    assert (try k.prog_detach(99u64)) is .Err(.KernelError { code: 2, .. })
+    assert (try k.ringbuf_drain(99i32)) is .Err(.KernelError { code: 9, .. })
+
+    let mfd = k.map_create(ebpf.MapDef { name: "t", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 1u32 })
+    assert (try k.map_delete(mfd, [1, 0, 0, 0])) is .Err(.KernelError { code: 2, .. })
+    assert (try k.map_update(mfd, [1], [0, 0, 0, 0, 0, 0, 0, 0], 0u64)) is .Err(.KernelError { code: 22, .. })
+    k.map_close(mfd)
+    assert (try k.map_lookup(mfd, [1, 0, 0, 0])) is .Err(.KernelError { code: 9, .. })
+
+    // Mid-load failure in load_object_vm must close already-created maps and already-loaded programs.
+    let ok_b = ebpf.ProgramBuilder.new("good_prog", "xdp")
+    ok_b.ld_map_fd(.R1, "m1")
+    ok_b.mov64_imm(.R0, ebpf.XDP_PASS)
+    ok_b.exit()
+    let ok_prog = ok_b.build()?
+
+    let bad_b = ebpf.ProgramBuilder.new("bad_prog", "xdp")
+    bad_b.ld_map_fd(.R1, "missing_map")
+    bad_b.mov64_imm(.R0, ebpf.XDP_PASS)
+    bad_b.exit()
+    let bad_prog = bad_b.build()?
+
+    let obj = ebpf.EbpfObject {
+        license: "GPL",
+        programs: [move ok_prog, move bad_prog],
+        maps: [
+            ebpf.MapDef { name: "m1", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+            ebpf.MapDef { name: "m2", map_type: .Array, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+        ],
+        globals: [],
+        btf: [],
+    }
+    let k2 = ebpf.VmKernel.new()
+    assert (try ebpf.EbpfLoader.new().load_object_vm(mut k2, obj)) is .Err(.MissingMap { .. })
+    // FDs 10 (m1), 11 (m2), and 12 (good_prog) must all have been cleaned up.
+    assert (try k2.map_lookup(10i32, [0, 0, 0, 0])) is .Err(.KernelError { code: 9, .. })
+    assert (try k2.map_lookup(11i32, [0, 0, 0, 0])) is .Err(.KernelError { code: 9, .. })
+    assert (try k2.prog_run(12i32, [], [])) is .Err(.KernelError { code: 9, .. })
+}
+
+test "RFC 9669 v4 encodings pass preverify_insns while unimplemented ones fault cleanly in VM" {
+    let exit_insn = ebpf.Insn.raw(ebpf.BPF_JMP | ebpf.JmpOp.Exit.code(), 0u8, 0u8, 0i16, 0i32)
+    let mov_r0 = ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | ebpf.AluOp.Mov.code(), 0u8, 0u8, 0i16, 10i32)
+    let mov_r1 = ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | ebpf.AluOp.Mov.code(), 1u8, 0u8, 0i16, -2i32)
+    let maps: Vec<ebpf.VmMap> = []
+
+    // 1. Valid RFC 9669 encodings that preverify_insns accepts and vm_exec faults on instead of misexecuting:
+    let v4_streams: Vec<Vec<ebpf.Insn>> = [
+        // ALU64 | END (BSWAP16, 0xD7)
+        [mov_r0, ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_TO_LE | 0xD0u8, 0u8, 0u8, 0i16, 16i32), exit_insn],
+        // LDX | MEMSX (sign-extending halfword load from stack)
+        [ebpf.Insn.raw(ebpf.BPF_LDX | ebpf.BPF_MEMSX | ebpf.BPF_H, 0u8, 10u8, -8i16, 0i32), exit_insn],
+        // ALU64 | DIV with off=1 (SDIV)
+        [mov_r0, ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | ebpf.AluOp.Div.code(), 0u8, 0u8, 1i16, -2i32), exit_insn],
+        // ALU64 | MOV with off=8 (MOVSX)
+        [mov_r1, ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_X | ebpf.AluOp.Mov.code(), 0u8, 1u8, 8i16, 0i32), exit_insn],
+        // ALU32 | MOV with off=8 (MOVSX32)
+        [mov_r1, ebpf.Insn.raw(ebpf.BPF_ALU | ebpf.BPF_X | ebpf.AluOp.Mov.code(), 0u8, 1u8, 8i16, 0i32), exit_insn],
+        // LD_IMM64 with src=BPF_PSEUDO_MAP_VALUE (2) must not execute as raw immediate
+        [
+            ebpf.Insn.raw(ebpf.BPF_LD | ebpf.BPF_DW | ebpf.BPF_IMM, 0u8, ebpf.BPF_PSEUDO_MAP_VALUE, 0i16, 10i32),
+            ebpf.Insn.raw(0u8, 0u8, 0u8, 0i16, 4i32),
+            exit_insn,
+        ],
+    ]
+    for stream in v4_streams {
+        assert (try ebpf.preverify_insns(stream.view_of())).is_ok()
+        assert (try ebpf.vm_exec(stream.view_of(), [], [], mut maps, ebpf.VmConfig {})) is .Err(.VmFault { .. })
+    }
+
+    // 2. BPF_JMP32 | BPF_JA (0x06) with displacement in imm passes preverify and jumps cleanly in VM.
+    let jmp32_ja: Vec<ebpf.Insn> = [
+        ebpf.Insn.raw(ebpf.BPF_JMP32 | ebpf.JmpOp.Ja.code(), 0u8, 0u8, 0i16, 1i32),
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | ebpf.AluOp.Mov.code(), 0u8, 0u8, 0i16, 99i32),
+        ebpf.Insn.raw(ebpf.BPF_ALU64 | ebpf.BPF_K | ebpf.AluOp.Mov.code(), 0u8, 0u8, 0i16, 42i32),
+        exit_insn,
+    ]
+    assert (try ebpf.preverify_insns(jmp32_ja.view_of())).is_ok()
+    assert ebpf.vm_exec(jmp32_ja.view_of(), [], [], mut maps, ebpf.VmConfig {})?.r0 == 42u64
+
+    // 3. LD_IMM64 with non-zero reserved fields in its second slot is rejected by preverify_insns.
+    let bad_ldimm64: Vec<ebpf.Insn> = [
+        ebpf.Insn.raw(ebpf.BPF_LD | ebpf.BPF_DW | ebpf.BPF_IMM, 0u8, 0u8, 0i16, 1i32),
+        ebpf.Insn.raw(1u8, 0u8, 0u8, 0i16, 0i32),
+        exit_insn,
+    ]
+    assert (try ebpf.preverify_insns(bad_ldimm64.view_of())) is .Err(.VerifyFailed { .. })
+}
+
+test "host VmMap churn stays bounded without accumulating tombstones" {
+    let hash_def = ebpf.MapDef { name: "h", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 }
+    let hm = ebpf.VmMap.new(10i32, hash_def)
+    for i in 0u32..100u32 {
+        let kb = ebpf.Struct.to_ebpf_bytes(i)
+        let vb = ebpf.Struct.to_ebpf_bytes(i.to_u64() * 10u64)
+        assert hm.update(kb.view_of(), vb.view_of(), ebpf.BPF_ANY) == 0i64
+        assert hm.delete(kb.view_of()) == 0i64
+    }
+    assert hm.keys.len() == 0u64
+    assert hm.values.len() == 0u64
+
+    let lru_def = ebpf.MapDef { name: "lru", map_type: .LruHash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 }
+    let lm = ebpf.VmMap.new(11i32, lru_def)
+    for i in 0u32..100u32 {
+        let kb = ebpf.Struct.to_ebpf_bytes(i)
+        let vb = ebpf.Struct.to_ebpf_bytes(i.to_u64())
+        assert lm.update(kb.view_of(), vb.view_of(), ebpf.BPF_ANY) == 0i64
+    }
+    assert lm.keys.len() == 4u64
+    assert lm.values.len() == 4u64
+    // Only the last 4 keys (96..99) remain live.
+    assert lm.lookup(ebpf.Struct.to_ebpf_bytes(0u32).view_of()) is .None
+    assert lm.lookup(ebpf.Struct.to_ebpf_bytes(99u32).view_of()) is .Some
+}
+
+test "bpf_ringbuf_output enforces RingBuf map type and cumulative ring capacity until drained" {
+    let rb_def = ebpf.MapDef { name: "rb", map_type: .RingBuf, key_size: 0u32, value_size: 0u32, max_entries: 64u32 }
+    let hash_def = ebpf.MapDef { name: "rb", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 64u32 }
+
+    let b = ebpf.ProgramBuilder.new("rb_emit8", "socket")
+    b.st_imm(.Dw, .R10, -16i16, 77i32)
+    b.ld_map_fd(.R1, "rb")
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -16i32)
+    b.mov64_imm(.R3, 8i32)
+    b.mov64_imm(.R4, 0i32)
+    b.call_helper(.RingbufOutput)
+    b.exit()
+    let prog = b.build()?
+    let _ = prog.patch_map_fd("rb", 10i32)?
+
+    // Non-RingBuf map returns -22 (-EINVAL).
+    let wrong_maps: Vec<ebpf.VmMap> = [ebpf.VmMap.new(10i32, hash_def)]
+    assert ebpf.vm_exec(prog.insns.view_of(), [], [], mut wrong_maps, ebpf.VmConfig {})?.r0 == (-22i64).to_u64()
+
+    // RingBuf of 64 bytes fits 4 records of 8B payload + 8B header = 16B each; 5th returns -11 (-EAGAIN).
+    let k = ebpf.VmKernel.new()
+    let rb_fd = k.map_create(rb_def)
+    let p_k = b_rb_prog("rb", 8i32)?
+    let _ = p_k.patch_map_fd("rb", rb_fd)?
+    let pfd = k.prog_load(p_k)?
+    for _ in 0u64..4u64 {
+        assert k.prog_run(pfd, [], [])?.r0 == 0u64
+    }
+    assert k.prog_run(pfd, [], [])?.r0 == (-11i64).to_u64()
+    let drained = k.ringbuf_drain(rb_fd)?
+    assert drained.len() == 4u64
+    // After draining, ring capacity is freed and emitting succeeds again.
+    assert k.prog_run(pfd, [], [])?.r0 == 0u64
+    assert k.ringbuf_drain(rb_fd)?.len() == 1u64
+}
+
+priv fn b_rb_prog(map_name: str, sz: i32) -> ebpf.CompiledProgram fails { ebpf.Error } {
+    let b = ebpf.ProgramBuilder.new("rb_emit", "socket")
+    b.st_imm(.Dw, .R10, -16i16, 77i32)
+    b.ld_map_fd(.R1, map_name)
+    b.mov64_reg(.R2, .R10)
+    b.add64_imm(.R2, -16i32)
+    b.mov64_imm(.R3, sz)
+    b.mov64_imm(.R4, 0i32)
+    b.call_helper(.RingbufOutput)
+    b.exit()
+    b.build()?
+}
+
+test "EbpfLoader.load_object_vm rejects duplicate map and program names without leaking FDs" {
+    let b1 = ebpf.ProgramBuilder.new("dup_prog", "xdp")
+    b1.mov64_imm(.R0, ebpf.XDP_PASS)
+    b1.exit()
+    let p1 = b1.build()?
+
+    // Duplicate map name fails MalformedElf and closes the first created map FD (10).
+    let dup_maps = ebpf.EbpfObject {
+        license: "GPL",
+        programs: [p1.clone()],
+        maps: [
+            ebpf.MapDef { name: "m", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+            ebpf.MapDef { name: "m", map_type: .Array, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+        ],
+        globals: [],
+        btf: [],
+    }
+    let k1 = ebpf.VmKernel.new()
+    assert (try ebpf.EbpfLoader.new().load_object_vm(mut k1, dup_maps)) is .Err(.MalformedElf { .. })
+    assert (try k1.map_lookup(10i32, [0, 0, 0, 0])) is .Err(.KernelError { code: 9, .. })
+
+    // Duplicate program name fails MalformedElf and closes created map FD (10) and first program FD (11).
+    let dup_progs = ebpf.EbpfObject {
+        license: "GPL",
+        programs: [p1.clone(), p1],
+        maps: [
+            ebpf.MapDef { name: "m", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+        ],
+        globals: [],
+        btf: [],
+    }
+    let k2 = ebpf.VmKernel.new()
+    assert (try ebpf.EbpfLoader.new().load_object_vm(mut k2, dup_progs)) is .Err(.MalformedElf { .. })
+    assert (try k2.map_lookup(10i32, [0, 0, 0, 0])) is .Err(.KernelError { code: 9, .. })
+    assert (try k2.prog_run(11i32, [], [])) is .Err(.KernelError { code: 9, .. })
+}

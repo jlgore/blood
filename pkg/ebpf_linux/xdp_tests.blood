@@ -1,0 +1,236 @@
+namespace ebpf_linux
+
+priv fn refused(p: ebpf.CompiledProgram) -> bool needs { Sys, std.os.Libc } fails { ebpf.Error } {
+    try {
+        let prog = load_xdp(p)?
+        Xdp.close(move prog)
+        false
+    } catch {
+        ebpf.Error.MalformedElf { .. } => true
+        err => fail err
+    }
+}
+
+test "XDP rejects non-XDP programs and unresolved loads before invoking Linux" {
+    provide { Sys, std.os.Libc } {
+        let b = ebpf.ProgramBuilder.new("filter", "socket")
+        b.mov64_imm(.R0, 2)
+        b.exit()
+        let p = b.build()?
+        assert refused(p)?
+        let m = ebpf.ProgramBuilder.new("maps", "xdp")
+        m.ld_map_fd(.R1, "counts")
+        m.mov64_imm(.R0, 2)
+        m.exit()
+        let map_prog = m.build()?
+        assert refused(map_prog)?
+        map_prog.relocs = []
+        assert refused(map_prog)?
+        let g = ebpf.ProgramBuilder.new("globals", "xdp")
+        g.ld_const_u64(.R0, "verdict", 2)
+        g.exit()
+        assert refused(g.build()?)?
+    }
+}
+
+test "XDP distinguishes permission failure from verifier diagnostics" {
+    let denied = kernel_error("BPF_PROG_LOAD", -1, "")
+    assert denied is .KernelError { code: 1, reason: "BPF_PROG_LOAD: permission denied (errno 1)" }
+    let rejected = kernel_error("BPF_PROG_LOAD", -13, "R2 !read_ok")
+    assert rejected is .KernelError { code: 13, reason: "BPF_PROG_LOAD: verifier rejected the program (errno 13)\nR2 !read_ok" }
+}
+
+test "Linux validates map dimensions, names, and relocation ownership before loading" {
+    let b = ebpf.ProgramBuilder.new("probe", "xdp")
+    b.ld_map_fd(.R1, "counts")
+    b.mov64_imm(.R0, 2)
+    b.exit()
+    let m = ebpf.MapDef { name: "counts", map_type: .Array, key_size: 4, value_size: 8, max_entries: 1 }
+    let obj = ebpf.EbpfObject { programs: [b.build()?], maps: [], globals: [], license: "MIT", btf: [] }
+    assert (try validate_object(obj)) is .Err(.MissingMap { .. })
+    obj.maps.push(m.clone())
+    assert (try validate_object(obj, false, true)) is .Err(.MalformedElf { .. })
+    obj.big_endian = true
+    validate_object(obj, false, true)?
+    assert (try validate_object(obj)) is .Err(.MalformedElf { .. })
+    obj.big_endian = false
+    validate_object(obj)?
+    obj.maps[0].key_size = 8
+    assert (try validate_object(obj)) is .Err(.MalformedElf { .. })
+    obj.maps[0].key_size = 4
+    obj.maps.push(m)
+    assert (try validate_object(obj)) is .Err(.MalformedElf { .. })
+    obj.maps[1] = ebpf.MapDef { name: "events", map_type: .RingBuf, key_size: 0, value_size: 0, max_entries: 12288 }
+    assert (try validate_object(obj)) is .Err(.MalformedElf { .. })
+    obj.maps[1].max_entries = 65536
+    validate_object(obj)?
+    obj.programs[0].relocs = []
+    assert (try validate_object(obj)) is .Err(.MalformedElf { .. })
+    assert (try check_width(4, 8)) is .Err(.InvalidSize { expected: 4, actual: 8 })
+}
+
+test "TC and XDP loaders reject mismatched context types before loading" {
+    let b = ebpf.ProgramBuilder.new("probe", "tc/egress")
+    b.mov64_imm(.R0, 0)
+    b.exit()
+    let obj = ebpf.EbpfObject { programs: [b.build()?], maps: [], globals: [], license: "MIT", btf: [] }
+    validate_object(obj, true)?
+    assert (try validate_object(obj)) is .Err(.MalformedElf { .. })
+    obj.programs[0].section = "xdp"
+    assert (try validate_object(obj, true)) is .Err(.MalformedElf { .. })
+    obj.programs[0].prog_type = .Xdp
+    validate_object(obj)?
+    assert (try validate_object(obj, true)) is .Err(.MalformedElf { .. })
+}
+
+test "TC validation and entry_program resolve tc/egress when a .text subprogram comes first" {
+    let sub = ebpf.ProgramBuilder.new("helper", ".text")
+    sub.mov64_imm(.R0, 0)
+    sub.exit()
+    let main = ebpf.ProgramBuilder.new("egress_prog", "tc/egress")
+    main.call_subprog_sym("helper")
+    main.exit()
+    let obj = ebpf.EbpfObject { programs: [sub.build()?, main.build()?], maps: [], globals: [], license: "MIT", btf: [] }
+    assert obj.programs[0].section == ".text"
+    validate_object(obj, true)?
+    let entry = entry_program(obj)?
+    assert entry.name == "egress_prog"
+    assert entry.section == "tc/egress"
+    assert entry.prog_type is .SchedCls
+    let only_sub = ebpf.EbpfObject { programs: [obj.programs[0].clone(), obj.programs[0].clone()], maps: [], globals: [], license: "MIT", btf: [] }
+    assert (try entry_program(only_sub)) is .Err(.MalformedElf { .. })
+}
+
+test "busy ring yields after 4096 events and resumes at the next record" {
+    // Use a regular file for the two 4 KiB control pages and non-wrapping
+    // records. This exercises the native mmap reader without BPF privileges.
+    if !std.os.linux() || !(std.os.host_cpu() is .X86_64) { return }
+    provide { Sys, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood_ring")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = std.path.join(dir, "events")
+        let fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT, 384u32)?
+        let program = Xdp { fd: move fd, maps: [] }
+        defer Xdp.close(move program)
+        let image = Vec.zeroed_u8(8192 + 2 * 131072)
+        image.put_u64_le(4096, 4097 * 16)
+        for i in 0u64..4097u64 {
+            let offset = 8192 + i * 16
+            image.put_u32_le(offset, 8)
+            image.put_u64_le(offset + 8, i)
+        }
+        std.os.write_all(program.fd, image.view_of())?
+        let def = ebpf.MapDef { name: "events", map_type: .RingBuf, key_size: 0, value_size: 0, max_entries: 131072 }
+        let map_fd = std.os.open(path, std.os.O_RDWR, 0u32)?
+        let raw = std.os.into_raw(move map_fd)
+        program.maps.push(OwnedMap { fd: raw, def })
+        let ring = 0u64
+        assert Sys.ring_open(raw, 131072, mut ring) == 0
+        program.maps[0].ring = ring
+        let first = program.ringbuf_drain<u64>("events")?
+        assert first.len() == 4096
+        for i in 0u64..4096u64 { assert first[i] == i }
+        let rest = program.ringbuf_drain<u64>("events")?
+        assert rest.len() == 1 && rest[0] == 4096
+        assert program.ringbuf_drain<u64>("events")?.len() == 0
+    }
+}
+
+priv fn linux_core_sample(relocate: bool) -> Vec<u8> fails { ebpf.Error, std.Malformed } {
+    let p = ebpf.ProgramBuilder.new("read_value", "xdp")
+    p.ldx(.W, .R0, .R1, 0i16)
+    p.exit()
+    let obj = ebpf.ObjectBuilder.new()
+    obj.add_program(p.build()?)
+    if relocate {
+        let local = ebpf.BtfBuilder.new()
+        assert local.intern_str("xdp") == 1u32
+        assert local.intern_str("0:0") == 5u32
+        let id = local.add_struct(ebpf.StructLayout {
+            name: "Sample", size: 4, align: 4,
+            fields: [ebpf.FieldMeta { name: "value", offset: 0, size: 4, signed: false }],
+        })
+        assert id == 2u32
+        obj.set_btf(local.finish())
+        // BTF.ext v1, one FIELD_BYTE_OFFSET record for instruction zero.
+        obj.set_btf_ext(std.text.from_hex("9feb01002000000000000000000000000000000000000000000000001c00000010000000010000000100000000000000020000000500000000000000")?)
+    }
+    obj.build_elf()?
+}
+
+test "Linux ELF parsing only requires vmlinux BTF for CO-RE and uses its target offset" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let plain = linux_core_sample(false)?
+        let original = parse_object(plain.view_of())?
+        assert original.programs[0].insns[0].off == 0
+        let elf = linux_core_sample(true)?
+        let missing = try { let _ = parse_object(elf.view_of())?; false } catch {
+            std.sys.IoError { .. } => true
+            err => fail err
+        }
+        assert missing
+        std.sys.Fs.make_dir_all("/sys/kernel/btf")?
+        std.sys.Fs.write("/sys/kernel/btf/vmlinux", [0u8])?
+        let malformed = try { let _ = parse_object(elf.view_of())?; false } catch {
+            ebpf.Error.MalformedBtf { .. } => true
+            err => fail err
+        }
+        assert malformed
+        let target = ebpf.BtfBuilder.new()
+        let _ = target.add_struct(ebpf.StructLayout {
+            name: "Sample", size: 12, align: 4,
+            fields: [ebpf.FieldMeta { name: "value", offset: 8, size: 4, signed: false }],
+        })
+        std.sys.Fs.write("/sys/kernel/btf/vmlinux", target.finish())?
+        let relocated = parse_object(elf.view_of())?
+        assert relocated.programs[0].insns[0].off == 8
+    }
+}
+
+test "Linux split BTF resolves module names and base type IDs in the same record" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let base = ebpf.BtfBuilder.new()
+        let int_id = base.add_int("int", 4, false)
+        let field_name = base.intern_str("value")
+        let bytes = base.finish()
+        let strings = ebpf.parse_btf_header(bytes.view_of())?.str_len
+        std.sys.Fs.make_dir_all("/sys/kernel/btf")?
+        std.sys.Fs.write("/sys/kernel/btf/vmlinux", bytes)?
+        let split = binfmt.ByteSink.with_capacity(55)
+        split.push_u16_le(ebpf.BTF_MAGIC)
+        split.push_u8(1)
+        split.push_u8(0)
+        split.push_u32_le(24)
+        split.push_u32_le(0)
+        split.push_u32_le(24)
+        split.push_u32_le(24)
+        split.push_u32_le(7)
+        split.push_u32_le(strings)
+        split.push_u32_le(0x04000001)
+        split.push_u32_le(12)
+        split.push_u32_le(field_name)
+        split.push_u32_le(int_id)
+        split.push_u32_le(64)
+        split.push_bytes(std.bytes.of_str("Sample").view_of())
+        split.push_u8(0)
+        std.sys.Fs.write("/sys/kernel/btf/sample_mod", split.into_vec())?
+        let target = module_btf("sample_mod")?
+        let elf = linux_core_sample(true)?
+        let obj = ebpf.parse_core_object(elf.view_of(), target.view_of())?
+        assert obj.programs[0].insns[0].off == 8
+        let discovered = parse_object(elf.view_of())?
+        assert discovered.programs[0].insns[0].off == 8
+        let duplicate = std.sys.Fs.read("/sys/kernel/btf/sample_mod")?
+        std.sys.Fs.write("/sys/kernel/btf/second", duplicate)?
+        let ambiguous = try { let _ = parse_object(elf.view_of())?; false } catch {
+            ebpf.Error.MalformedBtf { .. } => true
+            err => fail err
+        }
+        assert ambiguous
+        let invalid = try { let _ = module_btf("../sample_mod")?; false } catch {
+            ebpf.Error.MalformedBtf { .. } => true
+            err => fail err
+        }
+        assert invalid
+    }
+}

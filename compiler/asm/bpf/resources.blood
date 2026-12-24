@@ -1,0 +1,707 @@
+/// Derived wrappers carry literal calls to ebpf.resource_marker,
+/// ebpf.resource_read_marker, ebpf.type_marker, or ebpf.core_marker. Only qualified marker
+/// identities are recognized. The wrapper method name carries no meaning.
+namespace compiler
+
+/// Resources used by one or more lowered entries. Start with BpfResources.new().
+pub struct BpfResources {
+    priv big_endian: bool = false
+    pub maps: Vec<ebpf.MapDef> = []
+    pub globals: Vec<ebpf.GlobalDef> = []
+    priv event_sizes: Map<str, u32> = Map.new()
+    priv core_layouts: Vec<BpfCoreLayout> = []
+    priv core_sites: Vec<BpfCoreSite> = []
+    priv query_btf: ebpf.BtfBuilder = ebpf.BtfBuilder.new()
+    priv query_ids: Map<str, u32> = Map.new()
+}
+
+pub fn BpfResources.new(big_endian: bool = false) -> BpfResources {
+    BpfResources { big_endian }
+}
+
+priv struct BpfResource {
+    priv name: str
+    priv op: str
+    priv setting: u64
+    priv key_size: u32 = 0
+    priv event_size: u32 = 0
+    priv query: bool = false
+    priv core: Option<BpfCoreField> = .None
+}
+
+priv fn bpf_resource_error(reason: str) -> BpfLowerError {
+    .UnsupportedOp { reason: "invalid eBPF declaration: $reason" }
+}
+
+priv fn bpf_claim_map(mut resources: BpfResources, def: ebpf.MapDef) fails { BpfLowerError } {
+    for g in resources.globals {
+        if g.name == def.name { fail bpf_resource_error("map and global share ${def.name}") }
+    }
+    for m in resources.maps {
+        if m.name != def.name { continue }
+        if m != def { fail bpf_resource_error("conflicting definitions of map ${def.name}") }
+        return
+    }
+    resources.maps.push(def.clone())
+}
+
+priv fn bpf_claim_global(mut resources: BpfResources, name: str, value: u64) fails { BpfLowerError } {
+    for m in resources.maps {
+        if m.name == name { fail bpf_resource_error("map and global share $name") }
+    }
+    for g in resources.globals {
+        if g.name != name { continue }
+        if g.value != value { fail bpf_resource_error("conflicting defaults for global $name") }
+        return
+    }
+    resources.globals.push(ebpf.GlobalDef { name: name.clone(), value })
+}
+
+priv fn bpf_is_map_read_struct(m: BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    let .Struct { def } = m.types[ty.to_u64()] else { return false }
+    let .Some(idx) = struct_at(m, def) else { return false }
+    let fields = m.structs[idx.to_u64()].fields
+    fields.len() == 2u64
+        && fields[0u64].name == "found" && m.types[fields[0u64].ty.to_u64()] is .Bool
+        && fields[1u64].name == "value" && m.types[fields[1u64].ty.to_u64()] is .Scalar { scalar: .U64 }
+}
+
+priv fn bpf_map_key_size(m: BirModule, ty: u32, array_map: bool) -> u32 fails { BpfLowerError } {
+    if ty.to_u64() >= m.types.len() { fail bpf_resource_error("map key type out of bounds") }
+    if array_map {
+        if !(m.types[ty.to_u64()] is .Scalar { scalar: .U32 }) {
+            fail bpf_resource_error("array maps require a u32 key")
+        }
+        return 4u32
+    }
+    match m.types[ty.to_u64()] {
+        .Scalar { scalar: .U32 } => 4u32,
+        .Scalar { scalar: .U64 } => 8u32,
+        .Struct { def } => {
+            let idx = struct_at(m, def) ?? fail bpf_resource_error("missing map key struct")
+            if !(m.structs[idx.to_u64()].repr is .C) {
+                fail bpf_resource_error("map key structs require @repr(C)")
+            }
+            let memo = abi_memo_at(m, .B64)
+            let (sz, _) = bpf_type_size_align(m, mut memo, ty)?
+            if sz == 0u32 || sz > 512u32 {
+                fail bpf_resource_error("map key size must be 1..=512 bytes")
+            }
+            sz
+        },
+        _ => fail bpf_resource_error("unsupported map key type"),
+    }
+}
+
+priv fn bpf_map_kind_prefix(op: str) -> Option<(ebpf.MapType, str)> {
+    if op.starts_with("array_") { return .Some((.Array, op[6u64..op.len()].clone())) }
+    if op.starts_with("hash_") { return .Some((.Hash, op[5u64..op.len()].clone())) }
+    if op.starts_with("lru_hash_") { return .Some((.LruHash, op[9u64..op.len()].clone())) }
+    .None
+}
+
+priv fn bpf_resource(m: BirModule, callee: u32) -> Option<BpfResource> fails { BpfLowerError } {
+    for row in m.functions {
+        if row.def != callee { continue }
+        let f = row.function
+        if f.blocks.len() != 1 { return .None }
+        let block = f.blocks[0]
+        let .Return { value, .. } = block.term else { return .None }
+        let strings = Map.new<u32, str>()
+        let slots = Map.new<u32, str>()
+        let numbers = Map.new<u32, u64>()
+        let found: Option<BpfResource> = .None
+        for inst in block.insts {
+            match inst.op {
+                .StrConst { dst, value: text } => strings.insert(dst, text.clone()),
+                .Const { dst, value: .Scalar { scalar: .U64, bits } } => numbers.insert(dst, bits),
+                // Blood stages borrowed string literals in temporary slots.
+                .StorePlace { place, src } => {
+                    if place.projections.len() != 0 { return .None }
+                    let .Some(literal) = strings.get_cloned(src) else { return .None }
+                    slots.insert(place.root, literal)
+                },
+                .DropSlot { slot } => if slots.get_cloned(slot) is .None { return .None },
+                .Call { dst, callee: marker, args } => {
+                    let mname = name_of(m, marker)
+                    let is_read_marker = mname == .Some("ebpf:ebpf.resource_read_marker")
+                    let is_core = mname == .Some("ebpf:ebpf.core_marker")
+                    let is_query = mname == .Some("ebpf:ebpf.type_marker")
+                    if !is_query && !is_core && !is_read_marker && mname != .Some("ebpf:ebpf.resource_marker") { return .None }
+                    let arity: u64 = if is_core { 6 } else { 3 }
+                    if args.len() != arity || value != dst || found is .Some {
+                        fail bpf_resource_error("invalid resource accessor signature")
+                    }
+                    if is_read_marker {
+                        if !bpf_is_map_read_struct(m, f.return_type) {
+                            fail bpf_resource_error("expected ebpf.MapRead return type")
+                        }
+                    } else if !(m.types[f.return_type.to_u64()] is .Scalar { scalar: .U64 }) {
+                        fail bpf_resource_error("invalid resource accessor return type")
+                    }
+                    let .ByPlace { place: n, .. } = args[0] else { fail bpf_resource_error("expected literal name") }
+                    let .ByPlace { place: o, .. } = args[1] else { fail bpf_resource_error("expected literal operation") }
+                    let .ByValue { reg: v, .. } = args[2] else { fail bpf_resource_error("expected literal setting") }
+                    if n.projections.len() != 0 || o.projections.len() != 0 { return .None }
+                    let name = slots.get_cloned(n.root) ?? fail bpf_resource_error("expected constant name")
+                    let op = slots.get_cloned(o.root) ?? fail bpf_resource_error("expected constant operation")
+                    let setting = numbers.get_cloned(v) ?? fail bpf_resource_error("expected constant setting")
+                    if name == "" { fail bpf_resource_error("empty resource name") }
+                    if is_query {
+                        if f.params.len() != 0 || setting < 6 || setting > 12 { fail bpf_resource_error("invalid CO-RE type query") }
+                        found = .Some(BpfResource { name, op, setting, query: true })
+                        continue
+                    }
+                    if is_core {
+                        let core = bpf_core_field(m, f, args, numbers, op, setting)?
+                        found = .Some(BpfResource { name, op: "core", setting, core: .Some(core) })
+                        continue
+                    }
+                    let key_size = 0u32
+                    let event_size = 0u32
+                    if op == "global" {
+                        if is_read_marker || f.params.len() != 0 { fail bpf_resource_error("global takes no arguments") }
+                    } else if op == "ring" {
+                        if is_read_marker || f.params.len() != 1 || setting < 4096 || setting > 2147483648 || (setting & (setting - 1)) != 0 {
+                            fail bpf_resource_error("invalid ring capacity or event")
+                        }
+                        let .Struct { def } = m.types[f.params[0].ty.to_u64()] else { fail bpf_resource_error("expected an event struct") }
+                        let index = struct_at(m, def) ?? fail bpf_resource_error("missing event struct")
+                        let event = m.structs[index.to_u64()]
+                        if !(event.repr is .C) || event.fields.len() == 0 || event.fields.len() > 64 {
+                            fail bpf_resource_error("expected a nonempty @repr(C) event of up to 64 words")
+                        }
+                        for field in event.fields {
+                            if !(m.types[field.ty.to_u64()] is .Scalar { scalar: .U64 }) { fail bpf_resource_error("expected u64 event fields") }
+                        }
+                        event_size = event.fields.len().to_u32() * 8
+                    } else {
+                        let .Some((map_kind, action)) = bpf_map_kind_prefix(op) else {
+                            fail bpf_resource_error("unsupported map operation $op")
+                        }
+                        if setting == 0 || setting > 4294967295 {
+                            fail bpf_resource_error("invalid map entry count")
+                        }
+                        let expected_arity: u64 = if is_read_marker {
+                            if action == "try_get" { 1u64 } else if action == "cas" { 3u64 } else {
+                                fail bpf_resource_error("unsupported map read operation $op")
+                            }
+                        } else if action == "get" {
+                            1u64
+                        } else if action == "set" || action == "create" || action == "add" {
+                            2u64
+                        } else {
+                            fail bpf_resource_error("unsupported map operation $op")
+                        }
+                        if f.params.len() != expected_arity {
+                            fail bpf_resource_error("wrong parameter count for $op")
+                        }
+                        key_size = bpf_map_key_size(m, f.params[0].ty, map_kind is .Array)?
+                        for pi in 1u64..expected_arity {
+                            if !(m.types[f.params[pi].ty.to_u64()] is .Scalar { scalar: .U64 }) {
+                                fail bpf_resource_error("expected u64 value argument for $op")
+                            }
+                        }
+                    }
+                    found = .Some(BpfResource { name, op, setting, key_size, event_size })
+                },
+                _ => return .None,
+            }
+        }
+        return found
+    }
+    .None
+}
+
+/// Arguments already have stack homes. Point helpers directly at those bytes.
+priv fn bpf_resource_arg(m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: BpfFrame, arg: BirCallArg) -> (i16, u32) fails { BpfLowerError } {
+    match arg {
+        .ByPlace { place, .. } => bpf_place_offset_size(m, mut memo, f, fr, place)?,
+        .ByValue { reg, .. } => (fr.reg_offs[reg.to_u64()], fr.reg_sizes[reg.to_u64()]),
+    }
+}
+
+priv fn bpf_resource_load_u64(mut pb: ebpf.ProgramBuilder, m: BirModule, mut memo: AbiMemo,
+    f: BirFunction, fr: BpfFrame, arg: BirCallArg, dst_reg: ebpf.Reg) fails { BpfLowerError } {
+    match arg {
+        .ByValue { reg, .. } => {
+            if fr.reg_sizes[reg.to_u64()] != 8u32 { fail bpf_resource_error("expected an eight-byte value") }
+            bpf_emit_load_reg(mut pb, fr, dst_reg, reg)?
+        },
+        .ByPlace { place, .. } => {
+            let (off, sz) = bpf_place_offset_size(m, mut memo, f, fr, place)?
+            if sz != 8u32 { fail bpf_resource_error("expected an eight-byte value") }
+            pb.ldx(.Dw, dst_reg, .R10, off)
+        },
+    }
+}
+
+priv fn bpf_resource_call(mut pb: ebpf.ProgramBuilder, mut resources: BpfResources, m: BirModule,
+    mut memo: AbiMemo, f: BirFunction, fr: BpfFrame, dst: u32, args: Vec<BirCallArg>, resource: BpfResource, cfg: BpfLowerConfig) fails { BpfLowerError } {
+    let section = cfg.section
+    if resource.query {
+        resources.record_query(mut pb, section, resource)?
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return
+    }
+    if resource.core is .Some(core) {
+        if core.dynamic && resource.setting == 0 {
+            let arity: u64 = if core.member.flexible { 3 } else { 2 }
+            if args.len() != arity { fail bpf_resource_error("invalid indexed CO-RE read") }
+            let .Some(width) = ebpf.size_from_bytes(core.member.size) else { fail bpf_resource_error("invalid CO-RE element width") }
+            let done = pb.label()
+            bpf_resource_load_u64(mut pb, m, mut memo, f, fr, args[0], .R1)?
+            bpf_resource_load_u64(mut pb, m, mut memo, f, fr, args[1], .R2)?
+            pb.mov64_imm(.R0, 0)
+            if core.member.flexible {
+                bpf_resource_load_u64(mut pb, m, mut memo, f, fr, args[2], .R3)?
+                pb.jmp_imm(.Jge, .R2, core.member.array_len.to_i32(), done)
+            } else {
+                // Relocate the array byte length separately from the element load.
+                resources.record_core(section, pb.len(), resource.name, core, 1u32, true)?
+                pb.mov64_imm(.R3, (core.member.array_len * core.member.size).to_i32())
+                resources.record_core(section, pb.len(), resource.name, core, 1u32)?
+                pb.alu64_imm(.Div, .R3, core.member.size.to_i32())
+            }
+            // Compare before scaling so even a maximal u64 index cannot wrap.
+            pb.jmp_reg(.Jge, .R2, .R3, done)
+            resources.record_core(section, pb.len(), resource.name, core, 1u32)?
+            pb.alu64_imm(.Mul, .R2, core.member.size.to_i32())
+            pb.add64_reg(.R1, .R2)
+            resources.record_core(section, pb.len(), resource.name, core, 0u32)?
+            pb.ldx(width, .R0, .R1, core.member.offset.to_i16())
+            pb.bind(done)
+            bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+            return
+        }
+        if resource.setting == 0 {
+            if args.len() != 1 { fail bpf_resource_error("CO-RE read requires one context") }
+            if core.probe {
+                bpf_check_helper_allowed(ebpf.Helper.ProbeReadKernel.id(), cfg)?
+                let .Some(width) = ebpf.size_from_bytes(core.member.size) else { fail bpf_resource_error("invalid CO-RE width") }
+                bpf_resource_load_u64(mut pb, m, mut memo, f, fr, args[0], .R3)?
+                let scratch = fr.probe_scratch_off
+                pb.st_imm(.Dw, .R10, scratch, 0i32)
+                resources.record_core(section, pb.len(), resource.name, core, 0u32)?
+                pb.add64_imm(.R3, core.member.offset.to_i32())
+                pb.mov64_reg(.R1, .R10)
+                pb.add64_imm(.R1, scratch.to_i32())
+                pb.mov64_imm(.R2, core.member.size.to_i32())
+                pb.call_helper(.ProbeReadKernel)
+                let failed = pb.label()
+                let done = pb.label()
+                pb.jmp_imm(.Jne, .R0, 0i32, failed)
+                pb.ldx(width, .R0, .R10, scratch)
+                if core.member.bit_size > 0 {
+                    let right = 64u32 - core.member.bit_size
+                    resources.record_core(section, pb.len(), resource.name, core, 4u32)?
+                    let left = if resources.big_endian { 64u32 - core.member.size * 8u32 + core.member.bit_offset }
+                        else { right - core.member.bit_offset }
+                    pb.lsh64_imm(.R0, left.to_i32())
+                    resources.record_core(section, pb.len(), resource.name, core, 5u32)?
+                    pb.alu64_imm(if core.member.signed { .Arsh } else { .Rsh }, .R0, right.to_i32())
+                }
+                pb.ja(done)
+                pb.bind(failed)
+                pb.mov64_imm(.R0, 0i32)
+                pb.bind(done)
+                bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                return
+            }
+            bpf_resource_load_u64(mut pb, m, mut memo, f, fr, args[0], .R0)?
+        } else if args.len() != 0 { fail bpf_resource_error("CO-RE queries take no arguments") }
+        resources.record_core(section, pb.len(), resource.name, core, resource.setting.to_u32())?
+        if resource.setting == 0 {
+            let .Some(width) = ebpf.size_from_bytes(core.member.size) else { fail bpf_resource_error("invalid CO-RE width") }
+            pb.ldx(width, .R0, .R0, core.member.offset.to_i16())
+            if core.member.bit_size > 0 {
+                let right = 64u32 - core.member.bit_size
+                resources.record_core(section, pb.len(), resource.name, core, 4u32)?
+                let left = if resources.big_endian { 64u32 - core.member.size * 8u32 + core.member.bit_offset }
+                    else { right - core.member.bit_offset }
+                pb.lsh64_imm(.R0, left.to_i32())
+                resources.record_core(section, pb.len(), resource.name, core, 5u32)?
+                pb.alu64_imm(if core.member.signed { .Arsh } else { .Rsh }, .R0, right.to_i32())
+            }
+        } else {
+            pb.mov64_imm(.R0, if resource.setting == 1 { core.member.size.to_i32() } else { 1i32 })
+        }
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return
+    }
+    let name = resource.name
+    let op = resource.op
+    if op == "global" {
+        if args.len() != 0u64 { fail bpf_resource_error("wrong argument count for global") }
+        bpf_claim_global(mut resources, name, resource.setting)?
+        pb.ld_const_u64(.R0, name, resource.setting)
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return
+    }
+    if op == "ring" {
+        if args.len() != 1u64 { fail bpf_resource_error("wrong argument count for ring") }
+        bpf_claim_map(mut resources, ebpf.MapDef {
+            name: name.clone(), map_type: .RingBuf, max_entries: resource.setting.to_u32(),
+            key_size: 0u32, value_size: 0u32,
+        })?
+        let (off, size) = bpf_resource_arg(m, mut memo, f, fr, args[0])?
+        if size != resource.event_size { fail bpf_resource_error("invalid event size") }
+        if resources.event_sizes.get_cloned(name) is .Some(width) && width != size {
+            fail bpf_resource_error("inconsistent event sizes for $name")
+        }
+        resources.event_sizes.insert(name.clone(), size)
+        pb.ld_map_fd(.R1, name)
+        pb.mov64_reg(.R2, .R10)
+        pb.add64_imm(.R2, off.to_i32())
+        pb.mov64_imm(.R3, size.to_i32())
+        pb.mov64_imm(.R4, 0)
+        pb.call_helper(.RingbufOutput)
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return
+    }
+
+    let .Some((kind, action)) = bpf_map_kind_prefix(op) else {
+        fail bpf_resource_error("unsupported map operation $op")
+    }
+    let expected_arity: u64 = if action == "get" || action == "try_get" { 1u64 } else if action == "cas" { 3u64 } else { 2u64 }
+    if args.len() != expected_arity { fail bpf_resource_error("wrong argument count for $op") }
+    bpf_claim_map(mut resources, ebpf.MapDef {
+        name: name.clone(), map_type: kind, max_entries: resource.setting.to_u32(),
+        key_size: resource.key_size, value_size: 8u32,
+    })?
+
+    let (off, size) = bpf_resource_arg(m, mut memo, f, fr, args[0])?
+    if size != resource.key_size { fail bpf_resource_error("invalid map key size") }
+    pb.ld_map_fd(.R1, name)
+    pb.mov64_reg(.R2, .R10)
+    pb.add64_imm(.R2, off.to_i32())
+
+    if action == "set" || action == "create" {
+        let (val, width) = bpf_resource_arg(m, mut memo, f, fr, args[1])?
+        if width != 8u32 { fail bpf_resource_error("expected an eight-byte value") }
+        pb.mov64_reg(.R3, .R10)
+        pb.add64_imm(.R3, val.to_i32())
+        pb.mov64_imm(.R4, if action == "create" { 1i32 } else { 0i32 })
+        pb.call_helper(.MapUpdateElem)
+        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        return
+    }
+
+    if action == "try_get" || action == "cas" {
+        let dst_ty = f.reg_types[dst.to_u64()]
+        if !bpf_is_map_read_struct(m, dst_ty) { fail bpf_resource_error("expected ebpf.MapRead destination") }
+        let base = fr.reg_offs[dst.to_u64()].to_i32()
+        let offsets = bpf_field_offsets(m, mut memo, dst_ty)?
+        let (res_bytes, _) = bpf_type_size_align(m, mut memo, dst_ty)?
+        // Zero entire MapRead home (including padding) before lookup so absent keys return { found: false, value: 0 }.
+        for i in 0u64..((res_bytes.to_u64() + 7u64) / 8u64) {
+            pb.st_imm(.Dw, .R10, (base + (i * 8u64).to_i32()).to_i16(), 0i32)
+        }
+        pb.call_helper(.MapLookupElem)
+        let done = pb.label()
+        pb.jmp_imm(.Jeq, .R0, 0i32, done)
+        pb.st_imm(.B, .R10, (base + offsets[0u64].to_i32()).to_i16(), 1i32)
+        if action == "cas" {
+            pb.mov64_reg(.R6, .R0)
+            bpf_resource_load_u64(mut pb, m, mut memo, f, fr, args[1], .R0)?
+            bpf_resource_load_u64(mut pb, m, mut memo, f, fr, args[2], .R4)?
+            pb.emit(ebpf.Insn.raw(ebpf.BPF_STX | ebpf.BPF_ATOMIC | ebpf.BPF_DW, 6u8, 4u8, 0i16, ebpf.BPF_ATOMIC_CMPXCHG))
+            pb.stx(.Dw, .R10, (base + offsets[1u64].to_i32()).to_i16(), .R0)
+        } else {
+            pb.ldx(.Dw, .R0, .R0, 0i16)
+            pb.stx(.Dw, .R10, (base + offsets[1u64].to_i32()).to_i16(), .R0)
+        }
+        pb.bind(done)
+        return
+    }
+
+    pb.call_helper(.MapLookupElem)
+    let done = pb.label()
+    pb.jmp_imm(.Jeq, .R0, 0i32, done)
+    if action == "add" {
+        let (delta, width) = bpf_resource_arg(m, mut memo, f, fr, args[1])?
+        if width != 8u32 { fail bpf_resource_error("expected an eight-byte increment") }
+        pb.ldx(.Dw, .R1, .R10, delta)
+        pb.mov64_reg(.R2, .R1)
+        // Fetch the pre-add value atomically so a concurrent increment cannot
+        // change the result reported for this packet.
+        pb.emit(ebpf.Insn.raw(ebpf.BPF_STX | ebpf.BPF_ATOMIC | ebpf.BPF_DW, 0u8, 1u8, 0i16, ebpf.BPF_ATOMIC_ADD | ebpf.BPF_ATOMIC_FETCH))
+        pb.mov64_reg(.R0, .R1)
+        pb.add64_reg(.R0, .R2)
+    } else {
+        pb.ldx(.Dw, .R0, .R0, 0i16)
+    }
+    pb.bind(done)
+    bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+}
+
+priv struct BpfCoreField {
+    priv dynamic: bool
+    priv probe: bool = false
+    priv element: u32
+    priv member: ebpf.FieldMeta
+    priv total: u32
+}
+
+priv struct BpfCoreLayout {
+    priv layout: ebpf.StructLayout
+    priv children: Map<str, u64> = Map.new()
+}
+
+priv struct BpfCoreSite {
+    priv query_id: u32 = 0
+    priv flexible: bool
+    priv section: str
+    priv position: u32
+    priv layout: u64
+    priv access: str
+    priv kind: u32
+}
+
+priv fn bpf_core_field(m: BirModule, f: BirFunction, args: Vec<BirCallArg>, numbers: Map<u32, u64>,
+    member: str, kind: u64) -> BpfCoreField fails { BpfLowerError } {
+    if kind > 2 || member == "" { fail bpf_resource_error("invalid CO-RE field accessor") }
+    let values: Vec<u64> = []
+    for i in 3u64..6u64 {
+        let .ByValue { reg, .. } = args[i] else { fail bpf_resource_error("expected CO-RE layout literal") }
+        values.push(numbers.get_cloned(reg) ?? fail bpf_resource_error("expected constant CO-RE layout"))
+    }
+    let offset = values[0]
+    let width = values[1]
+    let total = values[2]
+    if offset > 32767 || width > 8 || ebpf.size_from_bytes(width.to_u32()) is .None || total > 4294967295 || offset + width > total {
+        fail bpf_resource_error("invalid CO-RE layout")
+    }
+    // The derive annotates the leaf with its storage shape. Keep the load
+    // offset separate from the start of an array member in local BTF.
+    let probe = member.ends_with("#probe")
+    let raw_member = if probe { member[0u64..member.len() - 6u64].clone() } else { member.clone() }
+    let parts = raw_member.split("@")
+    if parts.len() == 0 || parts.len() > 2 || parts[0] == "" { fail bpf_resource_error("invalid CO-RE leaf") }
+    let meta = ebpf.FieldMeta { name: parts[0].clone(), offset: offset.to_u32(), size: width.to_u32(), signed: false }
+    let element = 0u32
+    let dynamic = false
+    if parts.len() == 2 {
+        let shape = parts[1].split(":")
+        if parts[1] == "pointer" && width == 8 {
+            meta.pointer = true
+        } else if shape.len() == 3 {
+            let a = std.num.parse_u32(shape[1]) ?? fail bpf_resource_error("invalid CO-RE extent")
+            let b = std.num.parse_u32(shape[2]) ?? fail bpf_resource_error("invalid CO-RE index")
+            if shape[0] == "array" && a <= 65535 && b < a && b * meta.size <= meta.offset {
+                meta.array_len = a
+                element = b
+            } else if (shape[0] == "dynamic" || shape[0] == "flex") && a > 0 && a <= 65535 && b == 0 {
+                meta.array_len = a
+                meta.flexible = shape[0] == "flex"
+                dynamic = true
+                if meta.flexible && (offset == 0 || meta.name.contains(".")) { fail bpf_resource_error("invalid flexible array header") }
+            } else if (shape[0] == "bits" || shape[0] == "signed") && a < 64 && b > 0 && b <= 64 && a + b <= meta.size * 8 {
+                meta.signed = shape[0] == "signed"
+                meta.bit_offset = a
+                meta.bit_size = b
+            } else { fail bpf_resource_error("invalid CO-RE field shape") }
+        } else { fail bpf_resource_error("invalid CO-RE storage") }
+    }
+    let arity: u64 = if kind != 0 { 0 } else if meta.flexible { 3 } else if dynamic { 2 } else { 1 }
+    if f.params.len() != arity { fail bpf_resource_error("invalid CO-RE accessor arity") }
+    for param in f.params {
+        if !(m.types[param.ty.to_u64()] is .Scalar { scalar: .U64 }) { fail bpf_resource_error("CO-RE arguments must be u64") }
+    }
+    if probe && (dynamic || meta.flexible) { fail bpf_resource_error("CO-RE probe does not support dynamic arrays") }
+    BpfCoreField { member: meta, total: if meta.flexible { offset.to_u32() } else { total.to_u32() }, element, dynamic, probe }
+}
+
+priv fn BpfResources.record_core(mut r: BpfResources, section: str, pc: u64, root: str, field: BpfCoreField, kind: u32, whole_array: bool = false) fails { BpfLowerError } {
+    if pc > 536870911 { fail bpf_resource_error("CO-RE instruction offset exceeds u32") }
+    let root_index = r.core_layouts.len()
+    for i in 0..root_index {
+        if r.core_layouts[i].layout.name == root { root_index = i; break }
+    }
+    if root_index == r.core_layouts.len() {
+        r.core_layouts.push(BpfCoreLayout { layout: ebpf.StructLayout { name: root.clone(), size: field.total, align: 1, fields: [] } })
+    }
+    if r.core_layouts[root_index].layout.size != field.total { fail bpf_resource_error("conflicting CO-RE layouts for $root") }
+    // The derive passes name:relative_offset:struct_size for every enclosing
+    // member, followed by the leaf name. The load uses the absolute offset.
+    let parts = field.member.name.split(".")
+    if parts.len() == 0 || parts.len() > 32 { fail bpf_resource_error("invalid CO-RE path depth") }
+    let access = "0"
+    let parent = root_index
+    let remaining = field.member.offset - field.element * field.member.size
+    for step in 0..parts.len() {
+        let nested = step + 1 < parts.len()
+        let words = parts[step].split(":")
+        let count: u64 = if nested { 3 } else { 1 }
+        if words.len() != count || words[0] == "" { fail bpf_resource_error("invalid CO-RE member path") }
+        let offset = remaining
+        let size = field.member.size
+        if nested {
+            offset = std.num.parse_u32(words[1]) ?? fail bpf_resource_error("invalid CO-RE member offset")
+            size = std.num.parse_u32(words[2]) ?? fail bpf_resource_error("invalid CO-RE member size")
+        }
+        let total = r.core_layouts[parent].layout.size
+        if offset > remaining || offset > total || ((!field.member.flexible || nested) && size > total - offset) { fail bpf_resource_error("CO-RE member out of bounds") }
+        remaining -= offset
+        let name = words[0]
+        let meta = ebpf.FieldMeta { name: name.clone(), offset, size, signed: false }
+        if !nested {
+            meta.pointer = field.member.pointer
+            meta.signed = field.member.signed
+            meta.flexible = field.member.flexible
+            meta.bit_offset = field.member.bit_offset
+            meta.bit_size = field.member.bit_size
+            meta.array_len = field.member.array_len
+            if meta.array_len > 0 {
+                if parts.len() >= 32 || (!meta.flexible && meta.array_len * size > total - offset) { fail bpf_resource_error("CO-RE array outside layout") }
+            }
+        }
+        let index = r.core_layouts[parent].layout.fields.len()
+        for i in 0..index {
+            let known = r.core_layouts[parent].layout.fields[i]
+            if known.name != name { continue }
+            if known != meta || (r.core_layouts[parent].children.get_cloned(name) is .Some) != nested {
+                fail bpf_resource_error("conflicting CO-RE member in $root")
+            }
+            index = i
+            break
+        }
+        if index == r.core_layouts[parent].layout.fields.len() {
+            if index >= 65535 { fail bpf_resource_error("too many CO-RE fields") }
+            r.core_layouts[parent].layout.fields.push(meta)
+            // A flexible tail stays last even if its accessor was lowered first.
+            if index > 0 && r.core_layouts[parent].layout.fields[index - 1].flexible {
+                if field.member.flexible { fail bpf_resource_error("multiple flexible tails in $root") }
+                r.core_layouts[parent].layout.fields.swap(index - 1, index)
+                index -= 1
+            }
+            if nested {
+                let child = r.core_layouts.len()
+                r.core_layouts[parent].children.insert(name.clone(), child)
+                r.core_layouts.push(BpfCoreLayout { layout: ebpf.StructLayout { name: "", size, align: 1, fields: [] } })
+            }
+        }
+        access = "${access}:${index}"
+        if nested { parent = r.core_layouts[parent].children.get_cloned(name) ?? fail bpf_resource_error("missing CO-RE layout") }
+    }
+    if field.member.array_len > 0 && !whole_array { access = "${access}:${field.element}" }
+    r.core_sites.push(BpfCoreSite { flexible: field.member.flexible, section: section.clone(), position: (pc * 8).to_u32(), layout: root_index, access, kind })
+}
+
+/// Emit the local BTF projections and their section-relative instruction sites together.
+pub fn BpfResources.emit_core(r: BpfResources, mut object: ebpf.ObjectBuilder) fails { BpfLowerError } {
+    if r.core_sites.len() == 0 { return }
+    let btf = r.query_btf.clone()
+    let ids = Vec.filled<u32>(r.core_layouts.len(), 0u32)
+    // Children are allocated after parents, so reverse order assigns child IDs first.
+    for n in 0..ids.len() {
+        let i = ids.len() - 1 - n
+        let node = r.core_layouts[i]
+        let embedded = Map.new<str, u32>()
+        for f in node.layout.fields {
+            if node.children.get_cloned(f.name) is .Some(child) { embedded.insert(f.name.clone(), ids[child]) }
+        }
+        ids[i] = btf.add_struct(node.layout, embedded)
+    }
+    let ext = binfmt.ByteSink.new()
+    ext.push_u16_le(ebpf.BTF_MAGIC)
+    ext.push_u8(ebpf.BTF_VERSION)
+    ext.push_u8(0)
+    ext.push_u32_le(32)
+    // No function or line records. CO-RE starts immediately after the header.
+    for _ in 0..6 { ext.push_u32_le(0) }
+    ext.push_u32_le(16)
+    let start = 0u64
+    while start < r.core_sites.len() {
+        let section = r.core_sites[start].section
+        let end = start + 1
+        while end < r.core_sites.len() && r.core_sites[end].section == section { end += 1 }
+        ext.push_u32_le(btf.intern_str(section))
+        ext.push_u32_le((end - start).to_u32())
+        for i in start..end {
+            let site = r.core_sites[i]
+            ext.push_u32_le(site.position)
+            ext.push_u32_le(if site.query_id != 0 { site.query_id } else { ids[site.layout] })
+            if site.flexible {
+                let last = r.core_layouts[site.layout].layout.fields.len() - 1
+                ext.push_u32_le(btf.intern_str("0:${last}:0"))
+            } else {
+                ext.push_u32_le(btf.intern_str(site.access))
+            }
+            ext.push_u32_le(site.kind)
+        }
+        start = end
+    }
+    if ext.len() - 32 > 4294967295 { fail bpf_resource_error("CO-RE subsection exceeds u32") }
+    let _ = ext.patch_u32_le(28, (ext.len() - 32).to_u32())
+    object.set_btf(btf.finish())
+    object.set_btf_ext(ext.into_vec())
+}
+
+priv fn bpf_query_number(s: str) -> u32 fails { BpfLowerError } {
+    std.num.parse_u32(s) ?? fail bpf_resource_error("invalid CO-RE layout number")
+}
+
+priv fn BpfResources.record_query(mut r: BpfResources, mut pb: ebpf.ProgramBuilder, section: str, q: BpfResource) fails { BpfLowerError } {
+    let parts = q.op.split("|")
+    if parts.len() < 2 || parts.len() > 65536 || pb.len() > 536870911 { fail bpf_resource_error("invalid CO-RE query layout") }
+    let first = bpf_query_number(parts[0])?
+    let kind = q.setting.to_u32()
+    let enumeration = kind == 10 || kind == 11
+    let key = "${enumeration}:${q.name.len()}:${q.name}:${q.op}"
+    let id = r.query_ids.get_cloned(key) ?? 0u32
+    if id == 0 {
+        if enumeration {
+            if first.to_u64() >= parts.len() - 1 { fail bpf_resource_error("invalid local enumerator index") }
+            let variants: Vec<ebpf.BtfVariant> = []
+            for i in 1..parts.len() { variants.push(ebpf.BtfVariant { name: parts[i].clone(), value: i - 1 }) }
+            id = try { r.query_btf.add_enum(q.name, variants, .U32)? } catch { err => fail BpfLowerError.EbpfBuild { err } }
+        } else {
+            if first > 536870911 { fail bpf_resource_error("CO-RE record too large") }
+            let cursor = 1u64
+            id = r.query_record(q.name, first, parts.view_of(), mut cursor, 1)?
+        }
+        r.query_ids.insert(key, id)
+    }
+    let access = if enumeration { "${first}" } else { "0" }
+    r.core_sites.push(BpfCoreSite { query_id: id, flexible: false, section: section.clone(), position: (pb.len() * 8).to_u32(), layout: 0, access, kind })
+    let initial = if kind == 6 || kind == 7 { id.to_u64() } else if kind == 9 || kind == 11 { first.to_u64() } else { 1u64 }
+    pb.ld_imm64(.R0, initial)
+}
+
+
+// Decode children first so every embedded field references a complete BTF record.
+priv fn BpfResources.query_record(mut r: BpfResources, name: str, size: u32, parts: [str], mut cursor: u64, depth: u32) -> u32 fails { BpfLowerError } {
+    if depth > 32 || size == 0 || name == "" { fail bpf_resource_error("invalid nested CO-RE record") }
+    let fields: Vec<ebpf.FieldMeta> = []
+    let embedded = Map.new<str, u32>()
+    let seen = Map.new<str, bool>()
+    let end = 0u32
+    while cursor < parts.len() && parts[cursor] != "/" {
+        let w = parts[cursor].split(":")
+        cursor += 1
+        if w.len() != 5 || w[0] == "" || seen.get_cloned(w[0]) is .Some { fail bpf_resource_error("invalid CO-RE member") }
+        seen.insert(w[0].clone(), true)
+        let offset = bpf_query_number(w[1])?
+        let bytes = bpf_query_number(w[2])?
+        if offset < end || offset > size || bytes > size - offset { fail bpf_resource_error("invalid CO-RE member extent") }
+        end = offset + bytes
+        if w[3] == "record" {
+            let child = r.query_record(w[4], bytes, parts, mut cursor, depth + 1)?
+            embedded.insert(w[0].clone(), child)
+            fields.push(ebpf.FieldMeta { name: w[0].clone(), offset, size: bytes, signed: false })
+            continue
+        }
+        let count = bpf_query_number(w[4])?
+        if (w[3] != "0" && w[3] != "1") || (count != 0 && (bytes % count != 0 || w[3] != "0")) {
+            fail bpf_resource_error("invalid CO-RE integer or array")
+        }
+        let width = if count == 0 { bytes } else { bytes / count }
+        if ebpf.size_from_bytes(width) is .None { fail bpf_resource_error("invalid CO-RE member width") }
+        fields.push(ebpf.FieldMeta { name: w[0].clone(), offset, size: width, signed: w[3] == "1", array_len: count })
+    }
+    if fields.len() == 0 || (depth == 1) != (cursor == parts.len()) { fail bpf_resource_error("unbalanced CO-RE record") }
+    if depth > 1 { cursor += 1 }
+    r.query_btf.add_struct(ebpf.StructLayout { name: name.clone(), size, align: 1, fields }, embedded)
+}

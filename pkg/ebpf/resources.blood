@@ -1,0 +1,403 @@
+/// Typed resource declarations for the direct BIR to eBPF backend.
+namespace ebpf
+
+pub struct KernelMapAttrs {
+    pub name: str = ""
+    pub kind: str = "array"
+    pub entries: i64 = 0
+}
+
+pub struct RingAttrs {
+    pub name: str = ""
+    pub bytes: i64 = 0
+}
+
+/// Result of a checked map lookup (`try_get`) or atomic compare-exchange (`cas`).
+@derive(Copy, Eq, Show)
+pub struct MapRead {
+    pub found: bool
+    pub value: u64
+}
+
+/// Declare a u64-valued array, hash, or LRU hash map.
+/// `get` returns zero for a missing key; `try_get` distinguishes missing from zero;
+/// `set` upserts (`BPF_ANY`); `create` inserts only when absent (`BPF_NOEXIST`);
+/// `add` atomically increments an existing counter; `cas` atomically compare-exchanges an existing entry.
+@deriver(ebpf.derive_kernel_map, attrs: ebpf.KernelMapAttrs,
+    outputs: ["fn {T}.get", "fn {T}.try_get", "fn {T}.set", "fn {T}.create", "fn {T}.add", "fn {T}.cas"],
+    uses: [ebpf.resource_marker, ebpf.resource_read_marker, ebpf.MapRead])
+pub trait KernelMap {}
+
+/// The field name and its literal u64 default define an ELF specialization slot.
+@deriver(ebpf.derive_global, outputs: ["fn {T}.get"], uses: [ebpf.resource_marker])
+pub trait Global {}
+
+/// Declare a fixed-width event and its ring buffer. emit returns the helper status.
+@deriver(ebpf.derive_ring, attrs: ebpf.RingAttrs, outputs: ["fn {T}.emit"], uses: [ebpf.resource_marker])
+pub trait Ring {}
+
+/// Compiler protocol for generated scalar accessors. Native code can read a
+/// global's default, but calling a map operation requires an actual BPF target.
+pub fn resource_marker(_name: str, operation: str, setting: u64) -> u64 requires operation == "global" {
+    setting
+}
+
+/// Compiler protocol for generated `MapRead` accessors (`try_get`, `cas`).
+pub fn resource_read_marker(_name: str, _operation: str, _setting: u64) -> MapRead {
+    MapRead { found: false, value: 0u64 }
+}
+
+priv fn resource_param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
+}
+
+priv fn resource_method(mut b: std.meta.Builder, marker: std.meta.Def, method: str,
+    params: Vec<std.meta.ParamSig>, result: std.meta.Ty, name: str, op: str, setting: u64) -> std.meta.Item {
+    let value = std.meta.u64_lit(mut b, setting)
+    let body: std.meta.Expr = quote { $marker($name, $op, $value) }
+    .Fn { name: method.clone(), params: params.clone(), return_type: result, needs: [], overflow: .Default, body }
+}
+
+priv fn check_map_key(s: std.meta.Schema, key_ty: std.meta.Ty, map_kind: str) fails { std.meta.Refused } {
+    if map_kind == "array" {
+        if !(std.meta.ty_node(s, key_ty) is .Scalar { kind: .U32 }) {
+            fail std.meta.Refused { field: "key", reason: "array KernelMap requires key: u32" }
+        }
+        return
+    }
+    match std.meta.ty_node(s, key_ty) {
+        .Scalar { kind: .U32 | .U64 } => (),
+        .Named { def, args } if args.len() == 0 => {
+            let (_, size, _, _) = plan_ebpf_struct_def(s, def)?
+            if size == 0u32 || size > 512u32 {
+                fail std.meta.Refused { field: "key", reason: "KernelMap struct key size must be 1..=512 bytes" }
+            }
+        },
+        _ => fail std.meta.Refused { field: "key", reason: "KernelMap key must be u32, u64, or a @repr(C) struct" },
+    }
+}
+
+priv fn resource_plan(s: std.meta.Schema, kind: str) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { fields, linear: false } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "eBPF resources require a non-linear struct" }
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let b = std.meta.builder(s)
+    let word = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let need_uses: u64 = if kind == "map" { 3u64 } else { 1u64 }
+    if s.uses.len() != need_uses {
+        fail std.meta.Refused { field: "", reason: "expected the eBPF marker dependencies" }
+    }
+    let marker = s.uses[0]
+    let items: Vec<std.meta.Item> = []
+    if kind == "global" {
+        if fields.len() != 1 || !(std.meta.ty_node(s, fields[0].ty) is .Scalar { kind: .U64 }) {
+            fail std.meta.Refused { field: "", reason: "ebpf.Global requires one u64 field with a literal default" }
+        }
+        let name = fields[0].name
+        let initial: u64 = match fields[0].default {
+            .Literal { value: .U64 { value } } => value,
+            .Literal { value: .Int { high: 0, low } } => low,
+            _ => fail std.meta.Refused { field: name.clone(), reason: "expected a u64 literal default" },
+        }
+        items.push(resource_method(mut b, marker, "${info.name}.get", [], word, name, "global", initial))
+    } else {
+        let name = std.meta.attr_str(attrs, "name", "")?
+        if name == "" {
+            fail std.meta.Refused { field: "", reason: "expected a nonempty eBPF map name" }
+        }
+        for i in 0..name.len() {
+            if name.byte(i) == 0 { fail std.meta.Refused { field: "", reason: "NUL in eBPF map name" } }
+        }
+        for f in fields {
+            if f.attrs.len() != 0 { fail std.meta.Refused { field: f.name.clone(), reason: "put map attributes on the struct" } }
+        }
+        if kind == "ring" {
+            let bytes = std.meta.attr_int(attrs, "bytes", 0)?
+            if bytes < 4096 || bytes > 2147483648 || (bytes & (bytes - 1)) != 0 {
+                fail std.meta.Refused { field: "", reason: "ring bytes must be a power of two from 4096 through 2147483648" }
+            }
+            let (_, size, _, layout) = plan_ebpf_struct(s)?
+            if size > 512 || size.to_u64() != layout.len() * 8 {
+                fail std.meta.Refused { field: "", reason: "ring events require a packed sequence of u64 fields up to 512 bytes" }
+            }
+            for f in fields {
+                if !(std.meta.ty_node(s, f.ty) is .Scalar { kind: .U64 }) {
+                    fail std.meta.Refused { field: f.name.clone(), reason: "ring event fields must be u64" }
+                }
+            }
+            let event = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+            items.push(resource_method(mut b, marker, "${info.name}.emit", [resource_param("event", event)], word, name, "ring", bytes.to_u64()))
+        } else {
+            let entries = std.meta.attr_int(attrs, "entries", 0)?
+            let map_kind = std.meta.attr_str(attrs, "kind", "array")?
+            if entries < 1 || entries > 4294967295 || (map_kind != "array" && map_kind != "hash" && map_kind != "lru_hash") {
+                fail std.meta.Refused { field: "", reason: "expected array, hash, or lru_hash with a positive u32 entry count" }
+            }
+            if fields.len() != 2 || fields[0].name != "key" || fields[1].name != "value" ||
+                !(std.meta.ty_node(s, fields[1].ty) is .Scalar { kind: .U64 }) {
+                fail std.meta.Refused { field: "", reason: "ebpf.KernelMap requires key and value: u64" }
+            }
+            check_map_key(s, fields[0].ty, map_kind)?
+            let read_marker = s.uses[1]
+            let map_read_ty = std.meta.push_ty(mut b, .Named { def: s.uses[2], args: [] })
+            let key = resource_param("key", fields[0].ty)
+            let value = resource_param("value", word)
+            let expected = resource_param("expected", word)
+            let desired = resource_param("desired", word)
+            items.push(resource_method(mut b, marker, "${info.name}.get", [key.clone()], word, name, "${map_kind}_get", entries.to_u64()))
+            items.push(resource_method(mut b, read_marker, "${info.name}.try_get", [key.clone()], map_read_ty, name, "${map_kind}_try_get", entries.to_u64()))
+            items.push(resource_method(mut b, marker, "${info.name}.set", [key.clone(), value.clone()], word, name, "${map_kind}_set", entries.to_u64()))
+            items.push(resource_method(mut b, marker, "${info.name}.create", [key.clone(), value.clone()], word, name, "${map_kind}_create", entries.to_u64()))
+            items.push(resource_method(mut b, marker, "${info.name}.add", [key.clone(), value], word, name, "${map_kind}_add", entries.to_u64()))
+            items.push(resource_method(mut b, read_marker, "${info.name}.cas", [key, expected, desired], map_read_ty, name, "${map_kind}_cas", entries.to_u64()))
+        }
+    }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_kernel_map(s: std.meta.Schema) -> std.meta.DerivePlan {
+    resource_plan(s, "map") catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_global(s: std.meta.Schema) -> std.meta.DerivePlan {
+    resource_plan(s, "global") catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_ring(s: std.meta.Schema) -> std.meta.DerivePlan {
+    resource_plan(s, "ring") catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+pub struct CoreFieldAttrs {
+    pub flexible: bool = false
+    pub pointer: bool = false
+    pub probe: bool = false
+    pub index: i64 = -1
+    pub bit_offset: i64 = 0
+    pub bit_size: i64 = 0
+    pub name: str = ""
+    pub field: str = ""
+}
+
+/// Project one unsigned field of a named BTF struct into an eBPF program.
+@deriver(ebpf.derive_core_field, attrs: ebpf.CoreFieldAttrs,
+    outputs: ["fn {T}.read", "fn {T}.byte_size", "fn {T}.exists"], uses: [ebpf.core_marker])
+pub trait CoreField {}
+
+/// Only the BPF backend can perform the load. Queries default to the local layout.
+pub fn core_marker(_root: str, _field: str, kind: u64, _offset: u64, width: u64, _total: u64) -> u64
+    requires kind == 1u64 || kind == 2u64 {
+    if kind == 1u64 { width } else { 1u64 }
+}
+
+priv fn core_field_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let (name, total, _, fields) = plan_ebpf_struct_def(s, s.target, 1u32)?
+    let attrs = std.meta.def_attrs(s, s.target)
+    let root = std.meta.attr_str(attrs, "name", "")?
+    let member = std.meta.attr_str(attrs, "field", "")?
+    if root == "" || member == "" || s.uses.len() != 1 {
+        fail std.meta.Refused { field: "", reason: "CoreField requires a BTF name and field" }
+    }
+    for i in 0..root.len() {
+        if root.byte(i) == 0 { fail std.meta.Refused { field: "", reason: "NUL in BTF name" } }
+    }
+    let marker = s.uses[0]
+    let b = std.meta.builder(s)
+    let word = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let parts = member.split(".")
+    if parts.len() > 32 { fail std.meta.Refused { field: member.clone(), reason: "CoreField path too deep" } }
+    let base = 0u32
+    let enclosing = total
+    let prefix = ""
+    for i in 0..parts.len() {
+        let selected: Option<PlannedField> = for candidate in fields {
+            if candidate.name == parts[i] { break .Some(candidate.clone()) }
+        } else { .None }
+        let .Some(f) = selected else { fail std.meta.Refused { field: member.clone(), reason: "unknown CoreField member" } }
+        base += f.offset
+        if i + 1 < parts.len() {
+            let .Nested { def } = f.kind else { fail std.meta.Refused { field: f.name.clone(), reason: "expected nested C struct" } }
+            prefix = "${prefix}${f.name}:${f.offset}:${f.size}."
+            let (_, child_size, _, children) = plan_ebpf_struct_def(s, def, 1u32)?
+            fields = children
+            enclosing = child_size
+            continue
+        }
+        let path = "${prefix}${f.name}"
+        let pointer = std.meta.attr_bool(attrs, "pointer")?
+        let probe = std.meta.attr_bool(attrs, "probe")?
+        let flexible = std.meta.attr_bool(attrs, "flexible")?
+        let index = std.meta.attr_int(attrs, "index", -1)?
+        let bit = std.meta.attr_int(attrs, "bit_offset", 0)?
+        let bits = std.meta.attr_int(attrs, "bit_size", 0)?
+        if (f.signed && bits == 0) || f.kind is .Bool || f.kind is .ByteArray { .. } || f.kind is .Nested { .. } || base > 32767u32 {
+            fail std.meta.Refused { field: member.clone(), reason: "CoreField requires an unsigned integer or bitfield at offset 0..32767" }
+        }
+        let element_size = f.size
+        let dynamic = false
+        if f.kind is .CoreArray { len } {
+            if index < -1 || index >= len.to_i64() || pointer || bits != 0 || bit != 0 || parts.len() >= 32 {
+                fail std.meta.Refused { field: member.clone(), reason: "invalid CoreField array index or attributes" }
+            }
+            element_size = f.size / len
+            dynamic = index == -1
+            if flexible {
+                if !dynamic || parts.len() != 1 || fields[fields.len() - 1].name != f.name || f.offset == 0 {
+                    fail std.meta.Refused { field: member.clone(), reason: "flexible array requires a trailing top-level array after a header and no constant index" }
+                }
+                path = "${path}@flex:${len}:0"
+            } else if dynamic {
+                path = "${path}@dynamic:${len}:0"
+            } else {
+                base += index.to_u32() * element_size
+                path = "${path}@array:${len}:${index}"
+            }
+        } else if index != -1 || flexible {
+            fail std.meta.Refused { field: member.clone(), reason: "CoreField index and flexible require an array" }
+        } else if pointer {
+            if f.size != 8 || bit != 0 || bits != 0 { fail std.meta.Refused { field: member.clone(), reason: "CoreField pointer requires a u64" } }
+            path = "${path}@pointer"
+        } else if bits != 0 || bit != 0 {
+            if bit < 0 || bit >= f.size.to_i64() * 8 || bits < 1 || bits > 64 {
+                fail std.meta.Refused { field: member.clone(), reason: "invalid CoreField bit range" }
+            }
+            let .Some(window) = bit_window(f.offset * 8u32 + bit.to_u32(), bits.to_u32(), f.size, enclosing) else {
+                fail std.meta.Refused { field: member.clone(), reason: "CoreField bits require an in-bounds aligned load of at most eight bytes" }
+            }
+            base = base - f.offset + window.0
+            element_size = window.1
+            let encoding = if f.signed { "signed" } else { "bits" }
+            path = "${path}@${encoding}:${window.2}:${bits}"
+        }
+        if probe {
+            if dynamic || flexible {
+                fail std.meta.Refused { field: member.clone(), reason: "CoreField probe does not combine with dynamic or flexible arrays" }
+            }
+            path = "${path}#probe"
+        }
+        if base > 32767 { fail std.meta.Refused { field: member.clone(), reason: "CoreField load exceeds signed offset" } }
+        let items: Vec<std.meta.Item> = []
+        let methods = ["read", "byte_size", "exists"]
+        for kind in 0u64..3u64 {
+            let op = std.meta.u64_lit(mut b, kind)
+            let offset = std.meta.u64_lit(mut b, base.to_u64())
+            let width = std.meta.u64_lit(mut b, element_size.to_u64())
+            let size = std.meta.u64_lit(mut b, total.to_u64())
+            let body: std.meta.Expr = quote { $marker($root, $path, $op, $offset, $width, $size) }
+            let params: Vec<std.meta.ParamSig> = []
+            if kind == 0u64 {
+                params.push(resource_param("context", word))
+                if dynamic { params.push(resource_param("index", word)) }
+                if flexible { params.push(resource_param("count", word)) }
+            }
+            items.push(.Fn { name: "${name}.${methods[kind]}", params, return_type: word, needs: [], overflow: .Default, body })
+        }
+        return .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+    }
+    fail std.meta.Refused { field: member.clone(), reason: "unknown CoreField member" }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_core_field(s: std.meta.Schema) -> std.meta.DerivePlan {
+    core_field_plan(s) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+pub struct CoreTypeAttrs {
+    pub name: str = ""
+}
+
+pub struct CoreEnumAttrs {
+    pub name: str = ""
+    pub variant: str = ""
+}
+
+/// Project a local C record for BTF type queries.
+@deriver(ebpf.derive_core_type, attrs: ebpf.CoreTypeAttrs,
+    outputs: ["fn {T}.local_id", "fn {T}.target_id", "fn {T}.type_exists", "fn {T}.type_size", "fn {T}.matches"],
+    uses: [ebpf.type_marker])
+pub trait CoreType {}
+
+/// Project a unit enum using declaration order for local BTF values.
+@deriver(ebpf.derive_core_enum, attrs: ebpf.CoreEnumAttrs,
+    outputs: ["fn {T}.variant_exists", "fn {T}.variant_value"], uses: [ebpf.type_marker])
+pub trait CoreEnum {}
+
+/// Only existence and matching have a host-side answer for the local projection.
+pub fn type_marker(_root: str, _layout: str, kind: u64) -> u64
+    requires kind == 8u64 || kind == 10u64 || kind == 12u64 {
+    1u64
+}
+
+// A record field opens a child layout. A slash closes it before the next sibling.
+priv fn core_record_fields(s: std.meta.Schema, fields: Vec<PlannedField>, depth: u32) -> str fails { std.meta.Refused } {
+    let descriptor = ""
+    for f in fields {
+        if f.kind is .Nested { def } {
+            let (child, _, _, members) = plan_ebpf_struct_def(s, def, depth + 1)?
+            let body = core_record_fields(s, members, depth + 1)?
+            descriptor = "${descriptor}|${f.name}:${f.offset}:${f.size}:record:${child}${body}|/"
+            continue
+        }
+        if f.kind is .Bool {
+            fail std.meta.Refused { field: f.name.clone(), reason: "CoreType expects integers, unsigned arrays or C records" }
+        }
+        let count = 0u32
+        if f.kind is .CoreArray { len } { count = len }
+        if f.kind is .ByteArray { .. } { count = f.size }
+        let sign = if f.signed { "1" } else { "0" }
+        descriptor = "${descriptor}|${f.name}:${f.offset}:${f.size}:${sign}:${count}"
+    }
+    descriptor
+}
+
+priv fn core_query_plan(s: std.meta.Schema, enumeration: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let attrs = std.meta.def_attrs(s, s.target)
+    let root = std.meta.attr_str(attrs, "name", "")?
+    if root == "" || root.contains("\0") || s.uses.len() != 1 {
+        fail std.meta.Refused { field: "", reason: "expected a named BTF type" }
+    }
+    let info = std.meta.def_info(s, s.target)
+    let descriptor = ""
+    let methods: Vec<str> = ["local_id", "target_id", "type_exists", "type_size", "matches"]
+    let kinds: Vec<u64> = [6u64, 7u64, 8u64, 9u64, 12u64]
+    if enumeration {
+        let .Enum { variants, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "CoreEnum requires a unit enum" } }
+        let variant = std.meta.attr_str(attrs, "variant", "")?
+        let selected = ""
+        for i in 0..variants.len() {
+            let v = variants[i]
+            if v.fields.len() != 0 { fail std.meta.Refused { field: v.name.clone(), reason: "expected a unit variant" } }
+            if v.name == variant { selected = "${i}" }
+            descriptor = "${descriptor}|${v.name}"
+        }
+        if selected == "" { fail std.meta.Refused { field: variant.clone(), reason: "unknown CoreEnum variant" } }
+        descriptor = "${selected}${descriptor}"
+        methods = ["variant_exists", "variant_value"]
+        kinds = [10u64, 11u64]
+    } else {
+        let (_, total, _, fields) = plan_ebpf_struct_def(s, s.target, 1u32)?
+        let body = core_record_fields(s, fields, 1)?
+        descriptor = "${total}${body}"
+    }
+    let b = std.meta.builder(s)
+    let word = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let items: Vec<std.meta.Item> = []
+    for i in 0..methods.len() {
+        items.push(resource_method(mut b, s.uses[0], "${info.name}.${methods[i]}", [], word, root, descriptor, kinds[i]))
+    }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_core_type(s: std.meta.Schema) -> std.meta.DerivePlan {
+    core_query_plan(s, false) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_core_enum(s: std.meta.Schema) -> std.meta.DerivePlan {
+    core_query_plan(s, true) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
