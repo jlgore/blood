@@ -239,3 +239,181 @@ contents of both event rings after every packet. The tracked bucket starts
 exhausted so differences in clock speed cannot change its verdict. This does
 not exercise refill timing. To replay a failure, use the same port and run
 from the start so the maps have the same history at the reported packet index.
+
+## Exercise CO-RE with the Linux verifier
+
+Build both controls once with the branch compiler. Copy the same CLI and
+objects to each test guest. The guest needs kernel BTF at
+`/sys/kernel/btf/vmlinux`, XDP test-run support and permission to load BPF.
+
+```sh
+blood build --dev blood.drive.main -o target/blood-bpf
+blood build --dev bxdp.main -o target/bxdp
+target/blood-bpf build bxdp.core_guarded --target bpfel --bpf-section xdp -o target/core_guarded.bpf.o
+target/blood-bpf build bxdp.core_unguarded --target bpfel --bpf-section xdp -o target/core_unguarded.bpf.o
+sudo target/bxdp core-demo target/core_guarded.bpf.o target/core_unguarded.bpf.o
+```
+
+The [controls](core/verifier.blood) use an intentionally missing member
+of `xdp_md`. The command checks that both objects contain a poisoned
+instruction after relocation. Linux must accept the guarded load and
+return `XDP_PASS` (2) for a synthetic 64-byte frame on queue zero. The
+program also narrows `rx_queue_index` from a local 64-bit field at offset
+zero to its 32-bit kernel slot and relocates
+`XDP_PASS` from local enum value zero.
+
+The second program reaches the poisoned load. The command requires the
+verifier diagnostic `invalid func unknown#195896080` and exits nonzero
+on other errors, including missing privileges or a different diagnostic.
+Use `bxdp verify` on the second object to see the full kernel log.
+Neither control attaches to an interface or pins resources.
+
+## Compare Linux CO-RE fixtures with libbpf
+
+Run the [operand conformance suite](conformance/run.sh) from the repository
+root. It builds the CLI with Blood and compiles unmodified
+[Linux v6.12 selftest programs](https://github.com/torvalds/linux/tree/v6.12/tools/testing/selftests/bpf/progs)
+for little-endian BPF. It needs no privileges or kernel BPF access.
+
+```sh
+apps/bxdp/conformance/run.sh
+```
+
+The runner needs Bash, curl, sha256sum, cc, Linux UAPI headers, Clang with
+the BPF backend and libbpf headers. The reference toolchain was Clang
+21.1.8 and libbpf 1.6.3 on x86-64 Linux. Set `CLANG` to override
+`clang-21` and `LIBBPF_INCLUDE` to the directory containing `bpf/`.
+To run offline, set `LINUX_PROGS` to an absolute path to the v6.12
+`tools/testing/selftests/bpf/progs` directory. Both paths verify the
+[source checksums](conformance/linux-v6.12.sha256) before compiling.
+
+The 74 cases pair 16 programs with 69 target BTF objects. Both direct and
+probed bitfield reads use the same five targets. Coverage includes flavors,
+nesting, arrays, primitives, modifiers, pointer indexing, integers, existence,
+sizes, type matching, IDs, enums and 64-bit enums. The upstream
+[case table](https://github.com/torvalds/linux/blob/v6.12/tools/testing/selftests/bpf/prog_tests/core_reloc.c)
+also includes one kernel and two module cases exercised by the guest runner.
+
+For one pair, run `bxdp core-operands PROGRAM.o TARGET.o`. The command
+accepts an ELF target or raw BTF and prints patched operands in the program's
+CO-RE record order. It expects a single nonempty program and a single
+CO-RE section group. A wide immediate prints as signed high and low words
+separated by a colon. `P` denotes the invalid helper call used for a
+poisoned access. A relocation error prints a diagnostic and exits 1.
+
+The [reference results](conformance/expected.txt) were calculated separately
+with libbpf 1.6.3 using its static library. For each program and target,
+collect candidates with `bpf_core_add_cands` per local type ID, then call
+`bpf_core_calc_relo_insn` and `bpf_core_patch_insn` in relocation order,
+keeping the narrowed candidate lists. Record the operands, or `error`
+for a rejected relocation. Compiler changes can reorder sites or renumber
+BTF IDs. Recheck any changed expectations against libbpf before updating
+them. The default run stops after the operand and rejection checks.
+
+### Check cross-architecture BTF layouts
+
+Run `CROSS_ABI=1 apps/bxdp/conformance/run.sh` with Clang's ARM, x86,
+AArch64 and RISC-V backends and pahole (tested with 1.31, override with
+`PAHOLE`). The runner compiles five upstream size and pointer fixtures
+per target to native DWARF, converts them to detached BTF, and checks
+the operands in the same little-endian BPF programs. ARMv7 and i386
+use four-byte pointers. AArch64 and RISC-V64 use eight-byte pointers.
+This option also compiles all 74 fixture pairs for `bpfeb`. The harness
+uses the same reference operands for byte-order-independent queries.
+It derives the MSB-first shift from the reference load size and bit range,
+and accounts for the additional size relocation in big-endian probed
+bitfield reads. These checks run offline. The cross-architecture guest mode below exercises both byte orders.
+
+### Run upstream CO-RE programs in a Linux guest
+
+Build a fresh directory for a disposable guest of the build machine's
+architecture. This step also needs the libbpf library, libelf and zlib.
+Set `LIBBPF_LIB` to an absolute archive path to link libbpf statically.
+Offline builds need the upstream `prog_tests` and `bpf_testmod` directories
+alongside `progs`. The [runtime manifest](conformance/runtime.sha256)
+pins the additional sources.
+
+```sh
+RUNTIME_DIR="$PWD/target/core-guest" apps/bxdp/conformance/run.sh
+ldd target/core-guest/test_progs
+ldd target/core-guest/bxdp
+```
+
+Copy the directory and its runtime dependencies into a writable test VM.
+Use a kernel with BTF, raw tracepoints and BPF tracing support. Mount
+procfs and sysfs. For all 77 cases, load a matching Linux selftest
+`bpf_testmod` built with split BTF in the guest, then run
+`./guest.sh --require-module` as guest root from the copied directory.
+Running `./guest.sh` without the module exercises 75 cases. The script
+attaches temporary tracing programs and exits nonzero on failure.
+
+Blood writes the relocated instructions into copies of the upstream ELFs
+and clears the CO-RE record length. libbpf handles ordinary ELF relocations,
+map creation, loading and attachment. The [adapter](conformance/test_progs.h)
+runs Linux's original case table and byte comparisons. Five negative cases
+end during relocation. Seventeen must reach the verifier and report the
+poisoned helper. The remaining 55 cases (53 without the module) execute
+and compare output. This covers the regular `test_core_reloc` table.
+
+For the upstream `test_core_reloc_btfgen` table, set `BPFTOOL` to the
+absolute path of a real bpftool executable when building the directory.
+Use a fresh output directory and include the dependencies reported by
+`ldd bpftool.real` in the guest. The guest needs a writable `/tmp`.
+The [wrapper](conformance/minimal.sh) runs `bpftool gen min_core_btf`
+on each original object and relocates that object against the reduced
+BTF with Blood. The upstream runner uses the reduced type IDs for its
+expected values. This second pass requires 52 output comparisons and
+11 verifier rejections. Upstream excludes the three live targets and
+11 cases marked as unsuitable for generation. Tested with bpftool 7.7.0.
+
+For individual fixtures, `bxdp core-operands PROGRAM TARGET OUTPUT`
+writes a relocated ELF as well as printing operands. Use
+`bxdp core-module PROGRAM MODULE OUTPUT` for a module fixture with
+one or more program sections. Use `--auto` in place of
+`MODULE` for automatic sysfs discovery, as the guest runner does.
+An explicit name selects the running kernel's vmlinux and that module.
+The module program builds against a
+[minimal local declaration](conformance/vmlinux.h) so its offsets must
+be relocated against the guest. These output files are target-specific.
+
+### Run the controls on another Linux architecture
+
+Use a disposable guest with XDP test-run support, kernel BTF, bpftool
+and a mounted bpffs. Save the guest's raw `/sys/kernel/btf/vmlinux`
+on the build host. Use a compiler built from this checkout. For example,
+with an ARM64 snapshot in `target/arm64.btf`, run from the repo root
+
+```sh
+blood build --dev blood.drive.main -o target/blood-bpf
+BLOOD="$PWD/target/blood-bpf" apps/bxdp/conformance/run.sh --cross bpfel target/arm64.btf target/arm64-controls
+```
+
+For big-endian BPF targets use `bpfeb`, the matching BTF snapshot and a fresh
+output directory. Copy the resulting directory to the corresponding guest.
+Run `./guest.sh --cross` there as root. It checks that the BTF snapshot
+still matches, then loads the original Blood object through libbpf and
+a copy already relocated by Blood. Both must return XDP_PASS for the
+synthetic 64-byte packet. A reachable poisoned load must produce the
+expected verifier diagnostic. The script removes its temporary bpffs
+pin on exit. It never attaches to an interface.
+
+To include the upstream runtime cases, set `GUEST_CC` to a guest C
+compiler executable with libbpf headers and libraries in its sysroot
+(for example `aarch64-linux-gnu-gcc`). The normal Clang and libbpf header
+requirements for the operand suite also apply on the host. Include the
+guest dynamic loader and the libraries needed by `upstream/test_progs`.
+With just `GUEST_CC`, run the 75 non-module cases on a guest without
+`bpf_testmod`. The host relocates the kernel fixture against the snapshot.
+
+To test the native loader, also set `GUEST_BXDP` to an executable built
+from this checkout for the guest CPU (for example `--target linux-arm64`).
+Preserve executable bits and symlinks when copying the directory. In the
+guest, load a matching `bpf_testmod` with split BTF and run
+`./guest.sh --cross --require-module`. The native loader checks XDP_PASS,
+verifier rejection, typed maps and ring records. The guest also compares
+its relocated guarded ELF byte for byte with the host result. With both
+tools, it relocates the kernel fixture locally, discovers the module via
+sysfs, runs 77 upstream runtime cases and generates minimal BTF for 63
+cases using the guest's bpftool. Omit `--require-module` to allow 75
+runtime cases when the module is absent. The guest must have writable
+temporary storage and a writable suite directory.

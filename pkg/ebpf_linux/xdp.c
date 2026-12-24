@@ -12,6 +12,10 @@ _Static_assert(offsetof(struct __sk_buff, data) == 76 && offsetof(struct __sk_bu
 #include <sys/syscall.h>
 #include <unistd.h>
 
+int32_t blood_xdp_big_endian(void) {
+    return __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
+}
+
 static int32_t bpf_call(enum bpf_cmd cmd, union bpf_attr *attr) {
     long result = syscall(SYS_bpf, cmd, attr, sizeof(*attr));
     return result < 0 ? -errno : (int32_t)result;

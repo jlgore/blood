@@ -1,7 +1,7 @@
 # Experimental eBPF for Blood
 
 Build an instruction stream at runtime or lower a function from a linked Blood
-BIR module. Both paths can produce little-endian eBPF ELF objects and run them
+BIR module. Both paths can produce little- or big-endian eBPF ELF objects and run them
 in the in-process simulator. No kernel privileges are needed.
 
 ## Specialize a program at load time
@@ -221,6 +221,7 @@ blood build app.filter --target bpfel --bpf-section xdp -o filter.bpf.o
 readelf -h -S -s filter.bpf.o
 ```
 
+Use `--target bpfeb` for big-endian BPF targets.
 The entry returns XDP_PASS. Use a qualified function name as with other
 Blood builds. The default section is `socket` and the default output is
 `filter.bpf.o` for this entry. Set `--bpf-license TEXT` to supply the ELF
@@ -235,7 +236,11 @@ the module and entry ID to `compiler.lower_bpf_elf`, then compares the eBPF
 result with the Blood evaluator. For raw instructions, initialize `let used = compiler.BpfResources.new()` and call
 `compiler.lower_bpf_fn(m, m.entry, cfg, mut used)?`. The returned program
 uses the map definitions in `used.maps` and defaults in `used.globals`.
+Use `compiler.BpfResources.new(true)` when lowering raw instructions for big-endian execution.
 Both library functions require linked BIR.
+When assembling raw programs with `ObjectBuilder`, call
+`used.emit_core(mut object)?` once after adding all programs to include
+their CO-RE sections. `lower_bpf_elf` does this automatically.
 
 The backend supports a subset of BIR with a 512-byte stack budget. Block-local
 temporaries share stack space across basic blocks, narrow unsigned registers
@@ -415,4 +420,289 @@ and refer to them with `ProgramBuilder.ld_map_fd`. Pair `add_global_u64`
 with `ld_const_u64` for patchable constants. Ordinary Blood literals do
 not become patch slots automatically. The loader uses Blood's legacy map
 records and immediate relocations. It does not implement arbitrary external
-ELF loading, map-value relocations, subprogram calls or CO-RE. Use trusted inputs.
+ELF loading, map-value relocations or subprogram calls. Use trusted inputs.
+
+## Relocate fields, types and enums with CO-RE
+
+The [upstream fixture suite](../../apps/bxdp/README.md#compare-linux-co-re-fixtures-with-libbpf)
+compares relocated operands with pinned libbpf results. Its optional
+[guest runner](../../apps/bxdp/README.md#run-upstream-co-re-programs-in-a-linux-guest)
+checks the upstream output buffers and verifier diagnostics.
+
+Run the [Linux verifier controls](../../apps/bxdp/README.md#exercise-co-re-with-the-linux-verifier)
+to test guarded and reachable missing loads against the running kernel.
+
+Call `ebpf.parse_core_object(elf_bytes, target_btf)` with an ELF64 BPF
+relocatable and raw target BTF of the same byte order. The reader accepts
+both `bpfel` and `bpfeb`. For big-endian input it normalizes ELF metadata,
+BTF, register nibbles and instruction operands for decoding, and uses
+MSB-first bit offsets for field shifts. Use `CompiledProgram.to_bpfeb_bytes`
+to serialize the relocated instructions in big-endian order. Build with
+`--target bpfel` or `--target bpfeb`. The final argument to
+`compiler.lower_bpf_elf` and `ObjectBuilder.build_elf` selects big-endian
+output when true. Supply little-endian BTF and BTF.ext to the builder.
+It converts both sections for output. For a standalone big-endian target
+BTF, use `BtfBuilder.finish(true)`.
+
+The VM loader keeps byte order per program and map, so both kinds can
+run in one `VmKernel`. For raw instructions set `VmConfig.big_endian` and
+pass the same choice to `VmMap.new`. For big-endian contexts use
+`xdp_ctx(length, true)` or `tc_ctx(length, true)`. Packet bytes remain in
+wire order. Typed map and event operations convert scalar fields and
+preserve fixed byte arrays. Raw keys and values use the target byte order.
+The Linux XDP and TC loaders require the ELF byte order to match the
+running kernel. When assembling locally, pass `ebpf_linux.native_big_endian()`
+to `ObjectBuilder.build_elf`. The loader serializes instructions in native
+order and converts typed map keys, values and ring records between the
+little-endian Struct codec and kernel order. Byte arrays and padding stay
+unchanged. Raw packet bytes retain their wire order. See the
+[cross-architecture controls](../../apps/bxdp/README.md#run-the-controls-on-another-linux-architecture)
+for the guest toolchain requirements.
+
+The caller supplies the
+target layout. The parser never reads the running kernel's BTF itself.
+Portable `ebpf.parse_object` reports `MissingTargetBtf` when any relocation
+needs a target. A local type ID alone needs only the object’s own BTF.
+
+On Linux, `ebpf_linux.parse_object` reads `/sys/kernel/btf/vmlinux` through
+`std.sys.Fs` when the object needs CO-RE. `ebpf_linux.load_elf` uses this
+path before creating maps or loading programs. Objects without CO-RE require
+no BTF file. A missing or unreadable file raises `std.sys.IoError`. Empty
+or invalid target BTF fails relocation. Use the portable parser with explicit
+target bytes for offline testing or a different kernel.
+
+When a root has no vmlinux candidates, the Linux loader scans split BTF
+files in `/sys/kernel/btf`. It preserves vmlinux precedence, including when
+a matching kernel type lacks the requested field. Each matching module
+keeps its own type ID space above the base. A module unloaded during the
+scan is skipped. Other read errors propagate. Multiple modules providing
+the same missing root cause an ambiguity error. An absent root retains
+normal CO-RE existence and poisoning behavior.
+
+To select one loaded module explicitly, call `ebpf_linux.module_btf("bridge")`
+and pass the returned bytes to `ebpf.parse_core_object`.
+This reads vmlinux and the
+named module from the same sysfs tree. For saved snapshots, use
+`ebpf.join_split_btf(base, split)` with the matching vmlinux and one raw
+split BTF section. The join preserves base-relative type IDs and string
+offsets. The caller must pair the snapshots correctly. The explicit join shares
+one candidate search across both tables, so conflicting matches can be
+ambiguous. Detached `.BTF.base` data from on-disk kernel objects is
+unsupported.
+
+The parser reads [CO-RE records](https://docs.kernel.org/bpf/llvm_reloc.html)
+from `.BTF.ext`. It follows up to 32 member and array steps (for example,
+`0:1:0`), translating local indices into a sequence of names. It matches
+the root by kind and name (ignoring a `___flavor` suffix), matches members
+by name, follows typedefs, qualifiers and type tags, and sums offsets
+within enclosing records. Anonymous structs and unions promote their named
+members. A field can move into or out of these wrappers on either side.
+Duplicate promoted names and cyclic anonymous paths fail relocation.
+
+Each local root type ID has its own candidate list for the entire object.
+Successful relocations narrow that list. An absent optional member leaves
+the list intact. Multiple target definitions can agree on the same field
+location and result. Conflicting locations, access widths or query results
+fail relocation.
+
+- `FIELD_BYTE_OFFSET` checks the local width and offset for ordinary
+  `LDX`, `ST` and `STX` memory instructions, then patches the signed 16-bit
+  offset. Unsigned integer and pointer accesses can change width. Target
+  pointer width follows the kernel BTF definition of C `long`, defaulting
+  to eight bytes when no such integer is present. Bitfield loads can also
+  change width. Unsafe signed resizing and bitfield stores are poisoned.
+- Field offsets and sizes can also patch immediate ALU32, ALU64 and
+  LD_IMM64 operands. Immediate offsets can exceed the 16-bit memory range.
+  Register operands, invalid shifts and zero divisors are rejected.
+- `FIELD_EXISTS` replaces an immediate move of one with zero when the root
+  or a member is missing. It keeps one for a matching path.
+
+When a target field is missing, the loader replaces each dependent load,
+size, signedness or shift instruction with a call to invalid helper
+`0x0bad2310`. This is the libbpf convention for poisoning a relocation.
+The existence query returns zero, so a guard can skip the call. Linux must
+be able to prove the call unreachable during verification. Blood’s VM
+raises `VmFault` at the instruction if execution reaches it.
+
+Ambiguous paths, malformed local instructions, broken type references,
+out-of-range memory offsets and bitfields that exceed one aligned 64-bit load
+still fail relocation. The input ELF stays unchanged.
+
+### Query types and enumerators
+
+```blood
+@repr(C)
+@derive(Copy)
+pub struct SamplePart { pub tag: u16, pub value: u32 }
+
+@repr(C)
+@derive(Copy, ebpf.CoreType)
+@ebpf.CoreType(name: "Event")
+pub struct EventView {
+    pub part: SamplePart
+    pub id: i32
+    pub flag: u32
+}
+
+@derive(Copy, ebpf.CoreEnum)
+@ebpf.CoreEnum(name: "State", variant: "On")
+pub enum StateView { Off, On }
+```
+
+The BPF backend emits one local definition per distinct projection and
+loads each answer as a relocatable `u64`. See `bxdp.core_types` for a
+buildable example. A `CoreType` projection accepts nested `@repr(C)`
+records, integer fields and fixed unsigned integer arrays. Each child uses
+its Blood type name as its BTF name. Only the root needs the derive.
+
+- `EventView.local_id()` and `EventView.target_id()` return BTF IDs in
+  the object and target respectively. IDs are specific to each BTF blob.
+- `EventView.type_exists()` checks for a compatible named record.
+  `EventView.type_size()` returns its target size in bytes. Missing types
+  yield zero for both queries and for the target ID.
+- `EventView.matches()` requires every projected member to match by name
+  and type. The target can move members, reorder them or add others.
+  A changed integer width, signedness or array length breaks the match.
+  For external BTF the matcher also follows nested records, unions,
+  pointers and function prototypes. Record pointers compare the pointee
+  name and kind without expanding recursive records.
+- `StateView.variant_exists()` and `StateView.variant_value()` select
+  `On` by name. The local projection uses zero-based declaration order.
+  Target ENUM and ENUM64 values may differ in order, width and value.
+  Signed results use two’s-complement bits. A missing variant gives zero
+  for existence. Guard `variant_value()` with `variant_exists()` to skip
+  a missing value. The loader poisons both slots of a missing LD_IMM64
+  value. Conflicting answers across matching flavors fail relocation.
+
+External objects can use immediate ALU32, ALU64 or LD_IMM64 queries.
+The loader rejects values that do not fit the original instruction.
+
+
+### Generate CO-RE records from Blood
+
+Select a field using a direct name or a dotted member path.
+Each enclosing struct must use `@repr(C)`. The attribute names the target BTF root.
+The [sample](../../apps/bxdp/core.blood) uses a synthetic VM context.
+
+```blood
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "Sample", field: "part.value")
+pub struct SampleValue {
+    pub tag: u8
+    pub part: SamplePart
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SamplePart {
+    pub tag: u16
+    pub value: u32
+}
+
+pub fn core_sample(context: u64) -> u64 {
+    SampleValue.read(context) + SampleValue.byte_size() + SampleValue.exists()
+}
+```
+
+Build it with a compiler from this branch.
+
+```sh
+blood build bxdp.core_sample --target bpfel --bpf-section socket -o target/core_sample.bpf.o
+```
+
+The compiler computes the local offset (4 + 4 = 8 here) including padding. It emits
+a local BTF struct containing the referenced members and relocation records
+for each accessor call. All three methods return `u64`. The load uses
+the supplied context as its base. Only call `read` on the BPF target.
+The queries return the local width and one on host builds.
+
+Use `parse_core_object` with a target BTF defining `Sample.part.value` and
+run the result in the VM with a matching context. A target offset of 16
+and a value of 42 give 47 (42 + 4 + 1). To handle a missing field, check
+existence before accessing the field or its size.
+
+```blood
+pub fn optional_sample(context: u64) -> u64 {
+    if SampleValue.exists() == 0u64 { return 0u64 }
+    SampleValue.read(context)
+}
+```
+
+### Pointers, arrays and bitfields
+
+[The indirect VM sample](../../apps/bxdp/core.blood) reads a nullable
+pointer, then reads an array element and a bitfield from its pointee.
+Build it with the same compiler.
+
+```sh
+blood build bxdp.core_indirect --target bpfel --bpf-section socket -o target/indirect.bpf.o
+```
+
+- `@ebpf.CoreField(name: "Outer", field: "ptr", pointer: true)` describes
+  a pointer stored in a `u64` slot. Check the returned address for zero
+  before passing it to another accessor. Each pointer hop has its own load
+  and relocation. The caller selects the pointee's BTF root. Blood emits
+  a local pointer to void and does not verify the pointee's identity.
+  Kernel programs still need a pointer the verifier permits them to read.
+- `@ebpf.CoreField(name: "Inner", field: "values", index: 2)` selects the
+  third element of a fixed unsigned integer array such as `[u32; 4]`.
+  The index must fit the local array. An index outside the target array
+  makes an existence query return zero and poisons a load or size query.
+  The reader also scales a nonzero root index by the target struct size.
+- `@ebpf.CoreField(name: "Inner", field: "flag", bit_offset: 4, bit_size: 3)`
+  projects three bits starting at bit four of an unsigned storage unit,
+  counting from the least significant bit. `byte_size()` returns the
+  storage width. The compiler emits `FIELD_BYTE_OFFSET`, `FIELD_LSHIFT_U64`
+  and `FIELD_RSHIFT_U64` so the bit position and width can change together.
+  The reader also supports `FIELD_SIGNED` queries in external objects.
+
+### Runtime indices and flexible tails
+
+Omit `index` on a fixed array to generate `read(context, index)`. Both
+arguments are `u64`. The compiler divides the relocated array byte size by
+the relocated element width, checks the index against that count, then
+multiplies the index by the target width. Flexible tails also relocate
+the multiplier. Rebuild older objects that used fixed shifts before using
+them with targets whose element widths differ.
+
+For a C flexible array member, declare the last field of a top-level
+projection as an array and set `flexible: true`.
+
+```blood
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "Variable", field: "tail", flexible: true)
+pub struct VariableTail {
+    pub header: u32
+    pub tail: [u16; 8]
+}
+```
+
+`VariableTail.read(context, index, count)` takes an **element count**.
+BTF encodes the tail with zero elements and supplies no runtime length.
+The caller must supply a count validated against the accessible memory.
+The declared length (8 here) caps the read even if the count is larger.
+Both indexed forms return zero for an out-of-range index. Zero can also
+be a stored value. `byte_size()` describes one element and `exists()`
+checks the field layout. Neither proves that a runtime index is valid.
+
+### Signed and spanning bitfields
+
+Use a signed integer member to request sign extension. The result is
+still a `u64` containing the two's-complement bits. For example, the
+[delta sample](../../apps/bxdp/core.blood) selects nine bits starting
+at bit 28 of an `i32` and includes another four bytes for the continuation.
+
+```blood
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "Measurement", field: "delta", bit_offset: 28, bit_size: 9)
+pub struct Delta { pub delta: i32, pub continuation: u32 }
+```
+
+Blood widens the load until one naturally aligned word covers the field.
+Relocation can change the load width, offset and shifts. Both layouts must
+fit within their enclosing structs and a single aligned load of at most
+eight bytes. A signedness change fails relocation. The projection describes
+BTF access and does not change the native Blood struct representation.

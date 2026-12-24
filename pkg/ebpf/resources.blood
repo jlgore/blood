@@ -171,3 +171,225 @@ pub fn derive_global(s: std.meta.Schema) -> std.meta.DerivePlan {
 pub fn derive_ring(s: std.meta.Schema) -> std.meta.DerivePlan {
     resource_plan(s, "ring") catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }
+
+pub struct CoreFieldAttrs {
+    pub flexible: bool = false
+    pub pointer: bool = false
+    pub index: i64 = -1
+    pub bit_offset: i64 = 0
+    pub bit_size: i64 = 0
+    pub name: str = ""
+    pub field: str = ""
+}
+
+/// Project one unsigned field of a named BTF struct into an eBPF program.
+@deriver(ebpf.derive_core_field, attrs: ebpf.CoreFieldAttrs,
+    outputs: ["fn {T}.read", "fn {T}.byte_size", "fn {T}.exists"], uses: [ebpf.core_marker])
+pub trait CoreField {}
+
+/// Only the BPF backend can perform the load. Queries default to the local layout.
+pub fn core_marker(_root: str, _field: str, kind: u64, _offset: u64, width: u64, _total: u64) -> u64
+    requires kind == 1u64 || kind == 2u64 {
+    if kind == 1u64 { width } else { 1u64 }
+}
+
+priv fn core_field_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let (name, total, _, fields) = plan_ebpf_struct_def(s, s.target, 1u32)?
+    let attrs = std.meta.def_attrs(s, s.target)
+    let root = std.meta.attr_str(attrs, "name", "")?
+    let member = std.meta.attr_str(attrs, "field", "")?
+    if root == "" || member == "" || s.uses.len() != 1 {
+        fail std.meta.Refused { field: "", reason: "CoreField requires a BTF name and field" }
+    }
+    for i in 0..root.len() {
+        if root.byte(i) == 0 { fail std.meta.Refused { field: "", reason: "NUL in BTF name" } }
+    }
+    let marker = s.uses[0]
+    let b = std.meta.builder(s)
+    let word = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let parts = member.split(".")
+    if parts.len() > 32 { fail std.meta.Refused { field: member.clone(), reason: "CoreField path too deep" } }
+    let base = 0u32
+    let enclosing = total
+    let prefix = ""
+    for i in 0..parts.len() {
+        let selected: Option<PlannedField> = for candidate in fields {
+            if candidate.name == parts[i] { break .Some(candidate.clone()) }
+        } else { .None }
+        let .Some(f) = selected else { fail std.meta.Refused { field: member.clone(), reason: "unknown CoreField member" } }
+        base += f.offset
+        if i + 1 < parts.len() {
+            let .Nested { def } = f.kind else { fail std.meta.Refused { field: f.name.clone(), reason: "expected nested C struct" } }
+            prefix = "${prefix}${f.name}:${f.offset}:${f.size}."
+            let (_, child_size, _, children) = plan_ebpf_struct_def(s, def, 1u32)?
+            fields = children
+            enclosing = child_size
+            continue
+        }
+        let path = "${prefix}${f.name}"
+        let pointer = std.meta.attr_bool(attrs, "pointer")?
+        let flexible = std.meta.attr_bool(attrs, "flexible")?
+        let index = std.meta.attr_int(attrs, "index", -1)?
+        let bit = std.meta.attr_int(attrs, "bit_offset", 0)?
+        let bits = std.meta.attr_int(attrs, "bit_size", 0)?
+        if (f.signed && bits == 0) || f.kind is .Bool || f.kind is .ByteArray { .. } || f.kind is .Nested { .. } || base > 32767u32 {
+            fail std.meta.Refused { field: member.clone(), reason: "CoreField requires an unsigned integer or bitfield at offset 0..32767" }
+        }
+        let element_size = f.size
+        let dynamic = false
+        if f.kind is .CoreArray { len } {
+            if index < -1 || index >= len.to_i64() || pointer || bits != 0 || bit != 0 || parts.len() >= 32 {
+                fail std.meta.Refused { field: member.clone(), reason: "invalid CoreField array index or attributes" }
+            }
+            element_size = f.size / len
+            dynamic = index == -1
+            if flexible {
+                if !dynamic || parts.len() != 1 || fields[fields.len() - 1].name != f.name || f.offset == 0 {
+                    fail std.meta.Refused { field: member.clone(), reason: "flexible array requires a trailing top-level array after a header and no constant index" }
+                }
+                path = "${path}@flex:${len}:0"
+            } else if dynamic {
+                path = "${path}@dynamic:${len}:0"
+            } else {
+                base += index.to_u32() * element_size
+                path = "${path}@array:${len}:${index}"
+            }
+        } else if index != -1 || flexible {
+            fail std.meta.Refused { field: member.clone(), reason: "CoreField index and flexible require an array" }
+        } else if pointer {
+            if f.size != 8 || bit != 0 || bits != 0 { fail std.meta.Refused { field: member.clone(), reason: "CoreField pointer requires a u64" } }
+            path = "${path}@pointer"
+        } else if bits != 0 || bit != 0 {
+            if bit < 0 || bit >= f.size.to_i64() * 8 || bits < 1 || bits > 64 {
+                fail std.meta.Refused { field: member.clone(), reason: "invalid CoreField bit range" }
+            }
+            let .Some(window) = bit_window(f.offset * 8u32 + bit.to_u32(), bits.to_u32(), f.size, enclosing) else {
+                fail std.meta.Refused { field: member.clone(), reason: "CoreField bits require an in-bounds aligned load of at most eight bytes" }
+            }
+            base = base - f.offset + window.0
+            element_size = window.1
+            let encoding = if f.signed { "signed" } else { "bits" }
+            path = "${path}@${encoding}:${window.2}:${bits}"
+        }
+        if base > 32767 { fail std.meta.Refused { field: member.clone(), reason: "CoreField load exceeds signed offset" } }
+        let items: Vec<std.meta.Item> = []
+        let methods = ["read", "byte_size", "exists"]
+        for kind in 0u64..3u64 {
+            let op = std.meta.u64_lit(mut b, kind)
+            let offset = std.meta.u64_lit(mut b, base.to_u64())
+            let width = std.meta.u64_lit(mut b, element_size.to_u64())
+            let size = std.meta.u64_lit(mut b, total.to_u64())
+            let body: std.meta.Expr = quote { $marker($root, $path, $op, $offset, $width, $size) }
+            let params: Vec<std.meta.ParamSig> = []
+            if kind == 0u64 {
+                params.push(resource_param("context", word))
+                if dynamic { params.push(resource_param("index", word)) }
+                if flexible { params.push(resource_param("count", word)) }
+            }
+            items.push(.Fn { name: "${name}.${methods[kind]}", params, return_type: word, needs: [], overflow: .Default, body })
+        }
+        return .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+    }
+    fail std.meta.Refused { field: member.clone(), reason: "unknown CoreField member" }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_core_field(s: std.meta.Schema) -> std.meta.DerivePlan {
+    core_field_plan(s) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+pub struct CoreTypeAttrs {
+    pub name: str = ""
+}
+
+pub struct CoreEnumAttrs {
+    pub name: str = ""
+    pub variant: str = ""
+}
+
+/// Project a local C record for BTF type queries.
+@deriver(ebpf.derive_core_type, attrs: ebpf.CoreTypeAttrs,
+    outputs: ["fn {T}.local_id", "fn {T}.target_id", "fn {T}.type_exists", "fn {T}.type_size", "fn {T}.matches"],
+    uses: [ebpf.type_marker])
+pub trait CoreType {}
+
+/// Project a unit enum using declaration order for local BTF values.
+@deriver(ebpf.derive_core_enum, attrs: ebpf.CoreEnumAttrs,
+    outputs: ["fn {T}.variant_exists", "fn {T}.variant_value"], uses: [ebpf.type_marker])
+pub trait CoreEnum {}
+
+/// Only existence and matching have a host-side answer for the local projection.
+pub fn type_marker(_root: str, _layout: str, kind: u64) -> u64
+    requires kind == 8u64 || kind == 10u64 || kind == 12u64 {
+    1u64
+}
+
+// A record field opens a child layout. A slash closes it before the next sibling.
+priv fn core_record_fields(s: std.meta.Schema, fields: Vec<PlannedField>, depth: u32) -> str fails { std.meta.Refused } {
+    let descriptor = ""
+    for f in fields {
+        if f.kind is .Nested { def } {
+            let (child, _, _, members) = plan_ebpf_struct_def(s, def, depth + 1)?
+            let body = core_record_fields(s, members, depth + 1)?
+            descriptor = "${descriptor}|${f.name}:${f.offset}:${f.size}:record:${child}${body}|/"
+            continue
+        }
+        if f.kind is .Bool {
+            fail std.meta.Refused { field: f.name.clone(), reason: "CoreType expects integers, unsigned arrays or C records" }
+        }
+        let count = 0u32
+        if f.kind is .CoreArray { len } { count = len }
+        if f.kind is .ByteArray { .. } { count = f.size }
+        let sign = if f.signed { "1" } else { "0" }
+        descriptor = "${descriptor}|${f.name}:${f.offset}:${f.size}:${sign}:${count}"
+    }
+    descriptor
+}
+
+priv fn core_query_plan(s: std.meta.Schema, enumeration: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let attrs = std.meta.def_attrs(s, s.target)
+    let root = std.meta.attr_str(attrs, "name", "")?
+    if root == "" || root.contains("\0") || s.uses.len() != 1 {
+        fail std.meta.Refused { field: "", reason: "expected a named BTF type" }
+    }
+    let info = std.meta.def_info(s, s.target)
+    let descriptor = ""
+    let methods: Vec<str> = ["local_id", "target_id", "type_exists", "type_size", "matches"]
+    let kinds: Vec<u64> = [6u64, 7u64, 8u64, 9u64, 12u64]
+    if enumeration {
+        let .Enum { variants, .. } = info.shape else { fail std.meta.Refused { field: "", reason: "CoreEnum requires a unit enum" } }
+        let variant = std.meta.attr_str(attrs, "variant", "")?
+        let selected = ""
+        for i in 0..variants.len() {
+            let v = variants[i]
+            if v.fields.len() != 0 { fail std.meta.Refused { field: v.name.clone(), reason: "expected a unit variant" } }
+            if v.name == variant { selected = "${i}" }
+            descriptor = "${descriptor}|${v.name}"
+        }
+        if selected == "" { fail std.meta.Refused { field: variant.clone(), reason: "unknown CoreEnum variant" } }
+        descriptor = "${selected}${descriptor}"
+        methods = ["variant_exists", "variant_value"]
+        kinds = [10u64, 11u64]
+    } else {
+        let (_, total, _, fields) = plan_ebpf_struct_def(s, s.target, 1u32)?
+        let body = core_record_fields(s, fields, 1)?
+        descriptor = "${total}${body}"
+    }
+    let b = std.meta.builder(s)
+    let word = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let items: Vec<std.meta.Item> = []
+    for i in 0..methods.len() {
+        items.push(resource_method(mut b, s.uses[0], "${info.name}.${methods[i]}", [], word, root, descriptor, kinds[i]))
+    }
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_core_type(s: std.meta.Schema) -> std.meta.DerivePlan {
+    core_query_plan(s, false) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_core_enum(s: std.meta.Schema) -> std.meta.DerivePlan {
+    core_query_plan(s, true) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

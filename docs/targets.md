@@ -7,7 +7,8 @@ The compiler reads LLVM targets from `TARGET_PROFILES` in
 ## Experimental eBPF objects
 
 `blood build app.filter --target bpfel --bpf-section xdp -o filter.bpf.o`
-writes one little-endian ELF object with the symbol `filter`. The entry is a
+writes one little-endian ELF object with the symbol `filter`. Use `--target bpfeb`
+for big-endian BPF objects. The entry is a
 Blood function name, resolved in the current package. See the
 [eBPF example and limits](../pkg/ebpf/README.md#compile-blood-code).
 Use [typed resource declarations](../pkg/ebpf/README.md#declare-maps-globals-and-events-in-blood)
