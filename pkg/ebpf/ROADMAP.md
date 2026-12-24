@@ -169,4 +169,12 @@ BLOOD_CC="${BLOOD_CC:-$(command -v clang)}" \
 # Finish gate
 ~/.blood/bin/blood check pkg/ebpf/ pkg/ebpf_linux/ compiler/asm/bpf/ compiler/drive/build/bpf.blood apps/bxdp/
 ~/.blood/bin/blood lint  pkg/ebpf/ pkg/ebpf_linux/ compiler/asm/bpf/ compiler/drive/build/bpf.blood apps/bxdp/
+
+# Phase Tear battle-test gate (rebuild blood-bpf + bxdp + .bpf.o, then run 600 Tear trials)
+BLOOD_CC="${BLOOD_CC:-$(command -v clang)}" ~/.blood/bin/blood build --dev blood.drive.main -o target/blood-bpf
+BLOOD_CC="${BLOOD_CC:-$(command -v clang)}" ~/.blood/bin/blood build --dev bxdp.main -o target/bxdp
+mkdir -p target/bpf-tear
+./target/blood-bpf build bxdp.firewall --target bpfel --bpf-section xdp -o target/bpf-tear/firewall.bpf.o
+./target/blood-bpf build bxdp.tcp_tracker --target bpfel --bpf-section tc -o target/bpf-tear/tcp.bpf.o
+(cd apps/bxdp/tear && bun run test)
 ```
