@@ -236,7 +236,7 @@ the module and entry ID to `compiler.lower_bpf_elf`, then compares the eBPF
 result with the Blood evaluator. For raw instructions, initialize `let used = compiler.BpfResources.new()` and call
 `compiler.lower_bpf_fn(m, m.entry, cfg, mut used)?`. The returned program
 uses the map definitions in `used.maps` and defaults in `used.globals`.
-Use `compiler.BpfResources.new(true)` when lowering raw instructions for big-endian execution.
+Use `compiler.BpfResources.new(.Big)` when lowering raw instructions for big-endian execution.
 Both library functions require linked BIR.
 When assembling raw programs with `ObjectBuilder`, call
 `used.emit_core(mut object)?` once after adding all programs to include
@@ -442,19 +442,19 @@ BTF, register nibbles and instruction operands for decoding, and uses
 MSB-first bit offsets for field shifts. Use `CompiledProgram.to_bpfeb_bytes`
 to serialize the relocated instructions in big-endian order. Build with
 `--target bpfel` or `--target bpfeb`. The final argument to
-`compiler.lower_bpf_elf` and `ObjectBuilder.build_elf` selects big-endian
-output when true. Supply little-endian BTF and BTF.ext to the builder.
-It converts both sections for output. For a standalone big-endian target
-BTF, use `BtfBuilder.finish(true)`.
+`compiler.lower_bpf_elf` and `ObjectBuilder.build_elf` takes an `ebpf.Endian`
+(`.Little` by default, or `.Big` for big-endian output). Supply little-endian
+BTF and BTF.ext to the builder. It converts both sections for output. For a
+standalone big-endian target BTF, use `BtfBuilder.finish(.Big)`.
 
 The VM loader keeps byte order per program and map, so both kinds can
-run in one `VmKernel`. For raw instructions set `VmConfig.big_endian` and
+run in one `VmKernel`. For raw instructions set `VmConfig.endian` and
 pass the same choice to `VmMap.new`. For big-endian contexts use
-`xdp_ctx(length, true)` or `tc_ctx(length, true)`. Packet bytes remain in
+`xdp_ctx(length, .Big)` or `tc_ctx(length, .Big)`. Packet bytes remain in
 wire order. Typed map and event operations convert scalar fields and
 preserve fixed byte arrays. Raw keys and values use the target byte order.
 The Linux XDP and TC loaders require the ELF byte order to match the
-running kernel. When assembling locally, pass `ebpf_linux.native_big_endian()`
+running kernel. When assembling locally, pass `ebpf_linux.native_endian()`
 to `ObjectBuilder.build_elf`. The loader serializes instructions in native
 order and converts typed map keys, values and ring records between the
 little-endian Struct codec and kernel order. Byte arrays and padding stay
