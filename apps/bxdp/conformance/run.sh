@@ -29,8 +29,9 @@ if [[ ${1:-} == --cross ]]; then
     cross=$2
     runtime=$4/upstream
 fi
-clang=${CLANG:-clang-21}
-includes=(-I/usr/include/$(cc -dumpmachine))
+clang=${CLANG:-$(command -v clang-21 || command -v clang)}
+cc_bin=$(command -v cc || echo "$clang")
+includes=(-I/usr/include/$("$cc_bin" -dumpmachine))
 if [[ -n ${LIBBPF_INCLUDE:-} ]]; then includes+=("-I$LIBBPF_INCLUDE"); fi
 "$clang" --version | head -1
 while read -r hash source; do
@@ -43,7 +44,7 @@ done < "$here/linux-v6.12.sha256"
 (
     cd "$work"
     sha256sum --quiet -c "$here/linux-v6.12.sha256"
-    if [[ ${CROSS_ABI:-0} == 1 || $cross == bpfeb ]]; then mkdir be; fi
+    if [[ ${BE_OPERANDS:-0} == 1 || ${CROSS_ABI:-0} == 1 || $cross == bpfeb ]]; then mkdir be; fi
     for source in *.c; do
         if [[ -d be ]]; then
             "$clang" -target bpfeb -O2 -g -ffreestanding "${includes[@]}" -c "$source" -o "be/${source%.c}.o"
@@ -51,7 +52,13 @@ done < "$here/linux-v6.12.sha256"
         "$clang" -target bpfel -O2 -g -ffreestanding "${includes[@]}" -c "$source" -o "${source%.c}.o"
     done
 )
-if [[ -z $cross ]]; then blood build --dev bxdp.main -o "$work/bxdp"; fi
+if [[ -z $cross ]]; then
+    if [[ -n ${BXDP:-} ]]; then
+        cp "$BXDP" "$work/bxdp"
+    else
+        "${BLOOD:-blood}" build --dev bxdp.main -o "$work/bxdp"
+    fi
+fi
 if [[ ${CROSS_ABI:-0} == 1 ]]; then
     # Derive target BTF from native ABI DWARF, independent of the BPF frontend.
     for arch in armv7-linux-gnueabihf i386-linux-gnu aarch64-linux-gnu riscv64-linux-gnu; do

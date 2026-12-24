@@ -417,3 +417,19 @@ sysfs, runs 77 upstream runtime cases and generates minimal BTF for 63
 cases using the guest's bpftool. Omit `--require-module` to allow 75
 runtime cases when the module is absent. The guest must have writable
 temporary storage and a writable suite directory.
+
+## Run eBPF CI locally with `act`
+
+The [eBPF CI workflow](../../.github/workflows/ebpf.yml) runs on standard
+`ubuntu-24.04` GitHub Actions runners and locally via `nektos/act` without
+requiring kernel BPF privileges:
+
+```sh
+act workflow_dispatch -W .github/workflows/ebpf.yml -P ubuntu-24.04=catthehacker/ubuntu:act-24.04
+```
+
+It fetches the pinned Linux seed compiler, stages a focused eBPF workspace,
+runs `blood check` and all 100 eBPF/CO-RE/differential/`bxdp` tests, builds the
+branch compiler and `bxdp`, compiles all example eBPF objects (`bpfel` and
+`bpfeb`), executes the VM demos, and runs the 74-case upstream Linux v6.12
+CO-RE operand conformance suite for both byte orders.
