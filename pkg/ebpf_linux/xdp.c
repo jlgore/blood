@@ -3,12 +3,14 @@
 #include <errno.h>
 #include <linux/bpf.h>
 #include <linux/if_link.h>
+#include <linux/perf_event.h>
 #include <net/if.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
 _Static_assert(offsetof(struct __sk_buff, data) == 76 && offsetof(struct __sk_buff, data_end) == 80, "TC packet layout");
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -22,9 +24,13 @@ static int32_t bpf_call(enum bpf_cmd cmd, union bpf_attr *attr) {
 }
 
 static void fill_prog_attr(union bpf_attr *attr, const uint8_t *code, uint64_t size,
-                           const uint8_t *license, const uint8_t *name, uint64_t nlen, int32_t tc) {
+                           const uint8_t *license, const uint8_t *name, uint64_t nlen,
+                           uint32_t prog_type, uint32_t attach_kind, uint32_t attach_btf_id) {
     memset(attr, 0, sizeof(*attr));
-    attr->prog_type = tc ? BPF_PROG_TYPE_SCHED_CLS : BPF_PROG_TYPE_XDP;
+    attr->prog_type = prog_type;
+    if (attach_kind == 1) attr->expected_attach_type = BPF_TRACE_FENTRY;
+    else if (attach_kind == 2) attr->expected_attach_type = BPF_TRACE_FEXIT;
+    attr->attach_btf_id = attach_btf_id;
     attr->insn_cnt = size / sizeof(struct bpf_insn);
     attr->insns = (uintptr_t)code;
     attr->license = (uintptr_t)license;
@@ -37,24 +43,33 @@ static void fill_prog_attr(union bpf_attr *attr, const uint8_t *code, uint64_t s
     }
 }
 
-int32_t blood_xdp_load(const uint8_t *code, uint64_t size,
-                       const uint8_t *license, uint64_t len,
-                       const uint8_t *name, uint64_t nlen,
-                       uint8_t *log, uint64_t cap, int32_t tc) {
+int32_t blood_xdp_load_prog(const uint8_t *code, uint64_t size,
+                            const uint8_t *license, uint64_t len,
+                            const uint8_t *name, uint64_t nlen,
+                            uint8_t *log, uint64_t cap,
+                            uint32_t prog_type, uint32_t attach_kind, uint32_t attach_btf_id) {
     if (!size || size % sizeof(struct bpf_insn) ||
         size / sizeof(struct bpf_insn) > UINT32_MAX ||
         !len || license[len-1] || !cap || cap > UINT32_MAX) return -EINVAL;
     log[0] = 0;
     union bpf_attr attr;
-    fill_prog_attr(&attr, code, size, license, name, nlen, tc);
+    fill_prog_attr(&attr, code, size, license, name, nlen, prog_type, attach_kind, attach_btf_id);
     // Load quietly first so valid programs with verbose traces never fail with -ENOSPC.
     int32_t fd = bpf_call(BPF_PROG_LOAD, &attr);
     if (fd >= 0 || fd == -EPERM) return fd;
-    fill_prog_attr(&attr, code, size, license, name, nlen, tc);
+    fill_prog_attr(&attr, code, size, license, name, nlen, prog_type, attach_kind, attach_btf_id);
     attr.log_level = 1;
     attr.log_buf = (uintptr_t)log;
     attr.log_size = cap;
     return bpf_call(BPF_PROG_LOAD, &attr);
+}
+
+int32_t blood_xdp_load(const uint8_t *code, uint64_t size,
+                       const uint8_t *license, uint64_t len,
+                       const uint8_t *name, uint64_t nlen,
+                       uint8_t *log, uint64_t cap, int32_t tc) {
+    return blood_xdp_load_prog(code, size, license, len, name, nlen, log, cap,
+                               tc ? BPF_PROG_TYPE_SCHED_CLS : BPF_PROG_TYPE_XDP, 0, 0);
 }
 
 int32_t blood_xdp_test(int32_t fd, const uint8_t *data, uint64_t len, uint32_t *action) {
@@ -297,4 +312,59 @@ int32_t blood_xdp_wait2(int32_t fd0, int32_t fd1, int32_t timeout) {
     if (p[0].revents & POLLIN) mask |= 1;
     if (p[1].revents & POLLIN) mask |= 2;
     return mask;
+}
+
+static int32_t attach_perf_event_fd(int32_t prog_fd, int perf_fd) {
+    if (perf_fd < 0) return -errno;
+    union bpf_attr attr = {0};
+    attr.link_create.prog_fd = prog_fd;
+    attr.link_create.target_fd = perf_fd;
+    attr.link_create.attach_type = BPF_PERF_EVENT;
+    int32_t link_fd = bpf_call(BPF_LINK_CREATE, &attr);
+    if (link_fd >= 0) {
+        close(perf_fd);
+        return link_fd;
+    }
+    if (ioctl(perf_fd, PERF_EVENT_IOC_SET_BPF, prog_fd) < 0 ||
+        ioctl(perf_fd, PERF_EVENT_IOC_ENABLE, 0) < 0) {
+        int err = errno ? errno : -link_fd;
+        close(perf_fd);
+        return -err;
+    }
+    return perf_fd;
+}
+
+int32_t blood_xdp_attach_raw_tp(int32_t prog_fd, const uint8_t *name, uint64_t len) {
+    union bpf_attr attr = {0};
+    char tp[256] = {0};
+    if (len > 0) {
+        if (len >= sizeof(tp) || memchr(name, 0, len)) return -EINVAL;
+        memcpy(tp, name, len);
+        attr.raw_tracepoint.name = (uintptr_t)tp;
+    }
+    attr.raw_tracepoint.prog_fd = prog_fd;
+    return bpf_call(BPF_RAW_TRACEPOINT_OPEN, &attr);
+}
+
+int32_t blood_xdp_attach_tracepoint(int32_t prog_fd, uint64_t tp_id) {
+    struct perf_event_attr pe = {0};
+    pe.type = PERF_TYPE_TRACEPOINT;
+    pe.size = sizeof(pe);
+    pe.config = tp_id;
+    int perf_fd = (int)syscall(SYS_perf_event_open, &pe, -1, 0, -1, PERF_FLAG_FD_CLOEXEC);
+    return attach_perf_event_fd(prog_fd, perf_fd);
+}
+
+int32_t blood_xdp_attach_kprobe(int32_t prog_fd, uint32_t pmu_type,
+                                const uint8_t *symbol, uint64_t len, int32_t is_retprobe) {
+    if (!len || len >= 256 || memchr(symbol, 0, len)) return -EINVAL;
+    char sym[256] = {0};
+    memcpy(sym, symbol, len);
+    struct perf_event_attr pe = {0};
+    pe.type = pmu_type;
+    pe.size = sizeof(pe);
+    pe.config = is_retprobe ? 1ULL : 0ULL;
+    pe.config1 = (uintptr_t)sym;
+    int perf_fd = (int)syscall(SYS_perf_event_open, &pe, -1, 0, -1, PERF_FLAG_FD_CLOEXEC);
+    return attach_perf_event_fd(prog_fd, perf_fd);
 }

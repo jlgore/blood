@@ -16,6 +16,9 @@ to emit map definitions, ring events and load-time constants from Blood.
 For a [TCP tracker](../apps/bxdp/README.md#track-tcp-on-tc-ingress-and-egress)
 on both TCX hooks, use `--bpf-section tc`. The directional sections
 `tc/ingress` and `tc/egress` select a single hook in the Linux loader.
+For Linux tracing hooks, use `--bpf-section tracepoint/<cat>/<name>`,
+`raw_tp/<name>`, `kprobe/<fn>`, `kretprobe/<fn>`, `fentry/<fn>`, or
+`fexit/<fn>` with `--bpf-license GPL` and `ebpf_linux.load_tracing`.
 This build-only backend uses the Linux x86-64 profile for frontend layout
 and target selection, then emits eBPF directly from BIR. Avoid architecture-
 specific code. Native link, optimization and instrumentation flags are refused.

@@ -418,6 +418,20 @@ cases using the guest's bpftool. Omit `--require-module` to allow 75
 runtime cases when the module is absent. The guest must have writable
 temporary storage and a writable suite directory.
 
+## Tracing hooks (`tracepoint`, `raw_tp`, `kprobe`, `fentry`/`fexit`)
+
+Compile `bxdp.trace_sample` for any supported Linux tracing section using
+`--bpf-license GPL` (required for `bpf_probe_read_kernel` and tracing hooks)
+and verify CO-RE `task_struct.tgid` relocation in the VM:
+
+```sh
+target/blood-bpf build bxdp.trace_sample --target bpfel --bpf-section tracepoint/sched/sched_process_fork --bpf-license GPL -o target/trace_tp.bpf.o
+target/blood-bpf build bxdp.trace_sample --target bpfel --bpf-section kprobe/do_sys_openat2 --bpf-license GPL -o target/trace_kprobe.bpf.o
+target/blood-bpf build bxdp.trace_sample --target bpfel --bpf-section fentry/do_unlinkat --bpf-license GPL -o target/trace_fentry.bpf.o
+target/bxdp trace-demo target/trace_tp.bpf.o
+sudo target/bxdp trace-attach target/trace_tp.bpf.o
+```
+
 ## Run eBPF CI locally with `act`
 
 The [eBPF CI workflow](../../.github/workflows/ebpf.yml) runs on standard
