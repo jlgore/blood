@@ -821,8 +821,15 @@ priv fn bpf_checked_math(mut pb: ebpf.ProgramBuilder, op: BirBinOp, sc: BirScala
     }
 }
 
+priv struct BpfSubprogTable {
+    priv fn_by_def: Map<u32, u64>
+    priv labels: Map<u32, ebpf.Label>
+    priv queue: Vec<u32>
+}
+
 priv fn bpf_lower_inst(
     mut resources: BpfResources,
+    mut subprogs: BpfSubprogTable,
     mut pb: ebpf.ProgramBuilder,
     m: BirModule,
     mut memo: AbiMemo,
@@ -1345,27 +1352,53 @@ priv fn bpf_lower_inst(
                 bpf_resource_call(mut pb, mut resources, m, mut memo, f, fr, dst, args, resource, cfg.section)?
                 return
             }
-            let .Some(hid) = bpf_resolve_helper_id(m, cfg, callee) else {
-                let detail = name_of(m, callee) ?? "unnamed"
-                fail BpfLowerError.UnsupportedOp { reason: "callee $detail ($callee) is not a registered BPF helper" }
-            }
-            if args.len() > 5u64 {
-                fail BpfLowerError.TooManyParams { count: args.len() }
-            }
-            for i in 0u64..args.len() {
-                let reg = bpf_arg_reg(i)
-                match args[i] {
-                    .ByValue { reg: vreg, .. } => bpf_emit_load_reg(mut pb, fr, reg, vreg)?,
-                    .ByPlace { place, .. } => {
-                        // Pass stack pointer `&slot` (`R10 + off`) for ByPlace arguments (ideal for BPF map keys/values!).
-                        let (poff, _) = bpf_place_offset_size(m, mut memo, f, fr, place)?
-                        pb.mov64_reg(reg, .R10)
-                        pb.add64_imm(reg, poff.to_i32())
-                    },
+            if bpf_resolve_helper_id(m, cfg, callee) is .Some(hid) {
+                if args.len() > 5u64 {
+                    fail BpfLowerError.TooManyParams { count: args.len() }
                 }
+                for i in 0u64..args.len() {
+                    let reg = bpf_arg_reg(i)
+                    match args[i] {
+                        .ByValue { reg: vreg, .. } => bpf_emit_load_reg(mut pb, fr, reg, vreg)?,
+                        .ByPlace { place, .. } => {
+                            // Pass stack pointer `&slot` (`R10 + off`) for ByPlace arguments (ideal for BPF map keys/values!).
+                            let (poff, _) = bpf_place_offset_size(m, mut memo, f, fr, place)?
+                            pb.mov64_reg(reg, .R10)
+                            pb.add64_imm(reg, poff.to_i32())
+                        },
+                    }
+                }
+                pb.call_helper_id(hid)
+                bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                return
             }
-            pb.call_helper_id(hid)
-            bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+            if subprogs.fn_by_def.get_cloned(callee) is .Some(fi) {
+                let callee_fn = m.functions[fi].function
+                if !bpf_can_be_subprog(m, callee_fn, args) {
+                    let detail = name_of(m, callee) ?? "unnamed"
+                    fail BpfLowerError.UnsupportedOp { reason: "callee $detail ($callee) cannot be lowered as a BPF subprogram" }
+                }
+                for i in 0u64..args.len() {
+                    let .ByValue { reg: vreg, .. } = args[i] else {
+                        fail BpfLowerError.UnsupportedOp { reason: "BPF subprogram arguments must be scalar values" }
+                    }
+                    bpf_emit_load_reg(mut pb, fr, bpf_arg_reg(i), vreg)?
+                }
+                let target_lbl = match subprogs.labels.get_cloned(callee) {
+                    .Some(lbl) => lbl
+                    .None => {
+                        let lbl = pb.label()
+                        subprogs.labels.insert(callee, lbl)
+                        subprogs.queue.push(callee)
+                        lbl
+                    }
+                }
+                pb.call_subprog(target_lbl)
+                bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                return
+            }
+            let detail = name_of(m, callee) ?? "unnamed"
+            fail BpfLowerError.UnsupportedOp { reason: "callee $detail ($callee) is not a registered BPF helper" }
         },
         .BufNew | .BufFilled | .BufPush | .BufGrowU8 | .RtAlloc | .RtFree | .ArenaAllocSlice | .StrConcat => {
             fail BpfLowerError.ForbiddenInEbpf { reason: "heap or arena allocation is forbidden in eBPF" }
@@ -1376,15 +1409,15 @@ priv fn bpf_lower_inst(
     }
 }
 
-/// Emit one program and collect map definitions, global defaults and CO-RE sites.
-/// Share resources across entries of one object. Discard them if lowering fails.
-pub fn lower_bpf_fn(m: BirModule, def: u32, cfg: BpfLowerConfig, mut resources: BpfResources) -> ebpf.CompiledProgram fails { BpfLowerError } {
-    let found: Option<BirFunction> = for fe in m.functions {
-        if fe.def == def { break .Some(fe.function.clone()) }
-    } else { .None }
-    let .Some(raw_f) = found else {
-        fail BpfLowerError.MissingFunction { def }
-    }
+priv fn bpf_emit_bir_body(
+    mut resources: BpfResources,
+    mut subprogs: BpfSubprogTable,
+    mut pb: ebpf.ProgramBuilder,
+    m: BirModule,
+    raw_f: BirFunction,
+    cfg: BpfLowerConfig,
+    is_entry: bool,
+) fails { BpfLowerError } {
     if raw_f.params.len() > 5u64 {
         fail BpfLowerError.TooManyParams { count: raw_f.params.len() }
     }
@@ -1396,12 +1429,9 @@ pub fn lower_bpf_fn(m: BirModule, def: u32, cfg: BpfLowerConfig, mut resources: 
     let (forwarded, fused_cmp) = bpf_analyze_forwarding(m, f, cfg, immediates)?
     let fr = bpf_plan_frame_with(m, mut memo, f, immediates, forwarded)?
 
-    let pb = ebpf.ProgramBuilder.new(cfg.name, cfg.section)
-    pb.set_license(cfg.license)
+    if is_entry && bpf_packet_section(cfg.section) { pb.mov64_reg(.R9, .R1) }
 
-    if bpf_packet_section(cfg.section) { pb.mov64_reg(.R9, .R1) }
-
-    // Spill entry argument registers R1..R5 into parameter slots.
+    // Spill argument registers R1..R5 into parameter slots.
     for i in 0u64..f.params.len() {
         let slot_idx = f.params[i].slot.to_u64()
         let sz = fr.slot_sizes[slot_idx]
@@ -1433,7 +1463,7 @@ pub fn lower_bpf_fn(m: BirModule, def: u32, cfg: BpfLowerConfig, mut resources: 
         let bb = f.blocks[bi]
         for ii in 0u64..bb.insts.len() {
             if fused_cmp[bi] == .Some(ii) { continue }
-            bpf_lower_inst(mut resources, mut pb, m, mut memo, f, fr, cfg, trap_lbl, mut used_trap, bb.insts[ii])?
+            bpf_lower_inst(mut resources, mut subprogs, mut pb, m, mut memo, f, fr, cfg, trap_lbl, mut used_trap, bb.insts[ii])?
         }
         let next_bb = next_reachable[bi]
         match bb.term {
@@ -1508,6 +1538,42 @@ pub fn lower_bpf_fn(m: BirModule, def: u32, cfg: BpfLowerConfig, mut resources: 
         pb.bind(trap_lbl)
         pb.mov64_imm(.R0, cfg.trap_return)
         pb.exit()
+    }
+}
+
+/// Emit one program (plus any BPF-to-BPF subprograms) and collect map definitions, global defaults and CO-RE sites.
+/// Share resources across entries of one object. Discard them if lowering fails.
+pub fn lower_bpf_fn(m: BirModule, def: u32, cfg: BpfLowerConfig, mut resources: BpfResources) -> ebpf.CompiledProgram fails { BpfLowerError } {
+    let fn_by_def = Map.new<u32, u64>()
+    for i in 0u64..m.functions.len() {
+        fn_by_def.insert(m.functions[i].def, i)
+    }
+    let .Some(entry_fi) = fn_by_def.get_cloned(def) else {
+        fail BpfLowerError.MissingFunction { def }
+    }
+
+    let pb = ebpf.ProgramBuilder.new(cfg.name, cfg.section)
+    pb.set_license(cfg.license)
+    let entry_lbl = pb.label()
+    pb.bind(entry_lbl)
+    let labels = Map.new<u32, ebpf.Label>()
+    labels.insert(def, entry_lbl)
+    let subprogs = BpfSubprogTable { fn_by_def, labels, queue: [] }
+
+    bpf_emit_bir_body(mut resources, mut subprogs, mut pb, m, m.functions[entry_fi].function, cfg, true)?
+
+    let qi = 0u64
+    while qi < subprogs.queue.len() {
+        let sub_def = subprogs.queue[qi]
+        qi += 1u64
+        let .Some(sub_fi) = subprogs.fn_by_def.get_cloned(sub_def) else {
+            fail BpfLowerError.MissingFunction { def: sub_def }
+        }
+        let .Some(sub_lbl) = subprogs.labels.get_cloned(sub_def) else {
+            fail BpfLowerError.MissingFunction { def: sub_def }
+        }
+        pb.bind(sub_lbl)
+        bpf_emit_bir_body(mut resources, mut subprogs, mut pb, m, m.functions[sub_fi].function, cfg, false)?
     }
 
     try { pb.build()? } catch { err => fail BpfLowerError.EbpfBuild { err } }

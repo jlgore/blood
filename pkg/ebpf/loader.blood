@@ -254,9 +254,82 @@ priv fn EbpfLoader.check_global_overrides(l: EbpfLoader, obj: EbpfObject) fails 
     }
 }
 
+priv fn collect_subprogs(programs: Vec<CompiledProgram>) -> Map<str, CompiledProgram> {
+    let subprogs = Map.new<str, CompiledProgram>()
+    for p in programs {
+        if p.section == ".text" || p.prog_type is .Unspec {
+            subprogs.insert(p.name.clone(), p.clone())
+        }
+    }
+    subprogs
+}
+
 @overflow(wrap)
-priv fn relocate_program(orig: CompiledProgram, map_fds: Map<str, i32>, globals: Map<str, u64>) -> CompiledProgram fails { Error } {
+priv fn link_subprogs(orig: CompiledProgram, subprogs: Map<str, CompiledProgram>) -> CompiledProgram fails { Error } {
+    let has_sub = false
+    for r in orig.relocs {
+        if r.kind is .SubprogCall { has_sub = true; break }
+    }
+    if !has_sub { return orig.clone() }
     let prog = orig.clone()
+    let pending: Vec<Reloc> = prog.relocs.clone()
+    let remaining: Vec<Reloc> = []
+    let placed = Map.new<str, u64>()
+    let idx = 0u64
+    while idx < pending.len() {
+        let r = pending[idx].clone()
+        idx += 1u64
+        if !(r.kind is .SubprogCall) {
+            remaining.push(r.clone())
+            continue
+        }
+        if r.insn_index >= prog.insns.len() {
+            fail Error.VerifyFailed { at: r.insn_index, reason: "subprogram call relocation out of bounds" }
+        }
+        let call = prog.insns[r.insn_index]
+        if call.code != (BPF_JMP | JmpOp.Call.code()) || call.src != BPF_PSEUDO_CALL || call.dst != 0u8 || call.off != 0i16 {
+            fail Error.VerifyFailed { at: r.insn_index, reason: "subprogram relocation must target BPF_PSEUDO_CALL" }
+        }
+        let target_pc: u64 = match placed.get_cloned(r.symbol) {
+            .Some(at) => at
+            .None => {
+                let .Some(sub) = subprogs.get_cloned(r.symbol) else {
+                    fail Error.VerifyFailed { at: r.insn_index, reason: "unresolved subprogram symbol: ${r.symbol}" }
+                }
+                if sub.insns.len() == 0u64 {
+                    fail Error.VerifyFailed { at: r.insn_index, reason: "empty subprogram: ${r.symbol}" }
+                }
+                let base = prog.insns.len()
+                if base + sub.insns.len() > MAX_BPF_INSNS {
+                    fail Error.VerifyFailed { at: base, reason: "linked subprograms exceed MAX_BPF_INSNS" }
+                }
+                placed.insert(r.symbol.clone(), base)
+                for insn in sub.insns { prog.insns.push(insn) }
+                for sr in sub.relocs {
+                    pending.push(Reloc {
+                        insn_index: sr.insn_index + base,
+                        symbol: sr.symbol.clone(),
+                        kind: sr.kind,
+                        addend: sr.addend,
+                    })
+                }
+                base
+            }
+        }
+        let delta: i64 = target_pc.to_i64() - (r.insn_index.to_i64() + 1i64)
+        if delta < -2147483648i64 || delta > 2147483647i64 {
+            fail Error.BranchOutOfRange { at: r.insn_index, delta }
+        }
+        prog.insns[r.insn_index] = Insn { code: call.code, dst: 0u8, src: BPF_PSEUDO_CALL, off: 0i16, imm: delta.to_i32() }
+    }
+    prog.relocs = remaining
+    preverify_insns(prog.insns.view_of())?
+    prog
+}
+
+@overflow(wrap)
+priv fn relocate_program(orig: CompiledProgram, subprogs: Map<str, CompiledProgram>, map_fds: Map<str, i32>, globals: Map<str, u64>) -> CompiledProgram fails { Error } {
+    let prog = link_subprogs(orig, subprogs)?
     // Patch every relocation site in a single O(R) pass before `Kernel.prog_load`.
     for r in prog.relocs {
         match r.kind {
@@ -307,10 +380,12 @@ pub fn EbpfLoader.load_object(l: EbpfLoader, obj: EbpfObject) -> Ebpf needs { Ke
     }
 
     let globals = l.effective_globals(obj)
+    let subprogs = collect_subprogs(obj.programs)
     let prog_fds = Map.new<str, i32>()
     let prog_types = Map.new<str, ProgType>()
     for orig in obj.programs {
-        let prog = relocate_program(orig, map_fds, globals)?
+        if orig.section == ".text" && orig.prog_type is .Unspec && obj.programs.len() > 1u64 { continue }
+        let prog = relocate_program(orig, subprogs, map_fds, globals)?
         let pfd = Kernel.prog_load(prog, obj.big_endian)?
         prog_fds.insert(prog.name.clone(), pfd)
         prog_types.insert(prog.name.clone(), prog.prog_type)
@@ -454,10 +529,12 @@ pub fn EbpfLoader.load_object_vm(l: EbpfLoader, mut k: VmKernel, obj: EbpfObject
     }
 
     let globals = l.effective_globals(obj)
+    let subprogs = collect_subprogs(obj.programs)
     let prog_fds = Map.new<str, i32>()
     let prog_types = Map.new<str, ProgType>()
     for orig in obj.programs {
-        let prog = relocate_program(orig, map_fds, globals)?
+        if orig.section == ".text" && orig.prog_type is .Unspec && obj.programs.len() > 1u64 { continue }
+        let prog = relocate_program(orig, subprogs, map_fds, globals)?
         let pfd = k.prog_load(prog, obj.big_endian)?
         prog_fds.insert(prog.name.clone(), pfd)
         prog_types.insert(prog.name.clone(), prog.prog_type)
@@ -511,9 +588,15 @@ pub fn Ebpf.ringbuf_poll_vm<T: Struct>(e: Ebpf, mut k: VmKernel, map_name: str) 
 /// Bind a single program to an object's map descriptors and global defaults.
 /// Reject misspelled overrides instead of loading an unexpected policy.
 pub fn EbpfLoader.specialize(l: EbpfLoader, obj: EbpfObject, fds: Map<str, i32>) -> CompiledProgram fails { Error } {
-    if obj.programs.len() != 1 {
+    let subprogs = collect_subprogs(obj.programs)
+    let entries: Vec<CompiledProgram> = []
+    for p in obj.programs {
+        if p.section == ".text" && p.prog_type is .Unspec && obj.programs.len() > 1u64 { continue }
+        entries.push(p.clone())
+    }
+    if entries.len() != 1 {
         fail Error.MalformedElf { reason: "expected exactly one program" }
     }
     l.check_global_overrides(obj)?
-    relocate_program(obj.programs[0], fds, l.effective_globals(obj))?
+    relocate_program(entries[0], subprogs, fds, l.effective_globals(obj))?
 }

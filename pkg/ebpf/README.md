@@ -414,13 +414,16 @@ held by an attached program live until the link is released.
 
 ## Limits
 
-Linux loads one XDP program or TC classifier per Blood object. Supported map kinds are
-hash, LRU hash, array and ring buffer. Declare maps with `ObjectBuilder.add_map`
-and refer to them with `ProgramBuilder.ld_map_fd`. Pair `add_global_u64`
-with `ld_const_u64` for patchable constants. Ordinary Blood literals do
-not become patch slots automatically. The loader uses Blood's legacy map
-records and immediate relocations. It does not implement arbitrary external
-ELF loading, map-value relocations or subprogram calls. Use trusted inputs.
+Linux loads one XDP, TC, or tracing (`tracepoint`, `raw_tp`, `kprobe`,
+`fentry`/`fexit`) entry program per Blood object, plus any linked BPF-to-BPF
+subprograms (emitted automatically for `@inline(never)` or over-budget scalar
+helpers, or linked from `.text` sections up to Linux's 8-frame limit).
+Supported map kinds are hash, LRU hash, array and ring buffer. Declare maps
+with `ObjectBuilder.add_map` and refer to them with `ProgramBuilder.ld_map_fd`.
+Pair `add_global_u64` with `ld_const_u64` for patchable constants. Ordinary
+Blood literals do not become patch slots automatically. The loader uses Blood's
+legacy map records and immediate relocations. It does not implement arbitrary
+external ELF loading or map-value relocations. Use trusted inputs.
 
 ## Relocate fields, types and enums with CO-RE
 

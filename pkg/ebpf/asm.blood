@@ -172,6 +172,7 @@ pub fn CompiledProgram.patch_const_u64(mut p: CompiledProgram, symbol: str, valu
 priv struct BranchFixup {
     priv insn_index: u64
     priv label_id: u32
+    priv is_call: bool = false
 }
 
 /// Dynamic eBPF instruction builder with forward/backward labels, typed struct field helpers,
@@ -403,6 +404,21 @@ pub fn ProgramBuilder.call_helper_id(mut b: ProgramBuilder, id: i32) {
     b.insns.push(Insn.raw(BPF_JMP | JmpOp.Call.code(), 0u8, 0u8, 0i16, id))
 }
 
+/// Emits a PC-relative BPF-to-BPF subprogram call (`BPF_CALL` with `src = BPF_PSEUDO_CALL`)
+/// targeting a local `Label` bound in this same `ProgramBuilder`.
+pub fn ProgramBuilder.call_subprog(mut b: ProgramBuilder, target: Label) {
+    let at = b.insns.len()
+    b.insns.push(Insn.raw(BPF_JMP | JmpOp.Call.code(), 0u8, BPF_PSEUDO_CALL, 0i16, 0i32))
+    b.fixups.push(BranchFixup { insn_index: at, label_id: target.id, is_call: true })
+}
+
+/// Emits a symbolic BPF-to-BPF subprogram call resolved by the ELF loader (`RelocKind.SubprogCall`).
+pub fn ProgramBuilder.call_subprog_sym(mut b: ProgramBuilder, symbol: str) {
+    let at = b.insns.len()
+    b.insns.push(Insn.raw(BPF_JMP | JmpOp.Call.code(), 0u8, BPF_PSEUDO_CALL, 0i16, 0i32))
+    b.relocs.push(Reloc { insn_index: at, symbol: symbol.clone(), kind: .SubprogCall, addend: 0i32 })
+}
+
 pub fn ProgramBuilder.exit(mut b: ProgramBuilder) {
     b.insns.push(Insn.raw(BPF_JMP | JmpOp.Exit.code(), 0u8, 0u8, 0i16, 0i32))
 }
@@ -421,21 +437,38 @@ pub fn ProgramBuilder.build(move b: ProgramBuilder) -> CompiledProgram fails { E
         let .Some(target_pc) = b.label_positions[li] else {
             fail Error.UnboundLabel { id: fx.label_id }
         }
-        // eBPF branch offset is relative to the instruction *following* the jump (`pc + 1 + off = target_pc`).
+        // eBPF branch/call offset is relative to the instruction *following* the jump/call (`pc + 1 + delta = target_pc`).
         let delta: i64 = target_pc.to_i64() - (fx.insn_index.to_i64() + 1i64)
-        if delta < -32768i64 || delta > 32767i64 {
-            fail Error.BranchOutOfRange { at: fx.insn_index, delta }
-        }
         let orig = insns[fx.insn_index]
-        insns[fx.insn_index] = Insn {
-            code: orig.code,
-            dst: orig.dst,
-            src: orig.src,
-            off: delta.to_i16(),
-            imm: orig.imm,
+        if fx.is_call {
+            if delta < -2147483648i64 || delta > 2147483647i64 {
+                fail Error.BranchOutOfRange { at: fx.insn_index, delta }
+            }
+            insns[fx.insn_index] = Insn {
+                code: orig.code,
+                dst: orig.dst,
+                src: orig.src,
+                off: 0i16,
+                imm: delta.to_i32(),
+            }
+        } else {
+            if delta < -32768i64 || delta > 32767i64 {
+                fail Error.BranchOutOfRange { at: fx.insn_index, delta }
+            }
+            insns[fx.insn_index] = Insn {
+                code: orig.code,
+                dst: orig.dst,
+                src: orig.src,
+                off: delta.to_i16(),
+                imm: orig.imm,
+            }
         }
     }
-    preverify_insns(insns.view_of())?
+    let has_subprog_reloc = false
+    for r in b.relocs {
+        if r.kind is .SubprogCall { has_subprog_reloc = true; break }
+    }
+    preverify_insns(insns.view_of(), has_subprog_reloc)?
     CompiledProgram {
         name: move b.name,
         section: move b.section,
@@ -456,6 +489,9 @@ pub const MAX_BPF_INSNS: u64 = 1_000_000u64
 /// Maximum eBPF stack frame size in bytes (`MAX_BPF_STACK`).
 pub const MAX_BPF_STACK: i64 = 512i64
 
+/// Maximum active BPF-to-BPF call frames (`MAX_CALL_FRAMES` in Linux).
+pub const MAX_BPF_CALL_DEPTH: u64 = 8u64
+
 /// Performs fast local structural verification of an eBPF instruction stream:
 /// - non-empty and within `MAX_BPF_INSNS`
 /// - every register index in `0..=10`; `R10` (frame pointer) is never written
@@ -463,7 +499,7 @@ pub const MAX_BPF_STACK: i64 = 512i64
 /// - every `LD_IMM64` has its 2nd slot within bounds
 /// - every branch target stays within `[0, insns.len())` and never jumps into the middle of `LD_IMM64`
 /// - the final instruction is an unconditional `EXIT` or `JA` (no fall-off-the-end)
-pub fn preverify_insns(insns: [Insn]) fails { Error } {
+pub fn preverify_insns(insns: [Insn], allow_unresolved_calls: bool = false) fails { Error } {
     let n: u64 = insns.len()
     if n == 0u64 {
         fail Error.VerifyFailed { at: 0u64, reason: "empty program" }
@@ -539,14 +575,40 @@ pub fn preverify_insns(insns: [Insn]) fails { Error } {
         i += 1u64
     }
 
-    // Validate jump targets in a second pass now that `is_second_slot` is populated.
+    // Validate jump and subprogram call targets in a second pass now that `is_second_slot` is populated.
+    let subprog_entries: Vec<u64> = [0u64]
+    let subprog_set = Set.new<u64>()
+    let _ = subprog_set.insert(0u64)
+    let has_subprog_calls = false
     let j: u64 = 0u64
     while j < n {
         if is_second_slot[j] { j += 1u64; continue }
         let insn = insns[j]
         let cls: u8 = insn.code & 0x07u8
         let op: u8 = insn.code & 0xF0u8
-        if (cls == BPF_JMP || cls == BPF_JMP32) && op != 0x80u8 && op != 0x90u8 {
+        if cls == BPF_JMP && op == 0x80u8 {
+            if insn.src == BPF_PSEUDO_CALL {
+                if insn.dst != 0u8 || insn.off != 0i16 {
+                    fail Error.VerifyFailed { at: j, reason: "invalid BPF_PSEUDO_CALL encoding" }
+                }
+                if !allow_unresolved_calls {
+                    let target: i64 = j.to_i64() + 1i64 + insn.imm.to_i64()
+                    if target < 0i64 || target >= n.to_i64() {
+                        fail Error.VerifyFailed { at: j, reason: "subprogram call target outside program bounds" }
+                    }
+                    if is_second_slot[target.to_u64()] {
+                        fail Error.VerifyFailed { at: j, reason: "subprogram call target lands inside 128-bit LD_IMM64" }
+                    }
+                    has_subprog_calls = true
+                    if !subprog_set.contains(target.to_u64()) {
+                        let _ = subprog_set.insert(target.to_u64())
+                        subprog_entries.push(target.to_u64())
+                    }
+                }
+            } else if insn.src != 0u8 {
+                fail Error.VerifyFailed { at: j, reason: "unsupported BPF_CALL src register" }
+            }
+        } else if (cls == BPF_JMP || cls == BPF_JMP32) && op != 0x80u8 && op != 0x90u8 {
             let target: i64 = j.to_i64() + 1i64 + insn.off.to_i64()
             if target < 0i64 || target >= n.to_i64() {
                 fail Error.VerifyFailed { at: j, reason: "jump target outside program bounds" }
@@ -558,6 +620,10 @@ pub fn preverify_insns(insns: [Insn]) fails { Error } {
         j += 1u64
     }
 
+    if has_subprog_calls {
+        preverify_subprog_graph(insns, subprog_entries)?
+    }
+
     // Final instruction must terminate control flow (`exit` or unconditional `ja`).
     let tail = insns[last_i]
     let tail_cls: u8 = tail.code & 0x07u8
@@ -566,6 +632,70 @@ pub fn preverify_insns(insns: [Insn]) fails { Error } {
     if !ends_ok {
         fail Error.VerifyFailed { at: last_i, reason: "program must terminate with exit or unconditional jump" }
     }
+}
+
+priv fn preverify_subprog_graph(insns: [Insn], entries: Vec<u64>) fails { Error } {
+    let n = insns.len()
+    let edges = Map.new<u64, Vec<(u64, u64)>>()
+    for entry in entries {
+        let seen = Set.new<u64>()
+        let work: Vec<u64> = [entry]
+        let calls: Vec<(u64, u64)> = []
+        let wi = 0u64
+        while wi < work.len() {
+            let pc = work[wi]
+            wi += 1u64
+            if pc >= n || seen.contains(pc) { continue }
+            let _ = seen.insert(pc)
+            let insn = insns[pc]
+            if insn.is_ld_imm64() {
+                if pc + 2u64 < n { work.push(pc + 2u64) }
+                continue
+            }
+            let cls: u8 = insn.code & 0x07u8
+            let op: u8 = insn.code & 0xF0u8
+            if cls == BPF_JMP && op == 0x90u8 { continue }
+            if cls == BPF_JMP && op == 0x00u8 {
+                let target = (pc.to_i64() + 1i64 + insn.off.to_i64()).to_u64()
+                work.push(target)
+                continue
+            }
+            if cls == BPF_JMP && op == 0x80u8 {
+                if insn.src == BPF_PSEUDO_CALL {
+                    let target = (pc.to_i64() + 1i64 + insn.imm.to_i64()).to_u64()
+                    calls.push((pc, target))
+                }
+                if pc + 1u64 < n { work.push(pc + 1u64) }
+                continue
+            }
+            if (cls == BPF_JMP || cls == BPF_JMP32) && op != 0x80u8 && op != 0x90u8 {
+                let target = (pc.to_i64() + 1i64 + insn.off.to_i64()).to_u64()
+                work.push(target)
+                if pc + 1u64 < n { work.push(pc + 1u64) }
+                continue
+            }
+            if pc + 1u64 < n { work.push(pc + 1u64) }
+        }
+        edges.insert(entry, calls)
+    }
+    let stack = Set.new<u64>()
+    preverify_check_depth(0u64, 1u64, edges, mut stack)?
+}
+
+priv fn preverify_check_depth(node: u64, depth: u64, edges: Map<u64, Vec<(u64, u64)>>, mut stack: Set<u64>) fails { Error } {
+    let _ = stack.insert(node)
+    if edges.get_cloned(node) is .Some(calls) {
+        for (call_pc, target) in calls {
+            if stack.contains(target) {
+                fail Error.VerifyFailed { at: call_pc, reason: "recursive BPF-to-BPF subprogram call is forbidden" }
+            }
+            if depth >= MAX_BPF_CALL_DEPTH {
+                fail Error.VerifyFailed { at: call_pc, reason: "BPF-to-BPF call depth exceeds 8 frames" }
+            }
+            preverify_check_depth(target, depth + 1u64, edges, mut stack)?
+        }
+    }
+    let _ = stack.remove(node)
 }
 
 priv fn mem_access_bytes(sz_bits: u8) -> i64 {
