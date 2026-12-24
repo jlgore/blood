@@ -73,9 +73,10 @@ Each policy map holds up to 1,024 configured sources.
 
 The demo also checks the [UDP flow tracker](flow.blood). The
 `ebpf.net.UdpFlow` key is a 12-byte C-layout tuple in host order.
-`key.observe(direction)` records an admitted request (0) or a reverse
-packet (1) in the separate `udp_flows` LRU map. It returns 1 for NEW,
-2 for REPLIED and 0 otherwise. The value stores the last monotonic
+`key.observe(direction)` records an admitted request (`ebpf.net.Direction.Client`)
+or a reverse packet (`.Server`) in the separate `udp_flows` LRU map. It returns
+`ebpf.net.UdpTransition` (`.New`, `.Replied`, or `.None`, whose `.code()` values
+are `1`, `2`, and `0`). The value stores the last monotonic
 timestamp in nanoseconds with the low bit reserved for reply state.
 Updates use a bounded compare-and-exchange loop. See the
 [daemon guide](../../apps/bxdp/README.md#udp-connection-tracking) for
@@ -227,7 +228,8 @@ Blood builds. The default section is `socket` and the default output is
 `filter.bpf.o` for this entry. Set `--bpf-license TEXT` to supply the ELF
 license string. It defaults to empty. Use `--json` for a machine-readable
 build report. The CLI accepts zero parameters or a single `u64` context
-and a `u32`, `i32`, `u64` or `i64` return value. It emits one program.
+and a `u32`, `i32`, `u64`, `i64`, or (on `xdp` sections) `ebpf.XdpAction` return
+value (for TCX, return `u32` via `ebpf.TcxAction.code()`). It emits one program.
 Use the library for explicit helper bindings.
 
 [The source test](../../compiler/check/ebpf_tests.blood) uses the compiler's
@@ -236,7 +238,8 @@ the module and entry ID to `compiler.lower_bpf_elf`, then compares the eBPF
 result with the Blood evaluator. For raw instructions, initialize `let used = compiler.BpfResources.new()` and call
 `compiler.lower_bpf_fn(m, m.entry, cfg, mut used)?`. The returned program
 uses the map definitions in `used.maps` and defaults in `used.globals`.
-Use `compiler.BpfResources.new(.Big)` when lowering raw instructions for big-endian execution.
+Use `compiler.BpfResources.new(.Big)` when lowering raw instructions for big-endian
+execution, or pass `ebpf.Endian.Big` as the final argument to `compiler.lower_bpf_elf`.
 Both library functions require linked BIR.
 When assembling raw programs with `ObjectBuilder`, call
 `used.emit_core(mut object)?` once after adding all programs to include

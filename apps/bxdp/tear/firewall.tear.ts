@@ -15,7 +15,8 @@ type Act =
 type WireAct = Exclude<Act, { op: "advance" }> | { op: "time"; nowNs: string };
 
 type Reply =
-  | { kind: "ok" }
+  | { kind: "ack"; ok: boolean }
+  | { kind: "time"; ok: boolean; now: string }
   | { kind: "udp"; action: number; count: number | null; drops: number; flow: number; flowCount: number };
 
 interface PendingExpect {
@@ -33,6 +34,7 @@ interface State {
   hitAdmitted: boolean;
   hitDropped: boolean;
   hitReplied: boolean;
+  hitRepliedOpts: boolean;
   hitRefilled: boolean;
   hitIdleReopen: boolean;
 }
@@ -85,21 +87,21 @@ const fwWire = host<SimProc, WireAct, Reply, { ok: boolean }>({
   open: (ctx) => new SimProc(FW_OBJ, ctx.bug ?? null),
   async act(app, a) {
     if (a.op === "time") {
-      await app.sendLine(`time ${a.nowNs}`);
-      return { kind: "ok" };
+      const r = await app.sendLine(`time ${a.nowNs}`);
+      return { kind: "time", ok: r?.ok === true, now: String(r?.now ?? "") };
     }
     if (a.op === "rule") {
       const b = app.bug === "stale-burst-cap" && a.burst === 2 ? 1 : a.burst;
-      await app.sendLine(`rule ${a.oct} ${a.rate} ${b}`);
-      return { kind: "ok" };
+      const r = await app.sendLine(`rule ${a.oct} ${a.rate} ${b}`);
+      return { kind: "ack", ok: r?.ok === true };
     }
     if (a.op === "delRule") {
-      await app.sendLine(`delrule ${a.oct}`);
-      return { kind: "ok" };
+      const r = await app.sendLine(`delrule ${a.oct}`);
+      return { kind: "ack", ok: r?.ok === true };
     }
     if (a.op === "reset") {
-      await app.sendLine(`reset ${a.oct}`);
-      return { kind: "ok" };
+      const r = await app.sendLine(`reset ${a.oct}`);
+      return { kind: "ack", ok: r?.ok === true };
     }
     const r = await app.sendLine(
       `udp ${a.oct} ${a.cport} ${a.dport} ${a.reply ? 1 : 0} ${a.opts ? 1 : 0} ${a.frag ? 1 : 0}`,
@@ -119,6 +121,7 @@ export default test<Act, State, { fw: typeof fwWire }>({
     admitted: 30,
     dropped: 15,
     replied: 10,
+    replied_opts: 5,
     refilled: 10,
     idle_reopen: 5,
   },
@@ -130,6 +133,7 @@ export default test<Act, State, { fw: typeof fwWire }>({
     hitAdmitted: false,
     hitDropped: false,
     hitReplied: false,
+    hitRepliedOpts: false,
     hitRefilled: false,
     hitIdleReopen: false,
   }),
@@ -146,6 +150,7 @@ export default test<Act, State, { fw: typeof fwWire }>({
       choice<Act>({ op: "udp", oct: 1, cport: 4000, dport: 9000, reply: false, opts: true, frag: false }, 2),
       choice<Act>({ op: "udp", oct: 1, cport: 4000, dport: 9000, reply: false, opts: false, frag: true }, 1),
       choice<Act>({ op: "udp", oct: 1, cport: 4000, dport: 9000, reply: true, opts: false, frag: false }, 3),
+      choice<Act>({ op: "udp", oct: 1, cport: 4000, dport: 9000, reply: true, opts: true, frag: false }, 2),
       choice<Act>({ op: "udp", oct: 1, cport: 4001, dport: 9000, reply: false, opts: false, frag: false }, 2),
       choice<Act>({ op: "udp", oct: 2, cport: 4000, dport: 9000, reply: false, opts: false, frag: false }, 3),
       choice<Act>({ op: "udp", oct: 3, cport: 4000, dport: 9000, reply: false, opts: false, frag: false }, 1),
@@ -209,6 +214,7 @@ export default test<Act, State, { fw: typeof fwWire }>({
               fl.replied = true;
               wantFlow = 2;
               w.state.hitReplied = true;
+              if (a.opts) w.state.hitRepliedOpts = true;
             }
             fl.seenNs = (now & ~1n).toString();
           }
@@ -257,8 +263,17 @@ export default test<Act, State, { fw: typeof fwWire }>({
   },
   reply(w, sent, raw) {
     const r = raw as Reply;
+    if (sent.action.op === "time") {
+      assert(r.kind === "time", "time-reply-kind");
+      if (r.kind !== "time") return;
+      expect(r.ok, "time-reply-ok").toEqual(true);
+      expect(r.now, "time-reply-now").toEqual(sent.action.nowNs);
+      return;
+    }
     if (sent.action.op !== "udp") {
-      expect(r.kind, "control-reply-ok").toEqual("ok");
+      assert(r.kind === "ack", "control-reply-kind");
+      if (r.kind !== "ack") return;
+      expect(r.ok, "control-reply-ok").toEqual(true);
       return;
     }
     const exp = w.state.pending;
@@ -276,6 +291,7 @@ export default test<Act, State, { fw: typeof fwWire }>({
     if (w.state.hitAdmitted) w.collect("admitted");
     if (w.state.hitDropped) w.collect("dropped");
     if (w.state.hitReplied) w.collect("replied");
+    if (w.state.hitRepliedOpts) w.collect("replied_opts");
     if (w.state.hitRefilled) w.collect("refilled");
     if (w.state.hitIdleReopen) w.collect("idle_reopen");
   },

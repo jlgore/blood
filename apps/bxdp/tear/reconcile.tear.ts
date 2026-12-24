@@ -44,12 +44,22 @@ interface ReloadReply {
   err: string;
 }
 
-type Reply = { kind: "ok" } | { kind: "reload"; data: ReloadReply };
+type Reply = { kind: "ack"; ok: boolean } | { kind: "reload"; data: ReloadReply };
 
 type FaultMode =
   | { kind: "none" }
   | { kind: "write"; writeIdx: number; failRollback: boolean; tag: string }
   | { kind: "always"; tag: string };
+
+interface WritePlan {
+  s0: number;
+  s1: number;
+  s2: number;
+  s3: number;
+  s4: number;
+  total: number;
+  initEntries: number;
+}
 
 interface State {
   activeRules: Record<string, number>;
@@ -161,11 +171,84 @@ function mapsEqual(a: Record<string, number>, b: Record<string, number>): boolea
   return true;
 }
 
+function planWrites(
+  limits: Record<string, number>,
+  attempts: Record<string, number>,
+  buckets: Record<string, number>,
+  target: Record<string, number>,
+  cap: number,
+): WritePlan {
+  const limKeys = Object.keys(limits);
+  const attKeys = Object.keys(attempts);
+  const bktKeys = Object.keys(buckets);
+  const tgtKeys = Object.keys(target);
+
+  const countNew = (existing: Record<string, number>): number =>
+    tgtKeys.filter((k) => !(k in existing)).length;
+  const excess = (existing: Record<string, number>): number => {
+    const tot = Object.keys(existing).length + countNew(existing);
+    return tot > cap ? tot - cap : 0;
+  };
+
+  const needLim = excess(limits);
+  let needAtt = excess(attempts);
+  let needBkt = excess(buckets);
+
+  const orphanAttCount = attKeys.filter((k) => !(k in target) && !(k in limits)).length;
+  const orphanBktCount = bktKeys.filter((k) => !(k in target) && !(k in limits)).length;
+
+  const evictOrphanAtt = Math.min(needAtt, orphanAttCount);
+  needAtt -= evictOrphanAtt;
+  const evictOrphanBkt = Math.min(needBkt, orphanBktCount);
+  needBkt -= evictOrphanBkt;
+
+  // Fail-closed invariant: every key in limits is also in attempts and buckets.
+  const evictActive = Math.max(needLim, needAtt, needBkt);
+  const s0 = evictOrphanAtt + evictOrphanBkt + 3 * evictActive;
+  const s1 = countNew(attempts) + countNew(buckets);
+  const s2 = tgtKeys.length;
+  const obsLim = limKeys.filter((k) => !(k in target)).length;
+  const s3 = obsLim - evictActive;
+  const obsAtt = attKeys.filter((k) => !(k in target)).length;
+  const obsBkt = bktKeys.filter((k) => !(k in target)).length;
+  const s4 = (obsAtt - evictOrphanAtt - evictActive) + (obsBkt - evictOrphanBkt - evictActive);
+
+  return {
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    total: s0 + s1 + s2 + s3 + s4,
+    initEntries: limKeys.length + attKeys.length + bktKeys.length,
+  };
+}
+
+function predictApply(
+  plan: WritePlan,
+  fault: FaultMode,
+): { failed: boolean; failAt: number; nextFault: FaultMode } {
+  if (plan.total === 0 || fault.kind === "none") {
+    return { failed: false, failAt: 0, nextFault: fault };
+  }
+  if (fault.kind === "always") {
+    return { failed: true, failAt: 1, nextFault: fault };
+  }
+  if (fault.writeIdx >= 1 && fault.writeIdx <= plan.total) {
+    const nextFault: FaultMode = fault.failRollback
+      ? { kind: "always", tag: "sticky" }
+      : { kind: "none" };
+    return { failed: true, failAt: fault.writeIdx, nextFault };
+  }
+  return { failed: false, failAt: 0, nextFault: fault };
+}
+
 const recHost = host<ReconcileSimProc, Act, Reply, { ok: boolean }>({
   open: (ctx) => new ReconcileSimProc(CAP, ctx.bug ?? null),
   async act(app, a) {
     if (a.op === "setValid") {
-      await app.sendLine(rulesToCmd(a.rules, a.clear));
+      const ack = await app.sendLine(rulesToCmd(a.rules, a.clear));
+      if (ack?.ok !== true) throw new Error(`write failed: ${JSON.stringify(ack)}`);
       const data = (await app.sendLine("reload")) as ReloadReply;
       if (app.bug === "drop-dirty-flag" && data.mapDirty) {
         return { kind: "reload", data: { ...data, mapDirty: false } };
@@ -173,24 +256,26 @@ const recHost = host<ReconcileSimProc, Act, Reply, { ok: boolean }>({
       return { kind: "reload", data };
     }
     if (a.op === "setBad") {
-      await app.sendLine(`write bad ${a.kind}`);
+      const ack = await app.sendLine(`write bad ${a.kind}`);
+      if (ack?.ok !== true) throw new Error(`write bad failed: ${JSON.stringify(ack)}`);
       const data = (await app.sendLine("reload")) as ReloadReply;
       return { kind: "reload", data };
     }
     if (a.op === "bump") {
-      await app.sendLine(`bump ${a.oct} ${a.att} ${a.bkt}`);
-      return { kind: "ok" };
+      const ack = await app.sendLine(`bump ${a.oct} ${a.att} ${a.bkt}`);
+      return { kind: "ack", ok: ack?.ok === true };
     }
     if (a.op === "faultWrite") {
-      await app.sendLine(`fault write ${a.writeIdx} ${a.failRollback ? 1 : 0} ${a.tag}`);
-      return { kind: "ok" };
+      const ack = await app.sendLine(`fault write ${a.writeIdx} ${a.failRollback ? 1 : 0} ${a.tag}`);
+      return { kind: "ack", ok: ack?.ok === true };
     }
     if (a.op === "faultAlways") {
-      await app.sendLine(`fault always ${a.tag}`);
-      return { kind: "ok" };
+      const ack = await app.sendLine(`fault always ${a.tag}`);
+      return { kind: "ack", ok: ack?.ok === true };
     }
     if (a.op === "recover") {
-      await app.sendLine("fault clear");
+      const ack = await app.sendLine("fault clear");
+      if (ack?.ok !== true) throw new Error(`fault clear failed: ${JSON.stringify(ack)}`);
       const data = (await app.sendLine("reload")) as ReloadReply;
       return { kind: "reload", data };
     }
@@ -348,9 +433,13 @@ export default test<Act, State, { rec: typeof recHost }>({
   },
   reply(w, sent, raw) {
     const r = raw as Reply;
-    if (r.kind === "ok") return;
+    if (r.kind === "ack") {
+      expect(r.ok, "control-ack-ok").toEqual(true);
+      return;
+    }
     const d = r.data;
     const st = w.state;
+    expect(d.ok, "reload-ok").toEqual(true);
 
     // -------------------------------------------------------------------------
     // UNIVERSAL INVARIANTS (must hold after EVERY SINGLE step, dirty or clean!)
@@ -370,26 +459,28 @@ export default test<Act, State, { rec: typeof recHost }>({
       assert(k in d.buckets, `limit-${k}-has-buckets`);
     }
 
-    // 3. Untouched active rules in old ∩ target are NEVER removed from limits!
+    // 3. Independently predict apply calls, rollback outcome, and mapDirty from model state + fault!
     const wasDirty = st.mapDirty;
     const oldLimits = st.prevLimits;
     const oldAttempts = st.prevAttempts;
     const oldBuckets = st.prevBuckets;
-    const hadFault = st.fault.kind !== "none";
-
-    // Determine whether reload_policy actually entered an apply path
     const fileChanged = st.filePolicyText !== st.activePolicyText;
-    const targetRules = st.fileValid ? st.fileRules : st.activeRules;
 
-    if (!hadFault) {
-      // Kernel is completely healthy on this step!
-      // Therefore maps MUST be clean afterwards!
-      expect(d.mapDirty, "healthy-kernel-leaves-clean-maps").toEqual(false);
+    if (st.fileValid) {
+      if (!fileChanged && !wasDirty) {
+        // No change and already clean -> no apply calls!
+        expect(d.applyCalls, "noop-valid-no-apply").toEqual(0);
+        expect(d.mapDirty, "noop-valid-clean").toEqual(false);
+        assert(mapsEqual(d.stateRules, st.activeRules), "noop-state-rules-unchanged");
+        assert(mapsEqual(d.limits, st.activeRules), "noop-limits-unchanged");
+      } else {
+        const plan1 = planWrites(oldLimits, oldAttempts, oldBuckets, st.fileRules, CAP);
+        const res1 = predictApply(plan1, st.fault);
 
-      if (st.fileValid) {
-        if (fileChanged || wasDirty) {
+        if (!res1.failed) {
           // Valid policy applied cleanly!
-          expect(d.applyCalls, "healthy-valid-apply-once").toEqual(1);
+          expect(d.applyCalls, "valid-apply-once").toEqual(1);
+          expect(d.mapDirty, "valid-apply-clean").toEqual(false);
           assert(mapsEqual(d.stateRules, st.fileRules), "state-rules-match-file");
           assert(mapsEqual(d.limits, st.fileRules), "limits-match-file");
           expect(sortedKeys(d.attempts), "attempts-keys-match-file").toEqual(sortedKeys(st.fileRules));
@@ -436,80 +527,78 @@ export default test<Act, State, { rec: typeof recHost }>({
 
           st.activeRules = { ...st.fileRules };
           st.activePolicyText = st.filePolicyText;
+          st.mapDirty = false;
+          st.fault = res1.nextFault;
         } else {
-          // No change and already clean -> no apply calls!
-          expect(d.applyCalls, "noop-valid-no-apply").toEqual(0);
-          assert(mapsEqual(d.limits, st.activeRules), "noop-limits-unchanged");
+          // Call #1 failed on write res1.failAt -> reload_policy immediately attempts rollback apply(activeRules).
+          const rollbackZeroWrites =
+            Object.keys(st.activeRules).length === 0 &&
+            res1.failAt - 1 === plan1.s0 &&
+            plan1.s0 === plan1.initEntries;
+          const expectedDirty = !rollbackZeroWrites && res1.nextFault.kind === "always";
+
+          expect(d.applyCalls, "failed-apply-triggers-rollback").toEqual(2);
+          expect(d.mapDirty, "map-dirty-matches-model").toEqual(expectedDirty);
+          assert(mapsEqual(d.stateRules, st.activeRules), "rollback-keeps-state-rules");
+
+          if (!expectedDirty) {
+            // Clean rollback succeeded!
+            assert(mapsEqual(d.limits, st.activeRules), "rollback-restores-exact-limits");
+            expect(sortedKeys(d.attempts), "rollback-restores-attempts-keys").toEqual(sortedKeys(st.activeRules));
+            expect(sortedKeys(d.buckets), "rollback-restores-buckets-keys").toEqual(sortedKeys(st.activeRules));
+
+            if (!wasDirty) {
+              const beforeStep4Delete = plan1.s0 === 0 && res1.failAt <= plan1.s1 + plan1.s2 + plan1.s3 + 1;
+              for (const k of Object.keys(st.activeRules)) {
+                if (k in st.fileRules || beforeStep4Delete) {
+                  // Keys kept by the target policy, or any key when Call #1 failed before deleting
+                  // obsolete counters in Step 4, must preserve their exact counter values.
+                  expect(d.attempts[k], `rollback-preserves-attempts-${k}`).toEqual(oldAttempts[k]);
+                  expect(d.buckets[k], `rollback-preserves-buckets-${k}`).toEqual(oldBuckets[k]);
+                } else if (plan1.s0 === 0) {
+                  // Call #1 failed mid-Step-4 after deleting some obsolete counters: deleted counters
+                  // are recreated at 0 by rollback; counters not yet deleted retain their old value.
+                  const wantAtt = d.ops.includes(`remove:attempts:${k}`) ? 0 : oldAttempts[k];
+                  const wantBkt = d.ops.includes(`remove:buckets:${k}`) ? 0 : oldBuckets[k];
+                  expect(d.attempts[k], `rollback-step4-attempts-${k}`).toEqual(wantAtt);
+                  expect(d.buckets[k], `rollback-step4-buckets-${k}`).toEqual(wantBkt);
+                }
+              }
+            }
+            st.hitMidApplyRollback = true;
+          }
+
+          st.mapDirty = expectedDirty;
+          st.fault = res1.nextFault;
         }
+      }
+    } else {
+      // Malformed policy file!
+      if (!wasDirty) {
+        // Clean maps + malformed file -> MUST NOT touch maps!
+        expect(d.applyCalls, "clean-malformed-no-apply").toEqual(0);
+        expect(d.mapDirty, "clean-malformed-stays-clean").toEqual(false);
+        assert(mapsEqual(d.stateRules, st.activeRules), "clean-malformed-state-rules-unchanged");
+        assert(mapsEqual(d.limits, st.activeRules), "clean-malformed-limits-unchanged");
       } else {
-        // Malformed policy file with healthy kernel!
-        if (wasDirty) {
-          // Dirty maps MUST reconcile back to previous state.rules EVEN THOUGH the file is malformed!
-          expect(d.applyCalls, "dirty-malformed-reconciles-previous").toEqual(1);
-          assert(mapsEqual(d.stateRules, st.activeRules), "dirty-malformed-keeps-state-rules");
+        // Dirty maps MUST attempt to reconcile back to previous activeRules even though the file is malformed!
+        const plan = planWrites(oldLimits, oldAttempts, oldBuckets, st.activeRules, CAP);
+        const res = predictApply(plan, st.fault);
+        const expectedDirty = res.failed;
+
+        expect(d.applyCalls, "dirty-malformed-reconciles-previous").toEqual(1);
+        expect(d.mapDirty, "dirty-malformed-dirty-matches-model").toEqual(expectedDirty);
+        assert(mapsEqual(d.stateRules, st.activeRules), "dirty-malformed-keeps-state-rules");
+
+        if (!expectedDirty) {
           assert(mapsEqual(d.limits, st.activeRules), "dirty-malformed-restores-limits");
           expect(sortedKeys(d.attempts), "dirty-malformed-restores-attempts").toEqual(sortedKeys(st.activeRules));
           expect(sortedKeys(d.buckets), "dirty-malformed-restores-buckets").toEqual(sortedKeys(st.activeRules));
           st.hitDirtyRecoverMalformed = true;
-        } else {
-          // Clean maps + malformed file -> MUST NOT touch maps!
-          expect(d.applyCalls, "clean-malformed-no-apply").toEqual(0);
-          assert(mapsEqual(d.limits, st.activeRules), "clean-malformed-limits-unchanged");
         }
-      }
-      st.mapDirty = false;
-    } else {
-      // A fault was armed before this reload!
-      if (d.mapDirty) {
-        // Rollback failed -> state.rules MUST still equal previous activeRules, and fault is now fail_always!
-        assert(mapsEqual(d.stateRules, st.activeRules), "dirty-keeps-prev-state-rules");
-        st.mapDirty = true;
-        st.fault = { kind: "always", tag: "sticky" };
-      } else if (st.fileValid && (fileChanged || wasDirty) && d.applyCalls === 1 && mapsEqual(d.stateRules, st.fileRules)) {
-        // Fault write index was larger than total writes performed -> apply succeeded cleanly!
-        assert(mapsEqual(d.limits, st.fileRules), "fault-untriggered-limits-match-file");
-        expect(sortedKeys(d.attempts), "fault-untriggered-attempts-match-file").toEqual(sortedKeys(st.fileRules));
-        expect(sortedKeys(d.buckets), "fault-untriggered-buckets-match-file").toEqual(sortedKeys(st.fileRules));
-        st.activeRules = { ...st.fileRules };
-        st.activePolicyText = st.filePolicyText;
-        st.mapDirty = false;
-        // One-shot write fault that didn't trigger still remains armed in SimMaps until cleared or triggered,
-        // wait: sim.writes was reset at start of reload, so if fail_on_write wasn't hit, it stays armed.
-      } else if (!st.fileValid && wasDirty && d.applyCalls === 1) {
-        // Fault write index was not hit during dirty-map recovery on malformed file -> reconciled cleanly!
-        assert(mapsEqual(d.stateRules, st.activeRules), "fault-untriggered-dirty-malformed-keeps-state-rules");
-        assert(mapsEqual(d.limits, st.activeRules), "fault-untriggered-dirty-malformed-restores-limits");
-        expect(sortedKeys(d.attempts), "fault-untriggered-dirty-malformed-restores-attempts").toEqual(
-          sortedKeys(st.activeRules),
-        );
-        expect(sortedKeys(d.buckets), "fault-untriggered-dirty-malformed-restores-buckets").toEqual(
-          sortedKeys(st.activeRules),
-        );
-        st.hitDirtyRecoverMalformed = true;
-        st.mapDirty = false;
-      } else if (d.applyCalls === 2) {
-        // Mid-apply failure triggered AND clean rollback succeeded!
-        assert(mapsEqual(d.stateRules, st.activeRules), "rollback-keeps-state-rules");
-        assert(mapsEqual(d.limits, st.activeRules), "rollback-restores-exact-limits");
-        expect(sortedKeys(d.attempts), "rollback-restores-attempts-keys").toEqual(sortedKeys(st.activeRules));
-        expect(sortedKeys(d.buckets), "rollback-restores-buckets-keys").toEqual(sortedKeys(st.activeRules));
-        // If old ∪ target <= CAP and wasn't dirty before, Step 0 did no pre-evictions, so counters are preserved too!
-        if (!wasDirty && unionSize(oldLimits, targetRules) <= CAP) {
-          for (const k of Object.keys(st.activeRules)) {
-            expect(d.attempts[k], `rollback-preserves-attempts-${k}`).toEqual(oldAttempts[k]);
-            expect(d.buckets[k], `rollback-preserves-buckets-${k}`).toEqual(oldBuckets[k]);
-          }
-        }
-        st.hitMidApplyRollback = true;
-        st.mapDirty = false;
-        // One-shot write fault was consumed!
-        if (st.fault.kind === "write" && !st.fault.failRollback) {
-          st.fault = { kind: "none" };
-        }
-      } else {
-        // No apply happened (e.g. clean + malformed file, or clean + unchanged file)
-        assert(mapsEqual(d.stateRules, st.activeRules), "fault-idle-keeps-state-rules");
-        assert(mapsEqual(d.limits, st.activeRules), "fault-idle-keeps-limits");
+
+        st.mapDirty = expectedDirty;
+        st.fault = res.nextFault;
       }
     }
 

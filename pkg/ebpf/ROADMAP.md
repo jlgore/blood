@@ -31,7 +31,7 @@ No compiler-lowering blockers. Each item uses Blood features already shipped in 
 ### A2. Replace Raw Booleans, Sentinels, Errnos, and Units With Blood Types — Done
 - **Targets:** `pkg/ebpf/{isa,asm,btf,core,elf,vm,loader}.blood`, `pkg/ebpf_linux/{xdp,maps,tc,tracing}.blood`, `apps/bxdp/daemon.blood`
 - **Work:**
-  - Introduce `Endian { Little, Big }` (replaces `big_endian: bool` everywhere), `UpdateMode { Any, CreateOnly, ExistOnly }` (replaces `BPF_ANY`/`BPF_NOEXIST`/`BPF_EXIST` `u64` flags), `BtfKind` enum (replaces `BTF_KIND_*` `u32` constants and raw `8 | 9 | 10 | 11 | 18` matches), `XdpAction` / `TcxAction` enums, and a structured `Errno` enum (replaces hardcoded `-2`, `-9`, `-13`, `-90`, `-95` checks).
+  - Introduce `Endian { Little, Big }` (replaces `big_endian: bool` everywhere), `UpdateMode { Any, CreateOnly, ExistOnly }` (replaces `BPF_ANY`/`BPF_NOEXIST`/`BPF_EXIST` `u64` flags), `BtfKind` enum (replaces `BTF_KIND_*` `u32` constants and raw `8 | 9 | 10 | 11 | 18` matches), and `XdpAction` / `TcxAction` enums. *(Structured `Errno` enum deferred to Phase B alongside `Kernel.Linux`.)*
   - Replace overlapping bool params (`validate_object`, `load_maps`) with a `ProgramKind` enum (`Xdp`, `Tc`, `Tracing { attach_kind, attach_btf_id }`).
   - Replace mutually exclusive bool/int flags in `FieldMeta` and `CoreLeaf` with a sum type (`FieldKind { Scalar, Pointer, Array, FlexibleArray, Bitfield }`).
   - Replace `timeout_ms: i32` and nanosecond integer literals (`1_000_000_000u64`, `250_000_000u64`) with `std.time.Duration` / `Option<std.time.Duration>`.
@@ -47,8 +47,8 @@ No compiler-lowering blockers. Each item uses Blood features already shipped in 
 ### A4. Use Fieldless `@derive(Copy)` Enums in Kernel-Target BPF Programs Today — Done
 - **Targets:** `compiler/drive/build/bpf.blood`, `pkg/ebpf/{isa,flow}.blood`, `apps/bxdp/{firewall,tcp}.blood`
 - **Work:**
-  - Allow fieldless `@derive(Copy)` enum return types on BPF entry functions in `compiler/drive/build/bpf.blood` (lowering already supports fieldless `Copy` enums in `compiler/asm/bpf/lower.blood`).
-  - Switch `firewall()` and `tcp_tracker()` from raw `2u32`/`1u32`/`0xffffffffu32` returns to `ebpf.XdpAction` and `ebpf.TcxAction`.
+  - Allow ABI-matching `ebpf.XdpAction` return types on `xdp` BPF entry functions in `compiler/drive/build/bpf.blood` (rejecting mismatched enums such as `ebpf.TcxAction` or user enums whose ordinals do not match kernel verdicts; lowering already supports fieldless `Copy` enums in `compiler/asm/bpf/lower.blood`).
+  - Switch `firewall()` from raw `2u32`/`1u32` returns to `ebpf.XdpAction`, and switch `tcp_tracker()` from raw `0xffffffffu32` to `u32` via `ebpf.TcxAction.Next.code()`.
   - Refactor `pkg/ebpf/flow.blood`: replace raw states `1..7` and magic decimal match table (`514u64`, `786u64`, `2833u64`, ...) with readable `TcpState` / `UdpTransition` / `Direction` enums, and unify identical `UdpFlow` / `TcpFlow` tuple types.
 
 ### A5. Reuse Blood `std` and `pkg` Instead of Reimplementing — Done
