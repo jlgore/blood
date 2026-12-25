@@ -18,6 +18,10 @@ int32_t blood_xdp_big_endian(void) {
     return __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
 }
 
+void blood_xdp_close_fd(int32_t fd) {
+    if (fd >= 0) close(fd);
+}
+
 static int32_t bpf_call(enum bpf_cmd cmd, union bpf_attr *attr) {
     long result = syscall(SYS_bpf, cmd, attr, sizeof(*attr));
     return result < 0 ? -errno : (int32_t)result;
@@ -231,6 +235,49 @@ int32_t blood_xdp_ring_drain(uint64_t handle, uint32_t width, uint8_t *out, uint
     }
     if (count >= 0) __atomic_store_n(ring->consumer, pos, __ATOMIC_RELEASE);
     return count;
+}
+
+// Drain one variable-length record from a persistent ring mapping into `out` (up to `cap` bytes).
+// Returns 1 and sets `*out_len` on success, 0 if empty or busy, or negative errno on failure.
+// When a record exceeds `cap`, sets `*out_len` to the required byte size and returns `-EMSGSIZE`
+// without consuming the record so the caller can resize and retry.
+int32_t blood_xdp_ring_drain_one(uint64_t handle, uint8_t *out, uint64_t cap, uint32_t *out_len) {
+    if (!handle || !out_len || (cap > 0 && !out)) return -EINVAL;
+    struct blood_ring *ring = (struct blood_ring *)(uintptr_t)handle;
+    uint32_t capacity = ring->capacity;
+    const uint8_t *data = (const uint8_t *)ring->producer + ring->page;
+    unsigned long pos = __atomic_load_n(ring->consumer, __ATOMIC_ACQUIRE);
+    unsigned long end = __atomic_load_n(ring->producer, __ATOMIC_ACQUIRE);
+    while (pos != end) {
+        if (end - pos > capacity || end - pos < BPF_RINGBUF_HDR_SZ || (pos & 7)) {
+            return -EIO;
+        }
+        const uint8_t *record = data + (pos & (capacity - 1));
+        uint32_t header = __atomic_load_n((const uint32_t *)record, __ATOMIC_ACQUIRE);
+        if (header & BPF_RINGBUF_BUSY_BIT) {
+            __atomic_store_n(ring->consumer, pos, __ATOMIC_RELEASE);
+            return 0;
+        }
+        uint32_t size = header & ~(uint32_t)BPF_RINGBUF_DISCARD_BIT;
+        size_t step = (size + BPF_RINGBUF_HDR_SZ + 7u) & ~7u;
+        if (step > end - pos) return -EIO;
+        if (header & BPF_RINGBUF_DISCARD_BIT) {
+            pos += step;
+            continue;
+        }
+        if (size > cap) {
+            *out_len = size;
+            __atomic_store_n(ring->consumer, pos, __ATOMIC_RELEASE);
+            return -EMSGSIZE;
+        }
+        if (size > 0) memcpy(out, record + BPF_RINGBUF_HDR_SZ, size);
+        *out_len = size;
+        pos += step;
+        __atomic_store_n(ring->consumer, pos, __ATOMIC_RELEASE);
+        return 1;
+    }
+    __atomic_store_n(ring->consumer, pos, __ATOMIC_RELEASE);
+    return 0;
 }
 
 // The directory descriptor holds a single-writer lease across load and attach.

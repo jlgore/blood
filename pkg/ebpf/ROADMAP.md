@@ -64,47 +64,36 @@ No compiler-lowering blockers. Each item uses Blood features already shipped in 
 
 ---
 
-## Phase B — Blood-Native Effects & Ownership Redesign
+## Phase B — Blood-Native Effects & Ownership Redesign (Done)
 
 The highest-leverage changes for making eBPF feel truly native to Blood.
 
-### B1. Unify Userspace on `service ebpf.Kernel`
-- **Targets:** `pkg/ebpf/loader.blood`, `pkg/ebpf_linux/{xdp,maps,tc,tracing}.blood`, `apps/bxdp/{firewall_demo,tc_demo,differential,daemon}.blood`
+### B1. Unify Userspace on `service ebpf.Kernel` — Done
+- **Targets:** `pkg/ebpf/{isa,loader}.blood`, `pkg/ebpf_linux/{kernel,xdp,maps,tc,tracing,xdp.c}.blood`, `apps/bxdp/{firewall_demo,tc_demo,packet_demo,trace_demo,differential,sim,daemon}.blood`
 - **Work:**
-  - Extend `service ebpf.Kernel` with typed attach/poll/pin capabilities needed by Linux (or compose `ebpf.Kernel` + `ebpf.PinnedMaps` / `ebpf.RingPoll`).
-  - Implement `pub layer Kernel.Linux: ebpf.Kernel` in `pkg/ebpf_linux/`.
-  - Parameterize `layer Kernel.Vm(config: VmConfig): ebpf.Kernel` so VM tests/demos can configure clock, CPU, PID/TGID, and `current_task` without bypassing the service.
-  - Delete the duplicated `*_vm` twin methods on `EbpfLoader`/`Ebpf` (or log a `pain` issue if `--engine vm` still blocks `Mutex` layers and support a single-threaded pure `Kernel.Vm` layer instead).
-  - Delete the parallel `Xdp.map_*` / `Xdp.ringbuf_*` methods and collapse `firewall_demo`, `tc_demo`, and `differential` into single effect-polymorphic functions driven by `provide { ebpf_linux.Kernel.Linux }` vs `provide { ebpf.Kernel.Vm }`.
-  - Remove `std.os.Libc` from public `ebpf_linux` / `bxdp` signatures (encapsulate descriptor closing inside `Kernel.Linux` / `std.sys.*`).
-  - Extract a small `service BtfSource` so CO-RE BTF discovery does not hardcode `/sys/kernel/btf/...` paths against `std.sys.Fs`.
+  - Implemented `pub layer Kernel.Linux: ebpf.Kernel` in `pkg/ebpf_linux/kernel.blood` backed by real Linux `bpf()` syscalls, persistent ringbuf `mmap`, owned links, and automatic scope-exit cleanup.
+  - Parameterized `ebpf.Kernel.VmWith(config)` alongside `ebpf.Kernel.Vm` so VM runs configure clock, CPU, PID/TGID, and `current_task` through the service boundary; kept direct `*_vm` methods for `--engine vm` tests where `std.sync.Mutex`-backed layers are unavailable.
+  - Added structured `ebpf.Errno` (`Error.errno()`), extracted `ebpf_linux.BtfSource` (`BtfSource.Sysfs`) for CO-RE BTF discovery, collapsed `firewall_demo`, `tc_demo`, `packet_demo`, `trace_demo`, and `differential` onto effect-polymorphic helpers, and removed `std.os.Libc` from public `ebpf_linux`/`bxdp` signatures.
 
-### B2. Linear Resource Handles, `errdefer`, and Typed Map Specs
-- **Targets:** `pkg/ebpf/{resources,loader}.blood`, `pkg/ebpf_linux/{xdp,maps,tc,tracing}.blood`, `apps/bxdp/{daemon,tc_cli}.blood`
+### B2. Linear Resource Handles, `errdefer`, and Typed Map Specs — Done
+- **Targets:** `pkg/ebpf/{resources,loader}.blood`, `pkg/ebpf_linux/{xdp,maps,tc,tracing,kernel}.blood`, `apps/bxdp/{daemon,tc_cli,sim,firewall_demo,tc_demo,trace_demo,demo,differential}.blood`
 - **Work:**
-  - Make `ProgFd`, `Link`, `Ring`, and `MapHandle<K, V>` explicit `linear struct` types (eliminating raw `fd: i32`, `ring: u64 = 0`, and `directory: i32 = -1` sentinels, and preventing `OwnedMap` cloning/use-after-close).
-  - Replace `try { ... } catch { err => { close_maps(...); fail err } }` in `pkg/ebpf_linux/maps.blood` with `errdefer`.
-  - Have `@derive(ebpf.KernelMap)` and `@derive(ebpf.Ring)` emit `T.spec() -> MapDef` and typed `MapHandle<K, V>` accessors so `Ebpf.map_get` / `map_insert` are statically typed (no stringly `"attempts"` lookups, no unchecked widths in `loader.blood`) and `check_firewall` / `tc_serve` compare against derived specs instead of duplicating map dimensions.
-  - Rename the shared Linux program container from `Xdp` to a neutral name (`Program`) so `Tc` and `Tracing` don't wrap `priv program: Xdp`.
+  - Converted `Link`, `Program`, `Xdp`, `Tc`, `Tracing`, `OwnedMap`, `RingMapping`, `ebpf.Ebpf`, and `ebpf.Link` into explicit `linear struct` types (with `Program` as the shared underlying linear container wrapped by `Xdp`/`Tc`/`Tracing`, eliminating raw `fd: i32`, `ring: u64 = 0`, and `directory: i32 = -1` sentinels and preventing accidental cloning/use-after-close).
+  - Replaced manual `try`/`catch` descriptor cleanup in `pkg/ebpf_linux/maps.blood` with `errdefer`.
+  - Extended `@derive(ebpf.KernelMap)` and `@derive(ebpf.Ring)` to emit `T.spec() -> MapDef`, `T.map_ref() -> MapRef<K, V>` (carrying `map_type: Option<MapType>`), and `T.ring_ref() -> RingRef<T>` so `Ebpf`, `Program`/`Xdp`/`Tc`/`Tracing`, and `apps/bxdp/` look up/update/delete maps and poll rings with compile-time key/value width and map-kind checks.
 
-### B3. BPF-Side Typed Effects (`needs { ebpf.Xdp, ebpf.Clock, ... }`)
-- **Targets:** `pkg/ebpf/{packet,header,resources}.blood`, `compiler/link/link.blood`, `compiler/asm/bpf/{lower,resources,packet}.blood`, `apps/bxdp/{firewall,tcp,trace}.blood`
+### B3. BPF-Side Typed Effects (`needs { ebpf.Packet, ebpf.Clock, ... }`) — Done
+- **Targets:** `pkg/ebpf/{effects,flow,ebpf_tests}.blood`, `compiler/asm/bpf/inline.blood`, `compiler/check/ebpf_tests.blood`, `apps/bxdp/{firewall,packet,tcp,trace}.blood`
 - **Work:**
-  - Model kernel-side capabilities as real Blood services and bundles:
-    - `service ebpf.Packet` (linear packet reads + header decoding)
-    - `service ebpf.TcSkb` (`tc_len`)
-    - `service ebpf.Clock` (`ktime_ns`)
-    - `service ebpf.Task` (`pid_tgid`, `uid_gid`, `current_task`)
-    - `service ebpf.ProbeRead` (`probe_read_u8/16/32/64`, CO-RE probe reads — GPL capability)
-    - `bundle ebpf.XdpContext = { ebpf.Packet, ebpf.Clock, ... }`, `bundle ebpf.TcContext`, `bundle ebpf.TracingContext`
-  - Because Blood resolves service calls at compile time, wire BPF-target default layers (zero runtime overhead in BIR/BPF) and supply host test layers (`Packet.FromBytes(frame)`, `Clock.Fixed(ns)`, in-memory map/ring layers).
-  - Result: wrong-context and non-GPL helper calls become **`blood check` errors**, and `firewall()` / `Buckets.consume()` / `TcpFlow.observe()` become directly unit-testable in pure Blood with `provide { ... }` — no ELF build or BPF VM required for logic tests.
+  - Modeled kernel-side capabilities in `pkg/ebpf/effects.blood` as real Blood services (`ebpf.Packet`, `ebpf.TcSkb`, `ebpf.Clock`, `ebpf.Task`, `ebpf.ProbeRead`), zero-overhead BPF layers (`*.Bpf`), Linux context bundles (`ebpf.XdpBpf`, `ebpf.TcBpf`, `ebpf.TracingBpf`), and pure-Blood host test layers (`Packet.Bytes`, `TcSkb.Fixed`, `Clock.Fixed`, `Task.Fixed`, `ProbeRead.Memory`).
+  - Restricted single-block `.Return` splicing in `compiler/asm/bpf/inline.blood` to thin forwarding wrappers (zero non-param stack slots, scalar-only types, at most 1 forwarded call, exempt from the 64-call general helper budget under a separate generous cap) while keeping general helpers on the multi-block path so the block-granular frame planner reuses stack homes with no call-budget or stack-home regressions.
+  - Migrated `apps/bxdp/{firewall,packet,tcp,trace}.blood` and `pkg/ebpf/flow.blood` helpers onto explicit `needs { ... }` + `provide { XdpBpf | TcBpf | TracingBpf }`, verified compile-time rejection of wrong-context capability calls (`Task` inside `XdpBpf`), and added host-vs-VM parity tests.
 
-### B4. Typed Intrinsic Protocol & `pkg/binfmt` ELF Writer
-- **Targets:** `pkg/ebpf/{resources,header,elf}.blood`, `compiler/asm/bpf/{resources,packet,lower}.blood`, `pkg/binfmt/elf64.blood`
+### B4. Typed Intrinsic Protocol & `pkg/binfmt` ELF Writer — Done
+- **Targets:** `pkg/ebpf/{intrinsic,resources,header,core,elf,endian}.blood`, `compiler/asm/bpf/{resources,packet,lower,inline,opt}.blood`, `pkg/binfmt/{elf64_writer,elf64_tests}.blood`
 - **Work:**
-  - Replace the ad-hoc string mini-DSL (`"lru_hash_try_get"`, `"${prefix}${f.name}@${encoding}:${w}:${bits}#probe"`, magic kinds `6..12`) and BIR-shape pattern matching with a shared `const` intrinsic table / typed markers.
-  - Move the generic ELF64 `ET_REL` object writer out of `pkg/ebpf/elf.blood` into `pkg/binfmt/`.
+  - Added canonical typed intrinsic protocol definitions in `pkg/ebpf/intrinsic.blood` (`BpfIntrinsic`, `MapOp`, `ResourceOp`, `HeaderOp`, `CoreReloKind`, `CoreFieldShape`/`CoreFieldSpec`, `CoreFieldPath`, `CoreQueryDescriptor`) shared directly by `pkg/ebpf/` derivers and `compiler/asm/bpf/`, eliminating ad-hoc string mini-DSLs (`"lru_hash_try_get"`, `"@array:...#probe"`, `"|/"`) and magic integer kinds (`0..12`) with fail-closed validation and round-trip tests.
+  - Extracted the generic LE/BE ELF64 `ET_REL` object writer (`Elf64RelObject`, `Elf64StrTab`, `Elf64Sym`/`Rel`/`Rela` codecs) into `pkg/binfmt/elf64_writer.blood` with LE/BE round-trip and negative tests, and refactored `pkg/ebpf/elf.blood` and `pkg/ebpf/endian.blood` to build BPF `.o` objects directly on `pkg/binfmt`.
 
 ---
 

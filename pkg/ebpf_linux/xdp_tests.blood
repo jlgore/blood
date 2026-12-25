@@ -1,6 +1,6 @@
 namespace ebpf_linux
 
-priv fn refused(p: ebpf.CompiledProgram) -> bool needs { Sys, std.os.Libc } fails { ebpf.Error } {
+priv fn refused(p: ebpf.CompiledProgram) -> bool needs { Sys } fails { ebpf.Error } {
     try {
         let prog = load_xdp(p)?
         Xdp.close(move prog)
@@ -12,7 +12,7 @@ priv fn refused(p: ebpf.CompiledProgram) -> bool needs { Sys, std.os.Libc } fail
 }
 
 test "XDP rejects non-XDP programs and unresolved loads before invoking Linux" {
-    provide { Sys, std.os.Libc } {
+    provide { Sys } {
         let b = ebpf.ProgramBuilder.new("filter", "socket")
         b.mov64_imm(.R0, 2)
         b.exit()
@@ -144,8 +144,8 @@ test "busy ring yields after 4096 events and resumes at the next record" {
         defer { let _ = (try std.os.remove_all(dir)).ok() }
         let path = std.path.join(dir, "events")
         let fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT, 384u32)?
-        let program = Xdp { fd: move fd, maps: [] }
-        defer Xdp.close(move program)
+        let program = Program { fd: move fd, maps: Vec.new_linear<OwnedMap>() }
+        defer Program.close(move program)
         let image = Vec.zeroed_u8(8192 + 2 * 131072)
         image.put_u64_le(4096, 4097 * 16)
         for i in 0u64..4097u64 {
@@ -156,17 +156,122 @@ test "busy ring yields after 4096 events and resumes at the next record" {
         std.os.write_all(program.fd, image.view_of())?
         let def = ebpf.MapDef { name: "events", map_type: .RingBuf, key_size: 0, value_size: 0, max_entries: 131072 }
         let map_fd = std.os.open(path, std.os.O_RDWR, 0u32)?
-        let raw = std.os.into_raw(move map_fd)
-        program.maps.push(OwnedMap { fd: raw, def })
-        let ring = 0u64
-        assert Sys.ring_open(raw, 131072, mut ring) == 0
-        program.maps[0].ring = ring
-        let first = program.ringbuf_drain<u64>("events")?
+        let handle = 0u64
+        let open_rc = Sys.ring_open(map_fd.borrow().raw_fd(), 131072, mut handle)
+        if open_rc != 0 {
+            Sys.close_fd(std.os.into_raw(move map_fd))
+            assert false
+        }
+        program.maps.push_linear(OwnedMap { fd: move map_fd, def, ring: .Some(RingMapping { handle }) })
+        let events_ref = ebpf.RingRef<u64> { name: "events" }
+        let first = program.drain(events_ref)?
         assert first.len() == 4096
         for i in 0u64..4096u64 { assert first[i] == i }
-        let rest = program.ringbuf_drain<u64>("events")?
+        let rest = program.drain(events_ref)?
         assert rest.len() == 1 && rest[0] == 4096
-        assert program.ringbuf_drain<u64>("events")?.len() == 0
+        assert program.drain(events_ref)?.len() == 0
+    }
+}
+
+priv fn peer_is_eof(peer: std.os.Fd) -> Result<bool, std.os.Errno> needs { std.os.Libc } {
+    let buf = Vec.zeroed_u8(4u64)
+    try { .Ok(std.os.recv(peer, mut buf.slice_mut(0u64, 4u64))? == 0u64) } catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN { .Ok(false) } else { .Err(std.os.Errno { code }) }
+    }
+}
+
+priv fn fail_after_errdefer_setup(
+    move dir_fd: std.os.Fd,
+    move pushed_fd: std.os.Fd,
+    move inflight_fd: std.os.Fd,
+) -> Program needs { Sys } fails { ebpf.Error } {
+    let directory: Option<std.os.Fd> = .Some(move dir_fd)
+    errdefer close_dir_opt(move directory)
+
+    let maps: Vec<OwnedMap> = Vec.new_linear<OwnedMap>()
+    errdefer close_maps(move maps)
+
+    maps.push_linear(OwnedMap {
+        fd: move pushed_fd,
+        def: ebpf.MapDef { name: "pushed", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+    })
+
+    errdefer Sys.close_fd(std.os.into_raw(move inflight_fd))
+    fail ebpf.Error.KernelError { code: ebpf.Errno.NoMem.code(), reason: "simulated mid-load failure" }
+}
+
+test "linear Link, Program, Xdp, Tc, and Tracing handles close all owned FDs and errdefer cleans up on failure" {
+    if !std.os.linux() { return }
+    provide { Sys, std.os.Libc } {
+        // 1. Link.close closes the attachment descriptor.
+        {
+            let (l_fd, l_peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move l_peer)
+            assert peer_is_eof(l_peer) is .Ok(false)
+            let link = Link { fd: move l_fd }
+            Link.close(move link)
+            assert peer_is_eof(l_peer) is .Ok(true)
+        }
+
+        // 2. Xdp.close closes program fd, all OwnedMap fds, and optional directory fd.
+        {
+            let (p_fd, p_peer) = std.os.unix_pair_nonblocking()?
+            errdefer std.os.close_quiet(move p_fd)
+            defer std.os.close_quiet(move p_peer)
+            let (m_fd, m_peer) = std.os.unix_pair_nonblocking()?
+            errdefer std.os.close_quiet(move m_fd)
+            defer std.os.close_quiet(move m_peer)
+            let (d_fd, d_peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move d_peer)
+            let maps = Vec.new_linear<OwnedMap>()
+            maps.push_linear(OwnedMap {
+                fd: move m_fd,
+                def: ebpf.MapDef { name: "counts", map_type: .Array, key_size: 4u32, value_size: 8u32, max_entries: 1u32 },
+            })
+            let xdp = Xdp { program: Program { fd: move p_fd, maps: move maps, directory: .Some(move d_fd) } }
+            assert peer_is_eof(p_peer) is .Ok(false) && peer_is_eof(m_peer) is .Ok(false) && peer_is_eof(d_peer) is .Ok(false)
+            Xdp.close(move xdp)
+            assert peer_is_eof(p_peer) is .Ok(true) && peer_is_eof(m_peer) is .Ok(true) && peer_is_eof(d_peer) is .Ok(true)
+        }
+
+        // 3. Tc.close and Tracing.close close their underlying Program handles cleanly.
+        {
+            let (tc_fd, tc_peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move tc_peer)
+            let tc = Tc { program: Program { fd: move tc_fd, maps: Vec.new_linear<OwnedMap>() }, section: "tc" }
+            Tc.close(move tc)
+            assert peer_is_eof(tc_peer) is .Ok(true)
+        }
+
+        {
+            let (tr_fd, tr_peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move tr_peer)
+            let tracing = Tracing {
+                program: Program { fd: move tr_fd, maps: Vec.new_linear<OwnedMap>() },
+                section: "raw_tp/sys_enter",
+                target: .RawTracepoint { name: "sys_enter" },
+            }
+            Tracing.close(move tracing)
+            assert peer_is_eof(tr_peer) is .Ok(true)
+        }
+
+        // 4. errdefer unwind closes directory, already-pushed OwnedMaps, and in-flight map FD.
+        {
+            let (ed_fd, ed_peer) = std.os.unix_pair_nonblocking()?
+            errdefer std.os.close_quiet(move ed_fd)
+            defer std.os.close_quiet(move ed_peer)
+            let (ep_fd, ep_peer) = std.os.unix_pair_nonblocking()?
+            errdefer std.os.close_quiet(move ep_fd)
+            defer std.os.close_quiet(move ep_peer)
+            let (ei_fd, ei_peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move ei_peer)
+            let outcome: Result<(), ebpf.Error> = try {
+                let prog = fail_after_errdefer_setup(move ed_fd, move ep_fd, move ei_fd)?
+                Program.close(move prog)
+            }
+            assert outcome is .Err(.KernelError { code: 12i32, .. })
+            assert peer_is_eof(ed_peer) is .Ok(true) && peer_is_eof(ep_peer) is .Ok(true) && peer_is_eof(ei_peer) is .Ok(true)
+        }
     }
 }
 
@@ -194,77 +299,767 @@ priv fn linux_core_sample(relocate: bool) -> Vec<u8> fails { ebpf.Error, std.Mal
 
 test "Linux ELF parsing only requires vmlinux BTF for CO-RE and uses its target offset" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let plain = linux_core_sample(false)?
-        let original = parse_object(plain.view_of())?
-        assert original.programs[0].insns_view()[0].off == 0
-        let elf = linux_core_sample(true)?
-        let missing = try { let _ = parse_object(elf.view_of())?; false } catch {
-            std.sys.IoError { .. } => true
-            err => fail err
+        provide { BtfSource.Sysfs } {
+            let plain = linux_core_sample(false)?
+            let original = parse_object(plain.view_of())?
+            assert original.programs[0].insns_view()[0].off == 0
+            let elf = linux_core_sample(true)?
+            let missing = try { let _ = parse_object(elf.view_of())?; false } catch {
+                std.sys.IoError { .. } => true
+                err => fail err
+            }
+            assert missing
+            std.sys.Fs.make_dir_all("/sys/kernel/btf")?
+            std.sys.Fs.write("/sys/kernel/btf/vmlinux", [0u8])?
+            let malformed = try { let _ = parse_object(elf.view_of())?; false } catch {
+                ebpf.Error.MalformedBtf { .. } => true
+                err => fail err
+            }
+            assert malformed
+            let target = ebpf.BtfBuilder.new()
+            let _ = target.add_struct(ebpf.StructLayout {
+                name: "Sample", size: 12, align: 4,
+                fields: [ebpf.FieldMeta { name: "value", offset: 8, size: 4, signed: false }],
+            })
+            std.sys.Fs.write("/sys/kernel/btf/vmlinux", target.finish())?
+            let relocated = parse_object(elf.view_of())?
+            assert relocated.programs[0].insns_view()[0].off == 8
         }
-        assert missing
-        std.sys.Fs.make_dir_all("/sys/kernel/btf")?
-        std.sys.Fs.write("/sys/kernel/btf/vmlinux", [0u8])?
-        let malformed = try { let _ = parse_object(elf.view_of())?; false } catch {
-            ebpf.Error.MalformedBtf { .. } => true
-            err => fail err
-        }
-        assert malformed
-        let target = ebpf.BtfBuilder.new()
-        let _ = target.add_struct(ebpf.StructLayout {
-            name: "Sample", size: 12, align: 4,
-            fields: [ebpf.FieldMeta { name: "value", offset: 8, size: 4, signed: false }],
-        })
-        std.sys.Fs.write("/sys/kernel/btf/vmlinux", target.finish())?
-        let relocated = parse_object(elf.view_of())?
-        assert relocated.programs[0].insns_view()[0].off == 8
     }
 }
 
 test "Linux split BTF resolves module names and base type IDs in the same record" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let base = ebpf.BtfBuilder.new()
-        let int_id = base.add_int("int", 4, false)
-        let field_name = base.intern_str("value")
-        let bytes = base.finish()
-        let strings = ebpf.parse_btf_header(bytes.view_of())?.str_len
-        std.sys.Fs.make_dir_all("/sys/kernel/btf")?
-        std.sys.Fs.write("/sys/kernel/btf/vmlinux", bytes)?
-        let split = binfmt.ByteSink.with_capacity(55)
-        split.push_u16_le(ebpf.BTF_MAGIC)
-        split.push_u8(1)
-        split.push_u8(0)
-        split.push_u32_le(24)
-        split.push_u32_le(0)
-        split.push_u32_le(24)
-        split.push_u32_le(24)
-        split.push_u32_le(7)
-        split.push_u32_le(strings)
-        split.push_u32_le(0x04000001)
-        split.push_u32_le(12)
-        split.push_u32_le(field_name)
-        split.push_u32_le(int_id)
-        split.push_u32_le(64)
-        split.push_bytes("Sample")
-        split.push_u8(0)
-        std.sys.Fs.write("/sys/kernel/btf/sample_mod", split.into_vec())?
-        let target = module_btf("sample_mod")?
-        let elf = linux_core_sample(true)?
-        let obj = ebpf.parse_core_object(elf.view_of(), target.view_of())?
+        provide { BtfSource.Sysfs } {
+            let base = ebpf.BtfBuilder.new()
+            let int_id = base.add_int("int", 4, false)
+            let field_name = base.intern_str("value")
+            let bytes = base.finish()
+            let strings = ebpf.parse_btf_header(bytes.view_of())?.str_len
+            std.sys.Fs.make_dir_all("/sys/kernel/btf")?
+            std.sys.Fs.write("/sys/kernel/btf/vmlinux", bytes)?
+            let split = binfmt.ByteSink.with_capacity(55)
+            split.push_u16_le(ebpf.BTF_MAGIC)
+            split.push_u8(1)
+            split.push_u8(0)
+            split.push_u32_le(24)
+            split.push_u32_le(0)
+            split.push_u32_le(24)
+            split.push_u32_le(24)
+            split.push_u32_le(7)
+            split.push_u32_le(strings)
+            split.push_u32_le(0x04000001)
+            split.push_u32_le(12)
+            split.push_u32_le(field_name)
+            split.push_u32_le(int_id)
+            split.push_u32_le(64)
+            split.push_bytes("Sample")
+            split.push_u8(0)
+            std.sys.Fs.write("/sys/kernel/btf/sample_mod", split.into_vec())?
+            let target = module_btf("sample_mod")?
+            let elf = linux_core_sample(true)?
+            let obj = ebpf.parse_core_object(elf.view_of(), target.view_of())?
+            assert obj.programs[0].insns_view()[0].off == 8
+            let discovered = parse_object(elf.view_of())?
+            assert discovered.programs[0].insns_view()[0].off == 8
+            let duplicate = std.sys.Fs.read("/sys/kernel/btf/sample_mod")?
+            std.sys.Fs.write("/sys/kernel/btf/second", duplicate)?
+            let ambiguous = try { let _ = parse_object(elf.view_of())?; false } catch {
+                ebpf.Error.MalformedBtf { .. } => true
+                err => fail err
+            }
+            assert ambiguous
+            let invalid = try { let _ = module_btf("../sample_mod")?; false } catch {
+                ebpf.Error.MalformedBtf { .. } => true
+                err => fail err
+            }
+            assert invalid
+        }
+    }
+}
+
+priv layer MemBtf(base: Vec<u8>, names: Vec<str>, modules: Map<str, Vec<u8>>): BtfSource {
+    fn vmlinux() -> Vec<u8> fails { ebpf.Error, std.sys.IoError } {
+        if base.len() == 0 { fail ebpf.Error.MalformedBtf { reason: "empty in-memory vmlinux BTF" } }
+        base.clone()
+    }
+    fn list_modules() -> Vec<str> fails { std.sys.IoError } {
+        names.clone()
+    }
+    fn module(name: str) -> Option<Vec<u8>> fails { std.sys.IoError } {
+        modules.get_cloned(name)
+    }
+}
+
+test "pure in-memory BtfSource resolves CO-RE vmlinux, split modules, and unloaded-module races without Fs" {
+    let base_builder = ebpf.BtfBuilder.new()
+    let int_id = base_builder.add_int("int", 4, false)
+    let field_name = base_builder.intern_str("value")
+    let base_bytes = base_builder.finish()
+    let strings = ebpf.parse_btf_header(base_bytes.view_of())?.str_len
+
+    let split = binfmt.ByteSink.with_capacity(55)
+    split.push_u16_le(ebpf.BTF_MAGIC)
+    split.push_u8(1)
+    split.push_u8(0)
+    split.push_u32_le(24)
+    split.push_u32_le(0)
+    split.push_u32_le(24)
+    split.push_u32_le(24)
+    split.push_u32_le(7)
+    split.push_u32_le(strings)
+    split.push_u32_le(0x04000001)
+    split.push_u32_le(12)
+    split.push_u32_le(field_name)
+    split.push_u32_le(int_id)
+    split.push_u32_le(64)
+    split.push_bytes("Sample")
+    split.push_u8(0)
+    let split_bytes = split.into_vec()
+
+    let mods = Map.new<str, Vec<u8>>()
+    mods.insert("sample_mod", split_bytes.clone())
+    // Include a listed module ("vanished_mod") missing from `mods` to verify unloaded-module race tolerance.
+    let names: Vec<str> = ["vanished_mod", "sample_mod"]
+    let elf = linux_core_sample(true)?
+
+    provide { MemBtf(base_bytes, names, mods) } {
+        let obj = parse_object(elf.view_of())?
         assert obj.programs[0].insns_view()[0].off == 8
-        let discovered = parse_object(elf.view_of())?
-        assert discovered.programs[0].insns_view()[0].off == 8
-        let duplicate = std.sys.Fs.read("/sys/kernel/btf/sample_mod")?
-        std.sys.Fs.write("/sys/kernel/btf/second", duplicate)?
-        let ambiguous = try { let _ = parse_object(elf.view_of())?; false } catch {
-            ebpf.Error.MalformedBtf { .. } => true
+        let joined = module_btf("sample_mod")?
+        let explicit = ebpf.parse_core_object(elf.view_of(), joined.view_of())?
+        assert explicit.programs[0].insns_view()[0].off == 8
+        let missing = try { let _ = module_btf("vanished_mod")?; false } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => true
             err => fail err
         }
-        assert ambiguous
-        let invalid = try { let _ = module_btf("../sample_mod")?; false } catch {
-            ebpf.Error.MalformedBtf { .. } => true
-            err => fail err
+        assert missing
+    }
+}
+
+test "Kernel.Linux validates endianness, map dimensions, unknown FDs, and tracing prog_load before syscalls" {
+    provide { Sys } {
+        let wrong_endian: ebpf.Endian = if native_endian().is_big() { .Little } else { .Big }
+        provide { Kernel.Linux } {
+            let valid_map = ebpf.MapDef { name: "counts", map_type: .Array, key_size: 4u32, value_size: 8u32, max_entries: 4u32 }
+            assert (try ebpf.Kernel.map_create(valid_map, wrong_endian)) is .Err(.MalformedElf { .. })
+
+            let bad_ring = ebpf.MapDef { name: "rb", map_type: .RingBuf, key_size: 0u32, value_size: 0u32, max_entries: 12288u32 }
+            assert (try ebpf.Kernel.map_create(bad_ring, native_endian())) is .Err(.MalformedElf { .. })
+
+            let bad_arr = ebpf.MapDef { name: "arr", map_type: .Array, key_size: 8u32, value_size: 8u32, max_entries: 4u32 }
+            assert (try ebpf.Kernel.map_create(bad_arr, native_endian())) is .Err(.MalformedElf { .. })
+
+            let p = ebpf.ProgramBuilder.new("probe", "xdp")
+            p.mov64_imm(.R0, ebpf.XDP_PASS)
+            p.exit()
+            assert (try ebpf.Kernel.prog_load(p.build()?, wrong_endian)) is .Err(.MalformedElf { .. })
+
+            let tr = ebpf.ProgramBuilder.new("fentry_probe", "fentry/do_unlinkat")
+            tr.mov64_imm(.R0, 0)
+            tr.exit()
+            assert (try ebpf.Kernel.prog_load(tr.build()?, native_endian())) is .Err(.MalformedBtf { .. })
+
+            let bad_lookup = try ebpf.Kernel.map_lookup(999i32, [0u8, 0u8, 0u8, 0u8])
+            assert match bad_lookup { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
+
+            let bad_update = try ebpf.Kernel.map_update(999i32, [0u8, 0u8, 0u8, 0u8], [0u8, 0u8, 0u8, 0u8], .Any)
+            assert match bad_update { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
+
+            let bad_delete = try ebpf.Kernel.map_delete(999i32, [0u8, 0u8, 0u8, 0u8])
+            assert match bad_delete { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
+
+            let bad_run = try ebpf.Kernel.prog_run(999i32, [], [])
+            assert match bad_run { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
+
+            let bad_attach = try ebpf.Kernel.prog_attach(999i32, "lo")
+            assert match bad_attach { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
+
+            let bad_detach = try ebpf.Kernel.prog_detach(999u64)
+            assert match bad_detach { .Err(e) => e.errno() == .Some(.NoEnt), .Ok(_) => false }
+
+            let bad_drain = try ebpf.Kernel.ringbuf_drain(999i32, .None)
+            assert match bad_drain { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
         }
-        assert invalid
+    }
+}
+
+test "Kernel.VmWith configures VmConfig, enforces Ebpf map widths, and closes handles via Ebpf.close" {
+    let b = ebpf.ProgramBuilder.new("ktime_prog", "xdp")
+    b.call_helper(.KtimeGetNs)
+    b.exit()
+    let prog = b.build()?
+    let obj = ebpf.Object {
+        license: "GPL",
+        programs: [move prog],
+        maps: [
+            ebpf.MapDef { name: "counts", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 },
+            ebpf.MapDef { name: "events", map_type: .RingBuf, key_size: 0u32, value_size: 0u32, max_entries: 4096u32 },
+        ],
+        globals: [],
+        btf: [],
+    }
+    provide { ebpf.Kernel.VmWith(ebpf.VmConfig { ktime_ns: 123_456u64 }) } {
+        let app = ebpf.Loader.new().load_object(obj)?
+        errdefer ebpf.Ebpf.close(move app)
+        let pfd = app.program_fd("ktime_prog")?
+        let mfd = app.map_fd("counts")?
+
+        // Initial VmConfig is observed immediately, and VmControl updates it mid-session.
+        assert app.test_run("ktime_prog", [], [])?.r0 == 123_456u64
+        ebpf.Kernel.VmControl.set_config(ebpf.VmConfig { ktime_ns: 789_012u64 })
+        assert app.test_run("ktime_prog", [], [])?.r0 == 789_012u64
+
+        // Ebpf.map_* validate key/value widths and map kind against e.map_defs before calling Kernel.*.
+        app.map_insert("counts", 1u32, 42u64)?
+        assert app.map_get<u32, u64>("counts", 1u32)? == .Some(42u64)
+        assert (try app.map_get<u64, u64>("counts", 1u64)) is .Err(.InvalidSize { expected: 4u64, actual: 8u64 })
+        assert (try app.map_get<u32, u32>("counts", 1u32)) is .Err(.InvalidSize { expected: 8u64, actual: 4u64 })
+        assert (try app.map_insert("counts", 1u64, 42u64)) is .Err(.InvalidSize { expected: 4u64, actual: 8u64 })
+        assert (try app.map_insert("counts", 1u32, 42u32)) is .Err(.InvalidSize { expected: 8u64, actual: 4u64 })
+        assert (try app.map_remove("counts", 1u64)) is .Err(.InvalidSize { expected: 4u64, actual: 8u64 })
+        // MapRef<u32, u32> against u32 -> u64 map fails remove with InvalidSize and leaves entry intact.
+        let bad_val_ref = ebpf.MapRef<u32, u32> { name: "counts" }
+        assert (try app.remove(bad_val_ref, 1u32)) is .Err(.InvalidSize { expected: 8u64, actual: 4u64 })
+        assert app.map_get<u32, u64>("counts", 1u32)? == .Some(42u64)
+        // MapRef with wrong expected MapType fails closed and leaves entry intact.
+        let wrong_type_ref = ebpf.MapRef<u32, u64> { name: "counts", map_type: .Some(.Array) }
+        assert (try app.lookup(wrong_type_ref, 1u32)) is .Err(.MalformedElf { .. })
+        assert (try app.insert(wrong_type_ref, 1u32, 99u64)) is .Err(.MalformedElf { .. })
+        assert (try app.remove(wrong_type_ref, 1u32)) is .Err(.MalformedElf { .. })
+        assert app.map_get<u32, u64>("counts", 1u32)? == .Some(42u64)
+        assert (try app.map_get<u32, u64>("events", 0u32)) is .Err(.MalformedElf { .. })
+        assert (try app.ringbuf_poll<u64>("counts")) is .Err(.MalformedElf { .. })
+        let ok_ref = ebpf.MapRef<u32, u64> { name: "counts", map_type: .Some(.Hash) }
+        app.remove(ok_ref, 1u32)?
+        assert app.map_get<u32, u64>("counts", 1u32)? is .None
+
+        // Ebpf.close releases all loaded program and map FDs.
+        ebpf.Ebpf.close(move app)
+        let after_prog = try ebpf.Kernel.prog_run(pfd, [], [])
+        assert match after_prog { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
+        let after_map = try ebpf.Kernel.map_lookup(mfd, [1u8, 0u8, 0u8, 0u8])
+        assert match after_map { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
+    }
+}
+
+test "Kernel.Vm preserves ringbuf records on typed width mismatch and isolates FDs across sessions" {
+    let p = ebpf.ProgramBuilder.new("emit_u64", "xdp")
+    p.st_imm(.Dw, .R10, -8i16, 77i32)
+    p.ld_map_fd(.R1, "events")
+    p.mov64_reg(.R2, .R10)
+    p.add64_imm(.R2, -8i32)
+    p.mov64_imm(.R3, 8i32)
+    p.mov64_imm(.R4, 0i32)
+    p.call_helper(.RingbufOutput)
+    p.mov64_imm(.R0, ebpf.XDP_PASS)
+    p.exit()
+    let obj = ebpf.Object {
+        license: "GPL",
+        programs: [p.build()?],
+        maps: [
+            ebpf.MapDef { name: "events", map_type: .RingBuf, key_size: 0u32, value_size: 0u32, max_entries: 4096u32 },
+        ],
+        globals: [],
+        btf: [],
+    }
+    let session1_fd = 0i32
+    provide { ebpf.Kernel.Vm } {
+        let app = ebpf.Loader.new().load_object(obj)?
+        defer ebpf.Ebpf.close(move app)
+        session1_fd = app.map_fd("events")?
+        let _ = app.test_run("emit_u64", [], [])?
+        // Polling with wrong width (u32) fails InvalidSize WITHOUT consuming the u64 record.
+        let bad_ring = ebpf.RingRef<u32> { name: "events" }
+        assert (try app.poll(bad_ring)) is .Err(.InvalidSize { expected: 4u64, actual: 8u64 })
+        // Polling with matching width (u64) receives the record intact.
+        let good_ring = ebpf.RingRef<u64> { name: "events" }
+        let items = app.poll(good_ring)?
+        assert items.len() == 1u64 && items[0u64] == 77u64
+        assert app.poll(good_ring)?.len() == 0u64
+    }
+    provide { ebpf.Kernel.Vm } {
+        let app2 = ebpf.Loader.new().load_object(obj)?
+        defer ebpf.Ebpf.close(move app2)
+        assert app2.map_fd("events")? != session1_fd
+        let stale = try ebpf.Kernel.ringbuf_drain(session1_fd, .None)
+        assert match stale { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
+    }
+}
+
+priv struct MockSysState {
+    priv next_fd: i32
+    priv next_handle: u64
+    priv queue: Vec<Result<Vec<u8>, i32>>
+    priv cursor: u64
+    priv attach_calls: u64
+}
+
+priv service MockSysControl {
+    fn set_queue(queue: Vec<Result<Vec<u8>, i32>>)
+    fn attach_calls() -> u64
+}
+
+priv fn new_mock_sys_mutex(initial_fd: i32) -> std.sync.Mutex<MockSysState> {
+    std.sync.Mutex.new<MockSysState>(MockSysState {
+        next_fd: initial_fd,
+        next_handle: 1u64,
+        queue: [],
+        cursor: 0u64,
+        attach_calls: 0u64,
+    })
+}
+
+priv layer MockKernelSys(initial_fd: i32): KernelSys, MockSysControl {
+    let state: std.sync.Mutex<MockSysState> = new_mock_sys_mutex(initial_fd)
+
+    fn set_queue(queue: Vec<Result<Vec<u8>, i32>>) {
+        state.with { mut st =>
+            st.queue = queue.clone()
+            st.cursor = 0u64
+        }
+    }
+    fn attach_calls() -> u64 {
+        state.with { st => st.attach_calls }
+    }
+    fn big_endian() -> i32 { 0i32 }
+    fn close_fd(_fd: i32) {}
+    fn create(_kind: u32, _key: u32, _value: u32, _entries: u32, _flags: u32) -> i32 {
+        state.with { mut st =>
+            let fd = st.next_fd
+            st.next_fd += 1i32
+            fd
+        }
+    }
+    fn lookup(_fd: i32, _key: [u8], mut _out: [u8]) -> i32 { -ebpf.Errno.NoEnt.code() }
+    fn update(_fd: i32, _key: [u8], _value: [u8], _flags: u64) -> i32 { 0i32 }
+    fn delete(_fd: i32, _key: [u8]) -> i32 { 0i32 }
+    fn ring_open(_fd: i32, _capacity: u32, mut out: u64) -> i32 {
+        out = state.with { mut st =>
+            let h = st.next_handle
+            st.next_handle += 1u64
+            h
+        }
+        0i32
+    }
+    fn ring_close(_handle: u64) {}
+    fn ring_drain(_handle: u64, width: u32, mut out: [u8]) -> i32 {
+        state.with { mut st =>
+            let w = width.to_u64()
+            let pos = st.cursor
+            let count = 0i32
+            let written = 0u64
+            while pos < st.queue.len() && written + w <= out.len() {
+                match st.queue[pos] {
+                    .Err(code) => return code,
+                    .Ok(rec) => {
+                        if rec.len() != w { return -ebpf.Errno.MsgSize.code() }
+                        for j in 0u64..w { out[written + j] = rec[j] }
+                        written += w
+                        count += 1i32
+                        pos += 1u64
+                    },
+                }
+            }
+            st.cursor = pos
+            count
+        }
+    }
+    fn ring_drain_one(_handle: u64, mut out: [u8], mut out_len: u32) -> i32 {
+        state.with { mut st =>
+            if st.cursor >= st.queue.len() { return 0i32 }
+            match st.queue[st.cursor] {
+                .Err(code) => code,
+                .Ok(rec) => {
+                    if rec.len() > out.len() {
+                        out_len = rec.len().to_u32()
+                        return -ebpf.Errno.MsgSize.code()
+                    }
+                    for j in 0u64..rec.len() { out[j] = rec[j] }
+                    out_len = rec.len().to_u32()
+                    st.cursor += 1u64
+                    1i32
+                },
+            }
+        }
+    }
+    fn load(_code: [u8], _license: [u8], _name: [u8], mut _log: [u8], _tc: i32) -> i32 {
+        state.with { mut st =>
+            let fd = st.next_fd
+            st.next_fd += 1i32
+            fd
+        }
+    }
+    fn load_prog(_code: [u8], _license: [u8], _name: [u8], mut _log: [u8], _prog_type: u32, _attach_kind: u32, _attach_btf_id: u32) -> i32 {
+        state.with { mut st =>
+            let fd = st.next_fd
+            st.next_fd += 1i32
+            fd
+        }
+    }
+    fn run(_fd: i32, _packet: [u8], mut action: u32) -> i32 {
+        action = ebpf.XDP_PASS.to_u32()
+        0i32
+    }
+    fn attach(_fd: i32, _name: [u8], _native: i32) -> i32 {
+        state.with { mut st =>
+            st.attach_calls += 1u64
+            let fd = st.next_fd
+            st.next_fd += 1i32
+            fd
+        }
+    }
+    fn attach_raw_tp(_fd: i32, _name: [u8]) -> i32 { -ebpf.Errno.OpNotSupp.code() }
+}
+
+test "Kernel.Linux handles oversized variable ringbuf records, partial drain errors, fixed-width mismatch, and TC hook mismatch" {
+    if !std.os.linux() { return }
+    let big_rec = Vec.filled<u8>(4104u64, 0xABu8)
+    big_rec[0u64] = 0x11u8
+    big_rec[4103u64] = 0x22u8
+    provide { MockKernelSys(100i32) } {
+        MockSysControl.set_queue([
+            .Ok([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]),
+            .Ok(big_rec.clone()),
+        ])
+        provide { LinuxKernelWithSys } {
+            let rb_def = ebpf.MapDef { name: "events", map_type: .RingBuf, key_size: 0u32, value_size: 0u32, max_entries: 65536u32 }
+            let rb_fd = ebpf.Kernel.map_create(rb_def, .Little)?
+
+            // 1. Variable-width drain resizes scratch from 4096 -> 4104 on -EMSGSIZE and returns both records.
+            let recs = ebpf.Kernel.ringbuf_drain(rb_fd, .None)?
+            assert recs.len() == 2u64
+            assert recs[0u64].len() == 8u64 && recs[0u64][0u64] == 1u8 && recs[0u64][7u64] == 8u8
+            assert recs[1u64].len() == 4104u64 && recs[1u64][0u64] == 0x11u8 && recs[1u64][4103u64] == 0x22u8
+
+            // 2. Variable-width drain preserves record 1 if record 2 returns -EIO, then surfaces -EIO next drain.
+            MockSysControl.set_queue([.Ok([9u8, 8u8, 7u8, 6u8]), .Err(-ebpf.Errno.Io.code())])
+            let partial = ebpf.Kernel.ringbuf_drain(rb_fd, .None)?
+            assert partial.len() == 1u64 && partial[0u64] == [9u8, 8u8, 7u8, 6u8]
+            let err_next = try ebpf.Kernel.ringbuf_drain(rb_fd, .None)
+            assert match err_next { .Err(e) => e.errno() == .Some(.Io), .Ok(_) => false }
+
+            // 3. Fixed-width drain mismatch (-EMSGSIZE) preserves the batch unconsumed.
+            MockSysControl.set_queue([
+                .Ok([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+                .Ok([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+            ])
+            let bad_fixed = try ebpf.Kernel.ringbuf_drain(rb_fd, .Some(4u32))
+            assert match bad_fixed { .Err(e) => e.errno() == .Some(.MsgSize), .Ok(_) => false }
+            let ok_fixed = ebpf.Kernel.ringbuf_drain(rb_fd, .Some(8u32))?
+            assert ok_fixed.len() == 2u64 && ok_fixed[0u64][0u64] == 1u8 && ok_fixed[1u64][0u64] == 2u8
+
+            // 4. TC hook mismatch (`egress:` on `tc/ingress` and `ingress:` on `tc/egress`) rejected before Sys.attach.
+            let tc_in_b = ebpf.ProgramBuilder.new("tc_in", "tc/ingress")
+            tc_in_b.mov64_imm(.R0, 0)
+            tc_in_b.exit()
+            let tc_in_fd = ebpf.Kernel.prog_load(tc_in_b.build()?, .Little)?
+            assert (try ebpf.Kernel.prog_attach(tc_in_fd, "egress:lo")) is .Err(.MalformedElf { .. })
+            assert MockSysControl.attach_calls() == 0u64
+            let link_in = ebpf.Kernel.prog_attach(tc_in_fd, "ingress:lo")?
+            assert MockSysControl.attach_calls() == 1u64
+            ebpf.Kernel.prog_detach(link_in)?
+
+            let tc_out_b = ebpf.ProgramBuilder.new("tc_out", "tc/egress")
+            tc_out_b.mov64_imm(.R0, 0)
+            tc_out_b.exit()
+            let tc_out_fd = ebpf.Kernel.prog_load(tc_out_b.build()?, .Little)?
+            assert (try ebpf.Kernel.prog_attach(tc_out_fd, "ingress:lo")) is .Err(.MalformedElf { .. })
+            assert MockSysControl.attach_calls() == 1u64
+        }
+    }
+}
+
+test "Loader.load_object rejects stripped map relocations and duplicate reloc sites on both Kernel.Vm and Kernel.Linux" {
+    let b = ebpf.ProgramBuilder.new("probe", "xdp")
+    b.ld_map_fd(.R1, "counts")
+    b.mov64_imm(.R0, ebpf.XDP_PASS)
+    b.exit()
+    let valid_prog = b.build()?
+    let stripped_prog = ebpf.CompiledProgram.from_verified(
+        valid_prog.name(),
+        valid_prog.section(),
+        valid_prog.prog_type(),
+        [insn for insn in valid_prog.insns_view()],
+        [],
+        valid_prog.license(),
+    )?
+    let dup_reloc_prog = ebpf.CompiledProgram.from_verified(
+        valid_prog.name(),
+        valid_prog.section(),
+        valid_prog.prog_type(),
+        [insn for insn in valid_prog.insns_view()],
+        [
+            ebpf.Reloc { insn_index: 0u64, symbol: "counts", kind: .MapFd, addend: 0i32 },
+            ebpf.Reloc { insn_index: 0u64, symbol: "counts", kind: .MapFd, addend: 0i32 },
+        ],
+        valid_prog.license(),
+    )?
+    let m = ebpf.MapDef { name: "counts", map_type: .Array, key_size: 4u32, value_size: 8u32, max_entries: 1u32 }
+    let stripped_obj = ebpf.Object { programs: [stripped_prog.clone()], maps: [m.clone()], globals: [], license: "MIT", btf: [] }
+    let dup_obj = ebpf.Object { programs: [move dup_reloc_prog], maps: [move m], globals: [], license: "MIT", btf: [] }
+
+    // 1. Kernel.Vm rejects stripped map relocations, duplicate reloc sites, and direct bogus-FD prog_load.
+    provide { ebpf.Kernel.Vm } {
+        match try ebpf.Loader.new().load_object(stripped_obj) {
+            .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+            .Err(.MalformedElf { .. }) => (),
+            .Err(_) => assert false,
+        }
+        match try ebpf.Loader.new().load_object(dup_obj) {
+            .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+            .Err(.MalformedElf { .. }) => (),
+            .Err(_) => assert false,
+        }
+        assert (try ebpf.Kernel.prog_load(stripped_prog, .Little)) is .Err(.MalformedElf { .. })
+    }
+
+    // 2. Kernel.Linux rejects stripped map relocations, duplicate reloc sites, and direct bogus-FD prog_load.
+    if !std.os.linux() { return }
+    provide { MockKernelSys(200i32) } {
+        provide { LinuxKernelWithSys } {
+            match try ebpf.Loader.new().load_object(stripped_obj) {
+                .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+                .Err(.MalformedElf { .. }) => (),
+                .Err(_) => assert false,
+            }
+            match try ebpf.Loader.new().load_object(dup_obj) {
+                .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+                .Err(.MalformedElf { .. }) => (),
+                .Err(_) => assert false,
+            }
+            assert (try ebpf.Kernel.prog_load(stripped_prog, .Little)) is .Err(.MalformedElf { .. })
+        }
+    }
+}
+
+test "cross-session Ebpf and Link handles cannot operate on, close, or detach a new session's reused FDs" {
+    if !std.os.linux() { return }
+    let b = ebpf.ProgramBuilder.new("probe", "xdp")
+    b.mov64_imm(.R0, ebpf.XDP_PASS)
+    b.exit()
+    let obj = ebpf.Object { programs: [b.build()?], maps: [], globals: [], license: "MIT", btf: [] }
+
+    // Escape both an Ebpf handle and a Link from session 1 (reusing FD base 100 in session 2).
+    let (stale_app, stale_link): (ebpf.Ebpf, ebpf.Link) = provide { MockKernelSys(100i32) } {
+        provide { LinuxKernelWithSys } {
+            let app = ebpf.Loader.new().load_object(obj)?
+            match try app.attach("probe", "lo") {
+                .Ok(link) => (move app, move link),
+                .Err(e) => { ebpf.Ebpf.close(move app); fail e },
+            }
+        }
+    }
+
+    provide { MockKernelSys(100i32) } {
+        provide { LinuxKernelWithSys } {
+            let fresh_app = match try ebpf.Loader.new().load_object(obj) {
+                .Ok(app) => move app,
+                .Err(e) => {
+                    ebpf.Link.close(move stale_link)
+                    ebpf.Ebpf.close(move stale_app)
+                    fail e
+                },
+            }
+            defer ebpf.Ebpf.close(move fresh_app)
+            let fresh_link = match try fresh_app.attach("probe", "lo") {
+                .Ok(link) => move link,
+                .Err(e) => {
+                    ebpf.Link.close(move stale_link)
+                    ebpf.Ebpf.close(move stale_app)
+                    fail e
+                },
+            }
+
+            // Stale handles from session 1 must be rejected on operations and no-op on close.
+            let stale_run = try stale_app.test_run("probe", [], [])
+            let stale_detach = try ebpf.Link.detach(move stale_link)
+            ebpf.Ebpf.close(move stale_app)
+
+            // Session 2's program and link (same raw FD 100!) remain active and usable.
+            let fresh_run = try fresh_app.test_run("probe", [], [])
+            let fresh_detach = try ebpf.Link.detach(move fresh_link)
+
+            assert stale_run is .Err(.KernelError { code: 9, .. })
+            assert stale_detach is .Err(.KernelError { code: 2, .. })
+            let res = match move fresh_run { .Ok(v) => move v, .Err(e) => fail e }
+            assert res.r0 == ebpf.XDP_PASS.to_u64()
+            match fresh_detach { .Ok(()) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+test "Loader.load_object rejects duplicate SubprogCall relocations and non-zero SubprogCall addends" {
+    let sub_b = ebpf.ProgramBuilder.new("helper", ".text")
+    sub_b.mov64_imm(.R0, ebpf.XDP_PASS)
+    sub_b.exit()
+    let sub_prog = sub_b.build()?
+
+    let main_b = ebpf.ProgramBuilder.new("entry", "xdp")
+    main_b.call_subprog_sym("helper")
+    main_b.exit()
+    let valid_main = main_b.build()?
+
+    let dup_sub = ebpf.CompiledProgram.from_verified(
+        valid_main.name(),
+        valid_main.section(),
+        valid_main.prog_type(),
+        [insn for insn in valid_main.insns_view()],
+        [
+            ebpf.Reloc { insn_index: 0u64, symbol: "helper", kind: .SubprogCall, addend: 0i32 },
+            ebpf.Reloc { insn_index: 0u64, symbol: "helper", kind: .SubprogCall, addend: 0i32 },
+        ],
+        valid_main.license(),
+    )?
+    let addend_sub = ebpf.CompiledProgram.from_verified(
+        valid_main.name(),
+        valid_main.section(),
+        valid_main.prog_type(),
+        [insn for insn in valid_main.insns_view()],
+        [
+            ebpf.Reloc { insn_index: 0u64, symbol: "helper", kind: .SubprogCall, addend: 4i32 },
+        ],
+        valid_main.license(),
+    )?
+
+    let dup_obj = ebpf.Object { programs: [sub_prog.clone(), move dup_sub], maps: [], globals: [], license: "MIT", btf: [] }
+    let addend_obj = ebpf.Object { programs: [move sub_prog, move addend_sub], maps: [], globals: [], license: "MIT", btf: [] }
+
+    provide { ebpf.Kernel.Vm } {
+        match try ebpf.Loader.new().load_object(dup_obj) {
+            .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+            .Err(.MalformedElf { .. }) => (),
+            .Err(_) => assert false,
+        }
+        match try ebpf.Loader.new().load_object(addend_obj) {
+            .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+            .Err(.MalformedElf { .. }) => (),
+            .Err(_) => assert false,
+        }
+    }
+
+    if !std.os.linux() { return }
+    provide { MockKernelSys(300i32) } {
+        provide { LinuxKernelWithSys } {
+            match try ebpf.Loader.new().load_object(dup_obj) {
+                .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+                .Err(.MalformedElf { .. }) => (),
+                .Err(_) => assert false,
+            }
+            match try ebpf.Loader.new().load_object(addend_obj) {
+                .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+                .Err(.MalformedElf { .. }) => (),
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "Program.drain preserves earlier batches when a later batch hits a record-width mismatch" {
+    if !std.os.linux() || !(std.os.host_cpu() is .X86_64) { return }
+    provide { Sys, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood_ring_partial")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = std.path.join(dir, "events")
+        let fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT, 384u32)?
+        let program = Program { fd: move fd, maps: Vec.new_linear<OwnedMap>() }
+        defer Program.close(move program)
+
+        // Write 256 eight-byte records (batch 1) followed by 1 four-byte record (batch 2 mismatch).
+        let image = Vec.zeroed_u8(8192u64 + 2u64 * 16384u64)
+        let total_bytes: u64 = 256u64 * 16u64 + 16u64
+        image.put_u64_le(4096u64, total_bytes)
+        for i in 0u64..256u64 {
+            let offset = 8192u64 + i * 16u64
+            image.put_u32_le(offset, 8u32)
+            image.put_u64_le(offset + 8u64, i + 1u64)
+        }
+        let tail_off = 8192u64 + 256u64 * 16u64
+        image.put_u32_le(tail_off, 4u32)
+        image.put_u32_le(tail_off + 8u64, 0xCAFE_BABEu32)
+
+        std.os.write_all(program.fd, image.view_of())?
+        let def = ebpf.MapDef { name: "events", map_type: .RingBuf, key_size: 0u32, value_size: 0u32, max_entries: 16384u32 }
+        let map_fd = std.os.open(path, std.os.O_RDWR, 0u32)?
+        let handle = 0u64
+        let open_rc = Sys.ring_open(map_fd.borrow().raw_fd(), 16384u32, mut handle)
+        if open_rc != 0i32 {
+            Sys.close_fd(std.os.into_raw(move map_fd))
+            assert false
+        }
+        program.maps.push_linear(OwnedMap { fd: move map_fd, def, ring: .Some(RingMapping { handle }) })
+
+        let u64_ref = ebpf.RingRef<u64> { name: "events" }
+        let u32_ref = ebpf.RingRef<u32> { name: "events" }
+
+        // First drain returns all 256 consumed u64 records instead of discarding them on batch 2's EMSGSIZE.
+        let batch = program.drain(u64_ref)?
+        assert batch.len() == 256u64
+        assert batch[0u64] == 1u64 && batch[255u64] == 256u64
+
+        // Next u64 drain surfaces EMSGSIZE, and draining as u32 reads the preserved 4-byte record.
+        let mismatch = try program.drain(u64_ref)
+        assert match mismatch { .Err(e) => e.errno() == .Some(.MsgSize), .Ok(_) => false }
+        let tail = program.drain(u32_ref)?
+        assert tail.len() == 1u64 && tail[0u64] == 0xCAFE_BABEu32
+    }
+}
+
+test "direct VmKernel handles and Linux service handles cannot cross-operate on overlapping FD 10" {
+    if !std.os.linux() { return }
+    let b = ebpf.ProgramBuilder.new("probe", "xdp")
+    b.mov64_imm(.R0, ebpf.XDP_PASS)
+    b.exit()
+    let obj = ebpf.Object { programs: [b.build()?], maps: [], globals: [], license: "MIT", btf: [] }
+
+    let vm = ebpf.VmKernel.new()
+    let vm_app = ebpf.Loader.new().load_object_vm(mut vm, obj)?
+    let vm_link = match try vm_app.attach_vm(mut vm, "probe", "vm0") {
+        .Ok(l) => move l,
+        .Err(e) => { ebpf.Ebpf.close_vm(move vm_app, mut vm); fail e },
+    }
+    let vm_fd_res = try vm_app.program_fd("probe")
+
+    provide { MockKernelSys(10i32) } {
+        provide { LinuxKernelWithSys } {
+            let linux_app = match try ebpf.Loader.new().load_object(obj) {
+                .Ok(app) => move app,
+                .Err(e) => {
+                    ebpf.Link.close_vm(move vm_link, mut vm)
+                    ebpf.Ebpf.close_vm(move vm_app, mut vm)
+                    fail e
+                },
+            }
+            defer ebpf.Ebpf.close(move linux_app)
+            let linux_fd_res = try linux_app.program_fd("probe")
+
+            // Direct VM handle (session 0, FD 10) cannot run/close Linux session handle (FD 10).
+            let vm_on_linux_run = try vm_app.test_run("probe", [], [])
+            let vm_on_linux_detach = try ebpf.Link.detach(move vm_link)
+            ebpf.Ebpf.close(move vm_app)
+
+            // Linux service handle (session >= 1, FD 10) cannot run/attach on direct VmKernel (FD 10).
+            let linux_on_vm_run = try linux_app.test_run_vm(mut vm, "probe", [], [])
+            let attach_rejected = try {
+                let l = linux_app.attach_vm(mut vm, "probe", "vm0")?
+                ebpf.Link.close_vm(move l, mut vm)
+                false
+            } catch {
+                ebpf.Error.KernelError { code: 9, .. } => true
+                err => fail err
+            }
+
+            // Linux program (FD 10) is still alive after vm_app's foreign Ebpf.close.
+            let fresh_run = try linux_app.test_run("probe", [], [])
+
+            assert vm_fd_res == .Ok(10i32)
+            assert linux_fd_res == .Ok(10i32)
+            assert vm_on_linux_run is .Err(.KernelError { code: 9, .. })
+            assert vm_on_linux_detach is .Err(.KernelError { code: 2, .. })
+            assert linux_on_vm_run is .Err(.KernelError { code: 9, .. })
+            assert attach_rejected
+            let res = match move fresh_run { .Ok(v) => move v, .Err(e) => fail e }
+            assert res.r0 == ebpf.XDP_PASS.to_u64()
+        }
     }
 }

@@ -1,0 +1,462 @@
+/// Unified `service ebpf.Kernel` layer backed by real Linux `bpf()` syscalls.
+///
+/// Allows any userspace program written against `ebpf.Loader` and `ebpf.Ebpf` to run
+/// unchanged under either `provide { ebpf.Kernel.Vm }` (pure-Blood VM) or
+/// `provide { ebpf_linux.Kernel.Linux }` (live Linux kernel).
+namespace ebpf_linux
+
+priv struct LoadedLinuxProg {
+    priv section: str
+    priv prog_type: ebpf.ProgType
+}
+
+priv struct KernelMapSlot {
+    priv def: ebpf.MapDef
+    priv ring: Option<u64> = .None
+}
+
+priv struct LinuxKernelState {
+    priv session: u64
+    priv maps: Map<i32, KernelMapSlot>
+    priv progs: Map<i32, LoadedLinuxProg>
+    priv links: Map<u64, i32>
+    priv next_link: u64
+}
+
+priv fn new_linux_kernel_mutex() -> std.sync.Mutex<LinuxKernelState> {
+    let session = std.sync.next_unique_id()
+    std.sync.Mutex.new<LinuxKernelState>(LinuxKernelState {
+        session,
+        maps: Map.new<i32, KernelMapSlot>(),
+        progs: Map.new<i32, LoadedLinuxProg>(),
+        links: Map.new<u64, i32>(),
+        next_link: 1u64 + (session - 1u64) * 65536u64,
+    })
+}
+
+priv service KernelSys {
+    fn big_endian() -> i32
+    fn close_fd(fd: i32)
+    fn create(kind: u32, key: u32, value: u32, entries: u32, flags: u32) -> i32
+    fn lookup(fd: i32, key: [u8], mut out: [u8]) -> i32
+    fn update(fd: i32, key: [u8], value: [u8], flags: u64) -> i32
+    fn delete(fd: i32, key: [u8]) -> i32
+    fn ring_open(fd: i32, capacity: u32, mut out: u64) -> i32
+    fn ring_close(handle: u64)
+    fn ring_drain(handle: u64, width: u32, mut out: [u8]) -> i32
+    fn ring_drain_one(handle: u64, mut out: [u8], mut out_len: u32) -> i32
+    fn load(code: [u8], license: [u8], name: [u8], mut log: [u8], tc: i32) -> i32
+    fn load_prog(code: [u8], license: [u8], name: [u8], mut log: [u8], prog_type: u32, attach_kind: u32, attach_btf_id: u32) -> i32
+    fn run(fd: i32, packet: [u8], mut action: u32) -> i32
+    fn attach(fd: i32, name: [u8], native: i32) -> i32
+    fn attach_raw_tp(fd: i32, name: [u8]) -> i32
+}
+
+priv layer KernelSys.Real: KernelSys needs { Sys } {
+    fn big_endian() -> i32 { Sys.big_endian() }
+    fn close_fd(fd: i32) { Sys.close_fd(fd) }
+    fn create(kind: u32, key: u32, value: u32, entries: u32, flags: u32) -> i32 { Sys.create(kind, key, value, entries, flags) }
+    fn lookup(fd: i32, key: [u8], mut out: [u8]) -> i32 { Sys.lookup(fd, key, mut out) }
+    fn update(fd: i32, key: [u8], value: [u8], flags: u64) -> i32 { Sys.update(fd, key, value, flags) }
+    fn delete(fd: i32, key: [u8]) -> i32 { Sys.delete(fd, key) }
+    fn ring_open(fd: i32, capacity: u32, mut out: u64) -> i32 { Sys.ring_open(fd, capacity, mut out) }
+    fn ring_close(handle: u64) { Sys.ring_close(handle) }
+    fn ring_drain(handle: u64, width: u32, mut out: [u8]) -> i32 { Sys.ring_drain(handle, width, mut out) }
+    fn ring_drain_one(handle: u64, mut out: [u8], mut out_len: u32) -> i32 { Sys.ring_drain_one(handle, mut out, mut out_len) }
+    fn load(code: [u8], license: [u8], name: [u8], mut log: [u8], tc: i32) -> i32 { Sys.load(code, license, name, mut log, tc) }
+    fn load_prog(code: [u8], license: [u8], name: [u8], mut log: [u8], prog_type: u32, attach_kind: u32, attach_btf_id: u32) -> i32 {
+        Sys.load_prog(code, license, name, mut log, prog_type, attach_kind, attach_btf_id)
+    }
+    fn run(fd: i32, packet: [u8], mut action: u32) -> i32 { Sys.run(fd, packet, mut action) }
+    fn attach(fd: i32, name: [u8], native: i32) -> i32 { Sys.attach(fd, name, native) }
+    fn attach_raw_tp(fd: i32, name: [u8]) -> i32 { Sys.attach_raw_tp(fd, name) }
+}
+
+priv fn kernel_sys_endian() -> ebpf.Endian needs { KernelSys } {
+    if std.os.linux() && KernelSys.big_endian() != 0i32 { .Big } else { .Little }
+}
+
+priv fn load_code_kernel_sys(prog: ebpf.CompiledProgram) -> i32 needs { KernelSys } fails { ebpf.Error } {
+    if prog.has_unresolved_subprogs() {
+        fail ebpf.Error.VerifyFailed { at: 0u64, reason: "unresolved subprogram call relocation" }
+    }
+    let license = std.bytes.of_str(prog.license())
+    for byte in license { if byte == 0u8 { fail ebpf.Error.MalformedElf { reason: "NUL in license" } } }
+    license.push(0u8)
+    let name = prog.name()
+    let cap = 262144u64
+    let log = Vec.filled<u8>(cap, 0u8)
+    if !std.os.linux() { fail kernel_error("BPF_PROG_LOAD", -ebpf.Errno.OpNotSupp.code(), "") }
+    let code = if kernel_sys_endian().is_big() { prog.to_bpfeb_bytes() } else { prog.to_bytes() }
+    let pt = prog.prog_type()
+    let rc = if pt is .Xdp || pt is .SchedCls {
+        KernelSys.load(code.view_of(), license.view_of(), name, mut log.slice_mut(0u64, cap), if pt is .SchedCls { 1i32 } else { 0i32 })
+    } else {
+        KernelSys.load_prog(code.view_of(), license.view_of(), name, mut log.slice_mut(0u64, cap), pt.id(), 0u32, 0u32)
+    }
+    if rc < 0i32 {
+        let end = std.bytes.find_byte(log.view_of(), 0u64, cap, 0u8)
+        fail kernel_error("BPF_PROG_LOAD", rc, std.text.from_utf8_lossy(log.view_of()[0u64..end]))
+    }
+    rc
+}
+
+priv fn cleanup_linux_kernel(state: std.sync.Mutex<LinuxKernelState>) needs { KernelSys } {
+    state.with { mut st =>
+        for id in st.links.keys_view() {
+            if st.links.get_cloned(id) is .Some(fd) { KernelSys.close_fd(fd) }
+        }
+        st.links = Map.new<u64, i32>()
+        for fd in st.progs.keys_view() { KernelSys.close_fd(fd) }
+        st.progs = Map.new<i32, LoadedLinuxProg>()
+        for fd in st.maps.keys_view() {
+            if st.maps.get_view(fd) is .Some(slot) {
+                if slot.ring is .Some(h) { KernelSys.ring_close(h) }
+            }
+            KernelSys.close_fd(fd)
+        }
+        st.maps = Map.new<i32, KernelMapSlot>()
+    }
+}
+
+priv fn validate_linux_map(def: ebpf.MapDef) fails { ebpf.Error } {
+    if def.name == "" || def.max_entries == 0u32 {
+        fail ebpf.Error.MalformedElf { reason: "invalid map ${def.name}" }
+    }
+    if def.map_type is .RingBuf {
+        if def.key_size != 0u32 || def.value_size != 0u32 || (def.max_entries & (def.max_entries - 1u32)) != 0u32 {
+            fail ebpf.Error.MalformedElf { reason: "invalid ring buffer ${def.name}" }
+        }
+    } else if !(def.map_type is .Hash | .Array | .LruHash) || def.key_size == 0u32 || def.value_size == 0u32 ||
+        (def.map_type is .Array && def.key_size != 4u32) {
+        fail ebpf.Error.MalformedElf { reason: "unsupported map or invalid dimensions for ${def.name}" }
+    }
+}
+
+priv const LINUX_RING_MAX_RECORD: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn linux_map_create(state: std.sync.Mutex<LinuxKernelState>, def: ebpf.MapDef, endian: ebpf.Endian) -> i32 needs { KernelSys } fails { ebpf.Error } {
+    if endian != kernel_sys_endian() {
+        fail ebpf.Error.MalformedElf { reason: "BPF object byte order differs from Linux" }
+    }
+    validate_linux_map(def)?
+    if !std.os.linux() { fail kernel_error("BPF_MAP_CREATE", -ebpf.Errno.OpNotSupp.code(), "") }
+    state.with { mut st =>
+        let raw = KernelSys.create(def.map_type.id(), def.key_size, def.value_size, def.max_entries, def.flags)
+        if raw < 0i32 { fail kernel_error("BPF_MAP_CREATE (${def.name})", raw, "") }
+        errdefer KernelSys.close_fd(raw)
+        let ring: Option<u64> = if def.map_type is .RingBuf {
+            let handle = 0u64
+            let rc = KernelSys.ring_open(raw, def.max_entries, mut handle)
+            if rc < 0i32 { fail kernel_error("mmap ring buffer (${def.name})", rc, "") }
+            .Some(handle)
+        } else { .None }
+        st.maps.insert(raw, KernelMapSlot { def: def.clone(), ring })
+        raw
+    }
+}
+
+priv fn linux_map_close(state: std.sync.Mutex<LinuxKernelState>, fd: i32) needs { KernelSys } {
+    state.with { mut st =>
+        if st.maps.remove(fd) is .Some(m) {
+            if m.ring is .Some(h) { KernelSys.ring_close(h) }
+            KernelSys.close_fd(fd)
+        }
+    }
+}
+
+priv fn linux_map_lookup(state: std.sync.Mutex<LinuxKernelState>, fd: i32, key: [u8]) -> Option<Vec<u8>> needs { KernelSys } fails { ebpf.Error } {
+    state.with { st =>
+        let .Some(m) = st.maps.get_view(fd) else {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.BadFd.code(), reason: "unknown map fd $fd" }
+        }
+        if m.def.map_type is .RingBuf {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.Inval.code(), reason: "cannot lookup ring buffer map ${m.def.name}" }
+        }
+        check_width(m.def.key_size, key.len())?
+        let vsz = m.def.value_size.to_u64()
+        let out = Vec.filled<u8>(vsz, 0u8)
+        let rc = KernelSys.lookup(fd, key, mut out.slice_mut(0u64, vsz))
+        if rc == -ebpf.Errno.NoEnt.code() { return .None }
+        if rc < 0i32 { fail kernel_error("BPF_MAP_LOOKUP_ELEM (${m.def.name})", rc, "") }
+        .Some(move out)
+    }
+}
+
+priv fn linux_map_update(state: std.sync.Mutex<LinuxKernelState>, fd: i32, key: [u8], value: [u8], mode: ebpf.UpdateMode) needs { KernelSys } fails { ebpf.Error } {
+    state.with { st =>
+        let .Some(m) = st.maps.get_view(fd) else {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.BadFd.code(), reason: "unknown map fd $fd" }
+        }
+        if m.def.map_type is .RingBuf {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.Inval.code(), reason: "cannot update ring buffer map ${m.def.name}" }
+        }
+        check_width(m.def.key_size, key.len())?
+        check_width(m.def.value_size, value.len())?
+        let rc = KernelSys.update(fd, key, value, mode.flags())
+        if rc < 0i32 { fail kernel_error("BPF_MAP_UPDATE_ELEM (${m.def.name})", rc, "") }
+    }
+}
+
+priv fn linux_map_delete(state: std.sync.Mutex<LinuxKernelState>, fd: i32, key: [u8]) needs { KernelSys } fails { ebpf.Error } {
+    state.with { st =>
+        let .Some(m) = st.maps.get_view(fd) else {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.BadFd.code(), reason: "unknown map fd $fd" }
+        }
+        if m.def.map_type is .RingBuf {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.Inval.code(), reason: "cannot delete from ring buffer map ${m.def.name}" }
+        }
+        check_width(m.def.key_size, key.len())?
+        let rc = KernelSys.delete(fd, key)
+        if rc < 0i32 { fail kernel_error("BPF_MAP_DELETE_ELEM (${m.def.name})", rc, "") }
+    }
+}
+
+priv fn linux_prog_load(state: std.sync.Mutex<LinuxKernelState>, prog: ebpf.CompiledProgram, endian: ebpf.Endian) -> i32 needs { KernelSys } fails { ebpf.Error } {
+    if endian != kernel_sys_endian() {
+        fail ebpf.Error.MalformedElf { reason: "BPF object byte order differs from Linux" }
+    }
+    if prog.prog_type() is .Tracing {
+        fail ebpf.Error.MalformedBtf { reason: "fentry/fexit programs require BTF attach resolution via load_tracing" }
+    }
+    state.with { mut st =>
+        let insns = prog.insns_view()
+        let i = 0u64
+        while i < insns.len() {
+            let insn = insns[i]
+            if insn.is_ld_imm64() {
+                if insn.src != 0u8 {
+                    if insn.src != ebpf.BPF_PSEUDO_MAP_FD {
+                        fail ebpf.Error.MalformedElf { reason: "unresolved pseudo load" }
+                    }
+                    if !(st.maps.get_view(insn.imm) is .Some) {
+                        fail ebpf.Error.MalformedElf { reason: "unresolved or unknown map fd ${insn.imm} in LD_IMM64" }
+                    }
+                }
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let raw = load_code_kernel_sys(prog)?
+        st.progs.insert(raw, LoadedLinuxProg { section: prog.section(), prog_type: prog.prog_type() })
+        raw
+    }
+}
+
+priv fn linux_prog_close(state: std.sync.Mutex<LinuxKernelState>, fd: i32) needs { KernelSys } {
+    state.with { mut st =>
+        if st.progs.remove(fd) is .Some { KernelSys.close_fd(fd) }
+    }
+}
+
+priv fn linux_prog_run(state: std.sync.Mutex<LinuxKernelState>, fd: i32, ctx: [u8], packet: [u8]) -> ebpf.VmResult needs { KernelSys } fails { ebpf.Error } {
+    let _ = ctx
+    state.with { st =>
+        if !(st.progs.get_view(fd) is .Some) {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.BadFd.code(), reason: "unknown program fd $fd" }
+        }
+        if !std.os.linux() { fail kernel_error("BPF_PROG_TEST_RUN", -ebpf.Errno.OpNotSupp.code(), "") }
+        let action = 0u32
+        let rc = KernelSys.run(fd, packet, mut action)
+        if rc < 0i32 { fail kernel_error("BPF_PROG_TEST_RUN", rc, "") }
+        ebpf.VmResult { r0: action.to_u64(), steps: 1u64, ctx: [], packet: [] }
+    }
+}
+
+priv fn linux_prog_attach(state: std.sync.Mutex<LinuxKernelState>, fd: i32, target: str) -> u64 needs { KernelSys } fails { ebpf.Error } {
+    state.with { mut st =>
+        let .Some(meta) = st.progs.get_cloned(fd) else {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.BadFd.code(), reason: "unknown program fd $fd" }
+        }
+        if !std.os.linux() { fail kernel_error("prog_attach", -ebpf.Errno.OpNotSupp.code(), "") }
+        let link_fd: i32 = match meta.prog_type {
+            .Xdp => {
+                let (dev, native): (str, i32) = if target.starts_with("driver:") {
+                    (target[7u64..target.len()].clone(), 1i32)
+                } else {
+                    (target.clone(), 0i32)
+                }
+                KernelSys.attach(fd, dev, native)
+            }
+            .SchedCls => {
+                let (dev, hook): (str, i32) = if target.starts_with("ingress:") {
+                    if meta.section == "tc/egress" {
+                        fail ebpf.Error.MalformedElf { reason: "TC section does not match hook" }
+                    }
+                    (target[8u64..target.len()].clone(), 2i32)
+                } else if target.starts_with("egress:") {
+                    if meta.section == "tc/ingress" {
+                        fail ebpf.Error.MalformedElf { reason: "TC section does not match hook" }
+                    }
+                    (target[7u64..target.len()].clone(), 3i32)
+                } else if meta.section == "tc/egress" {
+                    (target.clone(), 3i32)
+                } else {
+                    (target.clone(), 2i32)
+                }
+                KernelSys.attach(fd, dev, hook)
+            }
+            .RawTracepoint => {
+                let tp: str = if target != "" {
+                    target.clone()
+                } else if meta.section.starts_with("raw_tp/") {
+                    meta.section[7u64..meta.section.len()].clone()
+                } else if meta.section.starts_with("raw_tracepoint/") {
+                    meta.section[15u64..meta.section.len()].clone()
+                } else {
+                    fail ebpf.Error.MalformedElf { reason: "missing raw_tracepoint target name" }
+                }
+                KernelSys.attach_raw_tp(fd, tp)
+            }
+            _ => fail ebpf.Error.KernelError {
+                code: ebpf.Errno.OpNotSupp.code(),
+                reason: "unsupported program type for Kernel.Linux.prog_attach (${meta.section})",
+            },
+        }
+        if link_fd < 0i32 { fail kernel_error("attach ${meta.section}", link_fd, "") }
+        let id = st.next_link
+        st.next_link += 1u64
+        st.links.insert(id, link_fd)
+        id
+    }
+}
+
+priv fn linux_prog_detach(state: std.sync.Mutex<LinuxKernelState>, link_id: u64) needs { KernelSys } fails { ebpf.Error } {
+    state.with { mut st =>
+        let .Some(link_fd) = st.links.remove(link_id) else {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.NoEnt.code(), reason: "unknown or inactive link $link_id" }
+        }
+        KernelSys.close_fd(link_fd)
+    }
+}
+
+priv fn linux_ringbuf_drain(state: std.sync.Mutex<LinuxKernelState>, fd: i32, expected_width: Option<u32>) -> Vec<Vec<u8>> needs { KernelSys } fails { ebpf.Error } {
+    state.with { st =>
+        let .Some(m) = st.maps.get_view(fd) else {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.BadFd.code(), reason: "unknown ringbuf fd $fd" }
+        }
+        let .Some(ring_handle) = m.ring else {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.Inval.code(), reason: "map ${m.def.name} is not a ring buffer" }
+        }
+        if !(m.def.map_type is .RingBuf) {
+            fail ebpf.Error.KernelError { code: ebpf.Errno.Inval.code(), reason: "map ${m.def.name} is not a ring buffer" }
+        }
+        if expected_width is .Some(width) {
+            let max_entries = m.def.max_entries.to_u64()
+            let size = width.to_u64()
+            if size == 0u64 || size + 8u64 > max_entries {
+                fail ebpf.Error.InvalidSize { expected: max_entries, actual: size }
+            }
+            let cap = if size * 256u64 < max_entries { size * 256u64 } else { max_entries }
+            let buf = Vec.filled<u8>(cap, 0u8)
+            let count = KernelSys.ring_drain(ring_handle, width, mut buf.slice_mut(0u64, cap))
+            if count < 0i32 { fail kernel_error("ringbuf_drain (${m.def.name})", count, "") }
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count.to_u64())
+            for i in 0u64..count.to_u64() {
+                out.push(buf.view_of()[i * size..(i + 1u64) * size].to_vec())
+            }
+            return out
+        }
+        let ring_max = m.def.max_entries.to_u64()
+        let max_rec = if ring_max < LINUX_RING_MAX_RECORD { ring_max } else { LINUX_RING_MAX_RECORD }
+        let out: Vec<Vec<u8>> = []
+        let cap = 4096u64
+        let scratch = Vec.filled<u8>(cap, 0u8)
+        let drained = 0u64
+        while drained < 256u64 {
+            let rec_len = 0u32
+            let rc = KernelSys.ring_drain_one(ring_handle, mut scratch.slice_mut(0u64, cap), mut rec_len)
+            if rc == -ebpf.Errno.MsgSize.code() {
+                let needed = rec_len.to_u64()
+                if needed > cap && needed <= max_rec {
+                    scratch = Vec.filled<u8>(needed, 0u8)
+                    cap = needed
+                    rec_len = 0u32
+                    rc = KernelSys.ring_drain_one(ring_handle, mut scratch.slice_mut(0u64, cap), mut rec_len)
+                }
+            }
+            if rc == 0i32 { break }
+            if rc < 0i32 {
+                if out.len() > 0u64 { return out }
+                fail kernel_error("ringbuf_drain (${m.def.name})", rc, "")
+            }
+            if rec_len.to_u64() > cap {
+                if out.len() > 0u64 { return out }
+                fail kernel_error("ringbuf_drain (${m.def.name})", -ebpf.Errno.Io.code(), "")
+            }
+            out.push(scratch.view_of()[0u64..rec_len.to_u64()].to_vec())
+            drained += 1u64
+        }
+        out
+    }
+}
+
+priv fn linux_session_id(state: std.sync.Mutex<LinuxKernelState>) -> u64 {
+    state.with { st => st.session }
+}
+
+priv layer LinuxKernelWithSys: ebpf.Kernel needs { KernelSys } {
+    let state: std.sync.Mutex<LinuxKernelState> = new_linux_kernel_mutex()
+    defer cleanup_linux_kernel(state)
+
+    fn session_id() -> u64 { linux_session_id(state) }
+    fn map_create(def: ebpf.MapDef, endian: ebpf.Endian) -> i32 fails { ebpf.Error } { linux_map_create(state, def, endian)? }
+    fn map_close(fd: i32) { linux_map_close(state, fd) }
+    fn map_lookup(fd: i32, key: [u8]) -> Option<Vec<u8>> fails { ebpf.Error } { linux_map_lookup(state, fd, key)? }
+    fn map_update(fd: i32, key: [u8], value: [u8], mode: ebpf.UpdateMode) fails { ebpf.Error } { linux_map_update(state, fd, key, value, mode)? }
+    fn map_delete(fd: i32, key: [u8]) fails { ebpf.Error } { linux_map_delete(state, fd, key)? }
+    fn prog_load(prog: ebpf.CompiledProgram, endian: ebpf.Endian) -> i32 fails { ebpf.Error } { linux_prog_load(state, prog, endian)? }
+    fn prog_close(fd: i32) { linux_prog_close(state, fd) }
+    fn prog_run(fd: i32, ctx: [u8], packet: [u8]) -> ebpf.VmResult fails { ebpf.Error } { linux_prog_run(state, fd, ctx, packet)? }
+    fn prog_attach(fd: i32, target: str) -> u64 fails { ebpf.Error } { linux_prog_attach(state, fd, target)? }
+    fn prog_detach(link_id: u64) fails { ebpf.Error } { linux_prog_detach(state, link_id)? }
+    fn ringbuf_drain(fd: i32, expected_width: Option<u32>) -> Vec<Vec<u8>> fails { ebpf.Error } { linux_ringbuf_drain(state, fd, expected_width)? }
+}
+
+priv fn cleanup_linux_kernel_real(state: std.sync.Mutex<LinuxKernelState>) needs { Sys } {
+    provide { KernelSys.Real } { cleanup_linux_kernel(state) }
+}
+
+/// Thread-safe `service ebpf.Kernel` layer backed by Linux `bpf()` syscalls, persistent
+/// ringbuf `mmap` mappings, and owned link FDs. Serializes all descriptor and ringbuf
+/// operations under `state.with` and releases remaining resources automatically on scope exit.
+pub layer Kernel.Linux: ebpf.Kernel needs { Sys } {
+    let state: std.sync.Mutex<LinuxKernelState> = new_linux_kernel_mutex()
+    defer cleanup_linux_kernel_real(state)
+
+    fn session_id() -> u64 { linux_session_id(state) }
+    fn map_create(def: ebpf.MapDef, endian: ebpf.Endian) -> i32 fails { ebpf.Error } {
+        provide { KernelSys.Real } { linux_map_create(state, def, endian)? }
+    }
+    fn map_close(fd: i32) {
+        provide { KernelSys.Real } { linux_map_close(state, fd) }
+    }
+    fn map_lookup(fd: i32, key: [u8]) -> Option<Vec<u8>> fails { ebpf.Error } {
+        provide { KernelSys.Real } { linux_map_lookup(state, fd, key)? }
+    }
+    fn map_update(fd: i32, key: [u8], value: [u8], mode: ebpf.UpdateMode) fails { ebpf.Error } {
+        provide { KernelSys.Real } { linux_map_update(state, fd, key, value, mode)? }
+    }
+    fn map_delete(fd: i32, key: [u8]) fails { ebpf.Error } {
+        provide { KernelSys.Real } { linux_map_delete(state, fd, key)? }
+    }
+    fn prog_load(prog: ebpf.CompiledProgram, endian: ebpf.Endian) -> i32 fails { ebpf.Error } {
+        provide { KernelSys.Real } { linux_prog_load(state, prog, endian)? }
+    }
+    fn prog_close(fd: i32) {
+        provide { KernelSys.Real } { linux_prog_close(state, fd) }
+    }
+    fn prog_run(fd: i32, ctx: [u8], packet: [u8]) -> ebpf.VmResult fails { ebpf.Error } {
+        provide { KernelSys.Real } { linux_prog_run(state, fd, ctx, packet)? }
+    }
+    fn prog_attach(fd: i32, target: str) -> u64 fails { ebpf.Error } {
+        provide { KernelSys.Real } { linux_prog_attach(state, fd, target)? }
+    }
+    fn prog_detach(link_id: u64) fails { ebpf.Error } {
+        provide { KernelSys.Real } { linux_prog_detach(state, link_id)? }
+    }
+    fn ringbuf_drain(fd: i32, expected_width: Option<u32>) -> Vec<Vec<u8>> fails { ebpf.Error } {
+        provide { KernelSys.Real } { linux_ringbuf_drain(state, fd, expected_width)? }
+    }
+}
