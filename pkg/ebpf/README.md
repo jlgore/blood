@@ -24,8 +24,8 @@ test "specialize a return value" {
     let loader = ebpf.Loader.new()
     loader.set_global_u64("action_code", 2u64)
     let app = loader.load_object_vm(mut kernel, obj)?
+    defer ebpf.Ebpf.close_vm(move app, mut kernel)
     let result = app.test_run_vm(mut kernel, "action", [], [])?
-    ebpf.Ebpf.close_vm(move app, mut kernel)
     assert result.r0 == 2u64
 }
 ```

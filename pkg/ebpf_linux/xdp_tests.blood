@@ -832,3 +832,175 @@ test "Loader.load_object rejects stripped map relocations and duplicate reloc si
         }
     }
 }
+
+test "cross-session Ebpf and Link handles cannot operate on, close, or detach a new session's reused FDs" {
+    if !std.os.linux() { return }
+    let b = ebpf.ProgramBuilder.new("probe", "xdp")
+    b.mov64_imm(.R0, ebpf.XDP_PASS)
+    b.exit()
+    let obj = ebpf.Object { programs: [b.build()?], maps: [], globals: [], license: "MIT", btf: [] }
+
+    // Escape both an Ebpf handle and a Link from session 1 (reusing FD base 100 in session 2).
+    let (stale_app, stale_link): (ebpf.Ebpf, ebpf.Link) = provide { MockKernelSys(100i32) } {
+        provide { LinuxKernelWithSys } {
+            let app = ebpf.Loader.new().load_object(obj)?
+            match try app.attach("probe", "lo") {
+                .Ok(link) => (move app, move link),
+                .Err(e) => { ebpf.Ebpf.close(move app); fail e },
+            }
+        }
+    }
+
+    provide { MockKernelSys(100i32) } {
+        provide { LinuxKernelWithSys } {
+            let fresh_app = match try ebpf.Loader.new().load_object(obj) {
+                .Ok(app) => move app,
+                .Err(e) => {
+                    ebpf.Link.close(move stale_link)
+                    ebpf.Ebpf.close(move stale_app)
+                    fail e
+                },
+            }
+            defer ebpf.Ebpf.close(move fresh_app)
+            let fresh_link = match try fresh_app.attach("probe", "lo") {
+                .Ok(link) => move link,
+                .Err(e) => {
+                    ebpf.Link.close(move stale_link)
+                    ebpf.Ebpf.close(move stale_app)
+                    fail e
+                },
+            }
+
+            // Stale handles from session 1 must be rejected on operations and no-op on close.
+            let stale_run = try stale_app.test_run("probe", [], [])
+            let stale_detach = try ebpf.Link.detach(move stale_link)
+            ebpf.Ebpf.close(move stale_app)
+
+            // Session 2's program and link (same raw FD 100!) remain active and usable.
+            let fresh_run = try fresh_app.test_run("probe", [], [])
+            let fresh_detach = try ebpf.Link.detach(move fresh_link)
+
+            assert stale_run is .Err(.KernelError { code: 9, .. })
+            assert stale_detach is .Err(.KernelError { code: 2, .. })
+            let res = match move fresh_run { .Ok(v) => move v, .Err(e) => fail e }
+            assert res.r0 == ebpf.XDP_PASS.to_u64()
+            match fresh_detach { .Ok(()) => (), .Err(e) => fail e }
+        }
+    }
+}
+
+test "Loader.load_object rejects duplicate SubprogCall relocations and non-zero SubprogCall addends" {
+    let sub_b = ebpf.ProgramBuilder.new("helper", ".text")
+    sub_b.mov64_imm(.R0, ebpf.XDP_PASS)
+    sub_b.exit()
+    let sub_prog = sub_b.build()?
+
+    let main_b = ebpf.ProgramBuilder.new("entry", "xdp")
+    main_b.call_subprog_sym("helper")
+    main_b.exit()
+    let valid_main = main_b.build()?
+
+    let dup_sub = ebpf.CompiledProgram.from_verified(
+        valid_main.name(),
+        valid_main.section(),
+        valid_main.prog_type(),
+        [insn for insn in valid_main.insns_view()],
+        [
+            ebpf.Reloc { insn_index: 0u64, symbol: "helper", kind: .SubprogCall, addend: 0i32 },
+            ebpf.Reloc { insn_index: 0u64, symbol: "helper", kind: .SubprogCall, addend: 0i32 },
+        ],
+        valid_main.license(),
+    )?
+    let addend_sub = ebpf.CompiledProgram.from_verified(
+        valid_main.name(),
+        valid_main.section(),
+        valid_main.prog_type(),
+        [insn for insn in valid_main.insns_view()],
+        [
+            ebpf.Reloc { insn_index: 0u64, symbol: "helper", kind: .SubprogCall, addend: 4i32 },
+        ],
+        valid_main.license(),
+    )?
+
+    let dup_obj = ebpf.Object { programs: [sub_prog.clone(), move dup_sub], maps: [], globals: [], license: "MIT", btf: [] }
+    let addend_obj = ebpf.Object { programs: [move sub_prog, move addend_sub], maps: [], globals: [], license: "MIT", btf: [] }
+
+    provide { ebpf.Kernel.Vm } {
+        match try ebpf.Loader.new().load_object(dup_obj) {
+            .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+            .Err(.MalformedElf { .. }) => (),
+            .Err(_) => assert false,
+        }
+        match try ebpf.Loader.new().load_object(addend_obj) {
+            .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+            .Err(.MalformedElf { .. }) => (),
+            .Err(_) => assert false,
+        }
+    }
+
+    if !std.os.linux() { return }
+    provide { MockKernelSys(300i32) } {
+        provide { LinuxKernelWithSys } {
+            match try ebpf.Loader.new().load_object(dup_obj) {
+                .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+                .Err(.MalformedElf { .. }) => (),
+                .Err(_) => assert false,
+            }
+            match try ebpf.Loader.new().load_object(addend_obj) {
+                .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+                .Err(.MalformedElf { .. }) => (),
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "Program.drain preserves earlier batches when a later batch hits a record-width mismatch" {
+    if !std.os.linux() || !(std.os.host_cpu() is .X86_64) { return }
+    provide { Sys, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood_ring_partial")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = std.path.join(dir, "events")
+        let fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT, 384u32)?
+        let program = Program { fd: move fd, maps: Vec.new_linear<OwnedMap>() }
+        defer Program.close(move program)
+
+        // Write 256 eight-byte records (batch 1) followed by 1 four-byte record (batch 2 mismatch).
+        let image = Vec.zeroed_u8(8192u64 + 2u64 * 16384u64)
+        let total_bytes: u64 = 256u64 * 16u64 + 16u64
+        image.put_u64_le(4096u64, total_bytes)
+        for i in 0u64..256u64 {
+            let offset = 8192u64 + i * 16u64
+            image.put_u32_le(offset, 8u32)
+            image.put_u64_le(offset + 8u64, i + 1u64)
+        }
+        let tail_off = 8192u64 + 256u64 * 16u64
+        image.put_u32_le(tail_off, 4u32)
+        image.put_u32_le(tail_off + 8u64, 0xCAFE_BABEu32)
+
+        std.os.write_all(program.fd, image.view_of())?
+        let def = ebpf.MapDef { name: "events", map_type: .RingBuf, key_size: 0u32, value_size: 0u32, max_entries: 16384u32 }
+        let map_fd = std.os.open(path, std.os.O_RDWR, 0u32)?
+        let handle = 0u64
+        let open_rc = Sys.ring_open(map_fd.borrow().raw_fd(), 16384u32, mut handle)
+        if open_rc != 0i32 {
+            Sys.close_fd(std.os.into_raw(move map_fd))
+            assert false
+        }
+        program.maps.push_linear(OwnedMap { fd: move map_fd, def, ring: .Some(RingMapping { handle }) })
+
+        let u64_ref = ebpf.RingRef<u64> { name: "events" }
+        let u32_ref = ebpf.RingRef<u32> { name: "events" }
+
+        // First drain returns all 256 consumed u64 records instead of discarding them on batch 2's EMSGSIZE.
+        let batch = program.drain(u64_ref)?
+        assert batch.len() == 256u64
+        assert batch[0u64] == 1u64 && batch[255u64] == 256u64
+
+        // Next u64 drain surfaces EMSGSIZE, and draining as u32 reads the preserved 4-byte record.
+        let mismatch = try program.drain(u64_ref)
+        assert match mismatch { .Err(e) => e.errno() == .Some(.MsgSize), .Ok(_) => false }
+        let tail = program.drain(u32_ref)?
+        assert tail.len() == 1u64 && tail[0u64] == 0xCAFE_BABEu32
+    }
+}
