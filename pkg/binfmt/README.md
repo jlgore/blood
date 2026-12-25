@@ -4,7 +4,7 @@ Pure-Blood readers and writers for native toolchain binary formats (`caps: []`, 
 
 ## Files
 
-- `elf64.blood` — ELF64 and `ar` archives
+- `elf64.blood`, `elf64_writer.blood` — ELF64 reader, `ET_REL` object writer (LE/BE), and `ar` archives
 - `macho64.blood`, `codesign.blood` — Mach-O 64 and ad-hoc code signatures
 - `pe.blood` — PE32 / PE32+
 - `dwarf_line.blood` — DWARF line tables
