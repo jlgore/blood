@@ -478,7 +478,7 @@ test "Kernel.Linux validates endianness, map dimensions, unknown FDs, and tracin
             let bad_detach = try ebpf.Kernel.prog_detach(999u64)
             assert match bad_detach { .Err(e) => e.errno() == .Some(.NoEnt), .Ok(_) => false }
 
-            let bad_drain = try ebpf.Kernel.ringbuf_drain(999i32)
+            let bad_drain = try ebpf.Kernel.ringbuf_drain(999i32, .None)
             assert match bad_drain { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
         }
     }
@@ -501,6 +501,7 @@ test "Kernel.VmWith configures VmConfig, enforces Ebpf map widths, and closes ha
     }
     provide { ebpf.Kernel.VmWith(ebpf.VmConfig { ktime_ns: 123_456u64 }) } {
         let app = ebpf.Loader.new().load_object(obj)?
+        errdefer ebpf.Ebpf.close(move app)
         let pfd = app.program_fd("ktime_prog")?
         let mfd = app.map_fd("counts")?
 
@@ -517,9 +518,20 @@ test "Kernel.VmWith configures VmConfig, enforces Ebpf map widths, and closes ha
         assert (try app.map_insert("counts", 1u64, 42u64)) is .Err(.InvalidSize { expected: 4u64, actual: 8u64 })
         assert (try app.map_insert("counts", 1u32, 42u32)) is .Err(.InvalidSize { expected: 8u64, actual: 4u64 })
         assert (try app.map_remove("counts", 1u64)) is .Err(.InvalidSize { expected: 4u64, actual: 8u64 })
+        // MapRef<u32, u32> against u32 -> u64 map fails remove with InvalidSize and leaves entry intact.
+        let bad_val_ref = ebpf.MapRef<u32, u32> { name: "counts" }
+        assert (try app.remove(bad_val_ref, 1u32)) is .Err(.InvalidSize { expected: 8u64, actual: 4u64 })
+        assert app.map_get<u32, u64>("counts", 1u32)? == .Some(42u64)
+        // MapRef with wrong expected MapType fails closed and leaves entry intact.
+        let wrong_type_ref = ebpf.MapRef<u32, u64> { name: "counts", map_type: .Some(.Array) }
+        assert (try app.lookup(wrong_type_ref, 1u32)) is .Err(.MalformedElf { .. })
+        assert (try app.insert(wrong_type_ref, 1u32, 99u64)) is .Err(.MalformedElf { .. })
+        assert (try app.remove(wrong_type_ref, 1u32)) is .Err(.MalformedElf { .. })
+        assert app.map_get<u32, u64>("counts", 1u32)? == .Some(42u64)
         assert (try app.map_get<u32, u64>("events", 0u32)) is .Err(.MalformedElf { .. })
         assert (try app.ringbuf_poll<u64>("counts")) is .Err(.MalformedElf { .. })
-        app.map_remove("counts", 1u32)?
+        let ok_ref = ebpf.MapRef<u32, u64> { name: "counts", map_type: .Some(.Hash) }
+        app.remove(ok_ref, 1u32)?
         assert app.map_get<u32, u64>("counts", 1u32)? is .None
 
         // Ebpf.close releases all loaded program and map FDs.
@@ -528,5 +540,295 @@ test "Kernel.VmWith configures VmConfig, enforces Ebpf map widths, and closes ha
         assert match after_prog { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
         let after_map = try ebpf.Kernel.map_lookup(mfd, [1u8, 0u8, 0u8, 0u8])
         assert match after_map { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
+    }
+}
+
+test "Kernel.Vm preserves ringbuf records on typed width mismatch and isolates FDs across sessions" {
+    let p = ebpf.ProgramBuilder.new("emit_u64", "xdp")
+    p.st_imm(.Dw, .R10, -8i16, 77i32)
+    p.ld_map_fd(.R1, "events")
+    p.mov64_reg(.R2, .R10)
+    p.add64_imm(.R2, -8i32)
+    p.mov64_imm(.R3, 8i32)
+    p.mov64_imm(.R4, 0i32)
+    p.call_helper(.RingbufOutput)
+    p.mov64_imm(.R0, ebpf.XDP_PASS)
+    p.exit()
+    let obj = ebpf.Object {
+        license: "GPL",
+        programs: [p.build()?],
+        maps: [
+            ebpf.MapDef { name: "events", map_type: .RingBuf, key_size: 0u32, value_size: 0u32, max_entries: 4096u32 },
+        ],
+        globals: [],
+        btf: [],
+    }
+    let session1_fd = 0i32
+    provide { ebpf.Kernel.Vm } {
+        let app = ebpf.Loader.new().load_object(obj)?
+        defer ebpf.Ebpf.close(move app)
+        session1_fd = app.map_fd("events")?
+        let _ = app.test_run("emit_u64", [], [])?
+        // Polling with wrong width (u32) fails InvalidSize WITHOUT consuming the u64 record.
+        let bad_ring = ebpf.RingRef<u32> { name: "events" }
+        assert (try app.poll(bad_ring)) is .Err(.InvalidSize { expected: 4u64, actual: 8u64 })
+        // Polling with matching width (u64) receives the record intact.
+        let good_ring = ebpf.RingRef<u64> { name: "events" }
+        let items = app.poll(good_ring)?
+        assert items.len() == 1u64 && items[0u64] == 77u64
+        assert app.poll(good_ring)?.len() == 0u64
+    }
+    provide { ebpf.Kernel.Vm } {
+        let app2 = ebpf.Loader.new().load_object(obj)?
+        defer ebpf.Ebpf.close(move app2)
+        assert app2.map_fd("events")? != session1_fd
+        let stale = try ebpf.Kernel.ringbuf_drain(session1_fd, .None)
+        assert match stale { .Err(e) => e.errno() == .Some(.BadFd), .Ok(_) => false }
+    }
+}
+
+priv struct MockSysState {
+    priv next_fd: i32
+    priv next_handle: u64
+    priv queue: Vec<Result<Vec<u8>, i32>>
+    priv cursor: u64
+    priv attach_calls: u64
+}
+
+priv service MockSysControl {
+    fn set_queue(queue: Vec<Result<Vec<u8>, i32>>)
+    fn attach_calls() -> u64
+}
+
+priv fn new_mock_sys_mutex(initial_fd: i32) -> std.sync.Mutex<MockSysState> {
+    std.sync.Mutex.new<MockSysState>(MockSysState {
+        next_fd: initial_fd,
+        next_handle: 1u64,
+        queue: [],
+        cursor: 0u64,
+        attach_calls: 0u64,
+    })
+}
+
+priv layer MockKernelSys(initial_fd: i32): KernelSys, MockSysControl {
+    let state: std.sync.Mutex<MockSysState> = new_mock_sys_mutex(initial_fd)
+
+    fn set_queue(queue: Vec<Result<Vec<u8>, i32>>) {
+        state.with { mut st =>
+            st.queue = queue.clone()
+            st.cursor = 0u64
+        }
+    }
+    fn attach_calls() -> u64 {
+        state.with { st => st.attach_calls }
+    }
+    fn big_endian() -> i32 { 0i32 }
+    fn close_fd(_fd: i32) {}
+    fn create(_kind: u32, _key: u32, _value: u32, _entries: u32, _flags: u32) -> i32 {
+        state.with { mut st =>
+            let fd = st.next_fd
+            st.next_fd += 1i32
+            fd
+        }
+    }
+    fn lookup(_fd: i32, _key: [u8], mut _out: [u8]) -> i32 { -ebpf.Errno.NoEnt.code() }
+    fn update(_fd: i32, _key: [u8], _value: [u8], _flags: u64) -> i32 { 0i32 }
+    fn delete(_fd: i32, _key: [u8]) -> i32 { 0i32 }
+    fn ring_open(_fd: i32, _capacity: u32, mut out: u64) -> i32 {
+        out = state.with { mut st =>
+            let h = st.next_handle
+            st.next_handle += 1u64
+            h
+        }
+        0i32
+    }
+    fn ring_close(_handle: u64) {}
+    fn ring_drain(_handle: u64, width: u32, mut out: [u8]) -> i32 {
+        state.with { mut st =>
+            let w = width.to_u64()
+            let pos = st.cursor
+            let count = 0i32
+            let written = 0u64
+            while pos < st.queue.len() && written + w <= out.len() {
+                match st.queue[pos] {
+                    .Err(code) => return code,
+                    .Ok(rec) => {
+                        if rec.len() != w { return -ebpf.Errno.MsgSize.code() }
+                        for j in 0u64..w { out[written + j] = rec[j] }
+                        written += w
+                        count += 1i32
+                        pos += 1u64
+                    },
+                }
+            }
+            st.cursor = pos
+            count
+        }
+    }
+    fn ring_drain_one(_handle: u64, mut out: [u8], mut out_len: u32) -> i32 {
+        state.with { mut st =>
+            if st.cursor >= st.queue.len() { return 0i32 }
+            match st.queue[st.cursor] {
+                .Err(code) => code,
+                .Ok(rec) => {
+                    if rec.len() > out.len() {
+                        out_len = rec.len().to_u32()
+                        return -ebpf.Errno.MsgSize.code()
+                    }
+                    for j in 0u64..rec.len() { out[j] = rec[j] }
+                    out_len = rec.len().to_u32()
+                    st.cursor += 1u64
+                    1i32
+                },
+            }
+        }
+    }
+    fn load(_code: [u8], _license: [u8], _name: [u8], mut _log: [u8], _tc: i32) -> i32 {
+        state.with { mut st =>
+            let fd = st.next_fd
+            st.next_fd += 1i32
+            fd
+        }
+    }
+    fn load_prog(_code: [u8], _license: [u8], _name: [u8], mut _log: [u8], _prog_type: u32, _attach_kind: u32, _attach_btf_id: u32) -> i32 {
+        state.with { mut st =>
+            let fd = st.next_fd
+            st.next_fd += 1i32
+            fd
+        }
+    }
+    fn run(_fd: i32, _packet: [u8], mut action: u32) -> i32 {
+        action = ebpf.XDP_PASS.to_u32()
+        0i32
+    }
+    fn attach(_fd: i32, _name: [u8], _native: i32) -> i32 {
+        state.with { mut st =>
+            st.attach_calls += 1u64
+            let fd = st.next_fd
+            st.next_fd += 1i32
+            fd
+        }
+    }
+    fn attach_raw_tp(_fd: i32, _name: [u8]) -> i32 { -ebpf.Errno.OpNotSupp.code() }
+}
+
+test "Kernel.Linux handles oversized variable ringbuf records, partial drain errors, fixed-width mismatch, and TC hook mismatch" {
+    if !std.os.linux() { return }
+    let big_rec = Vec.filled<u8>(4104u64, 0xABu8)
+    big_rec[0u64] = 0x11u8
+    big_rec[4103u64] = 0x22u8
+    provide { MockKernelSys(100i32) } {
+        MockSysControl.set_queue([
+            .Ok([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]),
+            .Ok(big_rec.clone()),
+        ])
+        provide { LinuxKernelWithSys } {
+            let rb_def = ebpf.MapDef { name: "events", map_type: .RingBuf, key_size: 0u32, value_size: 0u32, max_entries: 65536u32 }
+            let rb_fd = ebpf.Kernel.map_create(rb_def, .Little)?
+
+            // 1. Variable-width drain resizes scratch from 4096 -> 4104 on -EMSGSIZE and returns both records.
+            let recs = ebpf.Kernel.ringbuf_drain(rb_fd, .None)?
+            assert recs.len() == 2u64
+            assert recs[0u64].len() == 8u64 && recs[0u64][0u64] == 1u8 && recs[0u64][7u64] == 8u8
+            assert recs[1u64].len() == 4104u64 && recs[1u64][0u64] == 0x11u8 && recs[1u64][4103u64] == 0x22u8
+
+            // 2. Variable-width drain preserves record 1 if record 2 returns -EIO, then surfaces -EIO next drain.
+            MockSysControl.set_queue([.Ok([9u8, 8u8, 7u8, 6u8]), .Err(-ebpf.Errno.Io.code())])
+            let partial = ebpf.Kernel.ringbuf_drain(rb_fd, .None)?
+            assert partial.len() == 1u64 && partial[0u64] == [9u8, 8u8, 7u8, 6u8]
+            let err_next = try ebpf.Kernel.ringbuf_drain(rb_fd, .None)
+            assert match err_next { .Err(e) => e.errno() == .Some(.Io), .Ok(_) => false }
+
+            // 3. Fixed-width drain mismatch (-EMSGSIZE) preserves the batch unconsumed.
+            MockSysControl.set_queue([
+                .Ok([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+                .Ok([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+            ])
+            let bad_fixed = try ebpf.Kernel.ringbuf_drain(rb_fd, .Some(4u32))
+            assert match bad_fixed { .Err(e) => e.errno() == .Some(.MsgSize), .Ok(_) => false }
+            let ok_fixed = ebpf.Kernel.ringbuf_drain(rb_fd, .Some(8u32))?
+            assert ok_fixed.len() == 2u64 && ok_fixed[0u64][0u64] == 1u8 && ok_fixed[1u64][0u64] == 2u8
+
+            // 4. TC hook mismatch (`egress:` on `tc/ingress` and `ingress:` on `tc/egress`) rejected before Sys.attach.
+            let tc_in_b = ebpf.ProgramBuilder.new("tc_in", "tc/ingress")
+            tc_in_b.mov64_imm(.R0, 0)
+            tc_in_b.exit()
+            let tc_in_fd = ebpf.Kernel.prog_load(tc_in_b.build()?, .Little)?
+            assert (try ebpf.Kernel.prog_attach(tc_in_fd, "egress:lo")) is .Err(.MalformedElf { .. })
+            assert MockSysControl.attach_calls() == 0u64
+            let link_in = ebpf.Kernel.prog_attach(tc_in_fd, "ingress:lo")?
+            assert MockSysControl.attach_calls() == 1u64
+            ebpf.Kernel.prog_detach(link_in)?
+
+            let tc_out_b = ebpf.ProgramBuilder.new("tc_out", "tc/egress")
+            tc_out_b.mov64_imm(.R0, 0)
+            tc_out_b.exit()
+            let tc_out_fd = ebpf.Kernel.prog_load(tc_out_b.build()?, .Little)?
+            assert (try ebpf.Kernel.prog_attach(tc_out_fd, "ingress:lo")) is .Err(.MalformedElf { .. })
+            assert MockSysControl.attach_calls() == 1u64
+        }
+    }
+}
+
+test "Loader.load_object rejects stripped map relocations and duplicate reloc sites on both Kernel.Vm and Kernel.Linux" {
+    let b = ebpf.ProgramBuilder.new("probe", "xdp")
+    b.ld_map_fd(.R1, "counts")
+    b.mov64_imm(.R0, ebpf.XDP_PASS)
+    b.exit()
+    let valid_prog = b.build()?
+    let stripped_prog = ebpf.CompiledProgram.from_verified(
+        valid_prog.name(),
+        valid_prog.section(),
+        valid_prog.prog_type(),
+        [insn for insn in valid_prog.insns_view()],
+        [],
+        valid_prog.license(),
+    )?
+    let dup_reloc_prog = ebpf.CompiledProgram.from_verified(
+        valid_prog.name(),
+        valid_prog.section(),
+        valid_prog.prog_type(),
+        [insn for insn in valid_prog.insns_view()],
+        [
+            ebpf.Reloc { insn_index: 0u64, symbol: "counts", kind: .MapFd, addend: 0i32 },
+            ebpf.Reloc { insn_index: 0u64, symbol: "counts", kind: .MapFd, addend: 0i32 },
+        ],
+        valid_prog.license(),
+    )?
+    let m = ebpf.MapDef { name: "counts", map_type: .Array, key_size: 4u32, value_size: 8u32, max_entries: 1u32 }
+    let stripped_obj = ebpf.Object { programs: [stripped_prog.clone()], maps: [m.clone()], globals: [], license: "MIT", btf: [] }
+    let dup_obj = ebpf.Object { programs: [move dup_reloc_prog], maps: [move m], globals: [], license: "MIT", btf: [] }
+
+    // 1. Kernel.Vm rejects stripped map relocations, duplicate reloc sites, and direct bogus-FD prog_load.
+    provide { ebpf.Kernel.Vm } {
+        match try ebpf.Loader.new().load_object(stripped_obj) {
+            .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+            .Err(.MalformedElf { .. }) => (),
+            .Err(_) => assert false,
+        }
+        match try ebpf.Loader.new().load_object(dup_obj) {
+            .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+            .Err(.MalformedElf { .. }) => (),
+            .Err(_) => assert false,
+        }
+        assert (try ebpf.Kernel.prog_load(stripped_prog, .Little)) is .Err(.MalformedElf { .. })
+    }
+
+    // 2. Kernel.Linux rejects stripped map relocations, duplicate reloc sites, and direct bogus-FD prog_load.
+    if !std.os.linux() { return }
+    provide { MockKernelSys(200i32) } {
+        provide { LinuxKernelWithSys } {
+            match try ebpf.Loader.new().load_object(stripped_obj) {
+                .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+                .Err(.MalformedElf { .. }) => (),
+                .Err(_) => assert false,
+            }
+            match try ebpf.Loader.new().load_object(dup_obj) {
+                .Ok(app) => { ebpf.Ebpf.close(move app); assert false },
+                .Err(.MalformedElf { .. }) => (),
+                .Err(_) => assert false,
+            }
+            assert (try ebpf.Kernel.prog_load(stripped_prog, .Little)) is .Err(.MalformedElf { .. })
+        }
     }
 }

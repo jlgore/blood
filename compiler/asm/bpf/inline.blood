@@ -7,7 +7,10 @@ namespace compiler
 
 priv const BPF_INLINE_MAX_WAVES: u64 = 8u64
 priv const BPF_INLINE_MAX_CALLS: u64 = 64u64
+priv const BPF_INLINE_MAX_THIN_SPLICES: u64 = 4096u64
+priv const BPF_INLINE_MAX_REGS: u64 = 32768u64
 priv const BPF_INLINE_MAX_BLOCKS: u64 = 512u64
+priv const BPF_THIN_WRAPPER_MAX_INSTS: u64 = 8u64
 
 priv fn bpf_mk_inst(op: BirOp) -> BirInst {
     BirInst { ownership: .None, origin: .None, op: op.clone(), body_start: 0u64, body_len: 0u64 }
@@ -21,6 +24,59 @@ priv fn bpf_is_builtin_call(m: BirModule, cfg: BpfLowerConfig, callee: u32) -> b
     false
 }
 
+priv fn bpf_is_thin_wrapper(m: BirModule, callee_fn: BirFunction) -> bool {
+    if !(callee_fn.fails is .None) || callee_fn.blocks.len() != 1u64 {
+        return false
+    }
+    let bb = callee_fn.blocks[0u64]
+    let .Return { value: ret_val, .. } = bb.term else { return false }
+    if !bpf_subprog_ty_ok(m, callee_fn.return_type) { return false }
+    let is_param_slot = Vec.filled<bool>(callee_fn.slots.len(), false)
+    for p in callee_fn.params {
+        if p.convention is .Inout { return false }
+        let pslot = p.slot.to_u64()
+        if pslot >= is_param_slot.len() || !bpf_subprog_ty_ok(m, p.ty) { return false }
+        is_param_slot[pslot] = true
+    }
+    for si in 0u64..callee_fn.slots.len() {
+        let sty = callee_fn.slots[si].ty
+        if !bpf_subprog_ty_ok(m, sty) { return false }
+        if !is_param_slot[si] && !(m.types[sty.to_u64()] is .Unit) { return false }
+    }
+    for rty in callee_fn.reg_types {
+        if !bpf_subprog_ty_ok(m, rty) { return false }
+    }
+    let real_insts: u64 = 0u64
+    let call_dst: Option<u32> = .None
+    for inst in bb.insts {
+        if bpf_is_noop_op(inst.op) { continue }
+        real_insts += 1u64
+        if real_insts > BPF_THIN_WRAPPER_MAX_INSTS { return false }
+        match call_dst {
+            .None => match inst.op {
+                .LoadPlace { place, .. } => {
+                    if place.projections.len() != 0u64 { return false }
+                    let root = place.root.to_u64()
+                    if root >= is_param_slot.len() || !is_param_slot[root] { return false }
+                },
+                .Const { .. } | .Copy { .. } | .Cast { .. } | .ExtractEnumTag { .. } => (),
+                .MakeEnum { fields, .. } => if fields.len() != 0u64 { return false },
+                .Call { dst, .. } => call_dst = .Some(dst),
+                _ => return false,
+            },
+            .Some(cur_val) => match inst.op {
+                .Copy { dst, src } if src == cur_val => call_dst = .Some(dst),
+                _ => return false,
+            },
+        }
+    }
+    if call_dst is .Some(final_val) {
+        let ret_is_unit = m.types[callee_fn.return_type.to_u64()] is .Unit
+        if !ret_is_unit && final_val != ret_val { return false }
+    }
+    true
+}
+
 priv fn bpf_inline_one(
     mut cur: BirFunction,
     m: BirModule,
@@ -29,6 +85,7 @@ priv fn bpf_inline_one(
     dst: u32,
     args: Vec<BirCallArg>,
     callee_fn: BirFunction,
+    splice_single_block: bool,
 ) fails { BpfLowerError } {
     if callee_fn.params.len() != args.len() {
         fail BpfLowerError.UnsupportedOp { reason: "callee argument count mismatch while inlining" }
@@ -39,7 +96,10 @@ priv fn bpf_inline_one(
     if callee_fn.blocks.len() == 0u64 {
         fail BpfLowerError.UnsupportedOp { reason: "cannot inline empty callee" }
     }
-    let single_return = callee_fn.blocks.len() == 1u64 && callee_fn.blocks[0u64].term is .Return { .. }
+    let single_return = splice_single_block && callee_fn.blocks.len() == 1u64 && callee_fn.blocks[0u64].term is .Return { .. }
+    if cur.reg_types.len() + callee_fn.reg_types.len() + 2u64 > BPF_INLINE_MAX_REGS {
+        fail BpfLowerError.ForbiddenInEbpf { reason: "call graph exceeds eBPF inline budget" }
+    }
     if !single_return && cur.blocks.len() + callee_fn.blocks.len() + 1u64 > BPF_INLINE_MAX_BLOCKS {
         fail BpfLowerError.ForbiddenInEbpf { reason: "inlined eBPF function exceeds block limit" }
     }
@@ -368,12 +428,14 @@ priv fn bpf_inline_calls(m: BirModule, cfg: BpfLowerConfig, f: BirFunction) -> B
     }
     let cur = f.clone()
     let total_inlined: u64 = 0u64
+    let total_thin_splices: u64 = 0u64
 
     for _wave in 0u64..BPF_INLINE_MAX_WAVES {
         let wave_changed = false
+        let reach = reachable_blocks(cur)
         let bi: u64 = 0u64
         while bi < cur.blocks.len() {
-            let reach = reachable_blocks(cur)
+            if bi >= reach.len() { reach = reachable_blocks(cur) }
             if !reach[bi] { bi += 1u64; continue }
             let found_call = for ii in 0u64..cur.blocks[bi].insts.len() {
                 let op = cur.blocks[bi].insts[ii].op.clone()
@@ -397,6 +459,17 @@ priv fn bpf_inline_calls(m: BirModule, cfg: BpfLowerConfig, f: BirFunction) -> B
                     }
                     continue
                 }
+                let is_thin = bpf_is_thin_wrapper(m, callee_fn)
+                if is_thin {
+                    if total_thin_splices >= BPF_INLINE_MAX_THIN_SPLICES {
+                        if subprog_ok { continue }
+                        fail BpfLowerError.ForbiddenInEbpf { reason: "call graph exceeds eBPF inline budget" }
+                    }
+                    bpf_inline_one(mut cur, m, bi, ii, dst, args, callee_fn, true)?
+                    total_thin_splices += 1u64
+                    wave_changed = true
+                    break true
+                }
                 let over_budget = total_inlined >= BPF_INLINE_MAX_CALLS || cur.blocks.len() + callee_fn.blocks.len() + 1u64 > BPF_INLINE_MAX_BLOCKS
                 if subprog_ok && over_budget {
                     continue
@@ -404,7 +477,8 @@ priv fn bpf_inline_calls(m: BirModule, cfg: BpfLowerConfig, f: BirFunction) -> B
                 if total_inlined >= BPF_INLINE_MAX_CALLS {
                     fail BpfLowerError.ForbiddenInEbpf { reason: "call graph exceeds eBPF inline budget" }
                 }
-                bpf_inline_one(mut cur, m, bi, ii, dst, args, callee_fn)?
+                bpf_inline_one(mut cur, m, bi, ii, dst, args, callee_fn, false)?
+                reach = reachable_blocks(cur)
                 total_inlined += 1u64
                 wave_changed = true
                 break true

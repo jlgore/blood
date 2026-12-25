@@ -25,6 +25,7 @@ test "specialize a return value" {
     loader.set_global_u64("action_code", 2u64)
     let app = loader.load_object_vm(mut kernel, obj)?
     let result = app.test_run_vm(mut kernel, "action", [], [])?
+    ebpf.Ebpf.close_vm(move app, mut kernel)
     assert result.r0 == 2u64
 }
 ```
@@ -366,10 +367,14 @@ sudo ./target/bxdp attach filter.bpf.o lo
 
 The [native package](../ebpf_linux/xdp.blood) provides both the unified
 `ebpf_linux.Kernel.Linux` layer for `service ebpf.Kernel` (matching
-`ebpf.Kernel.Vm` / `ebpf.Kernel.VmWith`) and direct `ebpf_linux.Program` /
-`Tc` / `Tracing` linear handles. Provide `ebpf_linux.Sys` (no `std.os.Libc`
-required), close loaded programs with `defer ebpf_linux.Program.close(move prog)`,
-and close independent links with `defer ebpf_linux.Link.close(move link)`.
+`ebpf.Kernel.Vm` / `ebpf.Kernel.VmWith`) and direct `ebpf_linux.Xdp` /
+`Tc` / `Tracing` linear handles (backed by the shared `ebpf_linux.Program`
+container). Provide `ebpf_linux.Sys` (and `ebpf_linux.BtfSource.Sysfs` when
+parsing CO-RE ELF objects via `ebpf_linux.parse_object` / `load_elf`; no
+`std.os.Libc` required), close loaded handles with `defer ebpf_linux.Xdp.close(move prog)`
+(or `defer ebpf.Ebpf.close(move app)` for `Loader.load_object`), and close
+independent links with `defer ebpf_linux.Link.close(move link)` (or
+`ebpf.Link.close(move link)`).
 
 ## Kernel maps, specialization and events
 
@@ -402,12 +407,12 @@ An unknown override fails. Each override replaces the corresponding
 remains unchanged. For mutable state after loading, update a map.
 
 Use `ebpf_linux.load_object(obj, loader)` or
-`ebpf_linux.load_elf(bytes, loader)` with an `ebpf.Loader` configured
-via `set_global_u64` (or `ebpf.Loader.load_object` under
-`provide { ebpf_linux.Kernel.Linux }`). Each load owns a fresh set of
-descriptors. Close the linear program handle with
-`defer ebpf_linux.Program.close(move prog)`. Map references held by an
-attached program live until the link is released.
+`ebpf_linux.load_elf(bytes, loader)` (under `provide { ebpf_linux.Sys, ebpf_linux.BtfSource.Sysfs }`)
+with an `ebpf.Loader` configured via `set_global_u64` (or `ebpf.Loader.load_object`
+under `provide { ebpf_linux.Kernel.Linux }`). Each load owns a fresh set of
+descriptors. Close the linear XDP handle with `defer ebpf_linux.Xdp.close(move prog)`
+(or close a `Loader.load_object` handle with `defer ebpf.Ebpf.close(move app)`).
+Map references held by an attached program live until the link is released.
 
 - `prog.map_insert("counts", 0u32, 40u64)?` creates or updates a key.
   An optional fourth argument supplies Linux update flags.
@@ -479,7 +484,8 @@ Portable `ebpf.parse_object` reports `MissingTargetBtf` when any relocation
 needs a target. A local type ID alone needs only the object’s own BTF.
 
 On Linux, `ebpf_linux.parse_object` reads `/sys/kernel/btf/vmlinux` through
-`std.sys.Fs` when the object needs CO-RE. `ebpf_linux.load_elf` uses this
+`ebpf_linux.BtfSource` (provided in production by `provide { ebpf_linux.BtfSource.Sysfs }`
+over `std.sys.Fs`) when the object needs CO-RE. `ebpf_linux.load_elf` uses this
 path before creating maps or loading programs. Objects without CO-RE require
 no BTF file. A missing or unreadable file raises `std.sys.IoError`. Empty
 or invalid target BTF fails relocation. Use the portable parser with explicit

@@ -78,14 +78,15 @@ The highest-leverage changes for making eBPF feel truly native to Blood.
 ### B2. Linear Resource Handles, `errdefer`, and Typed Map Specs — Done
 - **Targets:** `pkg/ebpf/{resources,loader}.blood`, `pkg/ebpf_linux/{xdp,maps,tc,tracing,kernel}.blood`, `apps/bxdp/{daemon,tc_cli,sim,firewall_demo,tc_demo,trace_demo,demo,differential}.blood`
 - **Work:**
-  - Converted `ProgFd`, `Link`, `Ring`, `OwnedMap`, and `PinDir` into explicit `linear struct` types (eliminating raw `fd: i32`, `ring: u64 = 0`, and `directory: i32 = -1` sentinels and preventing accidental cloning/use-after-close).
-  - Replaced manual `try`/`catch` descriptor cleanup in `pkg/ebpf_linux/maps.blood` with `errdefer`, and renamed `ebpf_linux.Xdp` -> `ebpf_linux.Program`.
-  - Extended `@derive(ebpf.KernelMap)` and `@derive(ebpf.Ring)` to emit `T.spec() -> MapDef`, `T.map_ref() -> MapRef<K, V>`, and `T.ring_ref() -> RingRef<T>` so `Ebpf`, `Program`/`Tc`, and `apps/bxdp/` look up maps/rings and validate pin specs against derived definitions.
+  - Converted `Link`, `Program`, `Xdp`, `Tc`, `Tracing`, `OwnedMap`, `RingMapping`, `ebpf.Ebpf`, and `ebpf.Link` into explicit `linear struct` types (with `Program` as the shared underlying linear container wrapped by `Xdp`/`Tc`/`Tracing`, eliminating raw `fd: i32`, `ring: u64 = 0`, and `directory: i32 = -1` sentinels and preventing accidental cloning/use-after-close).
+  - Replaced manual `try`/`catch` descriptor cleanup in `pkg/ebpf_linux/maps.blood` with `errdefer`.
+  - Extended `@derive(ebpf.KernelMap)` and `@derive(ebpf.Ring)` to emit `T.spec() -> MapDef`, `T.map_ref() -> MapRef<K, V>` (carrying `map_type: Option<MapType>`), and `T.ring_ref() -> RingRef<T>` so `Ebpf`, `Program`/`Xdp`/`Tc`/`Tracing`, and `apps/bxdp/` look up/update/delete maps and poll rings with compile-time key/value width and map-kind checks.
 
 ### B3. BPF-Side Typed Effects (`needs { ebpf.Packet, ebpf.Clock, ... }`) — Done
 - **Targets:** `pkg/ebpf/{effects,flow,ebpf_tests}.blood`, `compiler/asm/bpf/inline.blood`, `compiler/check/ebpf_tests.blood`, `apps/bxdp/{firewall,packet,tcp,trace}.blood`
 - **Work:**
   - Modeled kernel-side capabilities in `pkg/ebpf/effects.blood` as real Blood services (`ebpf.Packet`, `ebpf.TcSkb`, `ebpf.Clock`, `ebpf.Task`, `ebpf.ProbeRead`), zero-overhead BPF layers (`*.Bpf`), Linux context bundles (`ebpf.XdpBpf`, `ebpf.TcBpf`, `ebpf.TracingBpf`), and pure-Blood host test layers (`Packet.Bytes`, `TcSkb.Fixed`, `Clock.Fixed`, `Task.Fixed`, `ProbeRead.Memory`).
+  - Restricted single-block `.Return` splicing in `compiler/asm/bpf/inline.blood` to thin forwarding wrappers (zero non-param stack slots, scalar-only types, at most 1 forwarded call, exempt from the 64-call general helper budget under a separate generous cap) while keeping general helpers on the multi-block path so the block-granular frame planner reuses stack homes with no call-budget or stack-home regressions.
   - Migrated `apps/bxdp/{firewall,packet,tcp,trace}.blood` and `pkg/ebpf/flow.blood` helpers onto explicit `needs { ... }` + `provide { XdpBpf | TcBpf | TracingBpf }`, verified compile-time rejection of wrong-context capability calls (`Task` inside `XdpBpf`), and added host-vs-VM parity tests.
 
 ### B4. Typed Intrinsic Protocol & `pkg/binfmt` ELF Writer — Done

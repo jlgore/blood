@@ -239,8 +239,10 @@ int32_t blood_xdp_ring_drain(uint64_t handle, uint32_t width, uint8_t *out, uint
 
 // Drain one variable-length record from a persistent ring mapping into `out` (up to `cap` bytes).
 // Returns 1 and sets `*out_len` on success, 0 if empty or busy, or negative errno on failure.
+// When a record exceeds `cap`, sets `*out_len` to the required byte size and returns `-EMSGSIZE`
+// without consuming the record so the caller can resize and retry.
 int32_t blood_xdp_ring_drain_one(uint64_t handle, uint8_t *out, uint64_t cap, uint32_t *out_len) {
-    if (!handle || !out_len) return -EINVAL;
+    if (!handle || !out_len || (cap > 0 && !out)) return -EINVAL;
     struct blood_ring *ring = (struct blood_ring *)(uintptr_t)handle;
     uint32_t capacity = ring->capacity;
     const uint8_t *data = (const uint8_t *)ring->producer + ring->page;
@@ -264,6 +266,7 @@ int32_t blood_xdp_ring_drain_one(uint64_t handle, uint8_t *out, uint64_t cap, ui
             continue;
         }
         if (size > cap) {
+            *out_len = size;
             __atomic_store_n(ring->consumer, pos, __ATOMIC_RELEASE);
             return -EMSGSIZE;
         }
