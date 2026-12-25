@@ -117,7 +117,7 @@ The highest-leverage changes for making eBPF feel truly native to Blood.
 - **Work:**
   - Model-checked `ebpf.net.TcpFlow.observe`, `UdpFlow.observe`, and GCRA `Buckets.consume` (including CAS contention, clock wrap, burst clamping, and expiry) using `pkg/verify` (`verify.Spec.explore`, bounded state spaces).
   - Added `std.Tape` property-based fuzz tests (with shrinking) for `preverify_insns`, `parse_object`, `parse_btf_types`, and `parse_core_object`.
-  - Added runtime `@budget(max_heap_allocs: 0)` test guards for hot decoding/lookup paths (`VmMap.find_entry`, `parse_btf_types` lookups, CO-RE candidate matching).
+  - Added runtime `@budget(max_heap_allocs: 0)` test guards for hot decoding, lookup, transition, and CO-RE matching paths (`Struct.from_ebpf_bytes` codecs, `udp_flow_step`/`tcp_flow_step`, `decode_insn`/`preverify_opcode`, `core_leaf_compatible`/`core_base_eq`/`bit_window`/`core_leaf_alternate_window`, `VmMap.find_entry`, and `bxdp` `gcra_next_finish` + `Limit`/`DropEvent`/`FlowEvent` decoders).
   - Added Clang ASan/UBSan + `-Wall -Wextra -Werror` C11 bridge harness and `blood test --asan` / `--ubsan` runs for `pkg/ebpf_linux/xdp.c` and `apps/bxdp/output.c` in `.github/workflows/ebpf.yml`.
 
 ### C4. Close `blood lint` Blind Spots — Done
@@ -125,7 +125,7 @@ The highest-leverage changes for making eBPF feel truly native to Blood.
 - **Work:**
   - Widened `AmbientLibc` from `pkg/http/` & `pkg/ui/` to all of `pkg/` and `apps/` (skipping `std/` and test files) and eliminated the last `std.os.Libc` uses in `apps/bxdp/{daemon,tc_cli,sim,main}.blood`.
   - Extended `BoolParamFlag` to flag single boolean mode parameters (`big_endian`, `native`, `is_*`, `*_mode`, excluding setters/toggles) and structs with mutually-exclusive `is_*` boolean flag clusters; migrated `ProgramBuilder.endian` from `to_be: bool` to `endian: Endian`.
-  - Added five semantic lint rules (`manual_errdefer`, `raw_handle_field`, `raw_duration_unit`, `raw_errno_literal`, and whole-branch `test_only_service`) with positive and negative test coverage in `compiler/lint/api_idioms_tests.blood` and zero lint findings across `pkg/binfmt`, `pkg/ebpf`, `pkg/ebpf_linux`, `compiler/asm/bpf`, `compiler/drive/build/bpf.blood`, `compiler/lint`, and `apps/bxdp`.
+  - Added five semantic lint rules (`manual_errdefer`, `raw_handle_field`, `raw_duration_unit`, `raw_errno_literal`, and whole-branch `test_only_service`) with positive and negative test coverage in `compiler/lint/api_idioms_tests.blood` and `ok: 0 lint findings` on `pkg/binfmt/elf64*.blood`, `pkg/ebpf/`, `pkg/ebpf_linux/`, `compiler/asm/bpf/`, `compiler/drive/build/bpf.blood`, `apps/bxdp/`, and the new/modified lint rule files (`compiler/lint/rules.blood`, `compiler/lint/rules/api_idioms.blood`, `compiler/lint/rules/service_wiring.blood`, `compiler/lint/api_idioms_tests.blood`).
   - Added an inline FFI symbol count (`<= 24` total, `0` in `pkg/ebpf/`) and C bridge line count (`<= 499` total, `0` in `pkg/ebpf/`) ratchet plus branch-built `blood-ebpf lint` zero-finding enforcement to `.github/workflows/ebpf.yml`.
 
 ---
