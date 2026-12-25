@@ -1,7 +1,7 @@
 namespace ebpf.net
 
 /// Traffic direction relative to the canonical client-to-service flow key.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum Direction {
     Client,
     Server,
@@ -9,7 +9,7 @@ pub enum Direction {
 
 /// Transition reported by `UdpFlow.observe`.
 /// Ordinals `0..=2` match wire `transition` values (`0` none, `1` new, `2` replied).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum UdpTransition {
     None,
     New,
@@ -44,7 +44,7 @@ pub fn UdpTransition.label(t: UdpTransition) -> str {
 
 /// Tracked TCP flow state encoded in the low 3 bits of `TcpFlowTable` and wire `state` fields.
 /// Ordinals `0..=7` match the stored 3-bit state and wire representation 1-to-1.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum TcpState {
     None,
     Syn,
@@ -127,35 +127,57 @@ pub struct UdpFlowTable {
     pub value: u64
 }
 
+/// Outcome of one pure `udp_flow_step` state transition: the packed map value to store and
+/// the event transition to report (`.None` for timestamp refreshes).
+@derive(Copy, Eq, Show)
+pub struct UdpStep {
+    pub next_word: u64
+    pub transition: UdpTransition
+}
+
+/// Pure single-step state transition for `UdpFlow.observe` (shared by BPF programs and host
+/// model checking). Bit 0 of the packed 64-bit word encodes reply-seen; bits `1..=63` hold
+/// the masked monotonic nanosecond timestamp.
+@overflow(wrap)
+pub fn udp_flow_step(cur: Option<u64>, now_ns: u64, direction: Direction) -> Option<UdpStep> {
+    let now = now_ns & 0xfffffffffffffffeu64
+    let .Some(word) = cur else {
+        if direction is .Server { return .None }
+        return .Some(UdpStep { next_word: now, transition: .New })
+    }
+    let seen = word & 0xfffffffffffffffeu64
+    if seen > now { return .None }
+    let next = now
+    let transition = UdpTransition.None
+    if now - seen >= 30_000_000_000u64 {
+        if direction is .Server { return .None }
+        transition = .New
+    } else {
+        let replied = word & 1u64
+        next = next | replied
+        if direction is .Server && replied == 0u64 {
+            next = next | 1u64
+            transition = .Replied
+        }
+    }
+    .Some(UdpStep { next_word: next, transition })
+}
+
 /// Observe an admitted datagram. Stores last observation in monotonic nanoseconds
 /// with bit zero reserved for reply-seen. Returns `.New` for a new flow, `.Replied`
 /// for its first reply, and `.None` for refreshes, unmatched replies, or contention.
 @overflow(wrap)
 pub fn UdpFlow.observe(key: UdpFlow, direction: Direction) -> UdpTransition needs { ebpf.Clock } {
-    let now = ebpf.Clock.monotonic_ns() & 0xfffffffffffffffeu64
+    let now = ebpf.Clock.monotonic_ns()
     let .Some(cur) = UdpFlowTable.try_get(key) else {
-        if direction is .Server { return .None }
-        return if UdpFlowTable.create(key, now) == 0u64 { .New } else { .None }
+        let .Some(step) = udp_flow_step(.None, now, direction) else { return .None }
+        return if UdpFlowTable.create(key, step.next_word) == 0u64 { step.transition } else { .None }
     }
     let tries = 0u64
     while tries < 3u64 {
-        let seen = cur & 0xfffffffffffffffeu64
-        if seen > now { return .None }
-        let next = now
-        let transition = UdpTransition.None
-        if now - seen >= 30_000_000_000u64 {
-            if direction is .Server { return .None }
-            transition = .New
-        } else {
-            let replied = cur & 1u64
-            next = next | replied
-            if direction is .Server && replied == 0u64 {
-                next = next | 1u64
-                transition = .Replied
-            }
-        }
-        let .Some(actual) = UdpFlowTable.cas(key, cur, next) else { return .None }
-        if actual == cur { return transition }
+        let .Some(step) = udp_flow_step(.Some(cur), now, direction) else { return .None }
+        let .Some(actual) = UdpFlowTable.cas(key, cur, step.next_word) else { return .None }
+        if actual == cur { return step.transition }
         cur = actual
         tries += 1u64
     }
@@ -179,73 +201,93 @@ pub struct TcpFlowTable {
     pub value: u64
 }
 
+/// Outcome of one pure `tcp_flow_step` state transition: the packed map value to store and
+/// the state transition to report (`.None` for timestamp refreshes without state change).
+@derive(Copy, Eq, Show)
+pub struct TcpStep {
+    pub next_word: u64
+    pub transition: TcpState
+}
+
+/// Pure single-step state transition for `TcpFlow.observe` (shared by BPF programs and host
+/// model checking). Low 3 bits encode `TcpState` (`1..=7`); upper 61 bits hold monotonic ns.
+@overflow(wrap)
+pub fn tcp_flow_step(cur: Option<u64>, now_ns: u64, direction: Direction, raw_flags: u8) -> Option<TcpStep> {
+    let now = now_ns & 0xfffffffffffffff8u64
+    let flags = raw_flags & (TCP_FIN | TCP_SYN | TCP_RST | TCP_ACK)
+    let .Some(word) = cur else {
+        if !(direction is .Client) || flags != TCP_SYN { return .None }
+        return .Some(TcpStep { next_word: now | TcpState.Syn.code(), transition: .Syn })
+    }
+    let seen = word & 0xfffffffffffffff8u64
+    if seen > now { return .None }
+    let prior = tcp_state_from_bits(word & 7u64)
+    let next = TcpState.None
+    if prior is .None | .Closed | .Reset || now - seen >= 120_000_000_000u64 {
+        if !(direction is .Client) || flags != TCP_SYN { return .None }
+        prior = .None
+        next = .Syn
+    } else if (flags & TCP_RST) != 0u8 {
+        next = .Reset
+    } else {
+        let syn_ack = TCP_SYN | TCP_ACK
+        let fin_ack = TCP_FIN | TCP_ACK
+        next = match prior {
+            .Syn => if direction is .Client && flags == TCP_SYN {
+                .Syn
+            } else if direction is .Server && flags == syn_ack {
+                .SynAck
+            } else {
+                return .None
+            },
+            .SynAck => if direction is .Server && flags == syn_ack {
+                .SynAck
+            } else if direction is .Client && flags == TCP_ACK {
+                .Established
+            } else {
+                return .None
+            },
+            .Established => if flags == TCP_ACK {
+                .Established
+            } else if flags == fin_ack {
+                if direction is .Client { .ClientFin } else { .ServerFin }
+            } else {
+                return .None
+            },
+            .ClientFin => if flags == TCP_ACK || (direction is .Client && flags == fin_ack) {
+                .ClientFin
+            } else if direction is .Server && flags == fin_ack {
+                .Closed
+            } else {
+                return .None
+            },
+            .ServerFin => if flags == TCP_ACK || (direction is .Server && flags == fin_ack) {
+                .ServerFin
+            } else if direction is .Client && flags == fin_ack {
+                .Closed
+            } else {
+                return .None
+            },
+            .None | .Closed | .Reset => return .None,
+        }
+    }
+    let transition = if prior == next { TcpState.None } else { next }
+    .Some(TcpStep { next_word: now | next.code(), transition })
+}
+
 /// Observe one TCP segment. Low 3 bits encode `TcpState` (`1..=7`); upper bits hold monotonic ns.
 @overflow(wrap)
 pub fn TcpFlow.observe(key: TcpFlow, direction: Direction, raw_flags: u8) -> TcpState needs { ebpf.Clock } {
-    let now = ebpf.Clock.monotonic_ns() & 0xfffffffffffffff8u64
-    let flags = raw_flags & (TCP_FIN | TCP_SYN | TCP_RST | TCP_ACK)
+    let now = ebpf.Clock.monotonic_ns()
     let .Some(cur) = TcpFlowTable.try_get(key) else {
-        if !(direction is .Client) || flags != TCP_SYN { return .None }
-        return if TcpFlowTable.create(key, now | TcpState.Syn.code()) == 0u64 { .Syn } else { .None }
+        let .Some(step) = tcp_flow_step(.None, now, direction, raw_flags) else { return .None }
+        return if TcpFlowTable.create(key, step.next_word) == 0u64 { step.transition } else { .None }
     }
     let tries = 0u64
     while tries < 3u64 {
-        let seen = cur & 0xfffffffffffffff8u64
-        if seen > now { return .None }
-        let prior = tcp_state_from_bits(cur & 7u64)
-        let next = TcpState.None
-        if prior is .Closed | .Reset || now - seen >= 120_000_000_000u64 {
-            if !(direction is .Client) || flags != TCP_SYN { return .None }
-            prior = .None
-            next = .Syn
-        } else if (flags & TCP_RST) != 0u8 {
-            next = .Reset
-        } else {
-            let syn_ack = TCP_SYN | TCP_ACK
-            let fin_ack = TCP_FIN | TCP_ACK
-            next = match prior {
-                .Syn => if direction is .Client && flags == TCP_SYN {
-                    .Syn
-                } else if direction is .Server && flags == syn_ack {
-                    .SynAck
-                } else {
-                    return .None
-                },
-                .SynAck => if direction is .Server && flags == syn_ack {
-                    .SynAck
-                } else if direction is .Client && flags == TCP_ACK {
-                    .Established
-                } else {
-                    return .None
-                },
-                .Established => if flags == TCP_ACK {
-                    .Established
-                } else if flags == fin_ack {
-                    if direction is .Client { .ClientFin } else { .ServerFin }
-                } else {
-                    return .None
-                },
-                .ClientFin => if flags == TCP_ACK || (direction is .Client && flags == fin_ack) {
-                    .ClientFin
-                } else if direction is .Server && flags == fin_ack {
-                    .Closed
-                } else {
-                    return .None
-                },
-                .ServerFin => if flags == TCP_ACK || (direction is .Server && flags == fin_ack) {
-                    .ServerFin
-                } else if direction is .Client && flags == fin_ack {
-                    .Closed
-                } else {
-                    return .None
-                },
-                .None | .Closed | .Reset => return .None,
-            }
-        }
-        let .Some(actual) = TcpFlowTable.cas(key, cur, now | next.code()) else { return .None }
-        if actual == cur {
-            return if prior == next { .None } else { next }
-        }
+        let .Some(step) = tcp_flow_step(.Some(cur), now, direction, raw_flags) else { return .None }
+        let .Some(actual) = TcpFlowTable.cas(key, cur, step.next_word) else { return .None }
+        if actual == cur { return step.transition }
         cur = actual
         tries += 1u64
     }
