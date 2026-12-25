@@ -22,8 +22,17 @@ pub fn BpfResources.new(endian: ebpf.Endian = .Little) -> BpfResources {
 
 priv enum BpfResource {
     Global { name: str, initial: u64 }
-    Ring { name: str, capacity: u32, event_size: u32 }
-    Map { name: str, map_type: ebpf.MapType, op: ebpf.MapOp, max_entries: u32, key_size: u32 }
+    Ring { name: str, capacity: u32, event_size: u32, event_ty: u32 }
+    Map {
+        name: str,
+        map_type: ebpf.MapType,
+        op: ebpf.MapOp,
+        max_entries: u32,
+        key_size: u32,
+        value_size: u32,
+        value_ty: Option<u32>,
+        struct_value: bool,
+    }
     CoreField { root: str, kind: ebpf.CoreReloKind, field: BpfCoreField }
     CoreQuery { root: str, kind: ebpf.CoreReloKind, raw_layout: str, descriptor: ebpf.CoreQueryDescriptor }
 }
@@ -64,6 +73,103 @@ priv fn bpf_option_u64_layout(m: BirModule, mut memo: AbiMemo, ty: u32) -> BpfOp
     opt
 }
 
+priv fn bpf_validate_c_struct_value(m: BirModule, ty: u32, require_copy: bool, label: str) -> u32 fails { BpfLowerError } {
+    if ty.to_u64() >= m.types.len() { fail bpf_resource_error("$label type out of bounds") }
+    let .Struct { def } = m.types[ty.to_u64()] else {
+        fail bpf_resource_error("$label must be a @repr(C) struct")
+    }
+    let idx = struct_at(m, def) ?? fail bpf_resource_error("missing $label struct")
+    let s = m.structs[idx.to_u64()]
+    if !(s.repr is .C) || s.linear || s.fields.len() == 0u64 {
+        fail bpf_resource_error("$label requires a nonempty non-linear @repr(C) struct")
+    }
+    if require_copy && !s.copy {
+        fail BpfLowerError.ForbiddenInEbpf { reason: "$label requires a Copy @repr(C) struct" }
+    }
+    for fld in s.fields {
+        if fld.ty.to_u64() >= m.types.len() {
+            fail bpf_resource_error("$label field type out of bounds")
+        }
+        match m.types[fld.ty.to_u64()] {
+            .Bool => (),
+            .Scalar { scalar } if !is_float(scalar) => (),
+            .Array { elem, len } if elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is .Scalar { scalar: .U8 } && len >= 1u32 && len <= 512u32 => (),
+            _ => fail bpf_resource_error("$label fields must be bool, integer scalars, or [u8; N]"),
+        }
+    }
+    let memo = abi_memo_at(m, .B64)
+    let (sz, _) = bpf_type_size_align(m, mut memo, ty)?
+    if sz == 0u32 || sz > 512u32 {
+        fail bpf_resource_error("$label size must be 1..=512 bytes")
+    }
+    sz
+}
+
+priv fn bpf_struct_has_padding(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool fails { BpfLowerError } {
+    if ty.to_u64() >= m.types.len() { return false }
+    let .Struct { def } = m.types[ty.to_u64()] else { return false }
+    let .Some(idx) = struct_at(m, def) else { return false }
+    let s = m.structs[idx.to_u64()]
+    let (total_sz, _) = bpf_type_size_align(m, mut memo, ty)?
+    let field_sum: u32 = 0u32
+    for fld in s.fields {
+        let (fsz, _) = bpf_type_size_align(m, mut memo, fld.ty)?
+        field_sum += fsz
+    }
+    field_sum < total_sz
+}
+
+priv fn bpf_fn_resource_scratch_bytes(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> u64 fails { BpfLowerError } {
+    let max_sz: u64 = 0u64
+    for block in f.blocks {
+        for inst in block.insts {
+            let .Call { callee, .. } = inst.op else { continue }
+            let .Some(res) = bpf_resource(m, callee)? else { continue }
+            match res {
+                .Ring { event_size, event_ty, .. } => {
+                    if bpf_struct_has_padding(m, mut memo, event_ty)? && event_size.to_u64() > max_sz {
+                        max_sz = event_size.to_u64()
+                    }
+                },
+                .Map { op: .Set | .Create, value_size, value_ty: .Some(vty), .. } => {
+                    if bpf_struct_has_padding(m, mut memo, vty)? && value_size.to_u64() > max_sz {
+                        max_sz = value_size.to_u64()
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    bpf_align_up(max_sz, 8u64)
+}
+
+priv fn bpf_stage_padded_struct(
+    mut pb: ebpf.ProgramBuilder,
+    m: BirModule,
+    mut memo: AbiMemo,
+    src_off: i16,
+    ty: u32,
+    size: u32,
+    scratch_off: i16,
+) fails { BpfLowerError } {
+    let base = scratch_off.to_i32()
+    for i in 0u64..((size.to_u64() + 7u64) / 8u64) {
+        pb.st_imm(.Dw, .R10, (base + (i * 8u64).to_i32()).to_i16(), 0i32)
+    }
+    let .Struct { def } = m.types[ty.to_u64()] else {
+        fail bpf_resource_error("expected struct type when staging padded resource buffer")
+    }
+    let idx = struct_at(m, def) ?? fail bpf_resource_error("missing struct def when staging padded resource buffer")
+    let fields = m.structs[idx.to_u64()].fields
+    let offsets = bpf_field_offsets(m, mut memo, ty)?
+    for i in 0u64..fields.len() {
+        let (fsz, _) = bpf_type_size_align(m, mut memo, fields[i].ty)?
+        if fsz == 0u32 { continue }
+        let foff = offsets[i].to_i32()
+        bpf_emit_stack_copy(mut pb, (base + foff).to_i16(), (src_off.to_i32() + foff).to_i16(), fsz)
+    }
+}
+
 priv fn bpf_map_key_size(m: BirModule, ty: u32, map_type: ebpf.MapType) -> u32 fails { BpfLowerError } {
     if ty.to_u64() >= m.types.len() { fail bpf_resource_error("map key type out of bounds") }
     if map_type is .Array {
@@ -75,18 +181,7 @@ priv fn bpf_map_key_size(m: BirModule, ty: u32, map_type: ebpf.MapType) -> u32 f
     match m.types[ty.to_u64()] {
         .Scalar { scalar: .U32 } => 4u32,
         .Scalar { scalar: .U64 } => 8u32,
-        .Struct { def } => {
-            let idx = struct_at(m, def) ?? fail bpf_resource_error("missing map key struct")
-            if !(m.structs[idx.to_u64()].repr is .C) {
-                fail bpf_resource_error("map key structs require @repr(C)")
-            }
-            let memo = abi_memo_at(m, .B64)
-            let (sz, _) = bpf_type_size_align(m, mut memo, ty)?
-            if sz == 0u32 || sz > 512u32 {
-                fail bpf_resource_error("map key size must be 1..=512 bytes")
-            }
-            sz
-        },
+        .Struct { .. } => bpf_validate_c_struct_value(m, ty, false, "map key")?,
         _ => fail bpf_resource_error("unsupported map key type"),
     }
 }
@@ -111,12 +206,6 @@ priv fn bpf_decode_resource_marker(
     is_option_marker: bool,
 ) -> BpfResource fails { BpfLowerError } {
     if args.len() != 3u64 { fail bpf_resource_error("invalid resource accessor signature") }
-    if is_option_marker {
-        let memo = abi_memo_at(m, .B64)
-        let _ = bpf_option_u64_layout(m, mut memo, f.return_type)?
-    } else if !(m.types[f.return_type.to_u64()] is .Scalar { scalar: .U64 }) {
-        fail bpf_resource_error("invalid resource accessor return type")
-    }
     let name = bpf_const_str_arg(slots, args[0u64], "resource name")?
     let op_raw = bpf_const_u64_arg(numbers, args[1u64], "resource op")?
     let setting = bpf_const_u64_arg(numbers, args[2u64], "resource setting")?
@@ -126,33 +215,28 @@ priv fn bpf_decode_resource_marker(
     }
     match op {
         .Global => {
-            if is_option_marker || f.params.len() != 0u64 {
-                fail bpf_resource_error("global takes no arguments")
+            if is_option_marker || f.params.len() != 0u64 || !(m.types[f.return_type.to_u64()] is .Scalar { scalar: .U64 }) {
+                fail bpf_resource_error("global takes no arguments and returns u64")
             }
             .Global { name, initial: setting }
         },
         .Ring => {
-            if is_option_marker || f.params.len() != 1u64 || setting < 4096u64 || setting > 2147483648u64 || (setting & (setting - 1u64)) != 0u64 {
+            if is_option_marker || f.params.len() != 1u64 || !(m.types[f.return_type.to_u64()] is .Scalar { scalar: .U64 })
+                || setting < 4096u64 || setting > 2147483648u64 || (setting & (setting - 1u64)) != 0u64 {
                 fail bpf_resource_error("invalid ring capacity or event")
             }
-            let .Struct { def } = m.types[f.params[0u64].ty.to_u64()] else {
-                fail bpf_resource_error("expected an event struct")
-            }
-            let index = struct_at(m, def) ?? fail bpf_resource_error("missing event struct")
-            let event = m.structs[index.to_u64()]
-            if !(event.repr is .C) || event.fields.len() == 0u64 || event.fields.len() > 64u64 {
-                fail bpf_resource_error("expected a nonempty @repr(C) event of up to 64 words")
-            }
-            for field in event.fields {
-                if !(m.types[field.ty.to_u64()] is .Scalar { scalar: .U64 }) {
-                    fail bpf_resource_error("expected u64 event fields")
-                }
-            }
-            .Ring { name, capacity: setting.to_u32(), event_size: event.fields.len().to_u32() * 8u32 }
+            let event_ty = f.params[0u64].ty
+            let event_size = bpf_validate_c_struct_value(m, event_ty, false, "ring event")?
+            .Ring { name, capacity: setting.to_u32(), event_size, event_ty }
         },
-        .Map { map_type, op: map_op } => {
+        .Map { map_type, op: map_op, value_size, struct_value } => {
             if is_option_marker != map_op.returns_option() {
                 fail bpf_resource_error("map marker does not match return convention")
+            }
+            if struct_value && (map_op is .Get | .Add | .Cas) {
+                fail BpfLowerError.ForbiddenInEbpf {
+                    reason: "KernelMap.get/add/cas require a u64 map value; use try_get/set/create/delete for struct values",
+                }
             }
             if setting == 0u64 || setting > 4294967295u64 {
                 fail bpf_resource_error("invalid map entry count")
@@ -162,12 +246,39 @@ priv fn bpf_decode_resource_marker(
                 fail bpf_resource_error("wrong parameter count for map operation")
             }
             let key_size = bpf_map_key_size(m, f.params[0u64].ty, map_type)?
-            for pi in 1u64..expected_arity {
-                if !(m.types[f.params[pi].ty.to_u64()] is .Scalar { scalar: .U64 }) {
-                    fail bpf_resource_error("expected u64 value argument for map operation")
+            let value_ty: Option<u32> = .None
+            if is_option_marker {
+                let memo = abi_memo_at(m, .B64)
+                let opt = bpf_option_layout(m, mut memo, f.return_type)?
+                if struct_value {
+                    let actual_sz = bpf_validate_c_struct_value(m, opt.payload_ty, true, "KernelMap value")?
+                    if actual_sz != value_size {
+                        fail bpf_resource_error("map value size mismatch")
+                    }
+                    value_ty = .Some(opt.payload_ty)
+                } else if !(m.types[opt.payload_ty.to_u64()] is .Scalar { scalar: .U64 }) {
+                    fail bpf_resource_error("expected Option<u64> return type")
+                }
+            } else if !(m.types[f.return_type.to_u64()] is .Scalar { scalar: .U64 }) {
+                fail bpf_resource_error("invalid resource accessor return type")
+            }
+            if struct_value {
+                for pi in 1u64..expected_arity {
+                    let pty = f.params[pi].ty
+                    let actual_sz = bpf_validate_c_struct_value(m, pty, true, "KernelMap value")?
+                    if actual_sz != value_size {
+                        fail bpf_resource_error("map value size mismatch")
+                    }
+                    value_ty = .Some(pty)
+                }
+            } else {
+                for pi in 1u64..expected_arity {
+                    if !(m.types[f.params[pi].ty.to_u64()] is .Scalar { scalar: .U64 }) {
+                        fail bpf_resource_error("expected u64 value argument for map operation")
+                    }
                 }
             }
-            .Map { name, map_type, op: map_op, max_entries: setting.to_u32(), key_size }
+            .Map { name, map_type, op: map_op, max_entries: setting.to_u32(), key_size, value_size, value_ty, struct_value }
         },
     }
 }
@@ -209,7 +320,13 @@ priv fn bpf_resource(m: BirModule, callee: u32) -> Option<BpfResource> fails { B
         let slots = Map.new<u32, str>()
         let numbers = Map.new<u32, u64>()
         let found: Option<BpfResource> = .None
+        let needs_none_ret = false
+        let made_none = false
         for inst in block.insts {
+            if bpf_is_noop_op(inst.op) {
+                if inst.op is .DropSlot { slot } && slots.get_view(slot) is .None { return .None }
+                continue
+            }
             match inst.op {
                 .StrConst { dst, value: text } => strings.insert(dst, text.clone()),
                 .Const { dst, value: .Scalar { scalar: .U64, bits } } => numbers.insert(dst, bits),
@@ -219,15 +336,33 @@ priv fn bpf_resource(m: BirModule, callee: u32) -> Option<BpfResource> fails { B
                     let .Some(literal) = strings.get_cloned(src) else { return .None }
                     slots.insert(place.root, literal)
                 },
-                .DropSlot { slot } => if slots.get_view(slot) is .None { return .None },
+                .MakeEnum { dst, variant_idx, fields, .. } => {
+                    if !needs_none_ret || made_none || dst != value || fields.len() != 0u64 {
+                        if found is .Some { fail bpf_resource_error("invalid resource option return constructor") }
+                        return .None
+                    }
+                    let memo = abi_memo_at(m, .B64)
+                    let opt = bpf_option_layout(m, mut memo, f.return_type)?
+                    if variant_idx != opt.none_vi {
+                        fail bpf_resource_error("resource option wrapper must return Option.None")
+                    }
+                    made_none = true
+                },
                 .Call { dst, callee: marker, args } => {
                     let .Some(intr) = bpf_intrinsic(m, marker) else { return .None }
                     let decoded: BpfResource = match intr {
-                        .ResourceMarker | .ResourceOptionMarker => {
+                        .ResourceMarker => {
                             if value != dst || found is .Some {
                                 fail bpf_resource_error("invalid resource accessor signature")
                             }
-                            bpf_decode_resource_marker(m, f, args, slots, numbers, intr is .ResourceOptionMarker)?
+                            bpf_decode_resource_marker(m, f, args, slots, numbers, false)?
+                        },
+                        .ResourceOptionMarker => {
+                            if found is .Some {
+                                fail bpf_resource_error("invalid resource accessor signature")
+                            }
+                            needs_none_ret = true
+                            bpf_decode_resource_marker(m, f, args, slots, numbers, true)?
                         },
                         .TypeMarker => {
                             if value != dst || found is .Some {
@@ -250,6 +385,9 @@ priv fn bpf_resource(m: BirModule, callee: u32) -> Option<BpfResource> fails { B
                     return .None
                 },
             }
+        }
+        if needs_none_ret && !made_none {
+            fail bpf_resource_error("resource option wrapper must return Option.None")
         }
         return found
     }
@@ -401,7 +539,7 @@ priv fn bpf_resource_call(mut pb: ebpf.ProgramBuilder, mut resources: BpfResourc
             pb.ld_const_u64(.R0, name, initial)
             bpf_emit_store_reg(mut pb, fr, dst, .R0)?
         },
-        .Ring { name, capacity, event_size } => {
+        .Ring { name, capacity, event_size, event_ty } => {
             if args.len() != 1u64 { fail bpf_resource_error("wrong argument count for ring") }
             bpf_claim_map(mut resources, ebpf.MapDef {
                 name: name.clone(), map_type: .RingBuf, max_entries: capacity,
@@ -413,19 +551,25 @@ priv fn bpf_resource_call(mut pb: ebpf.ProgramBuilder, mut resources: BpfResourc
                 fail bpf_resource_error("inconsistent event sizes for $name")
             }
             resources.event_sizes.insert(name.clone(), size)
+            let buf_off = if bpf_struct_has_padding(m, mut memo, event_ty)? {
+                bpf_stage_padded_struct(mut pb, m, mut memo, off, event_ty, size, fr.resource_scratch_off)?
+                fr.resource_scratch_off
+            } else {
+                off
+            }
             pb.ld_map_fd(.R1, name)
             pb.mov64_reg(.R2, .R10)
-            pb.add64_imm(.R2, off.to_i32())
+            pb.add64_imm(.R2, buf_off.to_i32())
             pb.mov64_imm(.R3, size.to_i32())
             pb.mov64_imm(.R4, 0i32)
             pb.call_helper(.RingbufOutput)
             bpf_emit_store_reg(mut pb, fr, dst, .R0)?
         },
-        .Map { name, map_type, op, max_entries, key_size } => {
+        .Map { name, map_type, op, max_entries, key_size, value_size, value_ty, struct_value } => {
             if args.len() != op.arity() { fail bpf_resource_error("wrong argument count for map operation") }
             bpf_claim_map(mut resources, ebpf.MapDef {
                 name: name.clone(), map_type, max_entries,
-                key_size, value_size: 8u32,
+                key_size, value_size,
             })?
 
             let (off, size) = bpf_resource_arg(m, mut memo, f, fr, args[0u64])?
@@ -435,21 +579,37 @@ priv fn bpf_resource_call(mut pb: ebpf.ProgramBuilder, mut resources: BpfResourc
             pb.add64_imm(.R2, off.to_i32())
 
             match op {
+                .Delete => {
+                    pb.call_helper(.MapDeleteElem)
+                    bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                },
                 .Set | .Create => {
                     let (val, width) = bpf_resource_arg(m, mut memo, f, fr, args[1u64])?
-                    if width != 8u32 { fail bpf_resource_error("expected an eight-byte value") }
+                    if width != value_size { fail bpf_resource_error("invalid map value size") }
+                    let val_off = if value_ty is .Some(vty) && bpf_struct_has_padding(m, mut memo, vty)? {
+                        bpf_stage_padded_struct(mut pb, m, mut memo, val, vty, value_size, fr.resource_scratch_off)?
+                        fr.resource_scratch_off
+                    } else {
+                        val
+                    }
                     pb.mov64_reg(.R3, .R10)
-                    pb.add64_imm(.R3, val.to_i32())
+                    pb.add64_imm(.R3, val_off.to_i32())
                     pb.mov64_imm(.R4, if op is .Create { ebpf.BPF_NOEXIST.to_i32() } else { ebpf.BPF_ANY.to_i32() })
                     pb.call_helper(.MapUpdateElem)
                     bpf_emit_store_reg(mut pb, fr, dst, .R0)?
                 },
                 .TryGet | .Cas => {
                     let dst_ty = f.reg_types[dst.to_u64()]
-                    let opt = bpf_option_u64_layout(m, mut memo, dst_ty)?
+                    let opt = if op is .Cas {
+                        bpf_option_u64_layout(m, mut memo, dst_ty)?
+                    } else {
+                        bpf_option_layout(m, mut memo, dst_ty)?
+                    }
+                    let (payload_sz, payload_align) = bpf_type_size_align(m, mut memo, opt.payload_ty)?
+                    if payload_sz != value_size { fail bpf_resource_error("map try_get return payload size mismatch") }
                     let tag_sz = ebpf.size_from_bytes(opt.tag_size) ?? fail bpf_resource_error("invalid Option tag width")
                     let base = fr.reg_offs[dst.to_u64()].to_i32()
-                    // Zero entire Option<u64> home (including padding) before lookup so absent keys return .None.
+                    // Zero entire Option<V> home (including padding) before lookup so absent keys return .None.
                     for i in 0u64..((opt.total_size.to_u64() + 7u64) / 8u64) {
                         pb.st_imm(.Dw, .R10, (base + (i * 8u64).to_i32()).to_i16(), 0i32)
                     }
@@ -466,9 +626,11 @@ priv fn bpf_resource_call(mut pb: ebpf.ProgramBuilder, mut resources: BpfResourc
                         bpf_resource_load_u64(mut pb, m, mut memo, f, fr, args[2u64], .R4)?
                         pb.emit(ebpf.Insn.raw(ebpf.BPF_STX | ebpf.BPF_ATOMIC | ebpf.BPF_DW, 6u8, 4u8, 0i16, ebpf.BPF_ATOMIC_CMPXCHG))
                         pb.stx(.Dw, .R10, (base + opt.payload_off).to_i16(), .R0)
-                    } else {
+                    } else if !struct_value {
                         pb.ldx(.Dw, .R0, .R0, 0i16)
                         pb.stx(.Dw, .R10, (base + opt.payload_off).to_i16(), .R0)
+                    } else {
+                        bpf_emit_ptr_to_stack_copy(mut pb, (base + opt.payload_off).to_i16(), .R0, value_size, payload_align)
                     }
                     pb.bind(done)
                 },

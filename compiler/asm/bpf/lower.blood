@@ -76,6 +76,8 @@ priv struct BpfFrame {
     priv total_bytes: u64
     /// Optional 8-byte aligned scratch home for `bpf_probe_read_kernel`.
     priv probe_scratch_off: i16 = 0i16
+    /// Optional 8-byte aligned scratch home for zeroing padding in `@repr(C)` ring/map structs.
+    priv resource_scratch_off: i16 = 0i16
 }
 
 priv fn bpf_is_gpl_license(license: str) -> bool {
@@ -154,12 +156,75 @@ priv fn bpf_is_fieldless_enum(m: BirModule, ty: u32) -> bool {
     bir_copy_fieldless_enum(m.enums[ei.to_u64()])
 }
 
+priv fn bpf_is_fails_result_enum(m: BirModule, def: u32) -> bool {
+    let .Some(ei) = enum_at(m, def) else { return false }
+    let edef = m.enums[ei.to_u64()]
+    if edef.linear || edef.copy || edef.group.len() != 0u64 || !(edef.repr is .Default) || edef.align != 0u32 || edef.variants.len() < 2u64 {
+        return false
+    }
+    if edef.variants[0u64].name != "Ok" || edef.variants[0u64].fields.len() != 1u64 { return false }
+    for i in 1u64..edef.variants.len() {
+        if edef.variants[i].name != "Err_${i}" || edef.variants[i].fields.len() != 1u64 { return false }
+    }
+    for row in m.functions {
+        if row.function.fails is .Some(fen) && fen.def == def { return true }
+    }
+    false
+}
+
+priv fn bpf_validate_copy_error_type(m: BirModule, mut memo: AbiMemo, ty: u32) fails { BpfLowerError } {
+    if ty.to_u64() >= m.types.len() {
+        fail BpfLowerError.UnsupportedType { ty, reason: "error type index out of bounds" }
+    }
+    match m.types[ty.to_u64()] {
+        .Unit | .Bool => (),
+        .Scalar { scalar } => {
+            if is_float(scalar) {
+                fail BpfLowerError.ForbiddenInEbpf { reason: "floating-point error types are forbidden in eBPF" }
+            }
+        },
+        .Struct { def } => {
+            let si = struct_at(m, def) ?? fail BpfLowerError.UnsupportedType { ty, reason: "unknown error struct def" }
+            let s = m.structs[si.to_u64()]
+            if !s.copy || s.linear {
+                fail BpfLowerError.ForbiddenInEbpf { reason: "non-Copy error types are forbidden in eBPF" }
+            }
+            for fld in s.fields {
+                bpf_validate_copy_error_type(m, mut memo, fld.ty)?
+            }
+        },
+        .Enum { def } => {
+            let ei = enum_at(m, def) ?? fail BpfLowerError.UnsupportedType { ty, reason: "unknown error enum def" }
+            let e = m.enums[ei.to_u64()]
+            if !e.copy || e.linear || e.group.len() != 0u64 || has_cells(e, m) {
+                fail BpfLowerError.ForbiddenInEbpf { reason: "non-Copy error types are forbidden in eBPF" }
+            }
+            for v in e.variants {
+                for fld in v.fields {
+                    bpf_validate_copy_error_type(m, mut memo, fld.ty)?
+                }
+            }
+        },
+        .Tuple { items } => {
+            for item in items {
+                bpf_validate_copy_error_type(m, mut memo, item)?
+            }
+        },
+        .Array { elem, .. } => {
+            bpf_validate_copy_error_type(m, mut memo, elem)?
+        },
+        _ => fail BpfLowerError.ForbiddenInEbpf { reason: "non-Copy or heap-backed error types are forbidden in eBPF" },
+    }
+    let _ = bpf_type_size_align(m, mut memo, ty)?
+}
+
 priv fn bpf_validate_enum(m: BirModule, mut memo: AbiMemo, ty: u32, def: u32) -> (u32, EnumLayout) fails { BpfLowerError } {
     let .Some(ei) = enum_at(m, def) else {
         fail BpfLowerError.UnsupportedType { ty, reason: "unknown enum def" }
     }
     let edef = m.enums[ei.to_u64()]
-    if !edef.copy || edef.linear {
+    let is_fails = bpf_is_fails_result_enum(m, def)
+    if !is_fails && (!edef.copy || edef.linear) {
         fail BpfLowerError.UnsupportedType { ty, reason: "only Copy enums are supported in eBPF" }
     }
     if edef.group.len() != 0u64 || has_cells(edef, m) {
@@ -174,9 +239,16 @@ priv fn bpf_validate_enum(m: BirModule, mut memo: AbiMemo, ty: u32, def: u32) ->
     if el.total.size > 512u64 {
         fail BpfLowerError.StackOverflow { needed: el.total.size, limit: 512u64 }
     }
-    for v in edef.variants {
-        for fld in v.fields {
-            let _ = bpf_type_size_align(m, mut memo, fld.ty)?
+    if is_fails {
+        let _ = bpf_type_size_align(m, mut memo, edef.variants[0u64].fields[0u64].ty)?
+        for vi in 1u64..edef.variants.len() {
+            bpf_validate_copy_error_type(m, mut memo, edef.variants[vi].fields[0u64].ty)?
+        }
+    } else {
+        for v in edef.variants {
+            for fld in v.fields {
+                let _ = bpf_type_size_align(m, mut memo, fld.ty)?
+            }
         }
     }
     (ei, el)
@@ -239,13 +311,41 @@ priv fn bpf_type_size_align(m: BirModule, mut memo: AbiMemo, ty: u32) -> (u32, u
             let bytes: u32 = (bit_width(scalar) / 8u64).to_u32()
             (bytes, bytes)
         },
-        .Struct { .. } | .Tuple { .. } | .Array { .. } => {
+        .Struct { def } => {
             let .Some(layout) = type_layout(m, mut memo, ty) else {
                 fail BpfLowerError.UnsupportedType { ty, reason: "could not compute aggregate layout" }
             }
             if layout.size > 512u64 {
                 fail BpfLowerError.StackOverflow { needed: layout.size, limit: 512u64 }
             }
+            let si = struct_at(m, def) ?? fail BpfLowerError.UnsupportedType { ty, reason: "unknown struct def" }
+            for fld in m.structs[si.to_u64()].fields {
+                let _ = bpf_type_size_align(m, mut memo, fld.ty)?
+            }
+            let al: u32 = if layout.align > 8u64 { 8u32 } else if layout.align == 0u64 { 1u32 } else { layout.align.to_u32() }
+            (layout.size.to_u32(), al)
+        },
+        .Tuple { items } => {
+            let .Some(layout) = type_layout(m, mut memo, ty) else {
+                fail BpfLowerError.UnsupportedType { ty, reason: "could not compute aggregate layout" }
+            }
+            if layout.size > 512u64 {
+                fail BpfLowerError.StackOverflow { needed: layout.size, limit: 512u64 }
+            }
+            for item in items {
+                let _ = bpf_type_size_align(m, mut memo, item)?
+            }
+            let al: u32 = if layout.align > 8u64 { 8u32 } else if layout.align == 0u64 { 1u32 } else { layout.align.to_u32() }
+            (layout.size.to_u32(), al)
+        },
+        .Array { elem, .. } => {
+            let .Some(layout) = type_layout(m, mut memo, ty) else {
+                fail BpfLowerError.UnsupportedType { ty, reason: "could not compute aggregate layout" }
+            }
+            if layout.size > 512u64 {
+                fail BpfLowerError.StackOverflow { needed: layout.size, limit: 512u64 }
+            }
+            let _ = bpf_type_size_align(m, mut memo, elem)?
             let al: u32 = if layout.align > 8u64 { 8u32 } else if layout.align == 0u64 { 1u32 } else { layout.align.to_u32() }
             (layout.size.to_u32(), al)
         },
@@ -433,7 +533,7 @@ priv fn bpf_plan_frame_with(
                 }
             }
             match inst.op {
-                .LoadPlace { place, .. } | .LendPlace { place, .. } => {
+                .LoadPlace { place, .. } | .LendPlace { place, .. } | .CheckBounds { place, .. } | .SliceLen { place, .. } => {
                     let si = place.root.to_u64()
                     if si < ns {
                         bpf_bs_set(mut touch[bi], si)
@@ -620,7 +720,19 @@ priv fn bpf_plan_frame_with(
         probe_scratch_off = (-(end.to_i64())).to_i16()
     }
 
-    BpfFrame { slot_offs, slot_sizes, reg_offs, reg_sizes, spills, immediates: immediates.clone(), forwarded: forwarded.clone(), total_bytes, probe_scratch_off }
+    let resource_scratch_off: i16 = 0i16
+    let res_scratch_sz = bpf_fn_resource_scratch_bytes(m, mut memo, f)?
+    if res_scratch_sz > 0u64 {
+        let pos = bpf_align_up(total_bytes, 8u64)
+        let end = pos + res_scratch_sz
+        if end > ebpf.MAX_BPF_STACK.to_u64() {
+            fail BpfLowerError.StackOverflow { needed: end, limit: ebpf.MAX_BPF_STACK.to_u64() }
+        }
+        total_bytes = end
+        resource_scratch_off = (-(end.to_i64())).to_i16()
+    }
+
+    BpfFrame { slot_offs, slot_sizes, reg_offs, reg_sizes, spills, immediates: immediates.clone(), forwarded: forwarded.clone(), total_bytes, probe_scratch_off, resource_scratch_off }
 }
 
 priv fn bpf_arg_reg(i: u64) -> ebpf.Reg {
@@ -713,33 +825,69 @@ priv fn bpf_emit_cmp_jump(
     }
 }
 
+priv fn bpf_off_align(off: i32) -> u32 {
+    let u = if off < 0i32 { (-off).to_u32() } else { off.to_u32() }
+    if (u & 7u32) == 0u32 { 8u32 }
+    else if (u & 3u32) == 0u32 { 4u32 }
+    else if (u & 1u32) == 0u32 { 2u32 }
+    else { 1u32 }
+}
+
+priv fn bpf_copy_step(rem: u32, align_a: u32, align_b: u32) -> (u32, ebpf.Size) {
+    let limit = if align_a < align_b { align_a } else { align_b }
+    if rem >= 8u32 && limit >= 8u32 { (8u32, .Dw) }
+    else if rem >= 4u32 && limit >= 4u32 { (4u32, .W) }
+    else if rem >= 2u32 && limit >= 2u32 { (2u32, .H) }
+    else { (1u32, .B) }
+}
+
 /// Copies `byte_len` bytes on the eBPF stack from `[R10 + src_off]` to `[R10 + dst_off]` using `R6` as scratch.
+/// Uses the largest naturally aligned transfer width at each offset for strict-alignment safety.
 priv fn bpf_emit_stack_copy(mut pb: ebpf.ProgramBuilder, dst_off: i16, src_off: i16, byte_len: u32) {
     let rem: u32 = byte_len
     let off: i32 = 0i32
-    while rem >= 8u32 {
-        pb.ldx(.Dw, .R6, .R10, (src_off.to_i32() + off).to_i16())
-        pb.stx(.Dw, .R10, (dst_off.to_i32() + off).to_i16(), .R6)
-        off += 8i32
-        rem -= 8u32
+    while rem > 0u32 {
+        let d_at = dst_off.to_i32() + off
+        let s_at = src_off.to_i32() + off
+        let (step, sz) = bpf_copy_step(rem, bpf_off_align(d_at), bpf_off_align(s_at))
+        pb.ldx(sz, .R6, .R10, s_at.to_i16())
+        pb.stx(sz, .R10, d_at.to_i16(), .R6)
+        off += step.to_i32()
+        rem -= step
     }
-    while rem >= 4u32 {
-        pb.ldx(.W, .R6, .R10, (src_off.to_i32() + off).to_i16())
-        pb.stx(.W, .R10, (dst_off.to_i32() + off).to_i16(), .R6)
-        off += 4i32
-        rem -= 4u32
+}
+
+/// Copies `byte_len` bytes from `[src_ptr + 0..byte_len]` to `[R10 + dst_off..dst_off + byte_len]` using `R6`.
+priv fn bpf_emit_ptr_to_stack_copy(mut pb: ebpf.ProgramBuilder, dst_off: i16, src_ptr: ebpf.Reg, byte_len: u32, max_align: u32) {
+    let rem: u32 = byte_len
+    let off: i32 = 0i32
+    let eff_align = if max_align == 0u32 { 1u32 } else if max_align > 8u32 { 8u32 } else { max_align }
+    while rem > 0u32 {
+        let d_at = dst_off.to_i32() + off
+        let src_al = bpf_off_align(off)
+        let cap_al = if src_al < eff_align { src_al } else { eff_align }
+        let (step, sz) = bpf_copy_step(rem, bpf_off_align(d_at), cap_al)
+        pb.ldx(sz, .R6, src_ptr, off.to_i16())
+        pb.stx(sz, .R10, d_at.to_i16(), .R6)
+        off += step.to_i32()
+        rem -= step
     }
-    while rem >= 2u32 {
-        pb.ldx(.H, .R6, .R10, (src_off.to_i32() + off).to_i16())
-        pb.stx(.H, .R10, (dst_off.to_i32() + off).to_i16(), .R6)
-        off += 2i32
-        rem -= 2u32
-    }
-    while rem >= 1u32 {
-        pb.ldx(.B, .R6, .R10, (src_off.to_i32() + off).to_i16())
-        pb.stx(.B, .R10, (dst_off.to_i32() + off).to_i16(), .R6)
-        off += 1i32
-        rem -= 1u32
+}
+
+/// Copies `byte_len` bytes from `[R10 + src_off..src_off + byte_len]` to `[dst_ptr + 0..byte_len]` using `R6`.
+priv fn bpf_emit_stack_to_ptr_copy(mut pb: ebpf.ProgramBuilder, dst_ptr: ebpf.Reg, src_off: i16, byte_len: u32, max_align: u32) {
+    let rem: u32 = byte_len
+    let off: i32 = 0i32
+    let eff_align = if max_align == 0u32 { 1u32 } else if max_align > 8u32 { 8u32 } else { max_align }
+    while rem > 0u32 {
+        let s_at = src_off.to_i32() + off
+        let dst_al = bpf_off_align(off)
+        let cap_al = if dst_al < eff_align { dst_al } else { eff_align }
+        let (step, sz) = bpf_copy_step(rem, cap_al, bpf_off_align(s_at))
+        pb.ldx(sz, .R6, .R10, s_at.to_i16())
+        pb.stx(sz, dst_ptr, off.to_i16(), .R6)
+        off += step.to_i32()
+        rem -= step
     }
 }
 
@@ -750,7 +898,15 @@ priv fn bpf_field_offsets(m: BirModule, mut memo: AbiMemo, ty: u32) -> Vec<u64> 
             m.structs[si.to_u64()].fields.len()
         },
         .Tuple { items } => items.len(),
-        _ => fail BpfLowerError.UnsupportedType { ty, reason: "expected struct or tuple for field offset query" },
+        .Array { elem, len } => {
+            let (esz, _) = bpf_type_size_align(m, mut memo, elem)?
+            let offsets: Vec<u64> = Vec.with_capacity<u64>(len.to_u64())
+            for i in 0u64..len.to_u64() {
+                offsets.push(i * esz.to_u64())
+            }
+            return offsets
+        },
+        _ => fail BpfLowerError.UnsupportedType { ty, reason: "expected struct, tuple, or array for field offset query" },
     }
     // Native aggregate layout may reorder fields. Wire order never does.
     let offsets: Vec<u64> = []
@@ -761,7 +917,125 @@ priv fn bpf_field_offsets(m: BirModule, mut memo: AbiMemo, ty: u32) -> Vec<u64> 
     offsets
 }
 
-/// Computes `(stack_offset, byte_size, field_ty)` for a `BirPlace` rooted in a local/param slot with optional struct/tuple field projections.
+@derive(Copy)
+priv enum BpfPlaceAddr {
+    Static { off: i16, size: u32, align: u32, ty: u32 }
+    Dynamic { base_reg: ebpf.Reg, size: u32, align: u32, ty: u32 }
+    Trapped
+}
+
+priv fn bpf_emit_array_bounds_check(mut pb: ebpf.ProgramBuilder, idx_reg: ebpf.Reg, len: u32, trap_lbl: ebpf.Label, mut used_trap: bool) {
+    used_trap = true
+    if len <= 2147483647u32 {
+        pb.jmp_imm(.Jge, idx_reg, len.to_i32(), trap_lbl)
+    } else {
+        bpf_emit_imm64(mut pb, .R4, len.to_u64())
+        pb.jmp_reg(.Jge, idx_reg, .R4, trap_lbl)
+    }
+}
+
+/// Resolves a `BirPlace` with `.Field`, `.Variant`, and constant/dynamic `.Index` projections.
+/// Constant indices fold into static `R10` offsets (trapping if out of bounds); dynamic indices
+/// emit unsigned bounds checks against array length and accumulate the stack address in `R2`.
+priv fn bpf_resolve_place_addr(
+    mut pb: ebpf.ProgramBuilder,
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    fr: BpfFrame,
+    place: BirPlace,
+    trap_lbl: ebpf.Label,
+    mut used_trap: bool,
+) -> BpfPlaceAddr fails { BpfLowerError } {
+    let root_idx = place.root.to_u64()
+    if root_idx >= f.slots.len() {
+        fail BpfLowerError.UnsupportedOp { reason: "slot ${place.root} out of bounds" }
+    }
+    let cur_off: i32 = fr.slot_offs[root_idx].to_i32()
+    let cur_ty: u32 = f.slots[root_idx].ty
+    let is_dynamic = false
+    for proj in place.projections {
+        match proj {
+            .Field { field_idx, field_ty } => {
+                let offs = bpf_field_offsets(m, mut memo, cur_ty)?
+                if field_idx >= offs.len() {
+                    fail BpfLowerError.UnsupportedOp { reason: "field projection ${field_idx} out of bounds" }
+                }
+                let delta = offs[field_idx].to_i32()
+                if is_dynamic {
+                    if delta != 0i32 { pb.add64_imm(.R2, delta) }
+                } else {
+                    cur_off += delta
+                }
+                cur_ty = field_ty
+            },
+            .Variant { variant_idx, field_idx, field_ty } => {
+                let .Some(off) = variant_field_offset(m, mut memo, cur_ty, variant_idx, field_idx) else {
+                    fail BpfLowerError.UnsupportedOp { reason: "variant projection (${variant_idx}, ${field_idx}) out of bounds" }
+                }
+                let delta = off.to_i32()
+                if is_dynamic {
+                    if delta != 0i32 { pb.add64_imm(.R2, delta) }
+                } else {
+                    cur_off += delta
+                }
+                cur_ty = field_ty
+            },
+            .Index { index, elem_ty, .. } => {
+                if cur_ty.to_u64() >= m.types.len() {
+                    fail BpfLowerError.UnsupportedType { ty: cur_ty, reason: "indexed type out of bounds" }
+                }
+                let .Array { elem, len } = m.types[cur_ty.to_u64()] else {
+                    fail BpfLowerError.ForbiddenInEbpf { reason: "dynamic slice or buffer indexing is forbidden in eBPF; use fixed arrays [T; N]" }
+                }
+                let (elem_sz, _) = bpf_type_size_align(m, mut memo, elem)?
+                if index.to_u64() < fr.immediates.len() && fr.immediates[index.to_u64()] is .Some(idx_bits) {
+                    if idx_bits >= len.to_u64() {
+                        used_trap = true
+                        pb.ja(trap_lbl)
+                        return .Trapped
+                    }
+                    let delta = (idx_bits * elem_sz.to_u64()).to_i32()
+                    if is_dynamic {
+                        if delta != 0i32 { pb.add64_imm(.R2, delta) }
+                    } else {
+                        cur_off += delta
+                    }
+                } else {
+                    if !is_dynamic {
+                        pb.mov64_reg(.R2, .R10)
+                        if cur_off != 0i32 { pb.add64_imm(.R2, cur_off) }
+                        is_dynamic = true
+                    }
+                    bpf_emit_load_reg(mut pb, fr, .R3, index)?
+                    bpf_emit_array_bounds_check(mut pb, .R3, len, trap_lbl, mut used_trap)
+                    if elem_sz == 2u32 {
+                        pb.lsh64_imm(.R3, 1i32)
+                    } else if elem_sz == 4u32 {
+                        pb.lsh64_imm(.R3, 2i32)
+                    } else if elem_sz == 8u32 {
+                        pb.lsh64_imm(.R3, 3i32)
+                    } else if elem_sz > 1u32 {
+                        pb.alu64_imm(.Mul, .R3, elem_sz.to_i32())
+                    }
+                    if elem_sz != 0u32 {
+                        pb.add64_reg(.R2, .R3)
+                    }
+                }
+                cur_ty = elem_ty
+            },
+            _ => fail BpfLowerError.UnsupportedOp { reason: "only direct slot, struct/tuple field, enum variant, and fixed-array index projections are supported in eBPF" },
+        }
+    }
+    let (sz, al) = bpf_type_size_align(m, mut memo, cur_ty)?
+    if is_dynamic {
+        .Dynamic { base_reg: .R2, size: sz, align: al, ty: cur_ty }
+    } else {
+        .Static { off: cur_off.to_i16(), size: sz, align: al, ty: cur_ty }
+    }
+}
+
+/// Computes `(stack_offset, byte_size, field_ty)` for a `BirPlace` rooted in a local/param slot with optional static projections.
 priv fn bpf_place_offset_size_ty(m: BirModule, mut memo: AbiMemo, f: BirFunction, fr: BpfFrame, place: BirPlace) -> (i16, u32, u32) fails { BpfLowerError } {
     let root_idx = place.root.to_u64()
     if root_idx >= f.slots.len() {
@@ -786,7 +1060,25 @@ priv fn bpf_place_offset_size_ty(m: BirModule, mut memo: AbiMemo, f: BirFunction
                 cur_off += off.to_i32()
                 cur_ty = field_ty
             },
-            _ => fail BpfLowerError.UnsupportedOp { reason: "only direct slot, struct/tuple field, and enum variant projections are supported in eBPF" },
+            .Index { index, elem_ty, .. } => {
+                let .Array { elem, len } = m.types[cur_ty.to_u64()] else {
+                    fail BpfLowerError.ForbiddenInEbpf { reason: "only fixed-array indexing is supported in eBPF" }
+                }
+                let idx = index.to_u64()
+                if idx >= fr.immediates.len() {
+                    fail BpfLowerError.UnsupportedOp { reason: "dynamic array index cannot be passed directly by place to a BPF resource helper" }
+                }
+                let .Some(k) = fr.immediates[idx] else {
+                    fail BpfLowerError.UnsupportedOp { reason: "dynamic array index cannot be passed directly by place to a BPF resource helper" }
+                }
+                if k >= len.to_u64() {
+                    fail BpfLowerError.UnsupportedOp { reason: "out-of-bounds constant array index passed by place to a BPF resource helper" }
+                }
+                let (elem_sz, _) = bpf_type_size_align(m, mut memo, elem)?
+                cur_off += (k * elem_sz.to_u64()).to_i32()
+                cur_ty = elem_ty
+            },
+            _ => fail BpfLowerError.UnsupportedOp { reason: "only direct slot, struct/tuple field, enum variant, and constant array index projections are supported in eBPF" },
         }
     }
     let (sz, _) = bpf_type_size_align(m, mut memo, cur_ty)?
@@ -890,6 +1182,92 @@ priv fn bpf_resolve_helper_id(m: BirModule, cfg: BpfLowerConfig, callee: u32) ->
     .None
 }
 
+priv fn bpf_baked_const_idx(m: BirModule, const_def: u32) -> Option<u32> {
+    for c in m.consts {
+        if c.def == const_def {
+            if c.baked is .Some(.Value { value: bi }) && bi.to_u64() < m.baked.len() {
+                return .Some(bi)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn bpf_emit_baked_value(
+    mut pb: ebpf.ProgramBuilder,
+    m: BirModule,
+    mut memo: AbiMemo,
+    bi: u32,
+    ty: u32,
+    dst_off: i16,
+) -> bool fails { BpfLowerError } {
+    if bi.to_u64() >= m.baked.len() || ty.to_u64() >= m.types.len() { return false }
+    let (sz, _) = bpf_type_size_align(m, mut memo, ty)?
+    if sz == 0u32 { return true }
+    match m.baked[bi.to_u64()] {
+        .Unit => true,
+        .Bool { value } => {
+            pb.st_imm(.B, .R10, dst_off, if value { 1i32 } else { 0i32 })
+            true
+        },
+        .Scalar { scalar, bits } => {
+            if is_float(scalar) { return false }
+            let cbits = canonical_scalar_bits(scalar, bits)
+            let ssz = ebpf.size_from_bytes(sz) ?? return false
+            let s = cbits.to_i64()
+            if s >= -2147483648i64 && s <= 2147483647i64 {
+                pb.st_imm(ssz, .R10, dst_off, s.to_i32())
+            } else {
+                bpf_emit_imm64(mut pb, .R0, cbits)
+                pb.stx(ssz, .R10, dst_off, .R0)
+            }
+            true
+        },
+        .Array { items } => {
+            let .Array { elem, len } = m.types[ty.to_u64()] else { return false }
+            if items.len() != len.to_u64() { return false }
+            let (esz, _) = bpf_type_size_align(m, mut memo, elem)?
+            for i in 0u64..items.len() {
+                let off = (dst_off.to_i32() + (i * esz.to_u64()).to_i32()).to_i16()
+                if !bpf_emit_baked_value(mut pb, m, mut memo, items[i], elem, off)? { return false }
+            }
+            true
+        },
+        .Tuple { items } => {
+            let .Tuple { items: elem_tys } = m.types[ty.to_u64()] else { return false }
+            if items.len() != elem_tys.len() { return false }
+            for i in 0u64..((sz.to_u64() + 7u64) / 8u64) {
+                pb.st_imm(.Dw, .R10, (dst_off.to_i32() + (i * 8u64).to_i32()).to_i16(), 0i32)
+            }
+            let offs = bpf_field_offsets(m, mut memo, ty)?
+            for i in 0u64..items.len() {
+                let off = (dst_off.to_i32() + offs[i].to_i32()).to_i16()
+                if !bpf_emit_baked_value(mut pb, m, mut memo, items[i], elem_tys[i], off)? { return false }
+            }
+            true
+        },
+        .Struct { def, fields } => {
+            let .Some(si) = struct_at(m, def) else { return false }
+            let sdef = m.structs[si.to_u64()]
+            for i in 0u64..((sz.to_u64() + 7u64) / 8u64) {
+                pb.st_imm(.Dw, .R10, (dst_off.to_i32() + (i * 8u64).to_i32()).to_i16(), 0i32)
+            }
+            let offs = bpf_field_offsets(m, mut memo, ty)?
+            for cf in fields {
+                let found_idx: Option<u64> = for i in 0u64..sdef.fields.len() {
+                    if sdef.fields[i].name == cf.name { break .Some(i) }
+                } else { .None }
+                let .Some(fi) = found_idx else { return false }
+                let off = (dst_off.to_i32() + offs[fi].to_i32()).to_i16()
+                if !bpf_emit_baked_value(mut pb, m, mut memo, cf.value, sdef.fields[fi].ty, off)? { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
 priv fn bpf_baked_scalar(m: BirModule, const_def: u32) -> Option<u64> {
     for c in m.consts {
         if c.def == const_def {
@@ -985,7 +1363,7 @@ priv fn bpf_lower_inst(
     inst: BirInst,
 ) fails { BpfLowerError } {
     match inst.op {
-        .ContractBegin | .ContractEnd | .UnwindBegin | .UnwindEnd | .DropSlot => (),
+        .ContractBegin | .ContractEnd | .UnwindBegin | .UnwindEnd | .DropSlot | .TraceFail => (),
         .Const { dst, value } => {
             if value is .Unit { return }
             if dst.to_u64() < fr.immediates.len() && fr.immediates[dst.to_u64()] is .Some { return }
@@ -1011,6 +1389,11 @@ priv fn bpf_lower_inst(
             } else if bpf_baked_scalar(m, def_hash) is .Some(bits) {
                 bpf_emit_imm64(mut pb, .R0, bits)
                 bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+            } else if bpf_baked_const_idx(m, def_hash) is .Some(bi) {
+                let dty = f.reg_types[dst.to_u64()]
+                if !bpf_emit_baked_value(mut pb, m, mut memo, bi, dty, fr.reg_offs[dst.to_u64()])? {
+                    fail BpfLowerError.UnsupportedOp { reason: "const def ${def_hash} is not a supported eBPF constant" }
+                }
             } else {
                 fail BpfLowerError.UnsupportedOp { reason: "const def ${def_hash} is not baked scalar, map symbol, or rodata global" }
             }
@@ -1027,32 +1410,67 @@ priv fn bpf_lower_inst(
             }
         },
         .LoadPlace { dst, place } => {
-            let (poff, sz, pty) = bpf_place_offset_size_ty(m, mut memo, f, fr, place)?
-            if sz == 0u32 {
-                ()
-            } else if bpf_is_scalar_reg(m, pty) && ebpf.size_from_bytes(sz) is .Some(lsz) {
-                pb.ldx(lsz, .R0, .R10, poff)
-                if m.types[f.reg_types[dst.to_u64()].to_u64()] is .Scalar { scalar } {
-                    bpf_emit_canon_scalar(mut pb, .R0, scalar)
-                }
-                bpf_emit_store_reg(mut pb, fr, dst, .R0)?
-            } else {
-                bpf_emit_stack_copy(mut pb, fr.reg_offs[dst.to_u64()], poff, sz)
+            match bpf_resolve_place_addr(mut pb, m, mut memo, f, fr, place, trap_lbl, mut used_trap)? {
+                .Trapped => (),
+                .Static { off: poff, size: sz, ty: pty, .. } => {
+                    if sz == 0u32 {
+                        ()
+                    } else if bpf_is_scalar_reg(m, pty) && ebpf.size_from_bytes(sz) is .Some(lsz) {
+                        pb.ldx(lsz, .R0, .R10, poff)
+                        if m.types[f.reg_types[dst.to_u64()].to_u64()] is .Scalar { scalar } {
+                            bpf_emit_canon_scalar(mut pb, .R0, scalar)
+                        }
+                        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                    } else {
+                        bpf_emit_stack_copy(mut pb, fr.reg_offs[dst.to_u64()], poff, sz)
+                    }
+                },
+                .Dynamic { base_reg, size: sz, align, ty: pty } => {
+                    if sz == 0u32 {
+                        ()
+                    } else if bpf_is_scalar_reg(m, pty) && ebpf.size_from_bytes(sz) is .Some(lsz) {
+                        pb.ldx(lsz, .R0, base_reg, 0i16)
+                        if m.types[f.reg_types[dst.to_u64()].to_u64()] is .Scalar { scalar } {
+                            bpf_emit_canon_scalar(mut pb, .R0, scalar)
+                        }
+                        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                    } else {
+                        bpf_emit_ptr_to_stack_copy(mut pb, fr.reg_offs[dst.to_u64()], base_reg, sz, align)
+                    }
+                },
             }
         },
         .StorePlace { place, src } => {
-            let (poff, sz, pty) = bpf_place_offset_size_ty(m, mut memo, f, fr, place)?
-            if sz == 0u32 {
-                ()
-            } else if bpf_is_scalar_reg(m, pty) && ebpf.size_from_bytes(sz) is .Some(ssz) {
-                if bpf_i32_imm(fr, src) is .Some(imm) {
-                    pb.st_imm(ssz, .R10, poff, imm)
-                } else {
-                    bpf_emit_load_reg(mut pb, fr, .R0, src)?
-                    pb.stx(ssz, .R10, poff, .R0)
-                }
-            } else {
-                bpf_emit_stack_copy(mut pb, poff, fr.reg_offs[src.to_u64()], sz)
+            match bpf_resolve_place_addr(mut pb, m, mut memo, f, fr, place, trap_lbl, mut used_trap)? {
+                .Trapped => (),
+                .Static { off: poff, size: sz, ty: pty, .. } => {
+                    if sz == 0u32 {
+                        ()
+                    } else if bpf_is_scalar_reg(m, pty) && ebpf.size_from_bytes(sz) is .Some(ssz) {
+                        if bpf_i32_imm(fr, src) is .Some(imm) {
+                            pb.st_imm(ssz, .R10, poff, imm)
+                        } else {
+                            bpf_emit_load_reg(mut pb, fr, .R0, src)?
+                            pb.stx(ssz, .R10, poff, .R0)
+                        }
+                    } else {
+                        bpf_emit_stack_copy(mut pb, poff, fr.reg_offs[src.to_u64()], sz)
+                    }
+                },
+                .Dynamic { base_reg, size: sz, align, ty: pty } => {
+                    if sz == 0u32 {
+                        ()
+                    } else if bpf_is_scalar_reg(m, pty) && ebpf.size_from_bytes(sz) is .Some(ssz) {
+                        if bpf_i32_imm(fr, src) is .Some(imm) {
+                            pb.st_imm(ssz, base_reg, 0i16, imm)
+                        } else {
+                            bpf_emit_load_reg(mut pb, fr, .R0, src)?
+                            pb.stx(ssz, base_reg, 0i16, .R0)
+                        }
+                    } else {
+                        bpf_emit_stack_to_ptr_copy(mut pb, base_reg, fr.reg_offs[src.to_u64()], sz, align)
+                    }
+                },
             }
         },
         .TakeSlot { dst, slot } => {
@@ -1080,10 +1498,82 @@ priv fn bpf_lower_inst(
             if !is_thin_ref {
                 fail BpfLowerError.UnsupportedOp { reason: "only thin stack references are supported in eBPF" }
             }
-            let (poff, _, _) = bpf_place_offset_size_ty(m, mut memo, f, fr, place)?
-            pb.mov64_reg(.R0, .R10)
-            pb.add64_imm(.R0, poff.to_i32())
+            match bpf_resolve_place_addr(mut pb, m, mut memo, f, fr, place, trap_lbl, mut used_trap)? {
+                .Trapped => (),
+                .Static { off: poff, .. } => {
+                    pb.mov64_reg(.R0, .R10)
+                    pb.add64_imm(.R0, poff.to_i32())
+                    bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                },
+                .Dynamic { base_reg, .. } => {
+                    pb.mov64_reg(.R0, base_reg)
+                    bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                },
+            }
+        },
+        .CheckBounds { place, index } => {
+            let leaf_ty: u32 = match bpf_resolve_place_addr(mut pb, m, mut memo, f, fr, place, trap_lbl, mut used_trap)? {
+                .Trapped => return,
+                .Static { ty, .. } | .Dynamic { ty, .. } => ty,
+            }
+            if leaf_ty.to_u64() >= m.types.len() {
+                fail BpfLowerError.UnsupportedType { ty: leaf_ty, reason: "CheckBounds type out of bounds" }
+            }
+            let .Array { len, .. } = m.types[leaf_ty.to_u64()] else {
+                fail BpfLowerError.ForbiddenInEbpf { reason: "CheckBounds on dynamic slice or buffer is forbidden in eBPF" }
+            }
+            if index.to_u64() < fr.immediates.len() && fr.immediates[index.to_u64()] is .Some(idx_bits) {
+                if idx_bits >= len.to_u64() {
+                    used_trap = true
+                    pb.ja(trap_lbl)
+                }
+            } else {
+                bpf_emit_load_reg(mut pb, fr, .R0, index)?
+                bpf_emit_array_bounds_check(mut pb, .R0, len, trap_lbl, mut used_trap)
+            }
+        },
+        .SliceLen { dst, place } => {
+            let leaf_ty = bpf_place_leaf_ty(f, place) ?? fail BpfLowerError.UnsupportedOp { reason: "SliceLen place out of bounds" }
+            if leaf_ty.to_u64() >= m.types.len() {
+                fail BpfLowerError.UnsupportedType { ty: leaf_ty, reason: "SliceLen type out of bounds" }
+            }
+            let .Array { len, .. } = m.types[leaf_ty.to_u64()] else {
+                fail BpfLowerError.ForbiddenInEbpf { reason: "dynamic slice length is forbidden in eBPF" }
+            }
+            bpf_emit_imm64(mut pb, .R0, len.to_u64())
             bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+        },
+        .MakeArrayRepeat { dst, elem_ty, len, elem } => {
+            let (esz, _) = bpf_type_size_align(m, mut memo, elem_ty)?
+            if len == 0u32 || esz == 0u32 { return }
+            let base_off = fr.reg_offs[dst.to_u64()].to_i32()
+            let total_sz = esz.to_u64() * len.to_u64()
+            if total_sz > 512u64 {
+                fail BpfLowerError.StackOverflow { needed: total_sz, limit: 512u64 }
+            }
+            if bpf_is_scalar_reg(m, elem_ty) && ebpf.size_from_bytes(esz) is .Some(ssz) {
+                if bpf_i32_imm(fr, elem) is .Some(imm) {
+                    if imm == 0i32 && total_sz >= 8u64 {
+                        for i in 0u64..((total_sz + 7u64) / 8u64) {
+                            pb.st_imm(.Dw, .R10, (base_off + (i * 8u64).to_i32()).to_i16(), 0i32)
+                        }
+                    } else {
+                        for i in 0u64..len.to_u64() {
+                            pb.st_imm(ssz, .R10, (base_off + (i * esz.to_u64()).to_i32()).to_i16(), imm)
+                        }
+                    }
+                } else {
+                    bpf_emit_load_reg(mut pb, fr, .R0, elem)?
+                    for i in 0u64..len.to_u64() {
+                        pb.stx(ssz, .R10, (base_off + (i * esz.to_u64()).to_i32()).to_i16(), .R0)
+                    }
+                }
+            } else {
+                let src_off = fr.reg_offs[elem.to_u64()]
+                for i in 0u64..len.to_u64() {
+                    bpf_emit_stack_copy(mut pb, (base_off + (i * esz.to_u64()).to_i32()).to_i16(), src_off, esz)
+                }
+            }
         },
         .Unary { dst, ty, op, src } => {
             let sc = bpf_scalar_of_ty(m, ty)?
@@ -1423,10 +1913,10 @@ priv fn bpf_lower_inst(
                 _ => fail BpfLowerError.UnsupportedType { ty: dty, reason: "unsupported enum encoding in eBPF" },
             }
             for i in 0u64..fields.len() {
-                let foff_rel = variant_field_offset(m, mut memo, dty, variant_idx, i) ?? fail BpfLowerError.UnsupportedOp { reason: "missing enum variant field offset" }
-                let foff = (base_off + foff_rel.to_i32()).to_i16()
                 let fsz = fr.reg_sizes[fields[i].to_u64()]
                 if fsz == 0u32 { continue }
+                let foff_rel = variant_field_offset(m, mut memo, dty, variant_idx, i) ?? fail BpfLowerError.UnsupportedOp { reason: "missing enum variant field offset" }
+                let foff = (base_off + foff_rel.to_i32()).to_i16()
                 if bpf_is_scalar_reg(m, f.reg_types[fields[i].to_u64()]) && ebpf.size_from_bytes(fsz) is .Some(ssz) {
                     if bpf_i32_imm(fr, fields[i]) is .Some(imm) {
                         pb.st_imm(ssz, .R10, foff, imm)
@@ -1745,6 +2235,9 @@ priv fn bpf_emit_bir_body(
     cfg: BpfLowerConfig,
     is_entry: bool,
 ) fails { BpfLowerError } {
+    if !(raw_f.fails is .None) {
+        fail BpfLowerError.ForbiddenInEbpf { reason: "fallible entry functions cannot be lowered to eBPF" }
+    }
     if raw_f.params.len() > 5u64 {
         fail BpfLowerError.TooManyParams { count: raw_f.params.len() }
     }
