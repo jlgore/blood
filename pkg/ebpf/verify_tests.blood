@@ -1,0 +1,1259 @@
+/// Verification suite for `pkg/ebpf`:
+/// 1. `pkg/verify` exhaustive model checking + conformance for `TcpFlow` and `UdpFlow`.
+/// 2. `std.Tape` property-based fuzzing (with shrinking) for `preverify_insns` (+ `vm_exec`),
+///    `parse_object`, `parse_btf_types`, and `parse_core_object`.
+/// 3. Runtime `@budget(max_heap_allocs: 0)` guards for hot decoding, lookup, transition, and
+///    CO-RE leaf/candidate matching paths.
+namespace ebpf
+
+// ---------------------------------------------------------------------------
+// 1. Model-checking TcpFlow.observe (`ebpf.net.tcp_flow_step` + CAS loop)
+// ---------------------------------------------------------------------------
+
+priv const TCP_IDLE_NS: u64 = 120_000_000_000u64
+priv const UDP_IDLE_NS: u64 = 30_000_000_000u64
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TcpModelState {
+    priv present: bool
+    priv state: ebpf.net.TcpState
+    priv expired: bool
+    priv last_emitted: ebpf.net.TcpState
+    priv illegal: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TcpModelAct {
+    Segment { dir: ebpf.net.Direction, flags: u8 }
+    AdvanceShort
+    ExpireIdle
+    BackwardsClock { dir: ebpf.net.Direction, flags: u8 }
+    SeedZeroed
+    Contended { dir: ebpf.net.Direction, flags: u8, conflicts: u8 }
+}
+
+@derive(Copy)
+priv struct TcpFlowModel {}
+
+priv fn tcp_is_legal_emission(effective_prior: ebpf.net.TcpState, emitted: ebpf.net.TcpState) -> bool {
+    match (effective_prior, emitted) {
+        (_, .None) => true,
+        (.None, .Syn) => true,
+        (.Syn, .SynAck) | (.Syn, .Reset) => true,
+        (.SynAck, .Established) | (.SynAck, .Reset) => true,
+        (.Established, .ClientFin) | (.Established, .ServerFin) | (.Established, .Reset) => true,
+        (.ClientFin, .Closed) | (.ClientFin, .Reset) => true,
+        (.ServerFin, .Closed) | (.ServerFin, .Reset) => true,
+        _ => false,
+    }
+}
+
+priv fn tcp_reference_step(s: TcpModelState, dir: ebpf.net.Direction, raw_flags: u8) -> TcpModelState {
+    let flags = raw_flags & (ebpf.net.TCP_FIN | ebpf.net.TCP_SYN | ebpf.net.TCP_RST | ebpf.net.TCP_ACK)
+    let syn_ack = ebpf.net.TCP_SYN | ebpf.net.TCP_ACK
+    let fin_ack = ebpf.net.TCP_FIN | ebpf.net.TCP_ACK
+    let effective_prior: ebpf.net.TcpState = if !s.present || s.expired || (s.state is .None | .Closed | .Reset) {
+        .None
+    } else {
+        s.state
+    }
+    if effective_prior is .None {
+        if !(dir is .Client) || flags != ebpf.net.TCP_SYN {
+            return TcpModelState {
+                present: s.present,
+                state: s.state,
+                expired: s.expired,
+                last_emitted: .None,
+                illegal: false,
+            }
+        }
+        return TcpModelState {
+            present: true,
+            state: .Syn,
+            expired: false,
+            last_emitted: .Syn,
+            illegal: !tcp_is_legal_emission(effective_prior, .Syn),
+        }
+    }
+    if (flags & ebpf.net.TCP_RST) != 0u8 {
+        return TcpModelState {
+            present: true,
+            state: .Reset,
+            expired: false,
+            last_emitted: .Reset,
+            illegal: !tcp_is_legal_emission(effective_prior, .Reset),
+        }
+    }
+    let next_state: Option<ebpf.net.TcpState> = match effective_prior {
+        .Syn => if dir is .Client && flags == ebpf.net.TCP_SYN {
+            .Some(.Syn)
+        } else if dir is .Server && flags == syn_ack {
+            .Some(.SynAck)
+        } else {
+            .None
+        },
+        .SynAck => if dir is .Server && flags == syn_ack {
+            .Some(.SynAck)
+        } else if dir is .Client && flags == ebpf.net.TCP_ACK {
+            .Some(.Established)
+        } else {
+            .None
+        },
+        .Established => if flags == ebpf.net.TCP_ACK {
+            .Some(.Established)
+        } else if flags == fin_ack {
+            .Some(if dir is .Client { .ClientFin } else { .ServerFin })
+        } else {
+            .None
+        },
+        .ClientFin => if flags == ebpf.net.TCP_ACK || (dir is .Client && flags == fin_ack) {
+            .Some(.ClientFin)
+        } else if dir is .Server && flags == fin_ack {
+            .Some(.Closed)
+        } else {
+            .None
+        },
+        .ServerFin => if flags == ebpf.net.TCP_ACK || (dir is .Server && flags == fin_ack) {
+            .Some(.ServerFin)
+        } else if dir is .Client && flags == fin_ack {
+            .Some(.Closed)
+        } else {
+            .None
+        },
+        .None | .Closed | .Reset => .None,
+    }
+    let .Some(next) = next_state else {
+        return TcpModelState {
+            present: s.present,
+            state: s.state,
+            expired: s.expired,
+            last_emitted: .None,
+            illegal: false,
+        }
+    }
+    let emitted = if next == effective_prior { ebpf.net.TcpState.None } else { next }
+    TcpModelState {
+        present: true,
+        state: next,
+        expired: false,
+        last_emitted: emitted,
+        illegal: !tcp_is_legal_emission(effective_prior, emitted),
+    }
+}
+
+impl verify.Model<TcpModelState, TcpModelAct> for TcpFlowModel {
+    fn init(_m: Self, mut out: Vec<TcpModelState>) {
+        out.push(TcpModelState {
+            present: false,
+            state: .None,
+            expired: false,
+            last_emitted: .None,
+            illegal: false,
+        })
+    }
+
+    fn actions(_m: Self, s: TcpModelState, mut out: Vec<TcpModelAct>) {
+        let flag_set: [u8; 8] = [
+            0u8,
+            ebpf.net.TCP_SYN,
+            ebpf.net.TCP_SYN | ebpf.net.TCP_ACK,
+            ebpf.net.TCP_ACK,
+            ebpf.net.TCP_FIN,
+            ebpf.net.TCP_FIN | ebpf.net.TCP_ACK,
+            ebpf.net.TCP_RST,
+            ebpf.net.TCP_SYN | ebpf.net.TCP_RST,
+        ]
+        for i in 0u64..8u64 {
+            let f = flag_set[i]
+            out.push(.Segment { dir: .Client, flags: f })
+            out.push(.Segment { dir: .Server, flags: f })
+        }
+        out.push(.AdvanceShort)
+        if s.present && !s.expired {
+            out.push(.ExpireIdle)
+            out.push(.BackwardsClock { dir: .Client, flags: ebpf.net.TCP_SYN })
+            out.push(.BackwardsClock { dir: .Server, flags: ebpf.net.TCP_RST })
+            // Test CAS contention: 1..=2 retries succeed, 3 retries exhaust budget, 4 = evicted.
+            out.push(.Contended { dir: .Client, flags: ebpf.net.TCP_SYN, conflicts: 2u8 })
+            out.push(.Contended { dir: .Client, flags: ebpf.net.TCP_SYN, conflicts: 3u8 })
+            out.push(.Contended { dir: .Server, flags: ebpf.net.TCP_RST, conflicts: 4u8 })
+        }
+        if !s.present {
+            out.push(.SeedZeroed)
+        }
+    }
+
+    fn step(_m: Self, s: TcpModelState, a: TcpModelAct) -> Option<TcpModelState> {
+        match a {
+            .Segment { dir, flags } => .Some(tcp_reference_step(s, dir, flags)),
+            .AdvanceShort => .Some(TcpModelState {
+                present: s.present,
+                state: s.state,
+                expired: s.expired,
+                last_emitted: .None,
+                illegal: false,
+            }),
+            .ExpireIdle => .Some(TcpModelState {
+                present: s.present,
+                state: s.state,
+                expired: s.present,
+                last_emitted: .None,
+                illegal: false,
+            }),
+            .BackwardsClock { .. } => .Some(TcpModelState {
+                present: s.present,
+                state: s.state,
+                expired: s.expired,
+                last_emitted: .None,
+                illegal: false,
+            }),
+            .SeedZeroed => .Some(TcpModelState {
+                present: true,
+                state: .None,
+                expired: false,
+                last_emitted: .None,
+                illegal: false,
+            }),
+            .Contended { dir, flags, conflicts } => {
+                if !s.present { return .None }
+                if conflicts >= 3u8 {
+                    // 3 retries exhausted (or slot evicted when conflicts == 4): fails closed.
+                    .Some(TcpModelState {
+                        present: conflicts != 4u8,
+                        state: if conflicts == 4u8 { .None } else { s.state },
+                        expired: if conflicts == 4u8 { false } else { s.expired },
+                        last_emitted: .None,
+                        illegal: false,
+                    })
+                } else {
+                    .Some(tcp_reference_step(s, dir, flags))
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: TcpModelState, mut broken: Vec<verify.FailureId>) {
+        if s.illegal {
+            broken.push(verify.FailureId.invariant("tcp_flow", .Custom("illegal_state_transition")))
+        }
+        if !s.present && !(s.state is .None) {
+            broken.push(verify.FailureId.invariant("tcp_flow", .Custom("absent_slot_has_state")))
+        }
+    }
+}
+
+impl verify.Named<TcpModelAct> for TcpFlowModel {
+    fn action_name(_m: Self, a: TcpModelAct) -> str {
+        match a {
+            .Segment { dir, flags } => "seg(${dir},${flags})",
+            .AdvanceShort => "advance_short",
+            .ExpireIdle => "expire_idle",
+            .BackwardsClock { .. } => "backwards_clock",
+            .SeedZeroed => "seed_zeroed",
+            .Contended { conflicts, .. } => "contended(${conflicts})",
+        }
+    }
+}
+
+/// Concrete SUT driving `ebpf.net.tcp_flow_step` and the exact 3-try CAS loop on a real packed word.
+@derive(Copy)
+priv struct TcpFlowSut {
+    priv slot: Option<u64>
+    priv now_ns: u64
+    priv last_emitted: ebpf.net.TcpState
+}
+
+priv fn tcp_sut_observe_cas(
+    mut sut: TcpFlowSut,
+    now_ns: u64,
+    dir: ebpf.net.Direction,
+    flags: u8,
+    conflicts: u8,
+) -> ebpf.net.TcpState {
+    let .Some(cur) = sut.slot else {
+        let .Some(step) = ebpf.net.tcp_flow_step(.None, now_ns, dir, flags) else { return .None }
+        sut.slot = .Some(step.next_word)
+        return step.transition
+    }
+    let tries = 0u64
+    let remaining_conflicts = conflicts
+    let cur_now = now_ns
+    while tries < 3u64 {
+        let .Some(step) = ebpf.net.tcp_flow_step(.Some(cur), cur_now, dir, flags) else { return .None }
+        if conflicts == 4u8 {
+            // Simulate concurrent LRU eviction during CAS.
+            sut.slot = .None
+            return .None
+        }
+        if remaining_conflicts > 0u8 {
+            // Simulate another CPU advancing the slot timestamp while keeping state intact.
+            remaining_conflicts -= 1u8
+            cur_now += 8u64
+            sut.now_ns = cur_now
+            let bumped = (cur_now & 0xfffffffffffffff8u64) | (cur & 7u64)
+            sut.slot = .Some(bumped)
+            cur = bumped
+            tries += 1u64
+            continue
+        }
+        sut.slot = .Some(step.next_word)
+        return step.transition
+    }
+    .None
+}
+
+impl verify.Sut<TcpModelState, TcpModelAct> for TcpFlowSut {
+    fn reset(mut sut: Self) {
+        sut.slot = .None
+        sut.now_ns = 1_000_000_000u64
+        sut.last_emitted = .None
+    }
+
+    fn observe(sut: Self) -> TcpModelState {
+        let .Some(word) = sut.slot else {
+            return TcpModelState {
+                present: false,
+                state: .None,
+                expired: false,
+                last_emitted: sut.last_emitted,
+                illegal: false,
+            }
+        }
+        let seen = word & 0xfffffffffffffff8u64
+        let now = sut.now_ns & 0xfffffffffffffff8u64
+        let st = ebpf.net.tcp_state_from_u64(word & 7u64) ?? .None
+        let expired = now >= seen && (now - seen) >= TCP_IDLE_NS
+        TcpModelState {
+            present: true,
+            state: st,
+            expired,
+            last_emitted: sut.last_emitted,
+            illegal: false,
+        }
+    }
+
+    fn apply(mut sut: Self, a: TcpModelAct) fails { verify.Refused } {
+        match a {
+            .Segment { dir, flags } => {
+                sut.last_emitted = tcp_sut_observe_cas(mut sut, sut.now_ns, dir, flags, 0u8)
+            },
+            .AdvanceShort => {
+                // Keep fresh entries below the 120s idle threshold by resetting seen if needed,
+                // or advancing by 8ns (guaranteed < 120s over any finite exploration path).
+                sut.now_ns += 8u64
+                sut.last_emitted = .None
+            },
+            .ExpireIdle => {
+                sut.now_ns += TCP_IDLE_NS
+                sut.last_emitted = .None
+            },
+            .BackwardsClock { dir, flags } => {
+                let back_ns = if sut.now_ns >= 16u64 { sut.now_ns - 16u64 } else { 0u64 }
+                // Ensure `seen > back_ns` whenever slot exists and wasn't already way in the past.
+                let query_ns = match sut.slot {
+                    .Some(w) => {
+                        let seen = w & 0xfffffffffffffff8u64
+                        if seen >= 8u64 { seen - 8u64 } else { back_ns }
+                    },
+                    .None => back_ns,
+                }
+                sut.last_emitted = tcp_sut_observe_cas(mut sut, query_ns, dir, flags, 0u8)
+            },
+            .SeedZeroed => {
+                sut.slot = .Some(sut.now_ns & 0xfffffffffffffff8u64)
+                sut.last_emitted = .None
+            },
+            .Contended { dir, flags, conflicts } => {
+                if sut.slot is .None { fail verify.Refused {} }
+                // On inactive flows `tcp_flow_step` exits before CAS; clear the slot to model concurrent LRU eviction.
+                if conflicts == 4u8 {
+                    let cur = sut.slot ?? 0u64
+                    if ebpf.net.tcp_flow_step(.Some(cur), sut.now_ns, dir, flags) is .None {
+                        sut.slot = .None
+                        sut.last_emitted = .None
+                        return
+                    }
+                }
+                sut.last_emitted = tcp_sut_observe_cas(mut sut, sut.now_ns, dir, flags, conflicts)
+            },
+        }
+    }
+}
+
+test "verify: exhaustive model exploration and conformance of TcpFlow.observe" {
+    let sp = verify.spec<TcpFlowModel, TcpModelState, TcpModelAct>(TcpFlowModel {})
+    let space = sp.explore(.{ name: "tcp_flow_model", deadlock: false })
+    assert space.states_len() >= 16u64
+
+    // Verify all 7 non-None TCP states are reachable in the explored state space.
+    let seen_states = Set.new<u64>()
+    let saw_reopen = false
+    for idx in 0u64..space.states_len() {
+        let .Some(st) = space.get_cloned(idx) else { continue }
+        let _ = seen_states.insert(st.state.code())
+        if st.present && st.state is .Syn && st.last_emitted is .Syn {
+            saw_reopen = true
+        }
+    }
+    for code in 1u64..=7u64 {
+        assert seen_states.contains(code)
+    }
+    assert saw_reopen
+
+    let sut = TcpFlowSut { slot: .None, now_ns: 1_000_000_000u64, last_emitted: .None }
+    sp.conform(space, mut sut, .{ name: "tcp_flow_conform" })
+}
+
+test "verify: TcpFlow.observe property check across extreme timestamps and raw flags" {
+    verify.property(
+        name: "tcp_flow_extreme_timestamps",
+        seed: 0x5443_5046_0001u64,
+        trials: 120u64,
+        shrink_replays: 64u64,
+    ) { mut t =>
+        let now_choice = t.pick(8u64)
+        let now_ns: u64 = match now_choice {
+            0u64 => 0u64,
+            1u64 => 7u64,
+            2u64 => 8u64,
+            3u64 => TCP_IDLE_NS - 8u64,
+            4u64 => TCP_IDLE_NS,
+            5u64 => std.u64.MAX - 16u64,
+            6u64 => std.u64.MAX,
+            _ => t.draw<u64>(),
+        }
+        let cur: Option<u64> = if t.bool() { .None } else {
+            let base_ts: u64 = match t.pick(4u64) {
+                0u64 => 0u64,
+                1u64 => now_ns,
+                2u64 => std.u64.saturating_sub(now_ns, TCP_IDLE_NS),
+                _ => t.draw<u64>(),
+            }
+            let bits = t.pick(8u64)
+            .Some((base_ts & 0xfffffffffffffff8u64) | bits)
+        }
+        let dir: ebpf.net.Direction = if t.bool() { .Client } else { .Server }
+        let raw_flags = t.uint_span(0u64, 255u64).to_u8()
+        let res = ebpf.net.tcp_flow_step(cur, now_ns, dir, raw_flags)
+        let masked_now = now_ns & 0xfffffffffffffff8u64
+        match res {
+            .None => true,
+            .Some(step) => {
+                // Stored timestamp must always equal masked `now_ns`.
+                if (step.next_word & 0xfffffffffffffff8u64) != masked_now { return false }
+                // Stored state bits must always be in 1..=7 (never 0).
+                let next_bits = step.next_word & 7u64
+                if next_bits < 1u64 || next_bits > 7u64 { return false }
+                // Non-None emitted transition must match stored state bits.
+                if !(step.transition is .None) && step.transition.code() != next_bits { return false }
+                // Backwards clock must never produce a step.
+                if cur is .Some(w) && (w & 0xfffffffffffffff8u64) > masked_now { return false }
+                // Absent / zeroed / closed / reset / expired flow may only transition to Syn on Client SYN.
+                let inactive = match cur {
+                    .None => true,
+                    .Some(w) => {
+                        let seen = w & 0xfffffffffffffff8u64
+                        let p = ebpf.net.tcp_state_from_u64(w & 7u64) ?? .None
+                        (p is .None | .Closed | .Reset) || (masked_now - seen >= TCP_IDLE_NS)
+                    },
+                }
+                if inactive {
+                    let flags = raw_flags & (ebpf.net.TCP_FIN | ebpf.net.TCP_SYN | ebpf.net.TCP_RST | ebpf.net.TCP_ACK)
+                    return (dir is .Client) && flags == ebpf.net.TCP_SYN && (step.transition is .Syn)
+                }
+                true
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Model-checking UdpFlow.observe (`ebpf.net.udp_flow_step` + CAS loop)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct UdpModelState {
+    priv present: bool
+    priv replied: bool
+    priv expired: bool
+    priv epoch_replied_emits: u8
+    priv last_emitted: ebpf.net.UdpTransition
+    priv illegal: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UdpModelAct {
+    Datagram { dir: ebpf.net.Direction }
+    AdvanceShort
+    ExpireIdle
+    BackwardsClock { dir: ebpf.net.Direction }
+    Contended { dir: ebpf.net.Direction, conflicts: u8 }
+    ConcurrentReplyRace
+}
+
+@derive(Copy)
+priv struct UdpFlowModel {}
+
+priv fn udp_reference_step(s: UdpModelState, dir: ebpf.net.Direction) -> UdpModelState {
+    if !s.present || s.expired {
+        if dir is .Server {
+            return UdpModelState {
+                present: s.present,
+                replied: s.replied,
+                expired: s.expired,
+                epoch_replied_emits: s.epoch_replied_emits,
+                last_emitted: .None,
+                illegal: false,
+            }
+        }
+        return UdpModelState {
+            present: true,
+            replied: false,
+            expired: false,
+            epoch_replied_emits: 0u8,
+            last_emitted: .New,
+            illegal: false,
+        }
+    }
+    if dir is .Server && !s.replied {
+        return UdpModelState {
+            present: true,
+            replied: true,
+            expired: false,
+            epoch_replied_emits: s.epoch_replied_emits + 1u8,
+            last_emitted: .Replied,
+            illegal: false,
+        }
+    }
+    UdpModelState {
+        present: true,
+        replied: s.replied,
+        expired: false,
+        epoch_replied_emits: s.epoch_replied_emits,
+        last_emitted: .None,
+        illegal: false,
+    }
+}
+
+impl verify.Model<UdpModelState, UdpModelAct> for UdpFlowModel {
+    fn init(_m: Self, mut out: Vec<UdpModelState>) {
+        out.push(UdpModelState {
+            present: false,
+            replied: false,
+            expired: false,
+            epoch_replied_emits: 0u8,
+            last_emitted: .None,
+            illegal: false,
+        })
+    }
+
+    fn actions(_m: Self, s: UdpModelState, mut out: Vec<UdpModelAct>) {
+        out.push(.Datagram { dir: .Client })
+        out.push(.Datagram { dir: .Server })
+        out.push(.AdvanceShort)
+        if s.present && !s.expired {
+            out.push(.ExpireIdle)
+            out.push(.BackwardsClock { dir: .Client })
+            out.push(.BackwardsClock { dir: .Server })
+            out.push(.Contended { dir: .Client, conflicts: 2u8 })
+            out.push(.Contended { dir: .Server, conflicts: 3u8 })
+            if !s.replied {
+                // Concurrent CPU sets `replied = 1` before our CAS retry -> must NOT emit `.Replied`.
+                out.push(.ConcurrentReplyRace)
+            }
+        }
+    }
+
+    fn step(_m: Self, s: UdpModelState, a: UdpModelAct) -> Option<UdpModelState> {
+        match a {
+            .Datagram { dir } => .Some(udp_reference_step(s, dir)),
+            .AdvanceShort => .Some(UdpModelState {
+                present: s.present,
+                replied: s.replied,
+                expired: s.expired,
+                epoch_replied_emits: s.epoch_replied_emits,
+                last_emitted: .None,
+                illegal: false,
+            }),
+            .ExpireIdle => .Some(UdpModelState {
+                present: s.present,
+                replied: s.replied,
+                expired: s.present,
+                epoch_replied_emits: s.epoch_replied_emits,
+                last_emitted: .None,
+                illegal: false,
+            }),
+            .BackwardsClock { .. } => .Some(UdpModelState {
+                present: s.present,
+                replied: s.replied,
+                expired: s.expired,
+                epoch_replied_emits: s.epoch_replied_emits,
+                last_emitted: .None,
+                illegal: false,
+            }),
+            .Contended { dir, conflicts } => {
+                if !s.present { return .None }
+                if conflicts >= 3u8 {
+                    .Some(UdpModelState {
+                        present: s.present,
+                        replied: s.replied,
+                        expired: s.expired,
+                        epoch_replied_emits: s.epoch_replied_emits,
+                        last_emitted: .None,
+                        illegal: false,
+                    })
+                } else {
+                    .Some(udp_reference_step(s, dir))
+                }
+            },
+            .ConcurrentReplyRace => {
+                if !s.present || s.expired || s.replied { return .None }
+                // Winning concurrent CPU transitioned `replied` to true (1 emit); our retry emits `.None`.
+                .Some(UdpModelState {
+                    present: true,
+                    replied: true,
+                    expired: false,
+                    epoch_replied_emits: s.epoch_replied_emits + 1u8,
+                    last_emitted: .None,
+                    illegal: false,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: UdpModelState, mut broken: Vec<verify.FailureId>) {
+        if s.illegal {
+            broken.push(verify.FailureId.invariant("udp_flow", .Custom("illegal_udp_transition")))
+        }
+        if s.epoch_replied_emits > 1u8 {
+            broken.push(verify.FailureId.invariant("udp_flow", .Custom("duplicate_replied_emission")))
+        }
+        if !s.present && (s.replied || s.expired || !(s.last_emitted is .None)) {
+            broken.push(verify.FailureId.invariant("udp_flow", .Custom("absent_udp_slot_corrupt")))
+        }
+    }
+}
+
+impl verify.Named<UdpModelAct> for UdpFlowModel {
+    fn action_name(_m: Self, a: UdpModelAct) -> str {
+        match a {
+            .Datagram { dir } => "dgram(${dir})",
+            .AdvanceShort => "advance_short",
+            .ExpireIdle => "expire_idle",
+            .BackwardsClock { dir } => "backwards(${dir})",
+            .Contended { conflicts, .. } => "contended(${conflicts})",
+            .ConcurrentReplyRace => "concurrent_reply_race",
+        }
+    }
+}
+
+@derive(Copy)
+priv struct UdpFlowSut {
+    priv slot: Option<u64>
+    priv now_ns: u64
+    priv epoch_replied_emits: u8
+    priv last_emitted: ebpf.net.UdpTransition
+}
+
+priv fn udp_sut_observe_cas(
+    mut sut: UdpFlowSut,
+    now_ns: u64,
+    dir: ebpf.net.Direction,
+    conflicts: u8,
+    race_reply: bool,
+) -> ebpf.net.UdpTransition {
+    let .Some(cur) = sut.slot else {
+        let .Some(step) = ebpf.net.udp_flow_step(.None, now_ns, dir) else { return .None }
+        sut.slot = .Some(step.next_word)
+        if step.transition is .New { sut.epoch_replied_emits = 0u8 }
+        return step.transition
+    }
+    let tries = 0u64
+    let rem = conflicts
+    let raced = false
+    let cur_now = now_ns
+    while tries < 3u64 {
+        let .Some(step) = ebpf.net.udp_flow_step(.Some(cur), cur_now, dir) else { return .None }
+        if race_reply && !raced {
+            // Concurrent CPU wins CAS first and sets the replied bit (`cur | 1`).
+            raced = true
+            let winner = (cur_now & 0xfffffffffffffffeu64) | 1u64
+            sut.slot = .Some(winner)
+            sut.epoch_replied_emits += 1u8
+            cur = winner
+            tries += 1u64
+            continue
+        }
+        if rem > 0u8 {
+            rem -= 1u8
+            cur_now += 2u64
+            sut.now_ns = cur_now
+            let bumped = (cur_now & 0xfffffffffffffffeu64) | (cur & 1u64)
+            sut.slot = .Some(bumped)
+            cur = bumped
+            tries += 1u64
+            continue
+        }
+        sut.slot = .Some(step.next_word)
+        if step.transition is .New {
+            sut.epoch_replied_emits = 0u8
+        } else if step.transition is .Replied {
+            sut.epoch_replied_emits += 1u8
+        }
+        return step.transition
+    }
+    .None
+}
+
+impl verify.Sut<UdpModelState, UdpModelAct> for UdpFlowSut {
+    fn reset(mut sut: Self) {
+        sut.slot = .None
+        sut.now_ns = 1_000_000_000u64
+        sut.epoch_replied_emits = 0u8
+        sut.last_emitted = .None
+    }
+
+    fn observe(sut: Self) -> UdpModelState {
+        let .Some(word) = sut.slot else {
+            return UdpModelState {
+                present: false,
+                replied: false,
+                expired: false,
+                epoch_replied_emits: sut.epoch_replied_emits,
+                last_emitted: sut.last_emitted,
+                illegal: false,
+            }
+        }
+        let seen = word & 0xfffffffffffffffeu64
+        let now = sut.now_ns & 0xfffffffffffffffeu64
+        let expired = now >= seen && (now - seen) >= UDP_IDLE_NS
+        UdpModelState {
+            present: true,
+            replied: (word & 1u64) != 0u64,
+            expired,
+            epoch_replied_emits: sut.epoch_replied_emits,
+            last_emitted: sut.last_emitted,
+            illegal: false,
+        }
+    }
+
+    fn apply(mut sut: Self, a: UdpModelAct) fails { verify.Refused } {
+        match a {
+            .Datagram { dir } => {
+                sut.last_emitted = udp_sut_observe_cas(mut sut, sut.now_ns, dir, 0u8, false)
+            },
+            .AdvanceShort => {
+                sut.now_ns += 2u64
+                sut.last_emitted = .None
+            },
+            .ExpireIdle => {
+                sut.now_ns += UDP_IDLE_NS
+                sut.last_emitted = .None
+            },
+            .BackwardsClock { dir } => {
+                let query_ns = match sut.slot {
+                    .Some(w) => {
+                        let seen = w & 0xfffffffffffffffeu64
+                        if seen >= 2u64 { seen - 2u64 } else { 0u64 }
+                    },
+                    .None => 0u64,
+                }
+                sut.last_emitted = udp_sut_observe_cas(mut sut, query_ns, dir, 0u8, false)
+            },
+            .Contended { dir, conflicts } => {
+                if sut.slot is .None { fail verify.Refused {} }
+                sut.last_emitted = udp_sut_observe_cas(mut sut, sut.now_ns, dir, conflicts, false)
+            },
+            .ConcurrentReplyRace => {
+                if sut.slot is .None { fail verify.Refused {} }
+                sut.last_emitted = udp_sut_observe_cas(mut sut, sut.now_ns, .Server, 0u8, true)
+            },
+        }
+    }
+}
+
+test "verify: exhaustive model exploration and conformance of UdpFlow.observe" {
+    let sp = verify.spec<UdpFlowModel, UdpModelState, UdpModelAct>(UdpFlowModel {})
+    let space = sp.explore(.{ name: "udp_flow_model", deadlock: false })
+    assert space.states_len() == 7u64
+
+    let saw_new = false
+    let saw_replied = false
+    let saw_expired = false
+    for idx in 0u64..space.states_len() {
+        let .Some(st) = space.get_cloned(idx) else { continue }
+        if st.last_emitted is .New { saw_new = true }
+        if st.last_emitted is .Replied { saw_replied = true }
+        if st.expired { saw_expired = true }
+    }
+    assert saw_new && saw_replied && saw_expired
+
+    let sut = UdpFlowSut { slot: .None, now_ns: 1_000_000_000u64, epoch_replied_emits: 0u8, last_emitted: .None }
+    sp.conform(space, mut sut, .{ name: "udp_flow_conform" })
+}
+
+test "verify: UdpFlow.observe property check across extreme timestamps" {
+    verify.property(
+        name: "udp_flow_extreme_timestamps",
+        seed: 0x5544_5046_0002u64,
+        trials: 120u64,
+        shrink_replays: 64u64,
+    ) { mut t =>
+        let now_ns: u64 = match t.pick(7u64) {
+            0u64 => 0u64,
+            1u64 => 1u64,
+            2u64 => UDP_IDLE_NS - 2u64,
+            3u64 => UDP_IDLE_NS,
+            4u64 => std.u64.MAX - 2u64,
+            5u64 => std.u64.MAX,
+            _ => t.draw<u64>(),
+        }
+        let cur: Option<u64> = if t.bool() { .None } else { .Some(t.draw<u64>()) }
+        let dir: ebpf.net.Direction = if t.bool() { .Client } else { .Server }
+        let masked_now = now_ns & 0xfffffffffffffffeu64
+        match ebpf.net.udp_flow_step(cur, now_ns, dir) {
+            .None => true,
+            .Some(step) => {
+                if (step.next_word & 0xfffffffffffffffeu64) != masked_now { return false }
+                let next_replied = (step.next_word & 1u64) != 0u64
+                if step.transition is .New && next_replied { return false }
+                if step.transition is .Replied && !next_replied { return false }
+                if cur is .Some(w) && (w & 0xfffffffffffffffeu64) > masked_now { return false }
+                true
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. std.Tape property-based fuzz tests (with shrinking) for untrusted inputs
+// ---------------------------------------------------------------------------
+
+priv fn mutate_bytes(mut t: std.Tape, seed_bytes: [u8]) -> Vec<u8> {
+    let out = seed_bytes.to_vec()
+    let ops = t.uint_span(1u64, 6u64)
+    for _ in 0u64..ops {
+        let kind = t.pick(4u64)
+        if kind == 0u64 && out.len() > 0u64 {
+            // Flip a byte at a random offset.
+            let idx = t.pick(out.len())
+            out[idx] = t.uint_span(0u64, 255u64).to_u8()
+        } else if kind == 1u64 && out.len() >= 4u64 {
+            // Overwrite a 32-bit word with an extreme boundary value.
+            let idx = t.pick(out.len() - 3u64)
+            let v: u32 = match t.pick(5u64) {
+                0u64 => 0u32,
+                1u64 => 1u32,
+                2u64 => 0x7FFF_FFFFu32,
+                3u64 => 0xFFFF_FFFFu32,
+                _ => t.uint_span(0u64, 0xFFFFu64).to_u32(),
+            }
+            out[idx] = (v & 0xFFu32).to_u8()
+            out[idx + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+            out[idx + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+            out[idx + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+        } else if kind == 2u64 && out.len() > 1u64 {
+            // Truncate to a shorter prefix.
+            let new_len = t.pick(out.len())
+            out.truncate(new_len)
+        } else {
+            // Append a few random bytes.
+            let extra = t.bytes(16u64)
+            for b in extra { out.push(b) }
+        }
+    }
+    out
+}
+
+priv fn draw_fuzz_insn(mut t: std.Tape) -> Insn {
+    let mode = t.pick(6u64)
+    if mode == 0u64 {
+        // Totally arbitrary raw instruction.
+        let code = t.uint_span(0u64, 255u64).to_u8()
+        let dst = t.uint_span(0u64, 15u64).to_u8()
+        let src = t.uint_span(0u64, 15u64).to_u8()
+        let off = t.int_span(-1024i64, 1024i64).to_i16()
+        let imm = t.int_span(-64i64, 256i64).to_i32()
+        return Insn.raw(code, dst, src, off, imm)
+    }
+    if mode == 1u64 {
+        // Valid ALU64/ALU32 immediate or register op.
+        let cls = if t.bool() { BPF_ALU64 } else { BPF_ALU }
+        let src_flag = if t.bool() { BPF_X } else { BPF_K }
+        let op = (t.pick(14u64) << 4u64).to_u8()
+        let dst = t.pick(11u64).to_u8()
+        let src = t.pick(11u64).to_u8()
+        let off: i16 = if t.pick(5u64) == 0u64 { 1i16 } else { 0i16 }
+        let imm = t.int_span(-32i64, 64i64).to_i32()
+        return Insn.raw(cls | src_flag | op, dst, src, off, imm)
+    }
+    if mode == 2u64 {
+        // Jump / conditional jump / JA32 / EXIT.
+        let cls = if t.bool() { BPF_JMP } else { BPF_JMP32 }
+        let op_idx = t.pick(14u64)
+        let op = (op_idx << 4u64).to_u8()
+        let src_flag = if op_idx == 0u64 || op_idx == 8u64 || op_idx == 9u64 { 0u8 } else if t.bool() { BPF_X } else { BPF_K }
+        let dst = if cls == BPF_JMP32 && op_idx == 0u64 { 0u8 } else { t.pick(10u64).to_u8() }
+        let src = if cls == BPF_JMP32 && op_idx == 0u64 { 0u8 } else { t.pick(10u64).to_u8() }
+        let off = if cls == BPF_JMP32 && op_idx == 0u64 { 0i16 } else { t.int_span(-8i64, 8i64).to_i16() }
+        let imm = t.int_span(-8i64, 8i64).to_i32()
+        return Insn.raw(cls | src_flag | op, dst, src, off, imm)
+    }
+    if mode == 3u64 {
+        // LD_IMM64 first or second slot.
+        if t.bool() {
+            let dst = t.pick(10u64).to_u8()
+            let src = t.pick(7u64).to_u8()
+            return Insn.raw(BPF_LD | BPF_DW | BPF_IMM, dst, src, 0i16, t.int_span(-16i64, 16i64).to_i32())
+        }
+        return Insn.raw(0u8, 0u8, 0u8, 0i16, t.int_span(-16i64, 16i64).to_i32())
+    }
+    if mode == 4u64 {
+        // Stack/context/packet load/store or atomic RMW.
+        let cls = match t.pick(3u64) {
+            0u64 => BPF_LDX,
+            1u64 => BPF_ST,
+            _ => BPF_STX,
+        }
+        let sz = match t.pick(4u64) {
+            0u64 => BPF_B,
+            1u64 => BPF_H,
+            2u64 => BPF_W,
+            _ => BPF_DW,
+        }
+        let mem_mode = if cls == BPF_STX && t.pick(3u64) == 0u64 { BPF_ATOMIC } else { BPF_MEM }
+        let dst = t.pick(11u64).to_u8()
+        let src = t.pick(11u64).to_u8()
+        let off = t.int_span(-520i64, 32i64).to_i16()
+        let imm: i32 = if mem_mode == BPF_ATOMIC {
+            match t.pick(5u64) {
+                0u64 => BPF_ATOMIC_ADD,
+                1u64 => BPF_ATOMIC_ADD | BPF_ATOMIC_FETCH,
+                2u64 => BPF_ATOMIC_XCHG,
+                3u64 => BPF_ATOMIC_CMPXCHG,
+                _ => t.int_span(0i64, 255i64).to_i32(),
+            }
+        } else {
+            t.int_span(-16i64, 16i64).to_i32()
+        }
+        return Insn.raw(cls | mem_mode | sz, dst, src, off, imm)
+    }
+    // BPF_PSEUDO_CALL or helper call.
+    if t.bool() {
+        Insn.raw(BPF_JMP | JmpOp.Call.code(), 0u8, BPF_PSEUDO_CALL, 0i16, t.int_span(-8i64, 8i64).to_i32())
+    } else {
+        Insn.raw(BPF_JMP | JmpOp.Call.code(), 0u8, 0u8, 0i16, t.int_span(0i64, 140i64).to_i32())
+    }
+}
+
+test "fuzz: preverify_insns and vm_exec never panic on random and mutated instruction streams" {
+    verify.property(
+        name: "preverify_and_vm_fuzz",
+        seed: 0xEB9F_0001_0001u64,
+        trials: 80u64,
+        shrink_replays: 64u64,
+    ) { mut t =>
+        let len = t.uint_span(0u64, 24u64)
+        let insns: Vec<Insn> = Vec.with_capacity<Insn>(len + 1u64)
+        for _ in 0u64..len {
+            insns.push(draw_fuzz_insn(mut t))
+        }
+        // Half the time append a clean `exit` so more streams pass `preverify_insns` and reach `vm_exec`.
+        if t.bool() {
+            insns.push(Insn.raw(BPF_JMP | JmpOp.Exit.code(), 0u8, 0u8, 0i16, 0i32))
+        }
+        // Also exercise unresolved-calls mode (must never panic).
+        let _ = try preverify_insns(insns.view_of(), true)
+        let ver: Result<(), Error> = try preverify_insns(insns.view_of(), false)
+        if ver.is_ok() {
+            let ctx = xdp_ctx(32u64)
+            let pkt = Vec.filled<u8>(32u64, 0xAAu8)
+            let maps: Vec<VmMap> = []
+            let cfg = VmConfig { max_steps: 128u64 }
+            let res: Result<VmResult, Error> = try vm_exec(insns.view_of(), ctx.view_of(), pkt.view_of(), mut maps, cfg)
+            match res {
+                .Ok(r) => r.steps <= 128u64,
+                .Err(.VmFault { .. }) => true,
+                .Err(_) => false,
+            }
+        } else {
+            true
+        }
+    }
+}
+
+priv fn make_seed_elf(endian: Endian) -> Vec<u8> fails { Error } {
+    let p = ProgramBuilder.new("fuzz_prog", "xdp")
+    p.ld_const_u64(.R0, "limit", 2u64)
+    p.exit()
+    let btf = BtfBuilder.new()
+    let _ = btf.add_int("u32", 4u32, false)
+    let ob = ObjectBuilder.new()
+    ob.set_license("GPL")
+    ob.add_program(p.build()?)
+    ob.add_map(MapDef { name: "counts", map_type: .Array, key_size: 4u32, value_size: 8u32, max_entries: 4u32 })
+    ob.add_global_u64("limit", 2u64)
+    ob.set_btf(btf.finish())
+    ob.build_elf(endian)?
+}
+
+test "fuzz: parse_object never panics on random bytes or mutated LE/BE ELF objects" {
+    let seed_le = make_seed_elf(.Little)?
+    let seed_be = make_seed_elf(.Big)?
+    verify.property(
+        name: "parse_object_fuzz",
+        seed: 0xEB9F_0002_0002u64,
+        trials: 64u64,
+        shrink_replays: 64u64,
+    ) { mut t =>
+        let mode = t.pick(4u64)
+        let input: Vec<u8> = if mode == 0u64 {
+            t.bytes(160u64)
+        } else if mode == 1u64 {
+            // ELF magic header + random tail.
+            let body = t.bytes(128u64)
+            let buf: Vec<u8> = [0x7Fu8, 'E', 'L', 'F', 2u8, if t.bool() { 1u8 } else { 2u8 }, 1u8, 0u8]
+            for b in body { buf.push(b) }
+            buf
+        } else if mode == 2u64 {
+            mutate_bytes(mut t, seed_le.view_of())
+        } else {
+            mutate_bytes(mut t, seed_be.view_of())
+        }
+        let _ = try parse_object(input.view_of())
+        true
+    }
+}
+
+priv fn make_seed_btf(endian: Endian) -> Vec<u8> fails { Error } {
+    let b = BtfBuilder.new()
+    let u32_id = b.add_int("u32", 4u32, false)
+    let _ = b.add_ptr(u32_id)
+    let _ = b.add_array(u32_id, u32_id, 4u32)
+    let _ = b.add_struct(StructLayout {
+        name: "FuzzRec",
+        size: 16u32,
+        align: 8u32,
+        fields: [
+            FieldMeta { name: "a", offset: 0u32, size: 4u32, signed: false },
+            FieldMeta { name: "b", offset: 8u32, size: 8u32, signed: true },
+        ],
+    })
+    let _ = b.add_enum("FuzzEnum", [BtfVariant { name: "A", value: 0u64 }, BtfVariant { name: "B", value: 1u64 }], .U32)?
+    b.finish(endian)
+}
+
+test "fuzz: parse_btf_types never panics on random bytes or mutated LE/BE BTF blobs" {
+    let seed_le = make_seed_btf(.Little)?
+    let seed_be = make_seed_btf(.Big)?
+    verify.property(
+        name: "parse_btf_types_fuzz",
+        seed: 0xEB9F_0003_0003u64,
+        trials: 80u64,
+        shrink_replays: 64u64,
+    ) { mut t =>
+        let mode = t.pick(4u64)
+        let input: Vec<u8> = if mode == 0u64 {
+            t.bytes(160u64)
+        } else if mode == 1u64 {
+            // BTF magic (LE or BE) + random header/body.
+            let body = t.bytes(128u64)
+            let buf: Vec<u8> = if t.bool() { [0x9Fu8, 0xEBu8, 1u8, 0u8] } else { [0xEBu8, 0x9Fu8, 1u8, 0u8] }
+            for b in body { buf.push(b) }
+            buf
+        } else if mode == 2u64 {
+            mutate_bytes(mut t, seed_le.view_of())
+        } else {
+            mutate_bytes(mut t, seed_be.view_of())
+        }
+        let _ = try parse_btf_header(input.view_of())
+        let _ = try parse_btf_types(input.view_of())
+        true
+    }
+}
+
+priv fn make_seed_core_pair(endian: Endian) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let layout = StructLayout {
+        name: "CoreSample",
+        size: 8u32,
+        align: 4u32,
+        fields: [
+            FieldMeta { name: "tag", offset: 0u32, size: 4u32, signed: false },
+            FieldMeta { name: "value", offset: 4u32, size: 4u32, signed: false },
+        ],
+    }
+    let local = BtfBuilder.new()
+    let root = local.add_struct(layout)
+    let sec_off = local.intern_str("xdp")
+    let path_off = local.intern_str("0:1")
+    let ext = binfmt.ByteSink.with_capacity(64u64)
+    ext.push_u16_le(BTF_MAGIC)
+    ext.push_u8(1u8)
+    ext.push_u8(0u8)
+    let words: Vec<u32> = [
+        32u32, 0u32, 0u32, 0u32, 0u32, 4u32, 28u32,
+        0u32, 16u32, sec_off, 1u32, 8u32, root, path_off, 0u32,
+    ]
+    for w in words { ext.push_u32_le(w) }
+    let p = ProgramBuilder.new("core_fuzz", "xdp")
+    p.mov64_imm(.R0, 0i32)
+    p.ldx(.W, .R0, .R1, 4i16)
+    p.exit()
+    let ob = ObjectBuilder.new()
+    ob.add_program(p.build()?)
+    ob.set_btf(local.finish())
+    ob.set_btf_ext(ext.into_vec())
+    let elf_bytes = ob.build_elf(endian)?
+
+    let target_builder = BtfBuilder.new()
+    let target_layout = StructLayout {
+        name: "CoreSample",
+        size: 12u32,
+        align: 4u32,
+        fields: [
+            FieldMeta { name: "pad", offset: 0u32, size: 4u32, signed: false },
+            FieldMeta { name: "value", offset: 4u32, size: 4u32, signed: false },
+            FieldMeta { name: "tag", offset: 8u32, size: 4u32, signed: false },
+        ],
+    }
+    let _ = target_builder.add_struct(target_layout)
+    let target_bytes = target_builder.finish(endian)
+    (elf_bytes, target_bytes)
+}
+
+test "fuzz: parse_core_object never panics on random or mutated CO-RE ELF and target BTF" {
+    let (elf_le, tgt_le) = make_seed_core_pair(.Little)?
+    let (elf_be, tgt_be) = make_seed_core_pair(.Big)?
+    verify.property(
+        name: "parse_core_object_fuzz",
+        seed: 0xEB9F_0004_0004u64,
+        trials: 64u64,
+        shrink_replays: 64u64,
+    ) { mut t =>
+        let mode = t.pick(5u64)
+        let (elf_in, tgt_in): (Vec<u8>, Vec<u8>) = if mode == 0u64 {
+            (t.bytes(160u64), t.bytes(128u64))
+        } else if mode == 1u64 {
+            (mutate_bytes(mut t, elf_le.view_of()), tgt_le.clone())
+        } else if mode == 2u64 {
+            (elf_le.clone(), mutate_bytes(mut t, tgt_le.view_of()))
+        } else if mode == 3u64 {
+            (mutate_bytes(mut t, elf_le.view_of()), mutate_bytes(mut t, tgt_le.view_of()))
+        } else {
+            (mutate_bytes(mut t, elf_be.view_of()), mutate_bytes(mut t, tgt_be.view_of()))
+        }
+        let _ = try parse_core_object(elf_in.view_of(), tgt_in.view_of())
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Runtime `@budget(max_heap_allocs: 0)` guards for hot paths
+// ---------------------------------------------------------------------------
+
+@repr(C)
+@derive(Copy, Eq, ebpf.Struct)
+priv struct BudgetEvent {
+    priv src_ip: u32
+    priv dst_port: u16
+    priv flags: u8
+    priv _pad: [u8; 1]
+    priv ts_ns: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_decode_structs(
+    u64_raw: [u8],
+    udp_raw: [u8],
+    tcp_raw: [u8],
+    evt_raw: [u8],
+) -> u64 fails { Error } {
+    let v: u64 = Struct.from_ebpf_bytes<u64>(u64_raw)?
+    let u = ebpf.net.UdpFlow.from_ebpf_bytes(udp_raw)?
+    let tcp = ebpf.net.TcpFlow.from_ebpf_bytes(tcp_raw)?
+    let ev = BudgetEvent.from_ebpf_bytes(evt_raw)?
+    v + u.client.to_u64() + tcp.server_port.to_u64() + ev.ts_ns
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_flow_transitions(now_ns: u64) -> u64 {
+    let u1 = ebpf.net.udp_flow_step(.None, now_ns, .Client)
+    let w1 = match u1 { .Some(s) => s.next_word, .None => 0u64 }
+    let u2 = ebpf.net.udp_flow_step(.Some(w1), now_ns + 100u64, .Server)
+    let w2 = match u2 { .Some(s) => s.next_word, .None => 0u64 }
+
+    let t1 = ebpf.net.tcp_flow_step(.None, now_ns, .Client, ebpf.net.TCP_SYN)
+    let tw1 = match t1 { .Some(s) => s.next_word, .None => 0u64 }
+    let t2 = ebpf.net.tcp_flow_step(.Some(tw1), now_ns + 16u64, .Server, ebpf.net.TCP_SYN | ebpf.net.TCP_ACK)
+    let tw2 = match t2 { .Some(s) => s.next_word, .None => 0u64 }
+    let t3 = ebpf.net.tcp_flow_step(.Some(tw2), now_ns + 32u64, .Client, ebpf.net.TCP_ACK)
+    let tw3 = match t3 { .Some(s) => s.next_word, .None => 0u64 }
+    w2 + tw3
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_insn_decode_and_preverify_opcode(raw: [u8]) -> u64 fails { Error } {
+    let ok_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 8u64 <= raw.len() {
+        let .Some(insn) = decode_insn(raw, i) else { break () }
+        preverify_opcode(insn, i / 8u64)?
+        ok_count += 1u64
+        i += 8u64
+    }
+    ok_count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_core_hot_matching(long_a: str, long_b: str, long_c: str) -> bool {
+    let int_k = CoreLeafKind.Int { signed: false, flexible: false }
+    let bf_k = CoreLeafKind.Bitfield { signed: false, bit_offset: 3u32, bit_size: 5u32 }
+    let ptr_k = CoreLeafKind.Pointer
+    let compat = core_leaf_compatible(int_k, bf_k) && !core_leaf_compatible(int_k, ptr_k) && core_leaf_compatible(bf_k, bf_k)
+    let names = core_base_eq(long_a, long_b) && !core_base_eq(long_a, long_c)
+    let win = bit_window(11u32, 5u32, 4u32, 16u32) is .Some(_)
+    let leaf = CoreLeaf { offset: 0u32, size: 4u32, kind: bf_k, endian: .Little }
+    let alt = core_leaf_alternate_window(leaf, .FieldByteSize, 4u64) && !core_leaf_alternate_window(leaf, .FieldByteSize, 3u64)
+    compat && names && win && alt
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_vm_map_find_entry(arr_map: VmMap, hash_map: VmMap, arr_key: [u8], hash_key: [u8]) -> u64 {
+    let a = arr_map.find_entry(arr_key) ?? 999u64
+    let h = hash_map.find_entry(hash_key) ?? 999u64
+    a + h
+}
+
+test "zero-allocation @budget contracts hold on ebpf hot decode, transition, and CO-RE paths" {
+    let u64_bytes = Struct.to_ebpf_bytes<u64>(42u64)
+    let udp_bytes = (ebpf.net.UdpFlow { client: 1u32, server: 2u32, client_port: 1000u16, server_port: 9000u16 }).to_ebpf_bytes()
+    let tcp_bytes = (ebpf.net.TcpFlow { client: 3u32, server: 4u32, client_port: 2000u16, server_port: 443u16 }).to_ebpf_bytes()
+    let evt_bytes = (BudgetEvent { src_ip: 7u32, dst_port: 80u16, flags: 1u8, _pad: [0u8], ts_ns: 99u64 }).to_ebpf_bytes()
+    assert budget_decode_structs(u64_bytes.view_of(), udp_bytes.view_of(), tcp_bytes.view_of(), evt_bytes.view_of())? == (42u64 + 1u64 + 443u64 + 99u64)
+
+    assert budget_flow_transitions(1_000_000_000u64) > 0u64
+
+    let pb = ProgramBuilder.new("budget_insns", "xdp")
+    pb.mov64_imm(.R0, XDP_PASS)
+    pb.alu64_imm(.Add, .R0, 1i32)
+    pb.ldx(.W, .R2, .R1, 0i16)
+    pb.atomic_add64(.R10, -8i16, .R0)
+    pb.exit()
+    let prog = pb.build()?
+    let raw_insns = prog.to_bytes()
+    assert budget_insn_decode_and_preverify_opcode(raw_insns.view_of())? == prog.insn_count()
+
+    // Use >23-byte heap-backed strings with CO-RE flavor suffixes (`___...`) so any accidental clone/split trips @budget.
+    let long_a = "linux_kernel_very_long_struct_name___v6_12_flavor"
+    let long_b = "linux_kernel_very_long_struct_name___v5_15_compat"
+    let long_c = "linux_kernel_very_long_other_name___v6_12_flavor"
+    assert budget_core_hot_matching(long_a, long_b, long_c)
+
+    let arr_map = VmMap.new(1i32, MapDef { name: "arr", map_type: .Array, key_size: 4u32, value_size: 8u32, max_entries: 4u32 })
+    let hash_map = VmMap.new(2i32, MapDef { name: "h", map_type: .Hash, key_size: 4u32, value_size: 8u32, max_entries: 4u32 })
+    let arr_key = Struct.to_ebpf_bytes<u32>(2u32)
+    let hash_key = Struct.to_ebpf_bytes<u32>(77u32)
+    let val = Struct.to_ebpf_bytes<u64>(555u64)
+    assert hash_map.update(hash_key.view_of(), val.view_of(), BPF_ANY) == 0i64
+    assert budget_vm_map_find_entry(arr_map, hash_map, arr_key.view_of(), hash_key.view_of()) == 2u64
+}

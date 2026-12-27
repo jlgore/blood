@@ -97,44 +97,36 @@ The highest-leverage changes for making eBPF feel truly native to Blood.
 
 ---
 
-## Phase C — Compiler Lowering, Verification & Linter Upgrades
+## Phase C — Compiler Lowering, Verification & Linter Upgrades (Done)
 
-### C1. Lower Small `Copy` Payload Enums (`Option<T>`) in `compiler/asm/bpf/`
-- **Targets:** `compiler/asm/bpf/lower.blood`, `pkg/ebpf/{packet,header,resources}.blood`
+### C1. Lower Small `Copy` Payload Enums (`Option<T>`) in `compiler/asm/bpf/` — Done
+- **Targets:** `compiler/asm/bpf/{lower,inline,opt,packet,resources}.blood`, `pkg/ebpf/{packet,header,resources,effects,flow,intrinsic}.blood`, `apps/bxdp/{firewall,packet,tcp}.blood`
 - **Work:**
-  - Extend `bpf_type_size_align` and enum lowering in `compiler/asm/bpf/lower.blood` to lower stack-allocated `Copy` tagged unions (discriminant + payload within the 512-byte stack budget).
-  - Migrate BPF APIs off C sentinels and flag structs:
-    - `xdp_u8/be16/be32` -> `Option<u8>` / `Option<u16>` / `Option<u32>` (retire `XDP_MISSING`)
-    - `KernelMap.try_get` / `cas` -> `Option<u64>` (retire `MapRead { found, value }`)
-    - `Header.read` / `take` -> `Option<T>` (retire `T.Decoded { valid, next, ... }`)
+  - Extended `bpf_type_size_align` and enum lowering in `compiler/asm/bpf/lower.blood` to lower stack-allocated `Copy` tagged unions (discriminant + payload within the 512-byte BPF stack budget), including `Option<T>`, `Result<T, E>`, and field-carrying `Copy` enums.
+  - Migrated BPF APIs off C sentinels and validity-flag structs: `xdp_u8/be16/be32` -> `Option<u8>` / `Option<u16>` / `Option<u32>` (retired `XDP_MISSING`), `KernelMap.try_get` / `cas` -> `Option<u64>` (retired `MapRead`), and `Header.read` / `take` -> `Option<T>` (retired `T.Decoded`).
 
-### C2. Lower `Copy`-Error `fails { E }`, Array Indexing, and Struct Map/Ring Values
-- **Targets:** `compiler/asm/bpf/{lower,inline,resources}.blood`, `pkg/ebpf/{resources,protocol}.blood`
+### C2. Lower `Copy`-Error `fails { E }`, Array Indexing, and Struct Map/Ring Values — Done
+- **Targets:** `compiler/asm/bpf/{lower,inline,opt,packet,resources}.blood`, `pkg/ebpf/{resources,header,protocol,intrinsic}.blood`, `apps/bxdp/{firewall,packet,daemon,sim,differential,firewall_demo}.blood`
 - **Work:**
-  - Lower `fails { E }` (when `E` is small `Copy`) as an early-return tagged result inside BPF functions so packet parsers compose with `?` and `try { ... } catch { Truncated => .Pass }`.
-  - Lower bounds-checked fixed array indexing (`[u8; 6]`) so `Ethernet` uses real MAC arrays instead of `dst_hi: u32, dst_lo: u16`.
-  - Allow `@repr(C)` `Copy` struct values in `KernelMap` and mixed-width `@repr(C)` fields in `Ring` (replacing `u64`-only restrictions and eliminating `(burst << 32) | rate` manual bit-packing).
+  - Lowered `fails { E }` (for small `Copy` error types) as early-return tagged results inside BPF functions so packet parsers compose with `?` and `try { ... } catch { Truncated => .Pass }` while preserving fail-closed rejection on fallible BPF entry functions.
+  - Lowered bounds-checked fixed array indexing (`[u8; N]`) so `Ethernet` uses real `[u8; 6]` MAC arrays instead of split `dst_hi: u32, dst_lo: u16` fields.
+  - Enabled `@repr(C)` `Copy` struct values in `KernelMap` and mixed-width `@repr(C)` fields in `Ring` (`Limit { rate, burst }`, `DropEvent`, `FlowEvent`), eliminating `u64`-only restrictions and manual `(burst << 32) | rate` bit-packing.
 
-### C3. Lean Into Blood's Verification Stack & C Sanitizer CI
-- **Targets:** `pkg/ebpf/*_tests.blood`, `apps/bxdp/*_tests.blood`, `.github/workflows/ebpf.yml`
+### C3. Lean Into Blood's Verification Stack & C Sanitizer CI — Done
+- **Targets:** `pkg/ebpf/{verify_tests,flow,core}.blood`, `apps/bxdp/{verify_tests,firewall}.blood`, `.github/workflows/ebpf.yml`
 - **Work:**
-  - Model-check `ebpf.net.TcpFlow.observe`, `UdpFlow.observe`, and GCRA `Buckets.consume` (including CAS contention and clock wrap/expiry) using `pkg/verify`.
-  - Add `std.Tape` property-based fuzz tests (with shrinking) for `preverify_insns`, `parse_object`, `parse_btf_types`, and `parse_core_object`.
-  - Add runtime `@budget(max_heap_allocs: 0)` test guards for hot decoding/lookup paths and CO-RE candidate matching.
-  - Add Clang ASan/UBSan + `-Wall -Wextra -Werror` compilation/test step for `pkg/ebpf_linux/xdp.c` and `apps/bxdp/output.c` in `.github/workflows/ebpf.yml`.
+  - Model-checked `ebpf.net.TcpFlow.observe`, `UdpFlow.observe`, and GCRA `Buckets.consume` (including CAS contention, clock wrap, burst clamping, and expiry) using `pkg/verify` (`verify.Spec.explore`, bounded state spaces).
+  - Added `std.Tape` property-based fuzz tests (with shrinking) for `preverify_insns`, `parse_object`, `parse_btf_types`, and `parse_core_object`.
+  - Added runtime `@budget(max_heap_allocs: 0)` test guards for hot decoding, lookup, transition, and CO-RE matching paths (`Struct.from_ebpf_bytes` codecs, `udp_flow_step`/`tcp_flow_step`, `decode_insn`/`preverify_opcode`, `core_leaf_compatible`/`core_base_eq`/`bit_window`/`core_leaf_alternate_window`, `VmMap.find_entry`, and `bxdp` `gcra_next_finish` + `Limit`/`DropEvent`/`FlowEvent` decoders).
+  - Added Clang ASan/UBSan + `-Wall -Wextra -Werror` C11 bridge harness and `blood test --asan` / `--ubsan` runs for `pkg/ebpf_linux/xdp.c` and `apps/bxdp/output.c` in `.github/workflows/ebpf.yml`.
 
-### C4. Close `blood lint` Blind Spots
-- **Targets:** `compiler/lint/{types,rules,idiom_rules}.blood`
+### C4. Close `blood lint` Blind Spots — Done
+- **Targets:** `compiler/lint/{types,rules,lint_tests,api_idioms_tests}.blood`, `compiler/lint/rules/{api_idioms,service_wiring}.blood`, `compiler/drive/lint/{graph,run}.blood`, `pkg/ebpf/{asm,vm,loader}.blood`, `apps/bxdp/{daemon,tc_cli,sim,main}.blood`, `.github/workflows/ebpf.yml`
 - **Work:**
-  - Widen `AmbientLibc` from `pkg/http/` & `pkg/ui/` to all of `pkg/` and `apps/`.
-  - Extend `BoolParamFlag` to flag single boolean mode params on public APIs and mutually exclusive boolean struct fields.
-  - Add semantic lint rules for:
-    - `try { ... } catch { e => { cleanup(); fail e } }` where `errdefer` applies
-    - Raw integer FD / handle fields in non-`linear` structs
-    - Raw unit-suffixed numeric params (`*_ms`, `*_ns`, `*_sec`) where `std.time.Duration` applies
-    - Hardcoded negative/positive errno integer matches
-    - Whole-branch warning when a `service` has only test layers while production paths bypass it
-  - Add a CI ratchet on `ffi` symbol counts and `.c` line counts outside `std/`/runtime.
+  - Widened `AmbientLibc` from `pkg/http/` & `pkg/ui/` to all of `pkg/` and `apps/` (skipping `std/` and test files) and eliminated the last `std.os.Libc` uses in `apps/bxdp/{daemon,tc_cli,sim,main}.blood`.
+  - Extended `BoolParamFlag` to flag single boolean mode parameters (`big_endian`, `native`, `is_*`, `*_mode`, excluding setters/toggles) and structs with mutually-exclusive `is_*` boolean flag clusters; migrated `ProgramBuilder.endian` from `to_be: bool` to `endian: Endian`.
+  - Added five semantic lint rules (`manual_errdefer`, `raw_handle_field`, `raw_duration_unit`, `raw_errno_literal`, and whole-branch `test_only_service`) with positive and negative test coverage in `compiler/lint/api_idioms_tests.blood` and `ok: 0 lint findings` on `pkg/binfmt/elf64*.blood`, `pkg/ebpf/`, `pkg/ebpf_linux/`, `compiler/asm/bpf/`, `compiler/drive/build/bpf.blood`, `apps/bxdp/`, and the new/modified lint rule files (`compiler/lint/rules.blood`, `compiler/lint/rules/api_idioms.blood`, `compiler/lint/rules/service_wiring.blood`, `compiler/lint/api_idioms_tests.blood`).
+  - Added an inline FFI symbol count (`<= 24` total, `0` in `pkg/ebpf/`) and C bridge line count (`<= 499` total, `0` in `pkg/ebpf/`) ratchet plus branch-built `blood-ebpf lint` zero-finding enforcement to `.github/workflows/ebpf.yml`.
 
 ---
 

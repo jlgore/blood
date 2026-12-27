@@ -136,12 +136,12 @@ the filter to an interface.
 
 Offsets are unsigned byte counts from the start of the Ethernet frame.
 `ebpf.xdp_len()` returns the linear packet length. `ebpf.xdp_u8(offset)`,
-`ebpf.xdp_be16(offset)` and `ebpf.xdp_be32(offset)` return a zero-extended
-`u64` in host order. A read past the packet or beyond the first 65,535 bytes
-returns `ebpf.XDP_MISSING` (2^32). Check for that value before narrowing or
-masking a result. The compiler restricts these calls to XDP and TC classifiers,
-bounds the offset before pointer addition, checks the end of the full read
-against `data_end`, and uses byte loads for unaligned fields.
+`ebpf.xdp_be16(offset)` and `ebpf.xdp_be32(offset)` return `Option<u8>`,
+`Option<u16>` and `Option<u32>` in host order, yielding `.None` when the read
+passes the packet end or the first 65,535 bytes. The compiler restricts these
+calls to XDP and TC classifiers, bounds the offset before pointer addition,
+checks the end of the full read against `data_end`, and uses byte loads for
+unaligned fields.
 
 Direct host calls model an empty frame. To run generated code in the VM,
 pass `ebpf.xdp_ctx(frame.len())` as the context and the same frame as the
@@ -155,20 +155,17 @@ absolute reads and cursor reads. The same methods work on custom headers.
 
 ```blood
 let cursor = ebpf.Cursor {}
-let eth = ebpf.net.Ethernet.take(mut cursor)
-if !eth.valid { return 2u32 }
-if eth.ether_type != 0x0800u16 { return 2u32 }
-let ip = ebpf.net.Ipv4.take(mut cursor)
-if !ip.valid { return 2u32 }
+let .Some(eth) = ebpf.net.Ethernet.take(mut cursor) else { return .Pass }
+if eth.ether_type != 0x0800u16 { return .Pass }
+let .Some(ip) = ebpf.net.Ipv4.take(mut cursor) else { return .Pass }
 ```
 
 A cursor starts at byte zero unless initialized with an explicit `offset`.
-A successful `take` advances it to the end of the fixed header. Failure
-returns an invalid, zeroed result and leaves the cursor unchanged.
-Check `valid` before continuing. A successful read establishes byte
-availability only. Validate lengths, protocol identifiers and fragmentation
-before interpreting the next header. For example, IPv4 IHL and TCP data
-offset include options in units of four bytes.
+A successful `take` returns `.Some(header)` and advances the cursor to the end
+of the fixed header. Failure returns `.None` and leaves the cursor unchanged.
+A successful read establishes byte availability only. Validate lengths, protocol
+identifiers and fragmentation before interpreting the next header. For example,
+IPv4 IHL and TCP data offset include options in units of four bytes.
 
 The second example, `bxdp.vlan_filter`, matches one 802.1Q tag followed by
 IPv6 and either TCP destination port 9000 or an ICMPv6 echo request.
@@ -194,18 +191,17 @@ pub struct Udp {
 ```
 
 Use `Udp.read(offset)` at the transport header offset in a real frame.
-It returns `Udp.Decoded` with the declared fields, `valid: bool`, and
-`next: u32` (the absolute byte offset immediately after the fixed header).
-A single range check covers the header before any packet bytes are read.
-On failure all fields are zero and `valid` is false. Check it before
-using `next`. Host calls also return the invalid result.
+It returns `Option<Udp>` with the declared fields decoded in host byte order.
+A single range check covers the header before any packet bytes are read;
+truncated frames and host calls return `.None`.
 
-The derive accepts nonempty structs of plain, required `u8`, `u16` and `u32` fields.
-The names `valid` and `next` are reserved. The backend supports the
-`xdp` section and the same 65,535-byte range as scalar reads. The decoded
-values and other locals must fit the BPF stack. Variable-length options,
-protocol lengths and checksums remain the caller's responsibility.
-The UDP example uses `eth.next` and IPv4 IHL to locate the transport header.
+The derive accepts nonempty structs of plain, required `u8`, `u16`, `u32`, and
+fixed `[u8; N]` byte array fields (`1 <= N <= 512`, such as `Ethernet`'s `[u8; 6]`
+MAC addresses). The backend supports `xdp` and `tc` sections and the same 65,535-byte
+range as scalar reads. The decoded values and other locals must fit the BPF stack.
+Variable-length options, protocol lengths and checksums remain the caller's
+responsibility. The UDP example uses `cursor.offset` after `Ethernet.take` and
+IPv4 IHL to locate the transport header.
 
 ## Compile Blood code
 
@@ -281,29 +277,36 @@ pub fn sample_filter() -> u32 {
 }
 ```
 
-- `KernelMap` supports `array`, `hash`, and `lru_hash` maps with `u64` values
-  (`u32` keys for arrays; `u32`, `u64`, or `@repr(C)` struct keys for hash and
-  LRU hash maps). `get(key)` returns zero for a missing key; `try_get(key)`
-  returns `ebpf.MapRead { found, value }`; `set(key, value)` upserts (`BPF_ANY`);
-  `create(key, value)` inserts only when absent (`BPF_NOEXIST`); `add(key, delta)`
-  atomically increments an existing value; `cas(key, expected, desired)`
-  atomically compare-exchanges an existing entry and returns `ebpf.MapRead`.
+- `KernelMap` supports `array`, `hash`, and `lru_hash` maps with `u64` or
+  `@repr(C)` `Copy` struct values (`u32` keys for arrays; `u32`, `u64`, or
+  `@repr(C)` struct keys for hash and LRU hash maps, with struct padding zeroed
+  before kernel helper calls). For `u64` values, `get(key)` returns zero for a
+  missing key; `try_get(key)` returns `Option<u64>`; `set(key, value)` upserts
+  (`BPF_ANY`); `create(key, value)` inserts only when absent (`BPF_NOEXIST`);
+  `delete(key)` removes an entry; `add(key, delta)` atomically increments an
+  existing value; `cas(key, expected, desired)` atomically compare-exchanges an
+  existing entry and returns `Option<u64>`. For `@repr(C)` `Copy` struct values,
+  `try_get(key)` returns `Option<V>`, and `set(key, value)`, `create(key, value)`,
+  and `delete(key)` are available (`get`/`add`/`cas` require `u64` values).
   Each map also derives `T.spec() -> MapDef` and `T.map_ref() -> MapRef<K, V>`
   for typed userspace access. Ordinary Blood helper functions called from the
-  entry point are inlined automatically during BPF lowering, and BPF-side
-  services (`ebpf.Packet`, `ebpf.TcSkb`, `ebpf.Clock`, `ebpf.Task`,
-  `ebpf.ProbeRead`) compose under `provide { ebpf.XdpBpf | TcBpf | TracingBpf }`
+  entry point — including internal fallible helpers using `Copy` error types
+  with `fails { E }`, `?`, and `try { ... } catch { ... }` (entry functions
+  themselves must be infallible) — are lowered automatically during BPF
+  compilation, and BPF-side services (`ebpf.Packet`, `ebpf.TcSkb`, `ebpf.Clock`,
+  `ebpf.Task`, `ebpf.ProbeRead`) compose under `provide { ebpf.XdpBpf | TcBpf | TracingBpf }`
   with zero-overhead compile-time devirtualization (and pure host test layers
   such as `Packet.Bytes` and `Clock.Fixed`).
 - `Global` uses one `u64` field with a literal default. Its field name
   is the symbol passed to `--global`. Host calls to `Tag.get()` return
   the default. Use map and event accessors only in BPF code.
-- `Ring` accepts a `@repr(C)` record of `u64` fields within the 512-byte
-  stack budget. Use a power-of-two ring capacity in bytes divisible by
-  the kernel page size. Deriving `ebpf.Struct` on the same record supplies
-  the userspace codec. Both `emit` and `set` return the raw helper status
-  as `u64` (zero on success). The example passes packets even if the ring
-  fills and the kernel drops an event.
+- `Ring` accepts a nonempty `@repr(C)` struct of `bool`, integer scalars, or
+  `[u8; N]` fields (including mixed-width fields, with struct padding zeroed
+  before `bpf_ringbuf_output`) within the 512-byte stack budget. Use a
+  power-of-two ring capacity in bytes divisible by the kernel page size.
+  Deriving `ebpf.Struct` on the same record supplies the userspace codec. Both
+  `emit` and `set` return the raw helper status as `u64` (zero on success). The
+  example passes packets even if the ring fills and the kernel drops an event.
 
 Build from the repository root with Clang and Linux UAPI headers with TCX definitions installed.
 Run the last command in a disposable Linux guest with BPF privileges.

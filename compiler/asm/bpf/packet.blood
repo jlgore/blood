@@ -16,18 +16,48 @@ priv fn bpf_data_offset(section: str) -> i16 {
 
 /// Keep R9 as the original packet context across helpers. Reload packet pointers on
 /// each access because a helper can invalidate all previous packet ranges.
-priv fn bpf_packet_read(mut pb: ebpf.ProgramBuilder, width: i32, data: i16) {
-    if width == 0 {
-        pb.ldx(.W, .R2, .R9, data)
-        pb.ldx(.W, .R3, .R9, data + 4)
-        pb.mov64_reg(.R0, .R3)
-        pb.sub64_reg(.R0, .R2)
-        return
+priv fn bpf_packet_read_len(mut pb: ebpf.ProgramBuilder, data: i16) {
+    pb.ldx(.W, .R2, .R9, data)
+    pb.ldx(.W, .R3, .R9, data + 4)
+    pb.mov64_reg(.R0, .R3)
+    pb.sub64_reg(.R0, .R2)
+}
+
+/// Lowers `xdp_u8`/`xdp_be16`/`xdp_be32` directly into the `Option<u8|u16|u32>` stack home:
+/// `.None` when out of bounds, `.Some(val)` in host/target endianness when in bounds.
+priv fn bpf_packet_read_option(
+    mut pb: ebpf.ProgramBuilder,
+    m: BirModule,
+    mut memo: AbiMemo,
+    dst_ty: u32,
+    dst_off: i16,
+    width: i32,
+    data: i16,
+) fails { BpfLowerError } {
+    let opt = bpf_option_layout(m, mut memo, dst_ty)?
+    let expected_ok = match (width, m.types[opt.payload_ty.to_u64()]) {
+        (1i32, .Scalar { scalar: .U8 }) => true,
+        (2i32, .Scalar { scalar: .U16 }) => true,
+        (4i32, .Scalar { scalar: .U32 }) => true,
+        _ => false,
+    }
+    if !expected_ok {
+        fail BpfLowerError.UnsupportedType { ty: dst_ty, reason: "packet read return type does not match width" }
+    }
+    let tag_sz = ebpf.size_from_bytes(opt.tag_size) ?? fail BpfLowerError.UnsupportedType { ty: dst_ty, reason: "invalid Option tag width" }
+    let val_sz = ebpf.size_from_bytes(width.to_u32()) ?? fail BpfLowerError.UnsupportedType { ty: dst_ty, reason: "invalid packet read width" }
+    let base = dst_off.to_i32()
+    for i in 0u64..((opt.total_size.to_u64() + 7u64) / 8u64) {
+        pb.st_imm(.Dw, .R10, (base + (i * 8u64).to_i32()).to_i16(), 0i32)
+    }
+    if opt.none_vi != 0u32 {
+        pb.st_imm(tag_sz, .R10, dst_off, opt.none_vi.to_i32())
     }
     let done = pb.label()
-    pb.ld_imm64(.R0, ebpf.XDP_MISSING)
     bpf_packet_range(mut pb, width, done, data)
-    bpf_network_load(mut pb, 0, width)
+    bpf_network_load(mut pb, 0i32, width)
+    pb.st_imm(tag_sz, .R10, dst_off, opt.some_vi.to_i32())
+    pb.stx(val_sz, .R10, (base + opt.payload_off).to_i16(), .R0)
     pb.bind(done)
 }
 
@@ -53,8 +83,8 @@ priv fn bpf_network_load(mut pb: ebpf.ProgramBuilder, start: i32, width: i32) {
     }
 }
 
-/// Accept only the generated zero constructor with `ebpf.header_marker(op, size)` as its flag.
-/// Fails closed if `ebpf.header_marker` is called with malformed operands or a mismatched signature.
+/// Accept only the generated `Option<T>` header wrapper calling `ebpf.header_marker(op, size)`
+/// and returning `Option<T>.None`. Fails closed on malformed operands or mismatched signatures.
 priv fn bpf_header_spec(m: BirModule, callee: u32) -> Option<(ebpf.HeaderOp, u64)> fails { BpfLowerError } {
     for row in m.functions {
         if row.def != callee { continue }
@@ -63,14 +93,16 @@ priv fn bpf_header_spec(m: BirModule, callee: u32) -> Option<(ebpf.HeaderOp, u64
         let block = f.blocks[0u64]
         let .Return { value, .. } = block.term else { return .None }
         let literals = Map.new<u32, u64>()
-        let flag: Option<u32> = .None
+        let marker_seen = false
+        let made_none = false
         let decoded: Option<(ebpf.HeaderOp, u64)> = .None
         for inst in block.insts {
+            if bpf_is_noop_op(inst.op) { continue }
             match inst.op {
                 .Const { dst, value: .Scalar { bits, .. } } => literals.insert(dst, bits),
-                .Call { dst, callee: marker, args } => {
+                .Call { callee: marker, args, .. } => {
                     if !(bpf_intrinsic(m, marker) is .Some(.HeaderMarker)) { return .None }
-                    if flag is .Some || args.len() != 2u64 {
+                    if marker_seen || args.len() != 2u64 {
                         fail bpf_resource_error("invalid header_marker arity")
                     }
                     let .ByValue { reg: op_reg, .. } = args[0u64] else {
@@ -84,29 +116,30 @@ priv fn bpf_header_spec(m: BirModule, callee: u32) -> Option<(ebpf.HeaderOp, u64
                         fail bpf_resource_error("unknown header_marker op ${op_raw}")
                     }
                     let size = literals.get_cloned(sz_reg) ?? fail bpf_resource_error("expected literal header_marker size")
-                    flag = .Some(dst)
+                    marker_seen = true
                     decoded = .Some((op, size))
                 },
-                .MakeStruct { dst, fields, .. } => {
-                    if flag is .None { return .None }
-                    if dst != value || fields.len() < 3u64 || flag != .Some(fields[0u64]) {
-                        fail bpf_resource_error("invalid header constructor shape")
+                .MakeEnum { dst, variant_idx, fields, .. } => {
+                    if !marker_seen { return .None }
+                    if dst != value || fields.len() != 0u64 || made_none {
+                        fail bpf_resource_error("invalid header wrapper return constructor")
                     }
-                    for i in 1u64..fields.len() {
-                        if literals.get_cloned(fields[i]) != .Some(0u64) {
-                            fail bpf_resource_error("header constructor fields must be zero-initialized")
-                        }
+                    let memo = abi_memo_at(m, .B64)
+                    let opt = bpf_option_layout(m, mut memo, f.return_type)?
+                    if variant_idx != opt.none_vi {
+                        fail bpf_resource_error("header wrapper must return Option.None")
                     }
+                    made_none = true
                 },
                 _ => {
-                    if flag is .Some { fail bpf_resource_error("unexpected instruction in header wrapper") }
+                    if marker_seen { fail bpf_resource_error("unexpected instruction in header wrapper") }
                     return .None
                 },
             }
         }
         let .Some((op, size)) = decoded else { return .None }
-        if block.insts.len() == 0u64 || !(block.insts[block.insts.len() - 1u64].op is .MakeStruct { .. }) {
-            fail bpf_resource_error("header wrapper must return decoded struct")
+        if !made_none {
+            fail bpf_resource_error("header wrapper must return Option<T>.None")
         }
         if f.params.len() != 1u64 { fail bpf_resource_error("header wrapper requires one parameter") }
         let param = f.params[0u64]
@@ -135,39 +168,67 @@ priv fn bpf_header_spec(m: BirModule, callee: u32) -> Option<(ebpf.HeaderOp, u64
     .None
 }
 
-priv fn bpf_decode_header(mut pb: ebpf.ProgramBuilder, m: BirModule, mut memo: AbiMemo, ty: u32,
-    base: i16, size: u64, cursor: Option<i16>, data: i16) fails { BpfLowerError } {
-    let .Struct { def } = m.types[ty.to_u64()] else { fail bpf_resource_error("expected decoded header") }
-    let index = struct_at(m, def) ?? fail bpf_resource_error("missing decoded header")
+priv fn bpf_decode_header(
+    mut pb: ebpf.ProgramBuilder,
+    m: BirModule,
+    mut memo: AbiMemo,
+    ty: u32,
+    base: i16,
+    size: u64,
+    cursor: Option<i16>,
+    data: i16,
+) fails { BpfLowerError } {
+    let opt = bpf_option_layout(m, mut memo, ty)?
+    let tag_sz = ebpf.size_from_bytes(opt.tag_size) ?? fail bpf_resource_error("invalid Option tag width")
+    let .Struct { def } = m.types[opt.payload_ty.to_u64()] else { fail bpf_resource_error("expected header struct payload") }
+    let index = struct_at(m, def) ?? fail bpf_resource_error("missing header struct")
     let fields = m.structs[index.to_u64()].fields
-    if fields.len() < 3 || fields[0].name != "valid" || !(m.types[fields[0].ty.to_u64()] is .Bool)
-        || fields[1].name != "next" || !(m.types[fields[1].ty.to_u64()] is .Scalar { scalar: .U32 })
-        || size == 0 || size > 512 { fail bpf_resource_error("invalid header layout") }
-    let offsets = bpf_field_offsets(m, mut memo, ty)?
-    let (bytes, _) = bpf_type_size_align(m, mut memo, ty)?
-    // Initialize padding too. A later BIR copy can read a whole stack word.
-    for i in 0..((bytes.to_u64() + 7) / 8) {
-        pb.st_imm(.Dw, .R10, (base.to_i32() + i.to_i32() * 8).to_i16(), 0)
+    if fields.len() == 0u64 || size == 0u64 || size > 512u64 { fail bpf_resource_error("invalid header layout") }
+    let offsets = bpf_field_offsets(m, mut memo, opt.payload_ty)?
+    // Initialize padding and tag too. A later BIR copy can read a whole stack word.
+    for i in 0u64..((opt.total_size.to_u64() + 7u64) / 8u64) {
+        pb.st_imm(.Dw, .R10, (base.to_i32() + i.to_i32() * 8i32).to_i16(), 0i32)
+    }
+    if opt.none_vi != 0u32 {
+        pb.st_imm(tag_sz, .R10, base, opt.none_vi.to_i32())
     }
     let done = pb.label()
     bpf_packet_range(mut pb, size.to_i32(), done, data)
-    pb.st_imm(.B, .R10, (base.to_i32() + offsets[0].to_i32()).to_i16(), 1)
-    pb.add64_imm(.R1, size.to_i32())
-    pb.stx(.W, .R10, (base.to_i32() + offsets[1].to_i32()).to_i16(), .R1)
+    pb.st_imm(tag_sz, .R10, base, opt.some_vi.to_i32())
     // A short frame jumps past the write, leaving the caller's cursor intact.
-    if cursor is .Some(at) { pb.stx(.Dw, .R10, at, .R1) }
+    if cursor is .Some(at) {
+        pb.add64_imm(.R1, size.to_i32())
+        pb.stx(.Dw, .R10, at, .R1)
+    }
     let wire = 0i32
-    for i in 2..fields.len() {
-        let width = match m.types[fields[i].ty.to_u64()] {
-            .Scalar { scalar: .U8 } => 1i32,
-            .Scalar { scalar: .U16 } => 2i32,
-            .Scalar { scalar: .U32 } => 4i32,
+    let payload_base = base.to_i32() + opt.payload_off
+    for i in 0u64..fields.len() {
+        match m.types[fields[i].ty.to_u64()] {
+            .Scalar { scalar: .U8 } => {
+                bpf_network_load(mut pb, wire, 1i32)
+                pb.stx(.B, .R10, (payload_base + offsets[i].to_i32()).to_i16(), .R0)
+                wire += 1i32
+            },
+            .Scalar { scalar: .U16 } => {
+                bpf_network_load(mut pb, wire, 2i32)
+                pb.stx(.H, .R10, (payload_base + offsets[i].to_i32()).to_i16(), .R0)
+                wire += 2i32
+            },
+            .Scalar { scalar: .U32 } => {
+                bpf_network_load(mut pb, wire, 4i32)
+                pb.stx(.W, .R10, (payload_base + offsets[i].to_i32()).to_i16(), .R0)
+                wire += 4i32
+            },
+            .Array { elem, len } if elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is .Scalar { scalar: .U8 } && len >= 1u32 && len <= 512u32 => {
+                let fbase = payload_base + offsets[i].to_i32()
+                for k in 0u64..len.to_u64() {
+                    pb.ldx(.B, .R0, .R2, (wire + k.to_i32()).to_i16())
+                    pb.stx(.B, .R10, (fbase + k.to_i32()).to_i16(), .R0)
+                }
+                wire += len.to_i32()
+            },
             _ => fail bpf_resource_error("unsupported packet field"),
         }
-        bpf_network_load(mut pb, wire, width)
-        let store = ebpf.size_from_bytes(width.to_u32()) ?? fail bpf_resource_error("invalid packet width")
-        pb.stx(store, .R10, (base.to_i32() + offsets[i].to_i32()).to_i16(), .R0)
-        wire += width
     }
     if wire.to_u64() != size { fail bpf_resource_error("inconsistent packet header size") }
     pb.bind(done)

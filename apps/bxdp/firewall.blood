@@ -3,10 +3,18 @@ namespace bxdp
 @derive(Copy, ebpf.Global)
 pub struct ServicePort { pub port: u64 = 9000u64 }
 
-/// Zero or absent means unrestricted. Seed Attempts and Buckets first.
+/// Per-source token-bucket policy: packets/second and optional burst capacity (0 defaults to `rate`).
+@repr(C)
+@derive(Copy, Eq, ebpf.Struct)
+pub struct Limit {
+    pub rate: u32
+    pub burst: u32
+}
+
+/// Absent or zero rate means unrestricted. Seed Attempts and Buckets first.
 @derive(Copy, ebpf.KernelMap)
 @ebpf.KernelMap(name: "limits", kind: "hash", entries: 1024)
-pub struct Limits { pub key: u32, pub value: u64 }
+pub struct Limits { pub key: u32, pub value: Limit }
 
 @derive(Copy, ebpf.KernelMap)
 @ebpf.KernelMap(name: "attempts", kind: "hash", entries: 1024)
@@ -17,28 +25,39 @@ pub struct Attempts { pub key: u32, pub value: u64 }
 @ebpf.KernelMap(name: "buckets", kind: "hash", entries: 1024)
 pub struct Buckets { pub key: u32, pub value: u64 }
 
-/// GCRA token bucket over `Buckets`: low 32 bits are packets/second, high 32 bits
-/// are burst capacity (zero defaults to one second of burst). Returns 1 if admitted.
+/// Pure GCRA arrival calculation shared by BPF `Buckets.consume` and host model checking.
+/// Returns the next virtual finish time in monotonic nanoseconds, or `.None` when the policy is
+/// invalid, the burst budget is exhausted, or adding the emission interval would overflow `u64`.
 @overflow(wrap)
-pub fn Buckets.consume(key: u32, policy: u64) -> u64 needs { ebpf.Clock } {
-    let rate = policy & 0xffffffffu64
-    if rate == 0u64 || rate > 1000000000u64 { return 0u64 }
-    let entry = Buckets.try_get(key)
-    if !entry.found { return 0u64 }
-    let now = ebpf.Clock.monotonic_ns()
-    let burst = policy >> 32u32
+priv fn gcra_next_finish(policy: Limit, finish: u64, now: u64) -> Option<u64> {
+    let rate = policy.rate.to_u64()
+    if rate == 0u64 || rate > 1000000000u64 { return .None }
+    let burst = policy.burst.to_u64()
     let capacity = if burst == 0u64 { rate } else { burst }
     let interval = (999999999u64 / rate) + 1u64
-    let deadline = now + (capacity - 1u64) * interval
-    let finish = entry.value
+    let span = (capacity - 1u64) * interval
+    let max_span = std.u64.MAX - now
+    let deadline = if span > max_span { std.u64.MAX } else { now + span }
+    if finish > deadline { return .None }
+    let base = if finish >= now { finish } else { now }
+    if base > std.u64.MAX - interval { return .None }
+    .Some(base + interval)
+}
+
+/// GCRA token bucket over `Buckets`: `policy.rate` is packets/second and `policy.burst`
+/// is burst capacity (zero defaults to one second of burst). Returns 1 if admitted.
+@overflow(wrap)
+pub fn Buckets.consume(key: u32, policy: Limit) -> u64 needs { ebpf.Clock } {
+    let rate = policy.rate.to_u64()
+    if rate == 0u64 || rate > 1000000000u64 { return 0u64 }
+    let .Some(finish) = Buckets.try_get(key) else { return 0u64 }
+    let now = ebpf.Clock.monotonic_ns()
     let tries = 0u64
     while tries < 4u64 {
-        if finish > deadline { return 0u64 }
-        let base = if finish >= now { finish } else { now }
-        let res = Buckets.cas(key, finish, base + interval)
-        if !res.found { return 0u64 }
-        if res.value == finish { return 1u64 }
-        finish = res.value
+        let .Some(next) = gcra_next_finish(policy, finish, now) else { return 0u64 }
+        let .Some(actual) = Buckets.cas(key, finish, next) else { return 0u64 }
+        if actual == finish { return 1u64 }
+        finish = actual
         tries += 1u64
     }
     0u64
@@ -48,9 +67,10 @@ pub fn Buckets.consume(key: u32, policy: u64) -> u64 needs { ebpf.Clock } {
 @derive(Copy, Eq, ebpf.Struct, ebpf.Ring)
 @ebpf.Ring(name: "drops", bytes: 65536)
 pub struct DropEvent {
-    pub source: u64
+    pub source: u32
+    pub rate: u32
+    pub burst: u32
     pub count: u64
-    pub limit: u64
 }
 
 @repr(C)
@@ -69,10 +89,10 @@ pub struct FlowEvent {
 pub fn firewall() -> ebpf.XdpAction {
     provide { ebpf.XdpBpf } {
         let cursor = ebpf.Cursor {}
-        let eth = ebpf.net.Ethernet.take(mut cursor)
-        if !eth.valid || eth.ether_type != ebpf.net.ETH_P_IPV4 { return .Pass }
-        let ip = ebpf.net.Ipv4.take(mut cursor)
-        if !ip.valid || ip.protocol != ebpf.net.IPPROTO_UDP { return .Pass }
+        let .Some(eth) = ebpf.net.Ethernet.take(mut cursor) else { return .Pass }
+        if eth.ether_type != ebpf.net.ETH_P_IPV4 { return .Pass }
+        let .Some(ip) = ebpf.net.Ipv4.take(mut cursor) else { return .Pass }
+        if ip.protocol != ebpf.net.IPPROTO_UDP { return .Pass }
         if ip.version_ihl < 0x45u8 { return .Pass }
         if ip.version_ihl > 0x4fu8 { return .Pass }
         if (ip.fragment & 0x3fffu16) != 0u16 { return .Pass }
@@ -80,18 +100,17 @@ pub fn firewall() -> ebpf.XdpAction {
         if ip.total_length < header + 8u16 { return .Pass }
         if ip.total_length.to_u64() + 14u64 > ebpf.Packet.len() { return .Pass }
         cursor.offset = header.to_u64() + 14u64
-        let udp = ebpf.net.Udp.take(mut cursor)
-        if !udp.valid || udp.length != ip.total_length - header { return .Pass }
+        let .Some(udp) = ebpf.net.Udp.take(mut cursor) else { return .Pass }
+        if udp.length != ip.total_length - header { return .Pass }
         let port = ServicePort.get()
         let reply = udp.destination.to_u64() != port
         if reply {
             if udp.source.to_u64() != port { return .Pass }
         } else {
-            let limit = Limits.get(ip.source)
-            if limit != 0u64 {
+            if Limits.try_get(ip.source) is .Some(policy) && policy.rate != 0u32 {
                 let count = Attempts.add(ip.source, 1u64)
-                if count == 0u64 || Buckets.consume(ip.source, limit) == 0u64 {
-                    let _ = DropEvent.emit(DropEvent { source: ip.source.to_u64(), count, limit })
+                if count == 0u64 || Buckets.consume(ip.source, policy) == 0u64 {
+                    let _ = DropEvent.emit(DropEvent { source: ip.source, rate: policy.rate, burst: policy.burst, count })
                     return .Drop
                 }
             }
