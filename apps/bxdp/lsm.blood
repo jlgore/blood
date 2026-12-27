@@ -1,0 +1,202 @@
+namespace bxdp
+
+// Rung 1 LSM-MAC fixtures — the minimal programs that prove the load/attach spine for
+// BPF_PROG_TYPE_LSM works end to end, with zero helpers and zero kernel reads.
+//
+// Build each into an `lsm/file_open` object with the branch BPF backend, e.g.
+//
+//     blood build bxdp.file_open_allow --bpf-section lsm/file_open --bpf-license GPL -o allow.o
+//     blood build bxdp.file_open_deny  --bpf-section lsm/file_open --bpf-license GPL -o deny.o
+//
+// LSM programs must be GPL-licensed. The verdict convention matches the kernel: `0` allows,
+// a negative errno (here `-1` = -EPERM) denies.
+//
+// SAFETY: `file_open_deny` denies *every* file open unconditionally. Attaching it live would
+// make the host unusable (no process could open any file, including the attach driver itself).
+// Scoped / conditional deny is rung 2+ and needs helpers (bpf_get_current_cgroup_id, bpf_d_path).
+// The rung-1 kernel gate therefore attaches only `file_open_allow`; `file_open_deny` is exercised
+// by load alone, which still proves the kernel verifier accepts an LSM program that returns -EPERM.
+
+/// Allow-all LSM `file_open` hook. Transparent: every open is permitted. Safe to attach.
+pub fn file_open_allow() -> i32 {
+    0i32
+}
+
+/// Deny-all LSM `file_open` hook. Returns -EPERM. Load-only in the rung-1 gate — never attach live.
+pub fn file_open_deny() -> i32 {
+    -1i32
+}
+
+// Rung 2: the first *scoped* deny, keyed on the caller's cgroup via bpf_get_current_cgroup_id.
+// This is the first program that is safe to attach live — tasks outside the target cgroup are
+// unaffected — so the kernel gate graduates from load-only to a real deny/allow differential.
+
+/// Target cgroup id, patched at load time with `--global cgid=<id>` (default 0 ⇒ matches nothing).
+@derive(Copy, ebpf.Global)
+pub struct TargetCgroup {
+    pub cgid: u64 = 0u64
+}
+
+/// Scoped LSM `file_open`: denies (-EPERM) only for tasks in the target cgroup, allows everyone else.
+pub fn file_open_scoped() -> i32 {
+    if ebpf.current_cgroup_id() == TargetCgroup.get() { -1i32 } else { 0i32 }
+}
+
+// Rung 2, helper 2: `bpf_get_current_ancestor_cgroup_id`. Keys the deny on an *ancestor* cgroup at a
+// fixed hierarchy level, so a single id denies the target cgroup AND every descendant (a subtree),
+// not just an exact cgroup. `exact-match` is the degenerate case where the level is the task's own.
+
+/// Target *ancestor* cgroup id, patched via `--global anc_cgid=<id>` (default 0 ⇒ matches nothing).
+@derive(Copy, ebpf.Global)
+pub struct TargetAncestorCgroup {
+    pub anc_cgid: u64 = 0u64
+}
+
+/// Hierarchy level to test the ancestor at (cgroup-v2 root = 0), patched via `--global anc_level=<n>`.
+@derive(Copy, ebpf.Global)
+pub struct AncestorLevel {
+    pub anc_level: u64 = 0u64
+}
+
+/// Subtree-scoped LSM `file_open`: denies (-EPERM) for any task whose cgroup, at `anc_level`, is the
+/// target ancestor cgroup — the target and all its descendants — and allows every other task.
+pub fn file_open_scoped_ancestor() -> i32 {
+    if ebpf.current_ancestor_cgroup_id(AncestorLevel.get()) == TargetAncestorCgroup.get() { -1i32 } else { 0i32 }
+}
+
+// Context-argument access rung: every rung so far reached kernel state only through helpers
+// (`current_cgroup_id`, `current_task`). An LSM hook also receives its subject as a *context
+// argument* — for `lsm/file_open`, arg0 is the `struct file *` being opened. This rung proves the
+// program can read that argument (`ebpf.ctx_arg0`) and then follow it with CO-RE, which is the
+// prerequisite for `bpf_d_path` (which needs `&file->f_path`).
+
+/// CO-RE view of `struct file.f_flags` (the open mode/flags), read via `bpf_probe_read_kernel`.
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "file", field: "f_flags", probe: true)
+pub struct FileFlags {
+    pub f_flags: u32
+}
+
+/// Context-arg LSM `file_open`: for tasks in the target cgroup (`--global cgid=`), reads the hook's
+/// first argument (the `struct file *`), CO-RE-reads its `f_flags`, and denies (-EPERM) any
+/// write-mode open (O_WRONLY/O_RDWR) while allowing read-only opens. Tasks outside the target cgroup
+/// are unaffected — this keeps an all-tasks write-deny from bricking the host (a global write-deny
+/// would deny the attach driver's and the shell's own write-opens).
+///
+/// The cgroup check is the already-proven rung-2 safety harness; the *new* behaviour under test is
+/// purely the write-vs-read distinction, which is keyed entirely on a value reached THROUGH the
+/// context argument. So the deny fails closed only if `ctx_arg0` + a CO-RE field read off that
+/// argument both work. (Gate 4 denies *all* opens in the cgroup; this denies only writes — the
+/// difference is exactly the ctx-arg contribution.)
+pub fn file_open_deny_write() -> i32 {
+    // Only police the target cgroup, so the host stays fully writable while this is attached.
+    if ebpf.current_cgroup_id() != TargetCgroup.get() { return 0i32 }
+    let file = ebpf.ctx_arg0()
+    let flags = FileFlags.read(file)
+    // O_ACCMODE == 3: O_RDONLY=0, O_WRONLY=1, O_RDWR=2. Non-zero low bits ⇒ opened for writing.
+    if (flags & 3u64) != 0u64 { -1i32 } else { 0i32 }
+}
+
+// Field-address rung (prerequisite for `bpf_d_path`, which needs `&file->f_path`): prove the program
+// can compute the CO-RE-relocated *address* of a field (`FileFlags.addr(file)` ⇒ `file` + the load-time
+// byte offset of `f_flags`), not just load its value. The only new variable vs `file_open_deny_write`
+// is where `flags` comes from: here it is `probe_read_kernel`(`&file->f_flags`) instead of the fused
+// `FileFlags.read(file)`. Both must yield the identical mode bits, so on the kernel this fixture must
+// behave byte-for-byte like `file_open_deny_write` (RALLOW/WDENY inside the target cgroup). A wrong
+// field-address relocation would read the wrong bytes and the write-vs-read verdict would diverge.
+
+/// Address-of twin of `file_open_deny_write`: reads the open mode through `&file->f_flags` (field
+/// address) + `probe_read_u32`, then denies (-EPERM) write-mode opens for tasks in the target cgroup.
+pub fn file_open_deny_write_via_addr() -> i32 {
+    if ebpf.current_cgroup_id() != TargetCgroup.get() { return 0i32 }
+    let file = ebpf.ctx_arg0()
+    let flags = ebpf.probe_read_u32(FileFlags.addr(file))
+    if (flags & 3u64) != 0u64 { -1i32 } else { 0i32 }
+}
+
+// bpf_d_path rung: the first policy keyed on the subject's *real resolved pathname*, the foundation of
+// path-based MAC. `bpf_d_path(&file->f_path, buf, sz)` walks the dentry/mount to the mount-root-relative
+// path. The one new variable vs the field-address rung is the helper call itself: getting `&file->f_path`
+// reuses the already-proven CO-RE field *address* (`FilePath.addr`), and the deny is still cgroup-scoped
+// by the proven rung-2 harness. We key the deny on the resolved path *length* — the minimal property
+// that still requires the helper to actually run and resolve a real path (byte-level path *matching*,
+// which needs a bounded loop past the verifier, is the next rung). The path string lands in a reserved
+// stack buffer inside the helper lowering; this rung only consumes the returned length.
+
+/// CO-RE view of `struct path` (the type of `struct file.f_path`). Only `mnt` (the first member, at
+/// offset 0) is projected, and only its *address* is ever taken — which equals `&file->f_path`, exactly
+/// what `bpf_d_path` wants. Declaring `mnt` as a `pointer` makes the projected local-BTF leaf a pointer,
+/// so the CO-RE field-offset relocation matches vmlinux's `struct path` (whose `mnt` is `struct vfsmount *`).
+@repr(C)
+@derive(Copy)
+struct KPath {
+    mnt: u64     // struct vfsmount *
+    dentry: u64  // struct dentry *
+}
+
+/// CO-RE view of `struct file.f_path`; `FilePath.addr(file)` relocates to `&file->f_path`.
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "file", field: "f_path.mnt", pointer: true)
+pub struct FilePath {
+    pub f_path: KPath
+}
+
+/// Resolved-path length (bytes incl. trailing NUL) at or above which an open is denied, patched via
+/// `--global pathlen=<n>`. Default `u64::MAX` ⇒ matches nothing (safe: nothing is denied until set).
+@derive(Copy, ebpf.Global)
+pub struct DenyPathLen {
+    pub pathlen: u64 = 0xffff_ffff_ffff_ffffu64
+}
+
+/// Path-length-scoped LSM `file_open`: for tasks in the target cgroup, resolves the opened file's real
+/// path via `bpf_d_path(&file->f_path)` and denies (-EPERM) opens whose resolved pathname is at least
+/// `pathlen` bytes long, allowing shorter ones. Tasks outside the target cgroup are unaffected. The deny
+/// fails closed only if `ctx_arg0` + the CO-RE field address + `bpf_d_path` all work on the real kernel.
+pub fn file_open_deny_by_path() -> i32 {
+    if ebpf.current_cgroup_id() != TargetCgroup.get() { return 0i32 }
+    let file = ebpf.ctx_arg0()
+    let len = ebpf.d_path_len(FilePath.addr(file))
+    if len >= DenyPathLen.get() { -1i32 } else { 0i32 }
+}
+
+// Rung 3a (PerCpuArray + ByteMap + map-backed d_path): resolves the full pathname (up to PATH_MAX =
+// 4096 bytes, 8x the 512-byte BPF stack limit) directly into a `PerCpuArray` map value (`PATHBUF`),
+// reads actual resolved path bytes out of the map buffer, and exercises a map-value write/read
+// roundtrip at offset 4094 (well past the stack limit). Keying the deny on a path BYTE rather than
+// path length lets the gate distinguish two equal-length paths (`/a_bmap_probe` vs `/z_bmap_probe`).
+
+/// Per-CPU 4096-byte path scratch buffer (`PATH_MAX`) — mirrors bee's `PATHBUF`.
+@derive(Copy, ebpf.ByteMap)
+@ebpf.ByteMap(name: "pathbuf", kind: "percpu_array", entries: 1, value_bytes: 4096)
+pub struct PathBuf {
+    pub key: u32
+}
+
+/// ASCII byte at index 1 of the resolved path (first char after leading `/`) to deny, patched via
+/// `--global deny_ch=<ascii>`. Default `0` ⇒ matches nothing (safe until set).
+@derive(Copy, ebpf.Global)
+pub struct DenyFirstChar {
+    pub deny_ch: u64 = 0u64
+}
+
+/// Map-backed real-path byte LSM `file_open`: for tasks in the target cgroup, resolves `&file->f_path`
+/// into the 4096-byte `PerCpuArray` `PathBuf`, verifies `buf[0] == '/'` and roundtrips `buf[1]`
+/// through offset 4094 of the map buffer, then denies (-EPERM) iff the echoed byte equals `deny_ch`.
+pub fn file_open_deny_by_path_byte() -> i32 {
+    if ebpf.current_cgroup_id() != TargetCgroup.get() { return 0i32 }
+    let target = DenyFirstChar.get()
+    if target == 0u64 { return 0i32 }
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 { return -1i32 }
+    let file = ebpf.ctx_arg0()
+    let len = PathBuf.d_path(buf, FilePath.addr(file))
+    if len < 3u64 { return 0i32 }
+    let b0 = PathBuf.load_u8(buf, 0u64)
+    let b1 = PathBuf.load_u8(buf, 1u64)
+    // Roundtrip through offset 4094 (> 512B stack limit) to prove map-value writes + reads work.
+    let _ = PathBuf.store_u16(buf, 4094u64, b1)
+    let echoed = PathBuf.load_u16(buf, 4094u64)
+    if b0 == 47u64 && echoed == target { -1i32 } else { 0i32 }
+}

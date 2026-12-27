@@ -1,0 +1,252 @@
+namespace bxdp
+
+// Rung 4a — `lsm/socket_connect` IPv4/IPv6 egress allowlist (exact mirror of bee's
+// `socket_connect` + `parse_ip_sockaddr` + `mediate_sockaddr` + `NetKey`).
+//
+// `security_socket_connect(struct socket *sock, struct sockaddr *address, int addrlen)`:
+//   - `ctx_arg0()` = `struct socket *sock`
+//   - `ctx_arg1()` = `struct sockaddr *address` (already copied into kernel memory)
+//   - `ctx_arg2()` = `int addrlen`
+//
+// Inside `--global cgid=<id>`, parses `AF_INET` (2) and `AF_INET6` (10) destinations into a
+// 32-byte `NetKey` matching `bee_common::layout::NetKey` byte-for-byte, checks `net_allow`,
+// and returns `0` on presence or `-1` (`-EPERM`) on miss / non-IP / short sockaddr.
+
+priv const LSM_AF_INET: u64 = 2u64
+priv const LSM_AF_INET6: u64 = 10u64
+
+/// Exact 32-byte mirror of `bee_common::layout::NetKey`.
+/// Zero implicit padding: 8 + 2 + 2 + 4 + 8 + 8 = 32 bytes.
+@repr(C)
+@derive(Copy)
+pub struct NetKey {
+    pub cgroup_id: u64
+    pub family: u16
+    pub port: u16
+    pub pad: u32
+    pub addr_lo: u64
+    pub addr_hi: u64
+}
+
+/// Allowed egress destinations, keyed by 32-byte `NetKey`. Presence (value `1u8`) => allow.
+@derive(Copy, ebpf.ByteMap)
+@ebpf.ByteMap(name: "net_allow", kind: "hash", entries: 4096, value_bytes: 1)
+pub struct NetAllow {
+    pub key: NetKey
+}
+
+/// Rung 4a LSM `socket_connect` fixture: cgroup-scoped IPv4/IPv6 egress allowlist.
+@overflow(wrap)
+pub fn socket_connect_filter() -> i32 {
+    let cgid = ebpf.current_cgroup_id()
+    if cgid != TargetCgroup.get() { return 0i32 }
+
+    let addr = ebpf.ctx_arg1()
+    let addr_len = ebpf.ctx_arg2().to_i32()
+    if addr == 0u64 || addr_len < 2i32 { return -1i32 }
+
+    let family = ebpf.probe_read_u16(addr)
+    if family == LSM_AF_INET {
+        if addr_len < 8i32 { return -1i32 }
+        let port_be = ebpf.probe_read_u16(addr + 2u64)
+        let port = ((port_be & 0xffu64) << 8u32) | ((port_be >> 8u32) & 0xffu64)
+        let v4 = ebpf.probe_read_u32(addr + 4u64)
+        let key = NetKey {
+            cgroup_id: cgid,
+            family: 2u16,
+            port: port.to_u16(),
+            pad: 0u32,
+            addr_lo: v4,
+            addr_hi: 0u64,
+        }
+        return if NetAllow.lookup(key) != 0u64 { 0i32 } else { -1i32 }
+    }
+    if family == LSM_AF_INET6 {
+        if addr_len < 24i32 { return -1i32 }
+        let port_be = ebpf.probe_read_u16(addr + 2u64)
+        let port = ((port_be & 0xffu64) << 8u32) | ((port_be >> 8u32) & 0xffu64)
+        let lo = ebpf.probe_read_u64(addr + 8u64)
+        let hi = ebpf.probe_read_u64(addr + 16u64)
+        let key = NetKey {
+            cgroup_id: cgid,
+            family: 10u16,
+            port: port.to_u16(),
+            pad: 0u32,
+            addr_lo: lo,
+            addr_hi: hi,
+        }
+        return if NetAllow.lookup(key) != 0u64 { 0i32 } else { -1i32 }
+    }
+    -1i32
+}
+
+// ---------------------------------------------------------------------------
+// Userspace `--net-allow` parser, 32-byte NetKey encoder, and `connect-probe`
+// ---------------------------------------------------------------------------
+
+/// Parse a CLI `--net-allow IP:PORT` or `[IPV6]:PORT` specification.
+pub fn parse_net_allow_spec(raw: str) -> std.sys.SocketAddr fails { SampleMismatch } {
+    try { std.sys.SocketAddr.parse(raw)? } catch {
+        _ => fail SampleMismatch { reason: "expected --net-allow IP:PORT or [IPV6]:PORT (got '$raw')" }
+    }
+}
+
+/// Encode `(cgid, addr)` into the 32-byte little-endian `NetKey` wire layout shared with bee.
+pub fn encode_net_key(cgid: u64, addr: std.sys.SocketAddr) -> Vec<u8> {
+    let out = Vec.filled<u8>(32u64, 0u8)
+    for b in 0u64..8u64 {
+        out[b] = ((cgid >> (b * 8u64).to_u32()) & 0xffu64).to_u8()
+    }
+    match addr {
+        .V4 { ip, port } => {
+            out[8u64] = 2u8
+            out[9u64] = 0u8
+            out[10u64] = (port & 0xffu16).to_u8()
+            out[11u64] = ((port >> 8u16) & 0xffu16).to_u8()
+            let octs = ip.octets()
+            for i in 0u64..4u64 { out[16u64 + i] = octs[i] }
+        },
+        .V6 { ip, port, .. } => {
+            out[8u64] = 10u8
+            out[9u64] = 0u8
+            out[10u64] = (port & 0xffu16).to_u8()
+            out[11u64] = ((port >> 8u16) & 0xffu16).to_u8()
+            let octs = ip.octets()
+            for i in 0u64..16u64 { out[16u64 + i] = octs[i] }
+        },
+    }
+    out
+}
+
+/// Live `connect()` probe for the Rung 4a kernel gate.
+/// Distinguishes `EPERM` (LSM denied -> prints `DENY`, exit 1) from `Ok` / `ECONNREFUSED` /
+/// `ENOENT` (LSM allowed the syscall past `security_socket_connect` -> prints `ALLOW`, exit 0).
+pub fn connect_probe(target: str) -> u8 needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, SampleMismatch } {
+    let res: Result<std.os.Fd, std.os.Errno> = if target.starts_with("unix:") {
+        let path = target[5u64..target.len()].clone()
+        try std.os.unix_connect(path)
+    } else {
+        let addr = parse_net_allow_spec(target)?
+        try std.os.tcp_connect_addr(addr, .None)
+    }
+    match move res {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            std.sys.Stdio.write_out("ALLOW\n")?
+            0u8
+        },
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.EPERM {
+                std.sys.Stdio.write_out("DENY\n")?
+                1u8
+            } else if code == std.os.ECONNREFUSED || code == std.os.ENOENT {
+                std.sys.Stdio.write_out("ALLOW\n")?
+                0u8
+            } else {
+                std.sys.Stdio.write_out("ERR($code)\n")?
+                2u8
+            }
+        },
+    }
+}
+
+/// Live unconnected UDP `sendto()` probe for `lsm/socket_sendmsg` and exfil correlation.
+pub fn sendto_probe(target: str) -> u8 needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, SampleMismatch } {
+    let addr = parse_net_allow_spec(target)?
+    let raw_fd: Result<i32, std.os.Errno> = match addr {
+        .V4 { .. } => try std.os.socket_of(std.os.SOCK_DGRAM),
+        .V6 { .. } => try std.os.socket_of_v6(std.os.SOCK_DGRAM),
+    }
+    let fd = match raw_fd {
+        .Ok(r) => std.os.from_raw(r),
+        .Err(std.os.Errno { code }) => {
+            std.sys.Stdio.write_out("ERR($code)\n")?
+            return 2u8
+        },
+    }
+    defer std.os.close_quiet(move fd)
+    let payload: Vec<u8> = [120u8]
+    match try std.os.send_to(fd, addr, payload.view_of()) {
+        .Ok(_) => {
+            std.sys.Stdio.write_out("ALLOW\n")?
+            0u8
+        },
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.EPERM {
+                std.sys.Stdio.write_out("DENY\n")?
+                1u8
+            } else if code == std.os.ECONNREFUSED {
+                std.sys.Stdio.write_out("ALLOW\n")?
+                0u8
+            } else {
+                std.sys.Stdio.write_out("ERR($code)\n")?
+                2u8
+            }
+        },
+    }
+}
+
+/// Live `ftruncate(2)` probe for `lsm/file_truncate`.
+/// Accepts either a filesystem path (opens `O_RDWR`, then calls `ftruncate`) or `"fd:<N>"`
+/// (calls `ftruncate` directly on an already-open inherited file descriptor, proving
+/// `lsm/file_truncate` fires independently of `lsm/file_open`).
+pub fn ftruncate_probe(target: str) -> u8 needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError, SampleMismatch } {
+    let fd = if target.starts_with("fd:") {
+        let raw_num = std.text.parse_u64(target[3u64..target.len()]) ?? fail SampleMismatch { reason: "expected fd:<N>, got '$target'" }
+        std.os.from_raw(raw_num.to_i32())
+    } else {
+        let opened = try std.os.open(target, std.os.O_RDWR, 0u32)
+        match move opened {
+            .Ok(f) => move f,
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EACCES || code == std.os.EPERM {
+                    std.sys.Stdio.write_out("OPEN_DENY\n")?
+                    return 1u8
+                }
+                std.sys.Stdio.write_out("OPEN_ERR($code)\n")?
+                return 2u8
+            },
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    match try std.os.ftruncate(mut fd, 0u64) {
+        .Ok(_) => {
+            std.sys.Stdio.write_out("ALLOW\n")?
+            0u8
+        },
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.EACCES || code == std.os.EPERM {
+                std.sys.Stdio.write_out("DENY\n")?
+                1u8
+            } else {
+                std.sys.Stdio.write_out("ERR($code)\n")?
+                2u8
+            }
+        },
+    }
+}
+
+@target(os = "linux")
+pub extern service TruncateSys {
+    fn truncate(path: [u8], len: i64) -> i32 = "bxdp_output_truncate";
+}
+
+/// Live `truncate(2)` syscall probe for `lsm/path_truncate` (unlike BusyBox `truncate`, which
+/// calls `open`+`ftruncate`, this calls `truncate(2)` directly so `security_path_truncate` fires).
+pub fn truncate_probe(path: str) -> u8 needs { TruncateSys, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.bytes.of_str(path)
+    let buf: Vec<u8> = []
+    for i in 0u64..raw.len() { buf.push(raw[i]) }
+    buf.push(0u8)
+    let rc = TruncateSys.truncate(buf.view_of(), 0i64)
+    if rc == 0i32 {
+        std.sys.Stdio.write_out("ALLOW\n")?
+        0u8
+    } else if rc == -std.os.EACCES || rc == -std.os.EPERM {
+        std.sys.Stdio.write_out("DENY\n")?
+        1u8
+    } else {
+        std.sys.Stdio.write_out("ERR(${-rc})\n")?
+        2u8
+    }
+}

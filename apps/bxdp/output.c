@@ -65,3 +65,11 @@ int32_t bxdp_output_offer(int32_t fd, const uint8_t *line, uint64_t len) {
     if (!len || len > MAX_LINE) return 0;
     return send(fd, line, len, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)len;
 }
+
+// Raw truncate(2) wrapper taking Blood's (ptr, len) slice + length so callers can probe
+// `lsm/path_truncate` directly without ABI mismatch or open(2). Returns 0 or -errno.
+int32_t bxdp_output_truncate(const uint8_t *path, uint64_t len, int64_t size) {
+    if (!path || len == 0 || path[len - 1] != 0) return -EINVAL;
+    if (truncate((const char *)path, (off_t)size) == 0) return 0;
+    return -errno;
+}
