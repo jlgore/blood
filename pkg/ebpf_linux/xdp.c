@@ -14,6 +14,12 @@ _Static_assert(offsetof(struct __sk_buff, data) == 76 && offsetof(struct __sk_bu
 #include <sys/syscall.h>
 #include <unistd.h>
 
+// expected_attach_type for BPF_PROG_TYPE_LSM is the enum constant BPF_LSM_MAC (= 27) from
+// <linux/bpf.h>. We deliberately do NOT provide a `#ifndef BPF_LSM_MAC` fallback: it is an enum
+// constant, not a preprocessor macro, so `#ifndef` never sees it and a fallback `#define` would
+// silently SHADOW the real value with a wrong one. A UAPI header predating LSM-BPF (Linux < 5.7)
+// will fail this build loudly, which is correct — such a toolchain cannot target BPF-LSM.
+
 int32_t blood_xdp_big_endian(void) {
     return __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
 }
@@ -34,6 +40,7 @@ static void fill_prog_attr(union bpf_attr *attr, const uint8_t *code, uint64_t s
     attr->prog_type = prog_type;
     if (attach_kind == 1) attr->expected_attach_type = BPF_TRACE_FENTRY;
     else if (attach_kind == 2) attr->expected_attach_type = BPF_TRACE_FEXIT;
+    else if (attach_kind == 3) attr->expected_attach_type = BPF_LSM_MAC;
     attr->attach_btf_id = attach_btf_id;
     attr->insn_cnt = size / sizeof(struct bpf_insn);
     attr->insns = (uintptr_t)code;
@@ -47,25 +54,78 @@ static void fill_prog_attr(union bpf_attr *attr, const uint8_t *code, uint64_t s
     }
 }
 
+static int32_t load_btf(const uint8_t *btf, uint64_t btf_len, uint8_t *log, uint64_t cap) {
+    if (!btf_len || btf_len > UINT32_MAX) return -EINVAL;
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.btf = (uintptr_t)btf;
+    attr.btf_size = (uint32_t)btf_len;
+    int32_t fd = bpf_call(BPF_BTF_LOAD, &attr);
+    if (fd >= 0 || fd == -EPERM) return fd;
+    memset(&attr, 0, sizeof(attr));
+    attr.btf = (uintptr_t)btf;
+    attr.btf_size = (uint32_t)btf_len;
+    attr.btf_log_level = 1;
+    attr.btf_log_buf = (uintptr_t)log;
+    attr.btf_log_size = (uint32_t)cap;
+    return bpf_call(BPF_BTF_LOAD, &attr);
+}
+
+int32_t blood_xdp_load_prog_btf(const uint8_t *code, uint64_t size,
+                                const uint8_t *license, uint64_t len,
+                                const uint8_t *name, uint64_t nlen,
+                                uint8_t *log, uint64_t cap,
+                                uint32_t prog_type, uint32_t attach_kind, uint32_t attach_btf_id,
+                                const uint8_t *btf, uint64_t btf_len,
+                                const uint8_t *func_info, uint64_t fi_len) {
+    if (!size || size % sizeof(struct bpf_insn) ||
+        size / sizeof(struct bpf_insn) > UINT32_MAX ||
+        !len || license[len-1] || !cap || cap > UINT32_MAX) return -EINVAL;
+    if (fi_len % sizeof(struct bpf_func_info) != 0 ||
+        fi_len / sizeof(struct bpf_func_info) > UINT32_MAX) return -EINVAL;
+    log[0] = 0;
+    int32_t btf_fd = -1;
+    uint32_t fi_cnt = (uint32_t)(fi_len / sizeof(struct bpf_func_info));
+    if (btf_len > 0 && fi_cnt > 0) {
+        btf_fd = load_btf(btf, btf_len, log, cap);
+        if (btf_fd < 0) return btf_fd;
+    }
+    union bpf_attr attr;
+    fill_prog_attr(&attr, code, size, license, name, nlen, prog_type, attach_kind, attach_btf_id);
+    if (btf_fd >= 0) {
+        attr.prog_btf_fd = (uint32_t)btf_fd;
+        attr.func_info = (uintptr_t)func_info;
+        attr.func_info_rec_size = sizeof(struct bpf_func_info);
+        attr.func_info_cnt = fi_cnt;
+    }
+    // Load quietly first so valid programs with verbose traces never fail with -ENOSPC.
+    int32_t fd = bpf_call(BPF_PROG_LOAD, &attr);
+    if (fd >= 0 || fd == -EPERM) {
+        if (btf_fd >= 0) close(btf_fd);
+        return fd;
+    }
+    fill_prog_attr(&attr, code, size, license, name, nlen, prog_type, attach_kind, attach_btf_id);
+    if (btf_fd >= 0) {
+        attr.prog_btf_fd = (uint32_t)btf_fd;
+        attr.func_info = (uintptr_t)func_info;
+        attr.func_info_rec_size = sizeof(struct bpf_func_info);
+        attr.func_info_cnt = fi_cnt;
+    }
+    attr.log_level = 1;
+    attr.log_buf = (uintptr_t)log;
+    attr.log_size = cap;
+    fd = bpf_call(BPF_PROG_LOAD, &attr);
+    if (btf_fd >= 0) close(btf_fd);
+    return fd;
+}
+
 int32_t blood_xdp_load_prog(const uint8_t *code, uint64_t size,
                             const uint8_t *license, uint64_t len,
                             const uint8_t *name, uint64_t nlen,
                             uint8_t *log, uint64_t cap,
                             uint32_t prog_type, uint32_t attach_kind, uint32_t attach_btf_id) {
-    if (!size || size % sizeof(struct bpf_insn) ||
-        size / sizeof(struct bpf_insn) > UINT32_MAX ||
-        !len || license[len-1] || !cap || cap > UINT32_MAX) return -EINVAL;
-    log[0] = 0;
-    union bpf_attr attr;
-    fill_prog_attr(&attr, code, size, license, name, nlen, prog_type, attach_kind, attach_btf_id);
-    // Load quietly first so valid programs with verbose traces never fail with -ENOSPC.
-    int32_t fd = bpf_call(BPF_PROG_LOAD, &attr);
-    if (fd >= 0 || fd == -EPERM) return fd;
-    fill_prog_attr(&attr, code, size, license, name, nlen, prog_type, attach_kind, attach_btf_id);
-    attr.log_level = 1;
-    attr.log_buf = (uintptr_t)log;
-    attr.log_size = cap;
-    return bpf_call(BPF_PROG_LOAD, &attr);
+    return blood_xdp_load_prog_btf(code, size, license, len, name, nlen, log, cap,
+                                   prog_type, attach_kind, attach_btf_id, NULL, 0, NULL, 0);
 }
 
 int32_t blood_xdp_load(const uint8_t *code, uint64_t size,
