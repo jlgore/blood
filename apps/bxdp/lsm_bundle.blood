@@ -1,0 +1,933 @@
+namespace bxdp
+
+// Rung 5b/6 — Full 15-hook unified LSM ELF bundle (`bee_lsm.o`) with exfiltration correlation:
+// Exact 15/15 hook parity with `bee/crates/userspace/src/loader.rs::HOOKS` sharing ONE set of
+// 11 kernel maps (`scopes`, `fs_deny`, `net_allow`, `exec_allow`, `exfil_sensitive`,
+// `exfil_taint`, `pathbuf`, `walkbuf`, `match_state`, `audit_buf`, `audit_rb`).
+//
+// Hooks in the bundle:
+//   1.  `lsm/file_open`           -> `bundle_file_open`           (OP_FILE_OPEN = 0 + exfil taint)
+//   2.  `lsm/socket_connect`      -> `bundle_socket_connect`      (OP_CONNECT = 2 + OP_EXFIL = 3)
+//   3.  `lsm/socket_sendmsg`      -> `bundle_socket_sendmsg`      (OP_SENDMSG = 4 + OP_EXFIL = 3)
+//   4.  `lsm/bprm_check_security` -> `bundle_bprm_check_security` (OP_EXEC = 1)
+//   5.  `lsm/path_unlink`         -> `bundle_path_unlink`         (OP_PATH_UNLINK = 5)
+//   6.  `lsm/path_rmdir`          -> `bundle_path_rmdir`          (OP_PATH_RMDIR = 6)
+//   7.  `lsm/path_mkdir`          -> `bundle_path_mkdir`          (OP_PATH_MKDIR = 7)
+//   8.  `lsm/path_mknod`          -> `bundle_path_mknod`          (OP_PATH_MKNOD = 8, dentry walk)
+//   9.  `lsm/path_symlink`        -> `bundle_path_symlink`        (OP_PATH_SYMLINK = 9)
+//   10. `lsm/path_truncate`       -> `bundle_path_truncate`       (OP_PATH_TRUNCATE = 10)
+//   11. `lsm/file_truncate`       -> `bundle_file_truncate`       (OP_FILE_TRUNCATE = 11, dentry walk)
+//   12. `lsm/path_chmod`          -> `bundle_path_chmod`          (OP_PATH_CHMOD = 12)
+//   13. `lsm/path_chown`          -> `bundle_path_chown`          (OP_PATH_CHOWN = 13)
+//   14. `lsm/path_rename`         -> `bundle_path_rename`         (OP_PATH_RENAME = 14, dual endpoint)
+//   15. `lsm/path_link`           -> `bundle_path_link`           (OP_PATH_LINK = 15, dual endpoint)
+
+priv const AUDIT_EPERM_U64: u64 = 0xffff_ffffu64 // (-1i32) as u32
+
+// ---------------------------------------------------------------------------
+// Unified CO-RE struct layouts (strictly ascending non-overlapping bits_offset)
+// ---------------------------------------------------------------------------
+
+/// Unified 32-byte local `struct file` layout shared by `bundle_file_open` (`f_mode`, `f_path.mnt`),
+/// `bundle_bprm_check_security` (`f_inode`, `f_path.mnt`), and `bundle_file_truncate` (`f_path.dentry`).
+/// Direct BTF load (`probe: false`) for `f_mode` so faults never collapse to `0` (read-only).
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "file", field: "f_mode")
+pub struct BundleFileMode {
+    pub f_mode: u32
+    pub pad_mode: u32
+    pub f_path: KPath
+    pub f_inode: u64
+}
+
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "file", field: "f_path.mnt", pointer: true)
+pub struct BundleFilePath {
+    pub f_mode: u32
+    pub pad_mode: u32
+    pub f_path: KPath
+    pub f_inode: u64
+}
+
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "file", field: "f_path.dentry", pointer: true, probe: true)
+pub struct BundleFileDentry {
+    pub f_mode: u32
+    pub pad_mode: u32
+    pub f_path: KPath
+    pub f_inode: u64
+}
+
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "file", field: "f_inode", pointer: true)
+pub struct BundleFileInode {
+    pub f_mode: u32
+    pub pad_mode: u32
+    pub f_path: KPath
+    pub f_inode: u64
+}
+
+/// Unified 16-byte local `struct msghdr` layout for `lsm/socket_sendmsg`.
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "msghdr", field: "msg_name", pointer: true, probe: true)
+pub struct MsghdrName {
+    pub msg_name: u64
+    pub msg_namelen: u32
+    pub pad_len: u32
+}
+
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "msghdr", field: "msg_namelen", probe: true)
+pub struct MsghdrNamelen {
+    pub msg_name: u64
+    pub msg_namelen: u32
+    pub pad_len: u32
+}
+
+/// Unified 24-byte local `struct dentry` layout for `d_name.name` and `d_parent` walks.
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "dentry", field: "d_name.name", pointer: true, probe: true)
+pub struct BundleDentryName {
+    pub d_name: KQstr
+    pub d_parent: u64
+}
+
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "dentry", field: "d_parent", pointer: true, probe: true)
+pub struct BundleDentryParent {
+    pub d_name: KQstr
+    pub d_parent: u64
+}
+
+/// CO-RE view of `struct path.dentry` (`struct dentry *`) for `path_mknod` walk.
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "path", field: "dentry", pointer: true, probe: true)
+pub struct BundlePathDentry {
+    pub mnt: u64
+    pub dentry: u64
+}
+
+// ---------------------------------------------------------------------------
+// Exfiltration correlation & secondary path walk maps
+// ---------------------------------------------------------------------------
+
+/// Per-scope sensitive path patterns (`DenyList` wire format, 1160B) for exfil tainting.
+@derive(Copy, ebpf.ByteMap)
+@ebpf.ByteMap(name: "exfil_sensitive", kind: "hash", entries: 1024, value_bytes: 1160)
+pub struct ExfilSensitive {
+    pub key: u64
+}
+
+/// Scope-wide exfiltration taint latch (`cgid -> 1` once any task opens a sensitive path).
+@derive(Copy, ebpf.KernelMap)
+@ebpf.KernelMap(name: "exfil_taint", kind: "hash", entries: 1024)
+pub struct ExfilTaint {
+    pub key: u64
+    pub value: u64
+}
+
+/// Secondary 4096-byte per-CPU scratch buffer for bounded `dentry->d_parent` walks.
+@derive(Copy, ebpf.ByteMap)
+@ebpf.ByteMap(name: "walkbuf", kind: "percpu_array", entries: 1, value_bytes: 4096)
+pub struct WalkBuf {
+    pub key: u32
+}
+
+// ---------------------------------------------------------------------------
+// Global BPF subprograms (each verified ONCE independently of callers)
+// ---------------------------------------------------------------------------
+
+/// Global audit helper for network ops (`Op::Connect = 2`, `Op::Exfil = 3`, `Op::SendMsg = 4`).
+/// `op_obs` packs `op` (low 8b) and `observe` (bit 8); `fam_port` packs `family` (low 16b) and
+/// `port_be` (bits 16..32), or `0` for empty target (non-IP / pre-connected `sendmsg`).
+@inline(never)
+@overflow(wrap)
+pub fn lsm_emit_audit_net(cgid: u64, op_obs: u64, fam_port: u64, addr_lo: u64, addr_hi: u64) -> u64 {
+    ebpf.global_subprog()
+    let abuf = AuditBuf.lookup(0u32)
+    if abuf == 0u64 { return 0u64 }
+    let z = 0u64
+    while z < 256u64 {
+        let _ = AuditBuf.store_u64(abuf, 48u64 + z, 0u64)
+        z += 8u64
+    }
+    let op = op_obs & 255u64
+    let observe = (op_obs >> 8u32) & 1u64
+    let ts = ebpf.ktime_ns()
+    let exec_cgid = lsm_executor_cgroup_id(cgid)
+    let pid_tgid = ebpf.pid_tgid()
+    let _ = AuditBuf.store_u64(abuf, 0u64, ts)
+    let _ = AuditBuf.store_u64(abuf, 8u64, cgid)
+    let _ = AuditBuf.store_u64(abuf, 16u64, exec_cgid)
+    let _ = AuditBuf.store_u64(abuf, 24u64, pid_tgid)
+    let _ = AuditBuf.store_u8(abuf, 32u64, op)
+    let _ = AuditBuf.store_u8(abuf, 33u64, observe)
+    let _ = AuditBuf.store_u8(abuf, 34u64, 0u64) // OPEN_ACCESS_UNKNOWN
+    let _ = AuditBuf.store_u8(abuf, 35u64, 0u64)
+    let _ = AuditBuf.store_u32(abuf, 36u64, if observe != 0u64 { 0u64 } else { AUDIT_EPERM_U64 })
+
+    if fam_port != 0u64 {
+        let _ = AuditBuf.store_u64(abuf, 40u64, 20u64)
+        let _ = AuditBuf.store_u32(abuf, 48u64, fam_port & 0xffff_ffffu64)
+        let _ = AuditBuf.store_u64(abuf, 52u64, addr_lo)
+        let _ = AuditBuf.store_u64(abuf, 60u64, addr_hi)
+    } else {
+        let _ = AuditBuf.store_u64(abuf, 40u64, 0u64)
+    }
+    AuditRing.output(abuf)
+}
+
+/// Single-rule global subprogram for `ExfilSensitive[cgid]` (~65k insns total, verified once).
+@inline(never)
+@overflow(wrap)
+pub fn lsm_exfil_rule_matches_cgid(cgid: u64, plen: u64, rule_off: u64) -> u64 {
+    ebpf.global_subprog()
+    let sensitive = ExfilSensitive.lookup(cgid)
+    if sensitive == 0u64 { return 0u64 }
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 { return 0u64 }
+    lsm_rule_matches(buf, plen & LSM_PATH_MASK, sensitive, rule_off)
+}
+
+/// Does this scope enforce filesystem rules (`FsDeny` entry or `FLAG_FS_WRITE_DEFAULT_DENY`)?
+@inline(never)
+@overflow(wrap)
+pub fn lsm_scope_enforces_fs(cgid: u64) -> u64 {
+    ebpf.global_subprog()
+    if FsDeny.lookup(cgid) != 0u64 { return 1u64 }
+    let meta = Scopes.lookup(cgid)
+    if meta != 0u64 && (Scopes.load_u8(meta, 1u64) & 2u64) != 0u64 { return 1u64 }
+    0u64
+}
+
+/// Does `file_open` need to run for this scope (FS policy OR `FLAG_EXFIL_ENFORCED`)?
+@inline(never)
+@overflow(wrap)
+pub fn lsm_scope_needs_file_open(cgid: u64) -> u64 {
+    ebpf.global_subprog()
+    if FsDeny.lookup(cgid) != 0u64 { return 1u64 }
+    let meta = Scopes.lookup(cgid)
+    if meta != 0u64 && (Scopes.load_u8(meta, 1u64) & 6u64) != 0u64 { return 1u64 }
+    0u64
+}
+
+/// Observe-aware unevaluated-operation handler shared across all 15 hooks (mirrors `bee::deny_unevaluated`).
+/// Emits an `AuditRecord` with empty target; returns `0` in `observe` mode or `errno` (`-1` if
+/// `errno_u64 == AUDIT_EPERM_U64`, else `-13`) in `enforce` mode.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_deny_unevaluated(cgid: u64, op: u64, errno_u64: u64) -> i32 {
+    ebpf.global_subprog()
+    let meta = Scopes.lookup(cgid)
+    let observe = if meta != 0u64 && Scopes.load_u8(meta, 0u64) == 1u64 { 1u64 } else { 0u64 }
+    let _ = lsm_emit_audit(cgid, op, observe, errno_u64, 0u64)
+    if observe != 0u64 { 0i32 } else if errno_u64 == AUDIT_EPERM_U64 { -1i32 } else { -13i32 }
+}
+
+/// If `Scopes[cgid]` has `FLAG_EXFIL_ENFORCED` (bit 2) and `PathBuf[0..plen]` matches any
+/// sensitive pattern in `ExfilSensitive[cgid]`, latch `ExfilTaint[cgid] = 1`.
+/// Returns `0` (not sensitive / already tainted), `1` (tainted ok), or `2` (map update failed).
+@inline(never)
+@overflow(wrap)
+pub fn lsm_check_exfil_taint(cgid: u64, plen: u64) -> u64 {
+    ebpf.global_subprog()
+    let meta = Scopes.lookup(cgid)
+    if meta == 0u64 || (Scopes.load_u8(meta, 1u64) & 4u64) == 0u64 { return 0u64 }
+    if ExfilTaint.get(cgid) != 0u64 { return 0u64 }
+    let sensitive = ExfilSensitive.lookup(cgid)
+    if sensitive == 0u64 { return 0u64 }
+    if PathBuf.lookup(0u32) == 0u64 { return 2u64 }
+    let count = ExfilSensitive.load_u32(sensitive, 0u64)
+    let i = 0u64
+    while i < 8u64 {
+        if i >= count { break }
+        let rule_off = 8u64 + i * 144u64
+        if lsm_exfil_rule_matches_cgid(cgid, plen, rule_off) != 0u64 {
+            if ExfilTaint.set(cgid, 1u64) != 0u64 { return 2u64 }
+            return 1u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Global write-mediation + audit helper shared by all `path_*` and `file_truncate` hooks.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_mediate_pathbuf_write_audit(cgid: u64, plen: u64, op: u64) -> i32 {
+    ebpf.global_subprog()
+    let matched_mode = lsm_fs_match_mode_cgid(cgid, plen)
+    let meta = Scopes.lookup(cgid)
+    if meta == 0u64 { return 0i32 }
+    let observe = if Scopes.load_u8(meta, 0u64) == 1u64 { 1u64 } else { 0u64 }
+    let write_default_deny = (Scopes.load_u8(meta, 1u64) & 2u64) != 0u64
+
+    let blocked = if matched_mode == -3i32 {
+        true
+    } else if matched_mode >= 0i32 {
+        let mode = matched_mode.to_u64()
+        if (mode & 128u64) != 0u64 { true } else { (mode & 2u64) == 0u64 }
+    } else {
+        write_default_deny
+    }
+    if !blocked { return 0i32 }
+    let _ = lsm_emit_audit(cgid, op, observe, AUDIT_EACCES_U64, 2u64 | AUDIT_WITH_PATH)
+    if observe != 0u64 { 0i32 } else { -13i32 }
+}
+
+/// Global exec-mediation + audit helper for `bprm_check_security`.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_mediate_exec_audit(cgid: u64, ino: u64, dev: u64, plen: u64) -> i32 {
+    ebpf.global_subprog()
+    let allow = ExecAllow.lookup(cgid)
+    if allow == 0u64 { return 0i32 }
+    if exec_allow_pins(allow, ino, dev) != 0u64 { return 0i32 }
+    let buf = PathBuf.lookup(0u32)
+    if buf != 0u64 && plen > 0u64 && exec_matches_any(buf, plen & LSM_PATH_MASK, allow) != 0u64 {
+        return 0i32
+    }
+    let meta = Scopes.lookup(cgid)
+    let observe = if meta != 0u64 && Scopes.load_u8(meta, 0u64) == 1u64 { 1u64 } else { 0u64 }
+    let detail = if plen > 0u64 { AUDIT_WITH_PATH } else { 0u64 }
+    let _ = lsm_emit_audit(cgid, 1u64, observe, AUDIT_EACCES_U64, detail)
+    if observe != 0u64 { 0i32 } else { -13i32 }
+}
+
+/// Global network-mediation + exfil-taint + audit helper shared by `socket_connect` (`op = 2`)
+/// and `socket_sendmsg` (`op = 4`).
+/// `op_flags` packs `op` (low 8b) and `dest_state` (bits 8..10):
+///   `0` = pre-connected (`msg_name == NULL`, allowed for `sendmsg` when untainted),
+///   `1` = explicit destination parsed in `(fam_port, addr_lo, addr_hi)`,
+///   `2` = unreadable/null `msghdr` (fail-closed when `FLAG_NET_ENFORCED` is set).
+@inline(never)
+@overflow(wrap)
+pub fn lsm_mediate_net_audit(cgid: u64, op_flags: u64, fam_port: u64, addr_lo: u64, addr_hi: u64) -> i32 {
+    ebpf.global_subprog()
+    let meta = Scopes.lookup(cgid)
+    if meta == 0u64 { return 0i32 }
+    let observe = if Scopes.load_u8(meta, 0u64) == 1u64 { 1u64 } else { 0u64 }
+    let flags = Scopes.load_u8(meta, 1u64)
+    let op = op_flags & 255u64
+    let dest_state = (op_flags >> 8u32) & 3u64
+
+    // Exfiltration correlation: once tainted, block ALL network sends/connects (even allowlisted).
+    if (flags & 4u64) != 0u64 && ExfilTaint.get(cgid) != 0u64 {
+        let _ = lsm_emit_audit_net(cgid, 3u64 | (observe << 8u32), fam_port, addr_lo, addr_hi)
+        if observe == 0u64 { return -1i32 }
+    }
+
+    if (flags & 1u64) == 0u64 { return 0i32 } // FLAG_NET_ENFORCED
+    // Pre-connected `socket_sendmsg` (`msg_name == NULL`) was already mediated by `socket_connect`.
+    if op == 4u64 && dest_state == 0u64 { return 0i32 }
+
+    if dest_state == 1u64 && fam_port != 0u64 {
+        let family = (fam_port & 0xffffu64).to_u16()
+        let port_be = (fam_port >> 16u32) & 0xffffu64
+        let port_host = (((port_be & 0xffu64) << 8u32) | ((port_be >> 8u32) & 0xffu64)).to_u16()
+        let key = NetKey {
+            cgroup_id: cgid,
+            family,
+            port: port_host,
+            pad: 0u32,
+            addr_lo,
+            addr_hi,
+        }
+        if NetAllow.lookup(key) != 0u64 { return 0i32 }
+    }
+    let _ = lsm_emit_audit_net(cgid, op | (observe << 8u32), fam_port, addr_lo, addr_hi)
+    if observe != 0u64 { 0i32 } else { -1i32 }
+}
+
+/// Append `'/'` + `dentry->d_name.name` to `PathBuf` using the unified 24B `BundleDentryName`.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_bundle_append_dentry_name(buf: u64, dir_len: u64, dentry: u64) -> u64 {
+    if dir_len == 0u64 || dir_len > 3838u64 || dentry == 0u64 { return 0u64 }
+    let name_ptr = BundleDentryName.read(dentry)
+    if name_ptr == 0u64 { return 0u64 }
+    let pos = dir_len
+    if !(dir_len == 1u64 && PathBuf.load_u8(buf, 0u64) == 47u64) {
+        let _ = PathBuf.store_u8(buf, pos, 47u64)
+        pos += 1u64
+    }
+    if pos > 3839u64 { return 0u64 }
+    let nret = PathBuf.probe_read_str_at(buf, pos, name_ptr)
+    if nret <= 1u64 || nret > 256u64 { return 0u64 }
+    let full_len = pos + (nret - 1u64)
+    if full_len == 0u64 || full_len > 4095u64 { return 0u64 }
+    full_len
+}
+
+/// Copy `clen` (`1..=255`) bytes from `WalkBuf[0..clen]` into `WalkBuf[start..start+clen]`.
+/// Keeps `PathBuf` completely untouched during `dentry->d_parent` walks (critical for submount
+/// prefix reconciliation in `path_link`). Global subprogram verified once (~3.5k insns).
+@inline(never)
+@overflow(wrap)
+pub fn lsm_copy_comp_to_walk(start: u64, clen: u64) -> u64 {
+    ebpf.global_subprog()
+    let wbuf = WalkBuf.lookup(0u32)
+    if wbuf == 0u64 { return 0u64 }
+    let n = clen & 255u64
+    let s = start & 4095u64
+    let k = 0u64
+    while k < 255u64 {
+        if k >= n { break }
+        let b = WalkBuf.load_u8(wbuf, k)
+        let _ = WalkBuf.store_u8(wbuf, (s + k) & 4095u64, b)
+        k += 1u64
+    }
+    1u64
+}
+
+/// Bounded `dentry->d_parent` walk (up to 48 components, matching `bee::MAX_DENTRY_DEPTH`)
+/// assembling a filesystem-relative path backwards into `WalkBuf[256..4095]` while keeping
+/// `PathBuf` untouched (`WalkBuf[0..256]` holds component scratch).
+/// Requires an explicit root match (`parent == cur`); returns `0` (fail-closed) on null/faulted
+/// parent, depth exhaustion without reaching root, or length overflow (`> 2046`).
+/// On success returns `(start << 16) | len`.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_walk_dentry_to_walkbuf(dentry: u64) -> u64 {
+    ebpf.global_subprog()
+    if dentry == 0u64 { return 0u64 }
+    let wbuf = WalkBuf.lookup(0u32)
+    if wbuf == 0u64 { return 0u64 }
+
+    let write_pos = 4095u64
+    let cur = dentry
+    let reached_root = 0u64
+    let depth = 0u64
+    while depth < 48u64 {
+        let parent = BundleDentryParent.read(cur)
+        if parent == 0u64 { return 0u64 }
+        if parent == cur {
+            reached_root = 1u64
+            break
+        }
+        let name_ptr = BundleDentryName.read(cur)
+        if name_ptr == 0u64 { return 0u64 }
+        let nret = WalkBuf.probe_read_str_at(wbuf, 0u64, name_ptr)
+        if nret <= 1u64 || nret > 256u64 { return 0u64 }
+        let clen = nret - 1u64
+        // Reserve `WalkBuf[0..256]` for component scratch so writes never overlap `0..clen`.
+        if clen + 257u64 > write_pos { return 0u64 }
+        let start = write_pos - clen
+        if lsm_copy_comp_to_walk(start, clen) == 0u64 { return 0u64 }
+        let _ = WalkBuf.store_u8(wbuf, (start - 1u64) & 4095u64, 47u64)
+        write_pos = start - 1u64
+        cur = parent
+        depth += 1u64
+    }
+    if reached_root == 0u64 { return 0u64 }
+    if write_pos == 4095u64 {
+        let _ = WalkBuf.store_u8(wbuf, 4094u64, 47u64)
+        return (4094u64 << 16u32) | 1u64
+    }
+    let total = 4095u64 - write_pos
+    if total == 0u64 || total > 2046u64 { return 0u64 }
+    (write_pos << 16u32) | total
+}
+
+/// Copy `total` (`1..=2046`) bytes from `WalkBuf[src_off..src_off+total]` onto
+/// `PathBuf[mount_prefix_len..]` and NUL-terminate. When `mount_prefix_len > 0` and the relative
+/// path is `"/"`, keeps `PathBuf[0..mount_prefix_len]`. Global subprogram verified once.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_assemble_mounted_path(mount_prefix_len: u64, src_off: u64, total: u64) -> u64 {
+    ebpf.global_subprog()
+    if mount_prefix_len > 2048u64 || total == 0u64 || total > 2046u64 { return 0u64 }
+    let pbuf = PathBuf.lookup(0u32)
+    let wbuf = WalkBuf.lookup(0u32)
+    if pbuf == 0u64 || wbuf == 0u64 { return 0u64 }
+    let pfx = mount_prefix_len & 2047u64
+    let n = total & 2047u64
+    let s = src_off & 4095u64
+    if pfx > 0u64 && n == 1u64 && WalkBuf.load_u8(wbuf, s) == 47u64 {
+        let _ = PathBuf.store_u8(pbuf, pfx, 0u64)
+        return pfx
+    }
+    let i = 0u64
+    while i < 2046u64 {
+        if i >= n { break }
+        let b = WalkBuf.load_u8(wbuf, (s + i) & 4095u64)
+        let _ = PathBuf.store_u8(pbuf, (pfx + i) & 4095u64, b)
+        i += 1u64
+    }
+    let out_len = pfx + n
+    let _ = PathBuf.store_u8(pbuf, out_len & 4095u64, 0u64)
+    out_len
+}
+
+/// Reconcile `PathBuf[0..full_len]` (from `bpf_d_path(new_dir)`) against `WalkBuf[rel_start..rel_start+rel_len]`
+/// (filesystem-relative walk of `new_dir->dentry`), returning the mountpoint prefix length (`0..=2048`)
+/// or `-1` on mismatch/overflow (exact mirror of `bee::compute_mount_prefix_len`).
+@inline(never)
+@overflow(wrap)
+pub fn lsm_compute_mount_prefix_len(full_len: u64, rel_start: u64, rel_len: u64) -> i32 {
+    ebpf.global_subprog()
+    if full_len == 0u64 || rel_len == 0u64 || full_len < rel_len || rel_len > 512u64 { return -1i32 }
+    let pbuf = PathBuf.lookup(0u32)
+    let wbuf = WalkBuf.lookup(0u32)
+    if pbuf == 0u64 || wbuf == 0u64 { return -1i32 }
+    if rel_len == 1u64 && WalkBuf.load_u8(wbuf, rel_start & 4095u64) == 47u64 {
+        if full_len == 1u64 && PathBuf.load_u8(pbuf, 0u64) == 47u64 { return 0i32 }
+        return if full_len <= 2048u64 { full_len.to_i32() } else { -1i32 }
+    }
+    let prefix_len = full_len - rel_len
+    if prefix_len > 2048u64 { return -1i32 }
+    let mismatch = 0u64
+    let i = 0u64
+    while i < 512u64 {
+        if i >= rel_len { break }
+        let a = PathBuf.load_u8(pbuf, (prefix_len + i) & 4095u64)
+        let b = WalkBuf.load_u8(wbuf, (rel_start + i) & 4095u64)
+        mismatch = mismatch | (a ^ b)
+        i += 1u64
+    }
+    if mismatch != 0u64 { return -1i32 }
+    prefix_len.to_i32()
+}
+
+/// Walk `dentry` into `WalkBuf` and copy left-aligned into `PathBuf[0..len]` (`prefix = 0`).
+/// Returns length (`1..=2046`) or `0` on error/depth-exhaustion/overflow (fail-closed).
+@inline(never)
+@overflow(wrap)
+pub fn lsm_walk_dentry_to_pathbuf(dentry: u64) -> u64 {
+    ebpf.global_subprog()
+    let packed = lsm_walk_dentry_to_walkbuf(dentry)
+    if packed == 0u64 { return 0u64 }
+    let start = (packed >> 16u32) & 4095u64
+    let total = packed & 65535u64
+    lsm_assemble_mounted_path(0u64, start, total)
+}
+
+/// Shared `dir + dentry` write-hook body for `path_unlink`, `path_rmdir`, `path_mkdir`, `path_symlink`.
+/// Inlined so `dir` stays a direct trusted `PTR_TO_BTF_ID` into `bpf_d_path`.
+@overflow(wrap)
+pub fn lsm_bundle_dir_dentry(dir: u64, dentry: u64, op: u64) -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 || lsm_scope_enforces_fs(cgid) == 0u64 { return 0i32 }
+    if dir == 0u64 || dentry == 0u64 {
+        return if lsm_deny_unevaluated(cgid, op, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 {
+        return if lsm_deny_unevaluated(cgid, op, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let ret = PathBuf.d_path(buf, dir)
+    if ret == 0u64 {
+        return if lsm_deny_unevaluated(cgid, op, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let full_len = lsm_bundle_append_dentry_name(buf, (ret - 1u64) & LSM_PATH_MASK, dentry)
+    if full_len == 0u64 {
+        return if lsm_deny_unevaluated(cgid, op, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    if lsm_mediate_pathbuf_write_audit(cgid, full_len, op) != 0i32 { -13i32 } else { 0i32 }
+}
+
+/// Shared single-`path` write-hook body for `path_truncate`, `path_chmod`, `path_chown`.
+/// Inlined so `path` stays a direct trusted `PTR_TO_BTF_ID` into `bpf_d_path`.
+@overflow(wrap)
+pub fn lsm_bundle_path_only(path: u64, op: u64) -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 || lsm_scope_enforces_fs(cgid) == 0u64 { return 0i32 }
+    if path == 0u64 {
+        return if lsm_deny_unevaluated(cgid, op, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 {
+        return if lsm_deny_unevaluated(cgid, op, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let ret = PathBuf.d_path(buf, path)
+    if ret == 0u64 {
+        return if lsm_deny_unevaluated(cgid, op, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let plen = (ret - 1u64) & LSM_PATH_MASK
+    if lsm_mediate_pathbuf_write_audit(cgid, plen, op) != 0i32 { -13i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// All 15 unified LSM hook entries (15/15 parity with `bee-lsm`)
+// ---------------------------------------------------------------------------
+
+/// Hook 1: `lsm/file_open` (mediates FS policy + latches `ExfilTaint` on sensitive opens).
+@overflow(wrap)
+pub fn bundle_file_open() -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 || lsm_scope_needs_file_open(cgid) == 0u64 { return 0i32 }
+    let file = ebpf.ctx_arg0()
+    if file == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 0u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let f_mode = BundleFileMode.read(file)
+    let is_write = if (f_mode & 2u64) != 0u64 { 1u64 } else { 0u64 }
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 0u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let ret = PathBuf.d_path(buf, BundleFilePath.addr(file))
+    if ret == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 0u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let plen = (ret - 1u64) & LSM_PATH_MASK
+    if lsm_mediate_file_open_audit(cgid, plen, is_write) != 0i32 { return -13i32 }
+    if lsm_check_exfil_taint(cgid, plen) == 2u64 {
+        return if lsm_deny_unevaluated(cgid, 3u64, AUDIT_EPERM_U64) != 0i32 { -1i32 } else { 0i32 }
+    }
+    0i32
+}
+
+/// Hook 2: `lsm/socket_connect` (exfil taint + IPv4/IPv6 `NetAllow`).
+@overflow(wrap)
+pub fn bundle_socket_connect() -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 { return 0i32 }
+    let addr = ebpf.ctx_arg1()
+    let addr_len = ebpf.ctx_arg2().to_i32()
+    let fam_port = 0u64
+    let addr_lo = 0u64
+    let addr_hi = 0u64
+    if addr != 0u64 && addr_len >= 2i32 {
+        let family = ebpf.probe_read_u16(addr)
+        if family == 2u64 && addr_len >= 8i32 {
+            let port_be = ebpf.probe_read_u16(addr + 2u64)
+            fam_port = 2u64 | (port_be << 16u32)
+            addr_lo = ebpf.probe_read_u32(addr + 4u64)
+        } else if family == 10u64 && addr_len >= 24i32 {
+            let port_be = ebpf.probe_read_u16(addr + 2u64)
+            fam_port = 10u64 | (port_be << 16u32)
+            addr_lo = ebpf.probe_read_u64(addr + 8u64)
+            addr_hi = ebpf.probe_read_u64(addr + 16u64)
+        }
+    }
+    if lsm_mediate_net_audit(cgid, 2u64 | 256u64, fam_port, addr_lo, addr_hi) != 0i32 { -1i32 } else { 0i32 }
+}
+
+/// Hook 3: `lsm/socket_sendmsg` (CO-RE `msghdr.{msg_name, msg_namelen}` + exfil taint + `NetAllow`).
+@overflow(wrap)
+pub fn bundle_socket_sendmsg() -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 { return 0i32 }
+    let msg = ebpf.ctx_arg1()
+    let dest_state = if msg == 0u64 { 2u64 } else { 0u64 }
+    let fam_port = 0u64
+    let addr_lo = 0u64
+    let addr_hi = 0u64
+    if msg != 0u64 {
+        let msg_name = MsghdrName.read(msg)
+        let msg_namelen = MsghdrNamelen.read(msg).to_i32()
+        if msg_name != 0u64 && msg_namelen > 0i32 {
+            dest_state = 1u64
+            if msg_namelen >= 2i32 {
+                let family = ebpf.probe_read_u16(msg_name)
+                if family == 2u64 && msg_namelen >= 8i32 {
+                    let port_be = ebpf.probe_read_u16(msg_name + 2u64)
+                    fam_port = 2u64 | (port_be << 16u32)
+                    addr_lo = ebpf.probe_read_u32(msg_name + 4u64)
+                } else if family == 10u64 && msg_namelen >= 24i32 {
+                    let port_be = ebpf.probe_read_u16(msg_name + 2u64)
+                    fam_port = 10u64 | (port_be << 16u32)
+                    addr_lo = ebpf.probe_read_u64(msg_name + 8u64)
+                    addr_hi = ebpf.probe_read_u64(msg_name + 16u64)
+                }
+            }
+        }
+    }
+    if lsm_mediate_net_audit(cgid, 4u64 | (dest_state << 8u32), fam_port, addr_lo, addr_hi) != 0i32 { -1i32 } else { 0i32 }
+}
+
+/// Hook 4: `lsm/bprm_check_security`.
+@overflow(wrap)
+pub fn bundle_bprm_check_security() -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 { return 0i32 }
+    if ExecAllow.lookup(cgid) == 0u64 { return 0i32 }
+    let bprm = ebpf.ctx_arg0()
+    if bprm == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 1u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let file = BinprmFile.read(bprm)
+    if file == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 1u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+
+    let ino = 0u64
+    let dev = 0u64
+    let inode = BundleFileInode.read(file)
+    if inode != 0u64 {
+        ino = InodeIno.read(inode)
+        let sb = InodeSb.read(inode)
+        if sb != 0u64 { dev = SuperBlockDev.read(sb) }
+    }
+
+    let plen = 0u64
+    let buf = PathBuf.lookup(0u32)
+    if buf != 0u64 {
+        let ret = PathBuf.d_path(buf, BundleFilePath.addr(file))
+        if ret > 0u64 { plen = (ret - 1u64) & LSM_PATH_MASK }
+    }
+    if lsm_mediate_exec_audit(cgid, ino, dev, plen) != 0i32 { -13i32 } else { 0i32 }
+}
+
+/// Hook 5: `lsm/path_unlink`.
+@overflow(wrap)
+pub fn bundle_path_unlink() -> i32 {
+    lsm_bundle_dir_dentry(ebpf.ctx_arg0(), ebpf.ctx_arg1(), 5u64)
+}
+
+/// Hook 6: `lsm/path_rmdir`.
+@overflow(wrap)
+pub fn bundle_path_rmdir() -> i32 {
+    lsm_bundle_dir_dentry(ebpf.ctx_arg0(), ebpf.ctx_arg1(), 6u64)
+}
+
+/// Hook 7: `lsm/path_mkdir`.
+@overflow(wrap)
+pub fn bundle_path_mkdir() -> i32 {
+    lsm_bundle_dir_dentry(ebpf.ctx_arg0(), ebpf.ctx_arg1(), 7u64)
+}
+
+/// Hook 8: `lsm/path_mknod` (uses bounded 48-depth `dentry->d_parent` walk, safe outside `btf_allowlist_d_path`).
+@overflow(wrap)
+pub fn bundle_path_mknod() -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 || lsm_scope_enforces_fs(cgid) == 0u64 { return 0i32 }
+    let dir = ebpf.ctx_arg0()
+    let dentry = ebpf.ctx_arg1()
+    if dir == 0u64 || dentry == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 8u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let dir_dentry = BundlePathDentry.read(dir)
+    if dir_dentry == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 8u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let dir_len = lsm_walk_dentry_to_pathbuf(dir_dentry)
+    if dir_len == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 8u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 8u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let full_len = lsm_bundle_append_dentry_name(buf, dir_len, dentry)
+    if full_len == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 8u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    if lsm_mediate_pathbuf_write_audit(cgid, full_len, 8u64) != 0i32 { -13i32 } else { 0i32 }
+}
+
+/// Hook 9: `lsm/path_symlink`.
+@overflow(wrap)
+pub fn bundle_path_symlink() -> i32 {
+    lsm_bundle_dir_dentry(ebpf.ctx_arg0(), ebpf.ctx_arg1(), 9u64)
+}
+
+/// Hook 10: `lsm/path_truncate`.
+@overflow(wrap)
+pub fn bundle_path_truncate() -> i32 {
+    lsm_bundle_path_only(ebpf.ctx_arg0(), 10u64)
+}
+
+/// Hook 11: `lsm/file_truncate` (resolves `file->f_path.dentry` via bounded 48-depth `dentry->d_parent` walk).
+@overflow(wrap)
+pub fn bundle_file_truncate() -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 || lsm_scope_enforces_fs(cgid) == 0u64 { return 0i32 }
+    let file = ebpf.ctx_arg0()
+    if file == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 11u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let dentry = BundleFileDentry.read(file)
+    if dentry == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 11u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let plen = lsm_walk_dentry_to_pathbuf(dentry)
+    if plen == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 11u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    if lsm_mediate_pathbuf_write_audit(cgid, plen, 11u64) != 0i32 { -13i32 } else { 0i32 }
+}
+
+/// Hook 12: `lsm/path_chmod`.
+@overflow(wrap)
+pub fn bundle_path_chmod() -> i32 {
+    lsm_bundle_path_only(ebpf.ctx_arg0(), 12u64)
+}
+
+/// Hook 13: `lsm/path_chown`.
+@overflow(wrap)
+pub fn bundle_path_chown() -> i32 {
+    lsm_bundle_path_only(ebpf.ctx_arg0(), 13u64)
+}
+
+/// Hook 14: `lsm/path_rename` (dual-endpoint `ctx_arg0..3`).
+@overflow(wrap)
+pub fn bundle_path_rename() -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 || lsm_scope_enforces_fs(cgid) == 0u64 { return 0i32 }
+    let old_dir = ebpf.ctx_arg0()
+    let old_dentry = ebpf.ctx_arg1()
+    if old_dir == 0u64 || old_dentry == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 14u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 14u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let ret1 = PathBuf.d_path(buf, old_dir)
+    if ret1 == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 14u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let len1 = lsm_bundle_append_dentry_name(buf, (ret1 - 1u64) & LSM_PATH_MASK, old_dentry)
+    if len1 == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 14u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    if lsm_mediate_pathbuf_write_audit(cgid, len1, 14u64) != 0i32 { return -13i32 }
+
+    let new_dir = ebpf.ctx_arg2()
+    let new_dentry = ebpf.ctx_arg3()
+    if new_dir == 0u64 || new_dentry == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 14u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let ret2 = PathBuf.d_path(buf, new_dir)
+    if ret2 == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 14u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let len2 = lsm_bundle_append_dentry_name(buf, (ret2 - 1u64) & LSM_PATH_MASK, new_dentry)
+    if len2 == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 14u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    if lsm_mediate_pathbuf_write_audit(cgid, len2, 14u64) != 0i32 { -13i32 } else { 0i32 }
+}
+
+/// Hook 15: `lsm/path_link` (dual-endpoint: mediates destination `new_dir+new_dentry` AND source
+/// `old_dentry` with mount-prefix reconciliation against `bpf_d_path(new_dir)` so submounts
+/// cannot bypass read-only/deny rules).
+@overflow(wrap)
+pub fn bundle_path_link() -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 || lsm_scope_enforces_fs(cgid) == 0u64 { return 0i32 }
+    let old_dentry = ebpf.ctx_arg0()
+    let new_dir = ebpf.ctx_arg1()
+    let new_dentry = ebpf.ctx_arg2()
+    if old_dentry == 0u64 || new_dir == 0u64 || new_dentry == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let ret1 = PathBuf.d_path(buf, new_dir)
+    if ret1 == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let len1 = lsm_bundle_append_dentry_name(buf, (ret1 - 1u64) & LSM_PATH_MASK, new_dentry)
+    if len1 == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    if lsm_mediate_pathbuf_write_audit(cgid, len1, 15u64) != 0i32 { return -13i32 }
+
+    // Re-resolve `new_dir` into `PathBuf` (full mounted path), walk `new_dir->dentry` into `WalkBuf`
+    // (relative to mount root), derive `mount_prefix_len`, then assemble `mount_prefix + old_parent + old_name`.
+    let ret2 = PathBuf.d_path(buf, new_dir)
+    if ret2 == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let full_dir_len = (ret2 - 1u64) & LSM_PATH_MASK
+    let new_dir_dentry = BundlePathDentry.read(new_dir)
+    if new_dir_dentry == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let rel_packed = lsm_walk_dentry_to_walkbuf(new_dir_dentry)
+    if rel_packed == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let mount_pfx = lsm_compute_mount_prefix_len(full_dir_len, (rel_packed >> 16u32) & 4095u64, rel_packed & 65535u64)
+    if mount_pfx < 0i32 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let old_parent = BundleDentryParent.read(old_dentry)
+    if old_parent == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let old_packed = lsm_walk_dentry_to_walkbuf(old_parent)
+    if old_packed == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let mounted_parent_len = lsm_assemble_mounted_path(mount_pfx.to_u64(), (old_packed >> 16u32) & 4095u64, old_packed & 65535u64)
+    if mounted_parent_len == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let src_len = lsm_bundle_append_dentry_name(buf, mounted_parent_len, old_dentry)
+    if src_len == 0u64 {
+        return if lsm_deny_unevaluated(cgid, 15u64, AUDIT_EACCES_U64) != 0i32 { -13i32 } else { 0i32 }
+    }
+    if lsm_mediate_pathbuf_write_audit(cgid, src_len, 15u64) != 0i32 { -13i32 } else { 0i32 }
+}
+
+/// Closure anchor pulling all 15 unified LSM hooks into one `BirModule`.
+@overflow(wrap)
+pub fn lsm_bundle_anchor() -> i32 {
+    bundle_file_open()
+        + bundle_socket_connect()
+        + bundle_socket_sendmsg()
+        + bundle_bprm_check_security()
+        + bundle_path_unlink()
+        + bundle_path_rmdir()
+        + bundle_path_mkdir()
+        + bundle_path_mknod()
+        + bundle_path_symlink()
+        + bundle_path_truncate()
+        + bundle_file_truncate()
+        + bundle_path_chmod()
+        + bundle_path_chown()
+        + bundle_path_rename()
+        + bundle_path_link()
+}
+
+// ---------------------------------------------------------------------------
+// Per-scope CLI parsers (`--scope-net`, `--scope-exec`, `--scope-exfil`)
+// ---------------------------------------------------------------------------
+
+pub struct ScopedNetSpec {
+    pub cgid: u64
+    pub addr: std.sys.SocketAddr
+}
+
+pub struct ScopedExecSpec {
+    pub cgid: u64
+    pub rule: ExecRuleSpec
+}
+
+pub fn parse_scoped_net_spec(raw: str) -> ScopedNetSpec fails { SampleMismatch } {
+    let bytes = std.bytes.of_str(raw)
+    let c0: Option<u64> = for i in 0u64..bytes.len() {
+        if bytes[i] == 58u8 { break .Some(i) }
+    } else { .None }
+    let .Some(pos) = c0 else { fail SampleMismatch { reason: "expected --scope-net CGID:IP:PORT (got '$raw')" } }
+    let cgid = std.text.parse_u64(raw[0u64..pos]) ?? fail SampleMismatch { reason: "invalid scope-net cgid in '$raw'" }
+    let addr = parse_net_allow_spec(raw[(pos + 1u64)..raw.len()])?
+    ScopedNetSpec { cgid, addr }
+}
+
+pub fn parse_scoped_exec_spec(raw: str) -> ScopedExecSpec fails { SampleMismatch } {
+    let bytes = std.bytes.of_str(raw)
+    let c0: Option<u64> = for i in 0u64..bytes.len() {
+        if bytes[i] == 58u8 { break .Some(i) }
+    } else { .None }
+    let .Some(pos) = c0 else { fail SampleMismatch { reason: "expected --scope-exec CGID:[pin:]PATH (got '$raw')" } }
+    let cgid = std.text.parse_u64(raw[0u64..pos]) ?? fail SampleMismatch { reason: "invalid scope-exec cgid in '$raw'" }
+    let rule = parse_exec_allow_spec(raw[(pos + 1u64)..raw.len()])?
+    ScopedExecSpec { cgid, rule }
+}

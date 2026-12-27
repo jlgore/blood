@@ -1,0 +1,445 @@
+namespace bxdp
+
+// Rung 3b — Verifier-safe bounded path matchers (exact mirrors of bee's `crates/ebpf/src/main.rs`
+// and `crates/common/src/matcher.rs`) + the shared 1160-byte `DenyList` wire layout.
+//
+// All four matcher subprograms and the rule dispatcher are marked `@inline(never)` and
+// `@overflow(wrap)` so Blood lowers them as BPF-to-BPF subprograms with zero trap jumps, keeping
+// Linux's BPF verifier state-pruning clean and within the 1M-instruction verification budget.
+
+/// On-the-wire constants shared byte-for-byte with bee (`bee_common::layout`).
+pub const LSM_PATH_MAX: u64 = 4096u64
+pub const LSM_PATH_MASK: u64 = 4095u64
+pub const LSM_DENY_PREFIX_MAX: u64 = 128u64
+pub const LSM_DENY_PREFIX_MASK: u64 = 127u64
+pub const LSM_DENY_MAX_RULES: u64 = 8u64
+pub const LSM_DENY_RULE_SIZE: u64 = 144u64
+pub const LSM_DENY_LIST_SIZE: u64 = 1160u64
+pub const LSM_SEGMENT_SCAN_MAX: u64 = 192u64
+pub const LSM_STAR_MAX_STEPS: u64 = 128u64
+pub const LSM_NAME_MAX_LEN: u64 = 255u64
+
+pub const FS_KIND_SUBTREE: u8 = 0u8
+pub const FS_KIND_POSTFIX: u8 = 1u8
+pub const FS_KIND_SEGMENT: u8 = 2u8
+pub const FS_KIND_BOUNDED_STAR: u8 = 3u8
+
+pub const ACCESS_READ: u8 = 1u8
+pub const ACCESS_WRITE: u8 = 2u8
+pub const ACCESS_DENY: u8 = 128u8
+
+/// `FMODE_WRITE` (UAPI-stable): set on `struct file.f_mode` when opened for writing.
+priv const FMODE_WRITE: u64 = 2u64
+
+/// CO-RE view of `struct file.f_mode`, read via `bpf_probe_read_kernel` (mirrors bee's `file_open`).
+/// Shares the exact 24-byte local `struct file` layout with `FilePathForMatch` so both CO-RE
+/// projections merge cleanly into one local BTF `struct file` definition.
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "file", field: "f_mode", probe: true)
+pub struct FileMode {
+    pub f_mode: u32
+    pub f_path: KPath
+}
+
+/// CO-RE view of `struct file.f_path` sharing the same local `struct file` layout as `FileMode`.
+@repr(C)
+@derive(Copy, ebpf.CoreField)
+@ebpf.CoreField(name: "file", field: "f_path.mnt", pointer: true)
+pub struct FilePathForMatch {
+    pub f_mode: u32
+    pub f_path: KPath
+}
+
+/// Per-cgroup rule list (`DenyList`: 4B count + 4B pad + 8 * 144B `DenyRule` = 1160 bytes).
+@derive(Copy, ebpf.ByteMap)
+@ebpf.ByteMap(name: "fs_deny", kind: "hash", entries: 1024, value_bytes: 1160)
+pub struct FsDeny {
+    pub key: u64
+}
+
+/// Per-CPU matcher scratch (`[u16; 8]` = 16 bytes) so loop-carried matcher variables and
+/// rule-offset/plen decoupling live in map memory and converge cleanly in the BPF verifier.
+@derive(Copy, ebpf.ByteMap)
+@ebpf.ByteMap(name: "match_state", kind: "percpu_array", entries: 1, value_bytes: 16)
+pub struct MatchState {
+    pub key: u32
+}
+
+/// When non-zero, unmatched writes inside the target cgroup are denied (`FLAG_FS_WRITE_DEFAULT_DENY`).
+@derive(Copy, ebpf.Global)
+pub struct WriteDefaultDeny {
+    pub write_default_deny: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Verifier-safe BPF path matchers (subprograms)
+// ---------------------------------------------------------------------------
+
+/// Subtree / exact-prefix match: mirrors `bee::match_subtree` (`FS_KIND_SUBTREE = 0`).
+/// Handles root `"/"`, trailing slashes on prefix rules, and `'/'` path boundaries.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_match_subtree(buf: u64, plen: u64, list: u64, rule_off: u64) -> u64 {
+    let len = FsDeny.load_u16(list, rule_off + 2u64)
+    if len == 0u64 || len > 128u64 { return 0u64 }
+    let bytes_off = rule_off + 16u64
+    if len == 1u64 && FsDeny.load_u8(list, bytes_off) == 47u64 {
+        return if plen > 0u64 && PathBuf.load_u8(buf, 0u64) == 47u64 { 1u64 } else { 0u64 }
+    }
+    if FsDeny.load_u8(list, bytes_off + ((len - 1u64) & 127u64)) == 47u64 {
+        len -= 1u64
+    }
+    if len == 0u64 || (len == 1u64 && FsDeny.load_u8(list, bytes_off) == 47u64) {
+        return if plen > 0u64 && PathBuf.load_u8(buf, 0u64) == 47u64 { 1u64 } else { 0u64 }
+    }
+    if len > plen { return 0u64 }
+    let i = 0u64
+    while i < 128u64 {
+        if i >= len { break }
+        if PathBuf.load_u8(buf, i) != FsDeny.load_u8(list, bytes_off + i) {
+            return 0u64
+        }
+        i += 1u64
+    }
+    if len == plen || PathBuf.load_u8(buf, len & 4095u64) == 47u64 { 1u64 } else { 0u64 }
+}
+
+/// Postfix (suffix) match (`*.ext`): mirrors `bee::match_postfix` (`FS_KIND_POSTFIX = 1`).
+@inline(never)
+@overflow(wrap)
+pub fn lsm_match_postfix(buf: u64, plen: u64, list: u64, rule_off: u64) -> u64 {
+    let rl = FsDeny.load_u16(list, rule_off + 2u64)
+    if rl == 0u64 || rl > 128u64 || plen < rl { return 0u64 }
+    let bytes_off = rule_off + 16u64
+    let plast = plen - 1u64
+    let rlast = rl - 1u64
+    let i = 0u64
+    while i < 128u64 {
+        if i >= rl { break }
+        if PathBuf.load_u8(buf, (plast - i) & 4095u64) != FsDeny.load_u8(list, bytes_off + ((rlast - i) & 127u64)) {
+            return 0u64
+        }
+        i += 1u64
+    }
+    1u64
+}
+
+/// Segment match (`**/name`): mirrors `bee::match_segment` (`FS_KIND_SEGMENT = 2`).
+/// Keeps `comp_pos` and `rlen` packed in `MatchState[0..4]` so every loop iteration converges to
+/// one verifier state; fails closed (`deny` matches, grant does not) if `plen > 192` without a match.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_match_segment(buf: u64, plen: u64, list: u64, rule_off: u64) -> u64 {
+    let rlen0 = FsDeny.load_u16(list, rule_off + 2u64)
+    if rlen0 == 0u64 || rlen0 > 128u64 || plen < rlen0 { return 0u64 }
+    let mode = FsDeny.load_u8(list, rule_off + 1u64)
+    let st = MatchState.lookup(0u32)
+    if st == 0u64 {
+        return if (mode & 128u64) != 0u64 { 1u64 } else { 0u64 }
+    }
+    let truncated = if plen > 192u64 { 1u64 } else { 0u64 }
+    let raw_limit = if plen < 192u64 { plen } else { 192u64 }
+    // Pack comp_pos (low 16b, offset 0) and rlen (high 16b, offset 2) into one u32 load.
+    let _ = MatchState.store_u32(st, 0u64, rlen0 << 16u32)
+    let _ = MatchState.store_u16(st, 4u64, truncated)
+    let _ = MatchState.store_u16(st, 6u64, raw_limit)
+
+    let limit = MatchState.load_u16(st, 6u64) & 0x1ffu64
+    let bytes_off = rule_off + 16u64
+    let i = 0u64
+    while i < 192u64 {
+        if i >= limit { break }
+        let b = PathBuf.load_u8(buf, i)
+        let sr = MatchState.load_u32(st, 0u64)
+        let comp_pos = sr & 65535u64
+        let rlen = sr >> 16u32
+        let next_pos = 129u64
+        if b == 47u64 {
+            if comp_pos == rlen { return 1u64 }
+            next_pos = 0u64
+        } else if comp_pos < rlen && b == FsDeny.load_u8(list, bytes_off + (comp_pos & 127u64)) {
+            next_pos = comp_pos + 1u64
+        }
+        let _ = MatchState.store_u16(st, 0u64, next_pos)
+        i += 1u64
+    }
+    if MatchState.load_u16(st, 4u64) != 0u64 {
+        return if (mode & 128u64) != 0u64 { 1u64 } else { 0u64 }
+    }
+    let sr_end = MatchState.load_u32(st, 0u64)
+    if (sr_end & 65535u64) == (sr_end >> 16u32) { 1u64 } else { 0u64 }
+}
+
+/// Bounded-star basename glob match (`foo*bar`): mirrors `bee::match_bounded_star` (`FS_KIND_BOUNDED_STAR = 3`).
+/// Scans backwards up to 256 bytes (`NAME_MAX`) for the last `'/'`, then runs the linear two-pointer
+/// wildcard matcher with loop-carried state in `MatchState[0..8]`, failing closed on step cap.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_match_bounded_star(buf: u64, plen: u64, list: u64, rule_off: u64) -> u64 {
+    let rlen0 = FsDeny.load_u16(list, rule_off + 2u64)
+    if rlen0 == 0u64 || rlen0 > 128u64 || plen == 0u64 { return 0u64 }
+    let mode = FsDeny.load_u8(list, rule_off + 1u64)
+    let st = MatchState.lookup(0u32)
+    if st == 0u64 {
+        return if (mode & 128u64) != 0u64 { 1u64 } else { 0u64 }
+    }
+
+    let _ = MatchState.store_u32(st, 8u64, plen << 16u32)
+    let last = plen - 1u64
+    let back = 0u64
+    while back < 256u64 {
+        if back >= plen { break }
+        if PathBuf.load_u8(buf, (last - back) & 4095u64) == 47u64 {
+            let _ = MatchState.store_u32(st, 8u64, (plen - back) | (back << 16u32))
+            break
+        }
+        back += 1u64
+    }
+    let base_pair = MatchState.load_u32(st, 8u64)
+    let base_start = base_pair & 4095u64
+    let base_len = (base_pair >> 16u32) & 4095u64
+    if base_len == 0u64 || base_len > 255u64 { return 0u64 }
+
+    let _ = MatchState.store_u64(st, 0u64, 65535u64 << 32u32) // bi=0, pi=0, star_pi=0xffff, star_bi=0
+
+    let bytes_off = rule_off + 16u64
+    let step = 0u64
+    while step < 128u64 {
+        let s = MatchState.load_u64(st, 0u64)
+        let bi = s & 65535u64
+        if bi >= base_len { break }
+        let pi = (s >> 16u32) & 65535u64
+
+        let ns = 0u64
+        if pi < rlen0 {
+            let p = FsDeny.load_u8(list, bytes_off + (pi & 127u64))
+            if p == 42u64 {
+                ns = ((s & 0xffff_ffffu64) + 65536u64) | (pi << 32u32) | (bi << 48u32)
+            } else if p == PathBuf.load_u8(buf, (base_start + (bi & 255u64)) & 4095u64) {
+                // bi < base_len <= 255 and pi < rlen0 <= 128, so bi+1 and pi+1 never carry across 16-bit lanes.
+                ns = s + 65537u64
+            }
+        }
+        if ns == 0u64 {
+            let hi = s >> 32u32
+            let star_pi = hi & 65535u64
+            if star_pi == 65535u64 { return 0u64 }
+            let hi_next = hi + 65536u64
+            ns = (hi_next << 32u32) | (hi_next >> 16u32) | ((star_pi + 1u64) << 16u32)
+        }
+        let _ = MatchState.store_u64(st, 0u64, ns)
+        step += 1u64
+    }
+
+    let s_end = MatchState.load_u64(st, 0u64)
+    if (s_end & 65535u64) < base_len {
+        return if (mode & 128u64) != 0u64 { 1u64 } else { 0u64 }
+    }
+    let pi_end = (s_end >> 16u32) & 65535u64
+    while pi_end < 128u64 {
+        if pi_end >= rlen0 { break }
+        if FsDeny.load_u8(list, bytes_off + (pi_end & 127u64)) != 42u64 { break }
+        pi_end += 1u64
+    }
+    if pi_end == rlen0 { 1u64 } else { 0u64 }
+}
+
+/// Dispatch `buf[0..plen]` against `list.rules[rule_off]` by `rule.kind`.
+/// Breaks verifier scalar-ID linkage on BOTH `plen` (`MatchState[5]`) and `rule_off`
+/// (`MatchState[6]`) so all 8 rule slots prune to a single verification pass of the 4 matchers.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_rule_matches(buf: u64, plen: u64, list: u64, rule_off: u64) -> u64 {
+    let st = MatchState.lookup(0u32)
+    if st == 0u64 {
+        let mode = FsDeny.load_u8(list, rule_off + 1u64)
+        return if (mode & 128u64) != 0u64 { 1u64 } else { 0u64 }
+    }
+    let _ = MatchState.store_u16(st, 10u64, plen)
+    let local_plen = MatchState.load_u16(st, 10u64) & 4095u64
+    let _ = MatchState.store_u16(st, 12u64, rule_off)
+    let local_rule_off = MatchState.load_u16(st, 12u64) & 2047u64
+    // Provably <= 1016 (8 + 7*144) so every `bytes_off + (0..127)` is <= 1159 < 1160 and the
+    // verifier statically prunes every OOB branch inside FsDeny.load_* to zero forks!
+    if local_rule_off > 1016u64 { return 0u64 }
+    let kind = FsDeny.load_u8(list, local_rule_off)
+    if kind == 0u64 { return lsm_match_subtree(buf, local_plen, list, local_rule_off) }
+    if kind == 1u64 { return lsm_match_postfix(buf, local_plen, list, local_rule_off) }
+    if kind == 2u64 { return lsm_match_segment(buf, local_plen, list, local_rule_off) }
+    if kind == 3u64 { return lsm_match_bounded_star(buf, local_plen, list, local_rule_off) }
+    0u64
+}
+
+/// Return the `AccessMode` byte (`0..=255`) of the first matching rule in `list`, or `-1i32`.
+/// Kept independent of `is_write` and `write_default_deny` so the verifier checks the loop once.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_fs_match_mode(buf: u64, plen: u64, list: u64) -> i32 {
+    let count = FsDeny.load_u32(list, 0u64)
+    let i = 0u64
+    while i < 8u64 {
+        if i >= count { break }
+        let rule_off = 8u64 + i * 144u64
+        if lsm_rule_matches(buf, plen, list, rule_off) != 0u64 {
+            return FsDeny.load_u8(list, rule_off + 1u64).to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+/// Rung 3b LSM `file_open` fixture: full bee-parity path matcher over `PATHBUF` + `FS_DENY` +
+/// `MATCH_STATE`. For tasks in `--global cgid=<id>`, resolves `&file->f_path` via `bpf_d_path`,
+/// reads `file->f_mode & FMODE_WRITE`, evaluates the sorted rule list (subtree, postfix, segment,
+/// bounded-star) + `write_default_deny`, and returns `-13` (`-EACCES`) on deny or `0` on allow.
+@overflow(wrap)
+pub fn file_open_match_fs() -> i32 {
+    let cgid = ebpf.current_cgroup_id()
+    if cgid != TargetCgroup.get() { return 0i32 }
+    let file = ebpf.ctx_arg0()
+    if file == 0u64 { return -13i32 }
+
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 { return -13i32 }
+    let ret = PathBuf.d_path(buf, FilePathForMatch.addr(file))
+    if ret == 0u64 { return -13i32 }
+    // Branchless resolved length (`0..=4095`), matching bee's `resolved_len`.
+    let plen = (ret - 1u64) & LSM_PATH_MASK
+
+    let list = FsDeny.lookup(cgid)
+    // Run `lsm_fs_match_mode` BEFORE `FileMode.read(file)` so probe_read's `f_mode = 0 | scalar`
+    // branch does not fork the verifier state and double-verify all 8 rules x 4 matchers!
+    let matched_mode = if list != 0u64 { lsm_fs_match_mode(buf, plen, list) } else { -1i32 }
+    let f_mode = FileMode.read(file)
+    let is_write = (f_mode & FMODE_WRITE) != 0u64
+    let blocked = if matched_mode >= 0i32 {
+        let mode = matched_mode.to_u64()
+        if (mode & 128u64) != 0u64 {
+            true
+        } else {
+            let requested = if is_write { 2u64 } else { 1u64 }
+            (mode & requested) == 0u64
+        }
+    } else {
+        is_write && WriteDefaultDeny.get() != 0u64
+    }
+    if blocked { -13i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Userspace rule compiler & 1160-byte DenyList encoder (mirrors bee_common)
+// ---------------------------------------------------------------------------
+
+pub struct FsRuleSpec {
+    pub kind: u8
+    pub mode: u8
+    pub pattern: str
+}
+
+/// Specificity sort key (sort descending): mirrors `bee_common::matcher::rule_sort_key`.
+pub fn fs_rule_sort_key(kind: u8, mode: u8, len: u64) -> u32 {
+    let clamped = if len < LSM_DENY_PREFIX_MAX { len.to_u32() } else { LSM_DENY_PREFIX_MAX.to_u32() }
+    let spec: u32 = if kind == FS_KIND_POSTFIX || kind == FS_KIND_BOUNDED_STAR {
+        0x2_0000u32 + clamped
+    } else if kind == FS_KIND_SEGMENT {
+        0x1_0000u32 + clamped
+    } else {
+        clamped
+    }
+    let deny: u32 = if (mode & ACCESS_DENY) != 0u8 { 1u32 } else { 0u32 }
+    spec * 2u32 + deny
+}
+
+/// Parse a CLI `--fs-rule KIND:MODE:PATTERN` specification.
+pub fn parse_fs_rule_spec(raw: str) -> FsRuleSpec fails { SampleMismatch } {
+    let bytes = std.bytes.of_str(raw)
+    let first_colon: Option<u64> = .None
+    let second_colon: Option<u64> = .None
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 58u8 {
+            if first_colon is .None {
+                first_colon = .Some(i)
+            } else if second_colon is .None {
+                second_colon = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(c1) = first_colon else {
+        fail SampleMismatch { reason: "expected --fs-rule KIND:MODE:PATTERN (got '$raw')" }
+    }
+    let .Some(c2) = second_colon else {
+        fail SampleMismatch { reason: "expected --fs-rule KIND:MODE:PATTERN (got '$raw')" }
+    }
+    let kind_str = raw[0u64..c1].clone()
+    let mode_str = raw[(c1 + 1u64)..c2].clone()
+    let pattern = raw[(c2 + 1u64)..raw.len()].clone()
+    let kind: u8 = if kind_str == "subtree" { FS_KIND_SUBTREE }
+        else if kind_str == "postfix" { FS_KIND_POSTFIX }
+        else if kind_str == "segment" { FS_KIND_SEGMENT }
+        else if kind_str == "star" { FS_KIND_BOUNDED_STAR }
+        else { fail SampleMismatch { reason: "unknown --fs-rule kind '$kind_str' (want subtree|postfix|segment|star)" } }
+    let mode: u8 = if mode_str == "read" { ACCESS_READ }
+        else if mode_str == "write" { ACCESS_READ | ACCESS_WRITE }
+        else if mode_str == "deny" { ACCESS_DENY }
+        else { fail SampleMismatch { reason: "unknown --fs-rule mode '$mode_str' (want read|write|deny)" } }
+    if pattern == "" || pattern.len() > LSM_DENY_PREFIX_MAX {
+        fail SampleMismatch { reason: "--fs-rule pattern length must be 1..=128 bytes" }
+    }
+    FsRuleSpec { kind, mode, pattern }
+}
+
+priv fn normalize_fs_rule(r: FsRuleSpec) -> FsRuleSpec {
+    if r.kind != FS_KIND_SUBTREE { return r.clone() }
+    let pbytes = std.bytes.of_str(r.pattern)
+    let n = if pbytes.len() < LSM_DENY_PREFIX_MAX { pbytes.len() } else { LSM_DENY_PREFIX_MAX }
+    while n > 1u64 && pbytes[n - 1u64] == 47u8 { n -= 1u64 }
+    FsRuleSpec { kind: r.kind, mode: r.mode, pattern: r.pattern[0u64..n].clone() }
+}
+
+/// Sort rules most-specific-first (deny breaking ties) and serialize to bee's 1160-byte `DenyList`.
+/// Subtree trailing slashes are normalized BEFORE sorting so `/a////` cannot outrank `/a/sub`.
+pub fn encode_deny_list(rules: Vec<FsRuleSpec>) -> Vec<u8> fails { SampleMismatch } {
+    if rules.len() > LSM_DENY_MAX_RULES {
+        fail SampleMismatch { reason: "at most 8 --fs-rule entries are supported" }
+    }
+    let sorted: Vec<FsRuleSpec> = []
+    for r in rules { sorted.push(normalize_fs_rule(r)) }
+    // Insertion sort descending by `fs_rule_sort_key`.
+    for i in 1u64..sorted.len() {
+        let cur = sorted[i].clone()
+        let cur_key = fs_rule_sort_key(cur.kind, cur.mode, cur.pattern.len())
+        let j = i
+        while j > 0u64 && fs_rule_sort_key(sorted[j - 1u64].kind, sorted[j - 1u64].mode, sorted[j - 1u64].pattern.len()) < cur_key {
+            sorted[j] = sorted[j - 1u64].clone()
+            j -= 1u64
+        }
+        sorted[j] = cur
+    }
+
+    let out = Vec.filled<u8>(LSM_DENY_LIST_SIZE, 0u8)
+    let count = sorted.len().to_u32()
+    out[0u64] = (count & 0xffu32).to_u8()
+    out[1u64] = ((count >> 8u32) & 0xffu32).to_u8()
+    out[2u64] = ((count >> 16u32) & 0xffu32).to_u8()
+    out[3u64] = ((count >> 24u32) & 0xffu32).to_u8()
+
+    for i in 0u64..sorted.len() {
+        let r = sorted[i]
+        let pbytes = std.bytes.of_str(r.pattern)
+        let n = if pbytes.len() < LSM_DENY_PREFIX_MAX { pbytes.len() } else { LSM_DENY_PREFIX_MAX }
+        if r.kind == FS_KIND_SUBTREE {
+            while n > 1u64 && pbytes[n - 1u64] == 47u8 { n -= 1u64 }
+        }
+        let base = 8u64 + i * LSM_DENY_RULE_SIZE
+        out[base] = r.kind
+        out[base + 1u64] = r.mode
+        out[base + 2u64] = (n & 0xffu64).to_u8()
+        out[base + 3u64] = ((n >> 8u64) & 0xffu64).to_u8()
+        for k in 0u64..n {
+            out[base + 16u64 + k] = pbytes[k]
+        }
+    }
+    out
+}

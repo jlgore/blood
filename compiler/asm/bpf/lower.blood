@@ -72,6 +72,10 @@ priv struct BpfFrame {
     priv spills: Vec<ebpf.Size>
     priv immediates: Vec<Option<u64>>
     priv forwarded: Vec<bool>
+    /// Virtual registers whose `.LoadPlace` aliases a read-only `u64` slot directly (elided load).
+    priv aliased_load: Vec<bool> = []
+    /// Single-definition virtual registers with zero uses (callers may skip materializing/spilling).
+    priv unused_reg: Vec<bool> = []
     /// Total stack frame bytes used (guaranteed <= 512).
     priv total_bytes: u64
     /// Optional 8-byte aligned scratch home for `bpf_probe_read_kernel`.
@@ -80,7 +84,12 @@ priv struct BpfFrame {
     priv resource_scratch_off: i16 = 0i16
     /// Optional 8-byte aligned scratch home for zeroing padding in `@repr(C)` map key structs.
     priv key_scratch_off: i16 = 0i16
+    /// Optional scratch output buffer for `bpf_d_path` (0 when unused).
+    priv dpath_scratch_off: i16 = 0i16
 }
+
+/// Stack bytes reserved for the `bpf_d_path` output pathname buffer.
+priv const BPF_DPATH_BUF: u64 = 256u64
 
 priv fn bpf_is_gpl_license(license: str) -> bool {
     license == "GPL"
@@ -106,6 +115,7 @@ priv fn bpf_check_helper_allowed(hid: i32, cfg: BpfLowerConfig) fails { BpfLower
         || hid == ebpf.Helper.ProbeReadKernel.id()
         || hid == 114i32 // bpf_probe_read_user_str
         || hid == 115i32 // bpf_probe_read_kernel_str
+        || hid == ebpf.Helper.DPath.id() // bpf_d_path
     if is_tracing_only && bpf_is_packet_hook_section(cfg.section) {
         fail BpfLowerError.ForbiddenInEbpf {
             reason: "BPF helper #${hid} is not available in packet-hook section ${cfg.section}",
@@ -120,6 +130,7 @@ priv fn bpf_check_helper_allowed(hid: i32, cfg: BpfLowerConfig) fails { BpfLower
         || hid == ebpf.Helper.ProbeReadKernel.id()
         || hid == 114i32 // bpf_probe_read_user_str
         || hid == 115i32 // bpf_probe_read_kernel_str
+        || hid == ebpf.Helper.DPath.id() // bpf_d_path
     if is_gpl_only && !bpf_is_gpl_license(cfg.license) {
         fail BpfLowerError.ForbiddenInEbpf {
             reason: "BPF helper #${hid} requires a GPL-compatible license",
@@ -132,7 +143,7 @@ priv fn bpf_fn_needs_probe_scratch(m: BirModule, f: BirFunction) -> bool fails {
         for inst in block.insts {
             if inst.op is .Call { callee, .. } {
                 if bpf_intrinsic(m, callee) is .Some(intr) && intr.probe_read_size() is .Some { return true }
-                if bpf_resource(m, callee)? is .Some(.CoreField { kind: .FieldByteOffset, field, .. }) && field.probe {
+                if bpf_resource(m, callee)? is .Some(.CoreField { kind: .FieldByteOffset, field, .. }) && field.probe && !field.addr {
                     return true
                 }
             }
@@ -299,6 +310,17 @@ priv fn bpf_option_layout(m: BirModule, mut memo: AbiMemo, ty: u32) -> BpfOption
     }
 }
 
+priv fn bpf_fn_needs_dpath_scratch(m: BirModule, f: BirFunction) -> bool {
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is .Call { callee, .. } {
+                if bpf_intrinsic(m, callee) == .Some(.DPathLen) { return true }
+            }
+        }
+    }
+    false
+}
+
 priv fn bpf_type_size_align(m: BirModule, mut memo: AbiMemo, ty: u32) -> (u32, u32) fails { BpfLowerError } {
     if ty.to_u64() >= m.types.len() {
         fail BpfLowerError.UnsupportedType { ty, reason: "type index out of bounds" }
@@ -375,8 +397,45 @@ priv fn bpf_align_up(val: u64, align: u64) -> u64 {
     if rem == 0u64 { val } else { val + (align - rem) }
 }
 
-/// Rematerialize single-definition scalar literals. Resource helpers may
-/// address their arguments on the stack, so keep those homes intact.
+priv fn bpf_cast_const(src_bits: u64, ssc: BirScalar, dsc: BirScalar, kind: BirCastKind) -> Option<u64> {
+    if is_float(ssc) || is_float(dsc) { return .None }
+    let sbits = bit_width(ssc)
+    let v = match kind {
+        .IntExtendUnsigned => {
+            let masked = if sbits < 64u64 { src_bits & ((1u64 << sbits) - 1u64) } else { src_bits }
+            canonical_scalar_bits(dsc, masked)
+        },
+        .IntExtendSigned => {
+            let ext = if sbits < 64u64 {
+                let shift = (64u64 - sbits).to_u32()
+                ((src_bits << shift).to_i64() >> shift.to_i64()).to_u64()
+            } else {
+                src_bits
+            }
+            canonical_scalar_bits(dsc, ext)
+        },
+        .IntTrunc | .Bitcast => canonical_scalar_bits(dsc, src_bits),
+        _ => return .None,
+    }
+    .Some(v)
+}
+
+priv fn bpf_call_uses_scalar_args(m: BirModule, callee: u32, args: Vec<BirCallArg>) -> bool fails { BpfLowerError } {
+    if bpf_intrinsic(m, callee) is .Some(intr) {
+        if intr.packet_width() is .Some || intr.probe_read_size() is .Some { return true }
+        if intr is .CurrentAncestorCgroupId | .DPathLen | .GlobalSubprog { return true }
+    }
+    if args.len() == 1u64 && bpf_header_spec(m, callee)? is .Some((.Read, _)) { return true }
+    match try bpf_resource(m, callee) {
+        .Ok(.Some(.ByteMap { op, .. })) => !(op is .Lookup),
+        .Ok(.Some(.ByteRing { .. })) => true,
+        _ => false,
+    }
+}
+
+/// Rematerialize single-definition scalar literals (including constant integer casts, such as
+/// `u32 -> u64` shift counts). Resource helpers that address their arguments on the stack keep
+/// those homes intact.
 priv fn bpf_immediates(m: BirModule, f: BirFunction) -> Vec<Option<u64>> fails { BpfLowerError } {
     let values = Vec.filled<Option<u64>>(f.reg_types.len(), .None)
     let defs = Vec.filled<u32>(f.reg_types.len(), 0)
@@ -400,19 +459,44 @@ priv fn bpf_immediates(m: BirModule, f: BirFunction) -> Vec<Option<u64>> fails {
                     values[dst.to_u64()] = .Some(variant_idx.to_u64())
                 }
             }
-            if inst.op is .Call { callee, args, .. } {
-                let is_pkt_call = bpf_intrinsic(m, callee) is .Some(intr) && intr.packet_width() is .Some
-                let is_hdr_read = args.len() == 1u64 && bpf_header_spec(m, callee)? is .Some((.Read, _))
-                if !is_pkt_call && !is_hdr_read {
-                    for arg in args {
-                        if arg is .ByValue { reg, .. } && reg.to_u64() < defs.len() { defs[reg.to_u64()] += 2 }
-                    }
+            if inst.op is .Call { callee, args, .. } && !bpf_call_uses_scalar_args(m, callee, args)? {
+                for arg in args {
+                    if arg is .ByValue { reg, .. } && reg.to_u64() < defs.len() { defs[reg.to_u64()] += 2 }
                 }
             }
         }
     }
     for i in 0..defs.len() {
         if defs[i] != 1 { values[i] = .None }
+    }
+    // Fold single-definition integer casts of single-definition immediates (e.g. `16u32 as u64`
+    // shift counts) so shifts emit single-instruction immediate ops instead of spilling.
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is .Cast { dst, src_ty, dst_ty, kind, src } {
+                let di = dst.to_u64()
+                let si = src.to_u64()
+                if di < defs.len() && si < values.len() && defs[di] == 1u32 && values[si] is .Some(bits) {
+                    if src_ty.to_u64() < m.types.len() && dst_ty.to_u64() < m.types.len() {
+                        let ssc: Option<BirScalar> = match m.types[src_ty.to_u64()] {
+                            .Scalar { scalar } => .Some(scalar),
+                            .Bool => .Some(.U8),
+                            _ => .None,
+                        }
+                        let dsc: Option<BirScalar> = match m.types[dst_ty.to_u64()] {
+                            .Scalar { scalar } => .Some(scalar),
+                            .Bool => .Some(.U8),
+                            _ => .None,
+                        }
+                        if ssc is .Some(s) && dsc is .Some(d) {
+                            if bpf_cast_const(bits, s, d, kind) is .Some(casted) {
+                                values[di] = .Some(casted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     values
 }
@@ -659,6 +743,147 @@ priv fn bpf_plan_frame_with(
         }
     }
 
+    // Identify read-only `u64` slots (unwritten params or block-0 single-write locals never mutated
+    // via address) and alias single-def `.LoadPlace` vregs straight to their stack home.
+    let is_param_slot = Vec.filled<bool>(ns, false)
+    for p in f.params {
+        if p.slot.to_u64() < ns { is_param_slot[p.slot.to_u64()] = true }
+    }
+    let entry_has_pred = false
+    for bi in 0u64..nb {
+        if !reach[bi] { continue }
+        match f.blocks[bi].term {
+            .Jump { target } => if target == 0u32 { entry_has_pred = true },
+            .Branch { then_bb, else_bb, .. } => if then_bb == 0u32 || else_bb == 0u32 { entry_has_pred = true },
+            .Switch { cases, default_bb, .. } => {
+                if default_bb == 0u32 { entry_has_pred = true }
+                for c in cases { if c.block == 0u32 { entry_has_pred = true } }
+            },
+            _ => (),
+        }
+    }
+    let slot_writes = Vec.filled<u32>(ns, 0u32)
+    let slot_write_bb = Vec.filled<u64>(ns, 0u64)
+    let slot_write_ii = Vec.filled<u64>(ns, 0u64)
+    let slot_mutated = Vec.filled<bool>(ns, false)
+    let reg_def_cnt = Vec.filled<u32>(nr, 0u32)
+    let reg_use_cnt = Vec.filled<u32>(nr, 0u32)
+    let reg_use_bb = Vec.filled<Option<u64>>(nr, .None)
+    let reg_use_multi_bb = Vec.filled<bool>(nr, false)
+    let reg_last_use_ii = Vec.filled<u64>(nr, 0u64)
+    for bi in 0u64..nb {
+        if !reach[bi] { continue }
+        let block = f.blocks[bi]
+        for ii in 0u64..block.insts.len() {
+            let op = block.insts[ii].op
+            let reads: Vec<u32> = []
+            op_push_reads(op, mut reads)
+            for r in reads {
+                let ri = r.to_u64()
+                if ri < nr {
+                    reg_use_cnt[ri] += 1u32
+                    match reg_use_bb[ri] {
+                        .None => { reg_use_bb[ri] = .Some(bi); reg_last_use_ii[ri] = ii },
+                        .Some(prev_bb) if prev_bb == bi => {
+                            if ii > reg_last_use_ii[ri] { reg_last_use_ii[ri] = ii }
+                        },
+                        .Some(_) => reg_use_multi_bb[ri] = true,
+                    }
+                }
+            }
+            let (da, db) = op_defs(op)
+            for d in [da, db] {
+                if d is .Some(r) && r.to_u64() < nr { reg_def_cnt[r.to_u64()] += 1u32 }
+            }
+            match op {
+                .StorePlace { place, .. } => {
+                    let si = place.root.to_u64()
+                    if si < ns {
+                        slot_writes[si] += 1u32
+                        slot_write_bb[si] = bi
+                        slot_write_ii[si] = ii
+                        if place.projections.len() > 0u64 { slot_mutated[si] = true }
+                    }
+                },
+                .TakeSlot { slot, .. } => {
+                    if slot.to_u64() < ns { slot_mutated[slot.to_u64()] = true }
+                },
+                .Call { args, .. } => {
+                    for a in args {
+                        if a is .ByPlace { place, convention: .Inout, .. } && place.root.to_u64() < ns {
+                            slot_mutated[place.root.to_u64()] = true
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        let term_read: Option<u32> = match block.term {
+            .Branch { cond, .. } => .Some(cond),
+            .Return { value, .. } => .Some(value),
+            .Switch { discr, .. } => .Some(discr),
+            _ => .None,
+        }
+        if term_read is .Some(r) && r.to_u64() < nr {
+            let ri = r.to_u64()
+            reg_use_cnt[ri] += 1u32
+            match reg_use_bb[ri] {
+                .None => { reg_use_bb[ri] = .Some(bi); reg_last_use_ii[ri] = block.insts.len() },
+                .Some(prev_bb) if prev_bb == bi => reg_last_use_ii[ri] = block.insts.len(),
+                .Some(_) => reg_use_multi_bb[ri] = true,
+            }
+        }
+    }
+    let unused_reg = Vec.filled<bool>(nr, false)
+    for ri in 0u64..nr {
+        if reg_def_cnt[ri] == 1u32 && reg_use_cnt[ri] == 0u32 {
+            unused_reg[ri] = true
+        }
+    }
+    let alias_slot: Vec<Option<u64>> = Vec.filled<Option<u64>>(nr, .None)
+    let aliased_load = Vec.filled<bool>(nr, false)
+    for bi in 0u64..nb {
+        if !reach[bi] { continue }
+        let block = f.blocks[bi]
+        for ii in 0u64..block.insts.len() {
+            if block.insts[ii].op is .LoadPlace { dst, place } && place.projections.len() == 0u64 {
+                let ri = dst.to_u64()
+                let si = place.root.to_u64()
+                if ri < nr && si < ns && reg_def_cnt[ri] == 1u32 && immediates[ri] is .None && !forwarded[ri] &&
+                    !slot_mutated[si] && f.reg_types[ri] == f.slots[si].ty &&
+                    m.types[f.slots[si].ty.to_u64()] is .Scalar { scalar: .U64 } {
+                    let ok_param = is_param_slot[si] && slot_writes[si] == 0u32
+                    let ok_entry = !is_param_slot[si] && !entry_has_pred && slot_writes[si] == 1u32 &&
+                        slot_write_bb[si] == 0u64 && (bi > 0u64 || ii > slot_write_ii[si])
+                    let ok_local = false
+                    if !ok_param && !ok_entry && reg_use_cnt[ri] > 0u32 && !reg_use_multi_bb[ri] && reg_use_bb[ri] == .Some(bi) {
+                        let last_u = reg_last_use_ii[ri]
+                        if last_u > ii {
+                            // Safe whenever no instruction strictly between `ii` and `last_u` writes `si`.
+                            // (In BIR, reads at `last_u` execute before writes to `si`.)
+                            let scan_end = if last_u < block.insts.len() { last_u } else { block.insts.len() }
+                            let clobbered = for k in (ii + 1u64)..scan_end {
+                                if block.insts[k].op is .StorePlace { place: sp, .. } && sp.root.to_u64() == si {
+                                    break true
+                                }
+                            } else { false }
+                            if !clobbered { ok_local = true }
+                        }
+                    }
+                    if ok_param || ok_entry || ok_local {
+                        alias_slot[ri] = .Some(si)
+                        aliased_load[ri] = true
+                        needs_stack[ns + ri] = false
+                        // Extend the aliased slot's live range across every block where `r` is active.
+                        for w in 0u64..bwords {
+                            var_blocks[si][w] = var_blocks[si][w] | var_blocks[ns + ri][w]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Collect active stack-requiring variables and sort by descending allocation size.
     let active_vars: Vec<u64> = []
     for v in 0u64..nv {
@@ -711,6 +936,12 @@ priv fn bpf_plan_frame_with(
         }
     }
 
+    for ri in 0u64..nr {
+        if alias_slot[ri] is .Some(si) {
+            reg_offs[ri] = slot_offs[si]
+        }
+    }
+
     let probe_scratch_off: i16 = 0i16
     if bpf_fn_needs_probe_scratch(m, f)? {
         let pos = ((total_bytes + 7u64) / 8u64) * 8u64
@@ -744,7 +975,18 @@ priv fn bpf_plan_frame_with(
         key_scratch_off = (-(end.to_i64())).to_i16()
     }
 
-    BpfFrame { slot_offs, slot_sizes, reg_offs, reg_sizes, spills, immediates: immediates.clone(), forwarded: forwarded.clone(), total_bytes, probe_scratch_off, resource_scratch_off, key_scratch_off }
+    let dpath_scratch_off: i16 = 0i16
+    if bpf_fn_needs_dpath_scratch(m, f) {
+        let pos = ((total_bytes + 7u64) / 8u64) * 8u64
+        let end = pos + BPF_DPATH_BUF
+        if end > ebpf.MAX_BPF_STACK.to_u64() {
+            fail BpfLowerError.StackOverflow { needed: end, limit: ebpf.MAX_BPF_STACK.to_u64() }
+        }
+        total_bytes = end
+        dpath_scratch_off = (-(end.to_i64())).to_i16()
+    }
+
+    BpfFrame { slot_offs, slot_sizes, reg_offs, reg_sizes, spills, immediates: immediates.clone(), forwarded: forwarded.clone(), aliased_load, unused_reg, total_bytes, probe_scratch_off, resource_scratch_off, key_scratch_off, dpath_scratch_off }
 }
 
 priv fn bpf_arg_reg(i: u64) -> ebpf.Reg {
@@ -1425,6 +1667,7 @@ priv fn bpf_lower_inst(
             }
         },
         .LoadPlace { dst, place } => {
+            if dst.to_u64() < fr.aliased_load.len() && fr.aliased_load[dst.to_u64()] { return false }
             match bpf_resolve_place_addr(mut pb, m, mut memo, f, fr, place, trap_lbl, mut used_trap)? {
                 .Trapped => return true,
                 .Static { off: poff, size: sz, ty: pty, .. } => {
@@ -1812,6 +2055,7 @@ priv fn bpf_lower_inst(
             bpf_emit_store_reg(mut pb, fr, dst, .R0)?
         },
         .Cast { dst, src_ty, dst_ty, kind, src } => {
+            if dst.to_u64() < fr.immediates.len() && fr.immediates[dst.to_u64()] is .Some { return false }
             let ssc = bpf_scalar_of_ty(m, src_ty)?
             let dsc = bpf_scalar_of_ty(m, dst_ty)?
             let sbits = bit_width(ssc)
@@ -2088,7 +2332,10 @@ priv fn bpf_lower_inst(
                         bpf_emit_store_reg(mut pb, fr, dst, .R0)?
                         return false
                     },
-                    .PidTgid | .UidGid | .CpuId | .CurrentTask => {
+                    .GlobalSubprog => {
+                        return false
+                    },
+                    .PidTgid | .UidGid | .CpuId | .CurrentTask | .CurrentCgroupId => {
                         if args.len() != 0u64 {
                             fail BpfLowerError.UnsupportedOp { reason: "tracing helper takes no arguments" }
                         }
@@ -2097,6 +2344,56 @@ priv fn bpf_lower_inst(
                         }
                         bpf_check_helper_allowed(helper.id(), cfg)?
                         pb.call_helper(helper)
+                        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                        return false
+                    },
+                    .CurrentAncestorCgroupId => {
+                        if args.len() != 1u64 {
+                            fail BpfLowerError.UnsupportedOp { reason: "current_ancestor_cgroup_id expects one level argument" }
+                        }
+                        bpf_check_helper_allowed(ebpf.Helper.GetCurrentAncestorCgroupId.id(), cfg)?
+                        let .ByValue { reg, .. } = args[0u64] else {
+                            fail BpfLowerError.UnsupportedOp { reason: "expected scalar level for current_ancestor_cgroup_id" }
+                        }
+                        bpf_emit_load_reg(mut pb, fr, .R1, reg)?
+                        pb.call_helper(.GetCurrentAncestorCgroupId)
+                        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                        return false
+                    },
+                    .CtxArg0 | .CtxArg1 | .CtxArg2 | .CtxArg3 | .CtxArg4 => {
+                        if args.len() != 0u64 {
+                            fail BpfLowerError.UnsupportedOp { reason: "ctx_arg takes no arguments" }
+                        }
+                        if !(ebpf.prog_type_from_section(cfg.section) is .Lsm | .Tracing | .RawTracepoint) {
+                            fail BpfLowerError.ForbiddenInEbpf { reason: "ctx_arg requires an lsm/fentry/fexit/raw_tp section, not ${cfg.section}" }
+                        }
+                        let .Some(off) = intr.ctx_arg_offset() else {
+                            fail BpfLowerError.UnsupportedOp { reason: "unknown ctx_arg offset" }
+                        }
+                        // The context register (r9, saved from r1 at entry) points at the hook's argument
+                        // array; arg N lives at byte offset N * 8.
+                        pb.ldx(.Dw, .R0, .R9, off)
+                        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+                        return false
+                    },
+                    .DPathLen => {
+                        if args.len() != 1u64 {
+                            fail BpfLowerError.UnsupportedOp { reason: "d_path_len expects one path pointer argument" }
+                        }
+                        bpf_check_helper_allowed(ebpf.Helper.DPath.id(), cfg)?
+                        let .ByValue { reg, .. } = args[0u64] else {
+                            fail BpfLowerError.UnsupportedOp { reason: "expected scalar path pointer for d_path_len" }
+                        }
+                        bpf_emit_load_reg(mut pb, fr, .R1, reg)?
+                        let scratch = fr.dpath_scratch_off
+                        pb.mov64_reg(.R2, .R10)
+                        pb.add64_imm(.R2, scratch.to_i32())
+                        pb.mov64_imm(.R3, BPF_DPATH_BUF.to_i32())
+                        pb.call_helper(.DPath)
+                        let done = pb.label()
+                        pb.jmp_imm(.Jsge, .R0, 0i32, done)
+                        pb.mov64_imm(.R0, 0i32)
+                        pb.bind(done)
                         bpf_emit_store_reg(mut pb, fr, dst, .R0)?
                         return false
                     },
@@ -2159,7 +2456,7 @@ priv fn bpf_lower_inst(
                         bpf_packet_read_option(mut pb, m, mut memo, f.reg_types[dst.to_u64()], fr.reg_offs[dst.to_u64()], width, bpf_data_offset(cfg.section))?
                         return false
                     },
-                    .HeaderMarker | .ResourceMarker | .ResourceOptionMarker | .CoreMarker | .TypeMarker => {
+                    .HeaderMarker | .ResourceMarker | .ResourceOptionMarker | .ByteMapMarker | .CoreMarker | .TypeMarker => {
                         fail bpf_resource_error("marker intrinsic cannot be called directly from eBPF code")
                     },
                 }
@@ -2347,7 +2644,11 @@ priv fn bpf_emit_bir_body(
     let (forwarded, fused_cmp) = bpf_analyze_forwarding(m, f, cfg, immediates)?
     let fr = bpf_plan_frame_with(m, mut memo, f, immediates, forwarded)?
 
-    if is_entry && bpf_packet_section(cfg.section) { pb.mov64_reg(.R9, .R1) }
+    // Save the context pointer (r1) into the callee-saved r9 at entry so it survives helper calls.
+    // Packet sections (XDP/TC) use r9 for direct packet reads; tracing/LSM sections use it for
+    // `ctx_arg*` accesses into the hook's argument array. r1 is the context pointer at entry for
+    // every BPF program type, so this save is always valid.
+    if is_entry { pb.mov64_reg(.R9, .R1) }
 
     // Spill argument registers R1..R5 into parameter slots.
     for i in 0u64..f.params.len() {
@@ -2368,16 +2669,59 @@ priv fn bpf_emit_bir_body(
     let used_trap: bool = false
 
     let reachable = bpf_reachable_blocks(m, f, fr)
-    let next_reachable: Vec<Option<u64>> = Vec.filled<Option<u64>>(f.blocks.len(), .None)
+    // Thread jumps through empty `.Jump`-only trampoline blocks so loops don't pay redundant
+    // unconditional `ja` hops on every iteration.
+    let nb_emit = f.blocks.len()
+    let is_empty_jump = Vec.filled<bool>(nb_emit, false)
+    let jump_next = Vec.filled<u64>(nb_emit, 0u64)
+    for bi in 0u64..nb_emit {
+        jump_next[bi] = bi
+        if !reachable[bi] || bi == 0u64 { continue }
+        let bb = f.blocks[bi]
+        if bb.term is .Jump { target } {
+            let empty = for ii in 0u64..bb.insts.len() {
+                if fused_cmp[bi] == .Some(ii) { continue }
+                let op = bb.insts[ii].op
+                let elided = bpf_is_elided_op(op, immediates) ||
+                    (op is .LoadPlace { dst, .. } && dst.to_u64() < fr.aliased_load.len() && fr.aliased_load[dst.to_u64()])
+                if !elided { break false }
+            } else { true }
+            if empty && target.to_u64() < nb_emit && target.to_u64() != bi {
+                is_empty_jump[bi] = true
+                jump_next[bi] = target.to_u64()
+            }
+        }
+    }
+    let jump_target = Vec.filled<u64>(nb_emit, 0u64)
+    for bi in 0u64..nb_emit {
+        let cur = bi
+        let hops = 0u64
+        while is_empty_jump[cur] && hops < nb_emit {
+            cur = jump_next[cur]
+            hops += 1u64
+        }
+        if is_empty_jump[cur] {
+            // Pure cycle of empty jump blocks: keep `cur` emitted so its label is bound.
+            is_empty_jump[cur] = false
+        }
+        jump_target[bi] = cur
+    }
+    let emit_block = Vec.filled<bool>(nb_emit, false)
+    for bi in 0u64..nb_emit {
+        if reachable[bi] && !(is_empty_jump[bi] && jump_target[bi] != bi) {
+            emit_block[bi] = true
+        }
+    }
+    let next_reachable: Vec<Option<u64>> = Vec.filled<Option<u64>>(nb_emit, .None)
     let prev_bi: Option<u64> = .None
-    for bi in 0u64..f.blocks.len() {
-        if !reachable[bi] { continue }
+    for bi in 0u64..nb_emit {
+        if !emit_block[bi] { continue }
         if prev_bi is .Some(p) { next_reachable[p] = .Some(bi) }
         prev_bi = .Some(bi)
     }
 
-    for bi in 0u64..f.blocks.len() {
-        if !reachable[bi] { continue }
+    for bi in 0u64..nb_emit {
+        if !emit_block[bi] { continue }
         pb.bind(bb_labels[bi])
         let bb = f.blocks[bi]
         let terminated = for ii in 0u64..bb.insts.len() {
@@ -2390,13 +2734,14 @@ priv fn bpf_emit_bir_body(
         let next_bb = next_reachable[bi]
         match bb.term {
             .Jump { target } => {
-                if next_bb != .Some(target.to_u64()) {
-                    pb.ja(bb_labels[target.to_u64()])
+                let ti = jump_target[target.to_u64()]
+                if next_bb != .Some(ti) {
+                    pb.ja(bb_labels[ti])
                 }
             },
             .Branch { cond, then_bb, else_bb, .. } => {
-                let then_i = then_bb.to_u64()
-                let else_i = else_bb.to_u64()
+                let then_i = jump_target[then_bb.to_u64()]
+                let else_i = jump_target[else_bb.to_u64()]
                 if fused_cmp[bi] is .Some(cmp_ii) && bb.insts[cmp_ii].op is .Binary { operand_ty, op, lhs, rhs, .. } {
                     let sc = bpf_scalar_of_ty(m, operand_ty)?
                     let jop = bpf_cmp_jmp_op(op, is_signed_int(sc)) ?? fail BpfLowerError.UnsupportedOp { reason: "expected fused comparison op" }
@@ -2431,15 +2776,17 @@ priv fn bpf_emit_bir_body(
                     // compare it with the same extension of the case.
                     let bits = canonical_scalar_bits(scalar, c.case)
                     let cs = bits.to_i64()
+                    let ci = jump_target[c.block.to_u64()]
                     if cs >= -2147483648i64 && cs <= 2147483647i64 {
-                        pb.jmp_imm(.Jeq, .R0, cs.to_i32(), bb_labels[c.block.to_u64()])
+                        pb.jmp_imm(.Jeq, .R0, cs.to_i32(), bb_labels[ci])
                     } else {
                         bpf_emit_imm64(mut pb, .R1, bits)
-                        pb.jmp_reg(.Jeq, .R0, .R1, bb_labels[c.block.to_u64()])
+                        pb.jmp_reg(.Jeq, .R0, .R1, bb_labels[ci])
                     }
                 }
-                if next_bb != .Some(default_bb.to_u64()) {
-                    pb.ja(bb_labels[default_bb.to_u64()])
+                let def_i = jump_target[default_bb.to_u64()]
+                if next_bb != .Some(def_i) {
+                    pb.ja(bb_labels[def_i])
                 }
             },
             .Return { value, .. } => {
@@ -2466,6 +2813,48 @@ priv fn bpf_emit_bir_body(
     }
 }
 
+priv fn bpf_sanitize_btf_ident(raw: str, idx: u64) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        out.push(if ok { b } else { '_' })
+    }
+    if out.len() == 0u64 { return "bpf_fn_${idx}" }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    if out[0u64] >= '0' && out[0u64] <= '9' { "f_${text}" } else { text }
+}
+
+priv fn bpf_btf_scalar_desc(m: BirModule, ty: u32) -> Option<(u32, bool)> {
+    if ty.to_u64() >= m.types.len() { return .Some((8u32, false)) }
+    match m.types[ty.to_u64()] {
+        .Unit => .None
+        .Bool => .Some((1u32, false))
+        .Scalar { scalar } => match scalar {
+            .I8 => .Some((1u32, true))
+            .I16 => .Some((2u32, true))
+            .I32 => .Some((4u32, true))
+            .I64 => .Some((8u32, true))
+            .U8 => .Some((1u32, false))
+            .U16 => .Some((2u32, false))
+            .U32 => .Some((4u32, false))
+            .U64 => .Some((8u32, false))
+            _ => .Some((8u32, false))
+        }
+        _ => .Some((8u32, false))
+    }
+}
+
+priv fn bpf_btf_is_global_scalar(m: BirModule, ty: u32, allow_unit: bool) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Unit => allow_unit
+        .Bool => true
+        .Scalar { scalar } => !is_float(scalar)
+        _ => false
+    }
+}
+
 /// Emit one program (plus any BPF-to-BPF subprograms) and collect map definitions, global defaults and CO-RE sites.
 /// Share resources across entries of one object. Discard them if lowering fails.
 pub fn lower_bpf_fn(m: BirModule, def: u32, cfg: BpfLowerConfig, mut resources: BpfResources) -> ebpf.CompiledProgram fails { BpfLowerError } {
@@ -2485,7 +2874,23 @@ pub fn lower_bpf_fn(m: BirModule, def: u32, cfg: BpfLowerConfig, mut resources: 
     labels.insert(def, entry_lbl)
     let subprogs = BpfSubprogTable { fn_by_def, labels, queue: [] }
 
-    bpf_emit_bir_body(mut resources, mut subprogs, mut pb, m, m.functions[entry_fi].function, cfg, true)?
+    let entry_fn = m.functions[entry_fi].function
+    let fn_entries: Vec<BpfFuncInfoEntry> = []
+    let entry_params: Vec<(u32, bool)> = []
+    for p in entry_fn.params {
+        if bpf_btf_scalar_desc(m, p.ty) is .Some(d) { entry_params.push(d) }
+    }
+    fn_entries.push(BpfFuncInfoEntry {
+        section: cfg.section.clone(),
+        byte_off: 0u32,
+        name: bpf_sanitize_btf_ident(cfg.name, 0u64),
+        is_global: false,
+        param_types: entry_params,
+        ret_type: bpf_btf_scalar_desc(m, entry_fn.return_type),
+    })
+    let has_global_subprog = false
+
+    bpf_emit_bir_body(mut resources, mut subprogs, mut pb, m, entry_fn, cfg, true)?
 
     let qi = 0u64
     while qi < subprogs.queue.len() {
@@ -2497,8 +2902,56 @@ pub fn lower_bpf_fn(m: BirModule, def: u32, cfg: BpfLowerConfig, mut resources: 
         let .Some(sub_lbl) = subprogs.labels.get_cloned(sub_def) else {
             fail BpfLowerError.MissingFunction { def: sub_def }
         }
+        let sub_fn = m.functions[sub_fi].function
+        let sub_pc = pb.len()
+        if sub_pc > 536870911u64 {
+            fail bpf_resource_error("BPF subprogram offset exceeds u32")
+        }
+        let is_global = sub_fn.export_name is .Some(_) || bpf_fn_is_global_subprog(m, sub_fn)
+        if is_global {
+            has_global_subprog = true
+            if !bpf_btf_is_global_scalar(m, sub_fn.return_type, true) {
+                fail BpfLowerError.ForbiddenInEbpf { reason: "global BPF subprogram must return a scalar or unit" }
+            }
+            for p in sub_fn.params {
+                if !bpf_btf_is_global_scalar(m, p.ty, false) {
+                    fail BpfLowerError.ForbiddenInEbpf { reason: "global BPF subprogram parameters must be scalar integers" }
+                }
+            }
+        }
+        let raw_name = match sub_fn.export_name {
+            .Some(en) => en.clone()
+            .None => name_of(m, sub_def) ?? "sub_${qi}"
+        }
+        let sub_params: Vec<(u32, bool)> = []
+        for p in sub_fn.params {
+            if bpf_btf_scalar_desc(m, p.ty) is .Some(d) { sub_params.push(d) }
+        }
+        fn_entries.push(BpfFuncInfoEntry {
+            section: cfg.section.clone(),
+            byte_off: (sub_pc * 8u64).to_u32(),
+            name: bpf_sanitize_btf_ident(raw_name, qi),
+            is_global,
+            param_types: sub_params,
+            ret_type: bpf_btf_scalar_desc(m, sub_fn.return_type),
+        })
         pb.bind(sub_lbl)
-        bpf_emit_bir_body(mut resources, mut subprogs, mut pb, m, m.functions[sub_fi].function, cfg, false)?
+        bpf_emit_bir_body(mut resources, mut subprogs, mut pb, m, sub_fn, cfg, false)?
+    }
+
+    if has_global_subprog {
+        let seen_names = Map.new<str, u32>()
+        for i in 0u64..fn_entries.len() {
+            let base = fn_entries[i].name.clone()
+            if seen_names.get_cloned(base) is .Some(n) {
+                let next = n + 1u32
+                seen_names.insert(base.clone(), next)
+                fn_entries[i].name = "${base}_${next}"
+            } else {
+                seen_names.insert(base, 0u32)
+            }
+            resources.func_infos.push(fn_entries[i].clone())
+        }
     }
 
     try { pb.build()? } catch { err => fail BpfLowerError.EbpfBuild { err } }
@@ -2521,6 +2974,9 @@ pub fn lower_bpf_elf(
     for entry in entries {
         let entry_cfg = entry.1.clone()
         entry_cfg.license = license.clone()
+        if ebpf.prog_type_from_section(entry_cfg.section) is .Lsm && !bpf_is_gpl_license(entry_cfg.license) {
+            fail BpfLowerError.ForbiddenInEbpf { reason: "BPF LSM program (${entry_cfg.section}) requires a GPL-compatible license" }
+        }
         let prog = lower_bpf_fn(m, entry.0, entry_cfg, mut resources)?
         ob.add_program(move prog)
     }
