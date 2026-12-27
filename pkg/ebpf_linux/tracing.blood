@@ -8,6 +8,9 @@ pub enum TraceTarget {
     Kprobe { symbol: str, retprobe: bool }
     Fentry { symbol: str }
     Fexit { symbol: str }
+    // LSM-MAC hook, from an `lsm/<hook>` section (e.g. `lsm/file_open`). `hook` is the
+    // LSM hook name; the attach target is the kernel's `bpf_lsm_<hook>` BTF func.
+    Lsm { hook: str }
 }
 
 priv fn valid_trace_ident(s: str) -> bool {
@@ -55,6 +58,12 @@ pub fn parse_trace_section(section: str) -> TraceTarget fails { ebpf.Error } {
         }
         return .Fexit { symbol: parts[1].clone() }
     }
+    if parts.len() == 2 && parts[0] == "lsm" {
+        if !valid_trace_ident(parts[1]) {
+            fail ebpf.Error.MalformedElf { reason: "invalid lsm section $section" }
+        }
+        return .Lsm { hook: parts[1].clone() }
+    }
     fail ebpf.Error.MalformedElf { reason: "unsupported tracing section $section" }
 }
 
@@ -76,6 +85,13 @@ priv fn resolve_tracing_attach(target: TraceTarget) -> TracingAttach needs { Btf
             let btf = BtfSource.vmlinux()?
             let id = ebpf.find_btf_func_id(btf.view_of(), symbol)? ?? fail ebpf.Error.MissingSymbol { name: symbol.clone() }
             .Fexit(id)
+        }
+        .Lsm { hook } => {
+            // The kernel exposes one BTF func `bpf_lsm_<hook>` per attachable LSM hook.
+            let btf = BtfSource.vmlinux()?
+            let symbol = "bpf_lsm_$hook"
+            let id = ebpf.find_btf_func_id(btf.view_of(), symbol)? ?? fail ebpf.Error.MissingSymbol { name: symbol.clone() }
+            .Lsm(id)
         }
         _ => .None,
     }
@@ -116,6 +132,19 @@ pub fn load_tracing_elf(bytes: [u8], loader: ebpf.Loader = ebpf.Loader.new(), pi
     load_tracing(obj, loader, pins)?
 }
 
+/// Load a parsed LSM-MAC eBPF object (an `lsm/<hook>` section) into the kernel. The attach target
+/// `bpf_lsm_<hook>` is resolved from `BtfSource`.
+pub fn load_lsm(obj: ebpf.Object, loader: ebpf.Loader = ebpf.Loader.new(), pins: Option<str> = .None)
+    -> Tracing needs { Sys, BtfSource } fails { ebpf.Error, std.sys.IoError } {
+    load_tracing(obj, loader, pins)?
+}
+
+/// Parse (with automatic CO-RE BTF resolution) and load an LSM-MAC ELF object.
+pub fn load_lsm_elf(bytes: [u8], loader: ebpf.Loader = ebpf.Loader.new(), pins: Option<str> = .None)
+    -> Tracing needs { Sys, BtfSource } fails { ebpf.Error, std.sys.IoError } {
+    load_tracing_elf(bytes, loader, pins)?
+}
+
 pub fn Tracing.close(move t: Tracing) needs { Sys } {
     let Tracing { program, .. } = move t
     Program.close(move program)
@@ -135,7 +164,7 @@ pub fn Tracing.attach(t: Tracing) -> Link needs { Sys, std.sys.Fs } fails { ebpf
             let pmu_type = read_sysfs_u64("/sys/bus/event_source/devices/kprobe/type")?.to_u32()
             Sys.attach_kprobe(fd, pmu_type, symbol, if retprobe { 1i32 } else { 0i32 })
         }
-        .Fentry { .. } | .Fexit { .. } => {
+        .Fentry { .. } | .Fexit { .. } | .Lsm { .. } => {
             let empty: Vec<u8> = []
             Sys.attach_raw_tp(fd, empty.view_of())
         }
@@ -152,8 +181,16 @@ pub fn Tracing.map_insert<K: ebpf.Struct, V: ebpf.Struct>(t: Tracing, name: str,
     t.program.map_insert<K, V>(name, key, value, mode)?
 }
 
+pub fn Tracing.map_insert_raw(t: Tracing, name: str, key: [u8], value: [u8], mode: ebpf.UpdateMode = .Any) needs { Sys } fails { ebpf.Error } {
+    t.program.map_insert_raw(name, key, value, mode)?
+}
+
 pub fn Tracing.ringbuf_drain<T: ebpf.Struct>(t: Tracing, name: str) -> Vec<T> needs { Sys } fails { ebpf.Error } {
     t.program.ringbuf_drain<T>(name)?
+}
+
+pub fn Tracing.ringbuf_drain_raw(t: Tracing, name: str, width: u32) -> Vec<Vec<u8>> needs { Sys } fails { ebpf.Error } {
+    t.program.ringbuf_drain_raw(name, width)?
 }
 
 pub fn Tracing.events<T: ebpf.Struct>(t: Tracing, name: str, timeout: std.time.Duration) -> Vec<T> needs { Sys } fails { ebpf.Error } {
@@ -175,4 +212,251 @@ pub fn Tracing.drain<T: ebpf.Struct>(t: Tracing, ring: ebpf.RingRef<T>) -> Vec<T
 
 pub fn Tracing.poll_events<T: ebpf.Struct>(t: Tracing, ring: ebpf.RingRef<T>, timeout: std.time.Duration) -> Vec<T> needs { Sys } fails { ebpf.Error } {
     t.events<T>(ring.name, timeout)?
+}
+
+// ---------------------------------------------------------------------------
+// Multi-hook unified LSM / tracing object loader (`TracingGroup`)
+// ---------------------------------------------------------------------------
+
+priv linear struct LoadedHook {
+    priv fd: std.os.Fd
+    priv name: str
+    priv section: str
+    priv target: TraceTarget
+}
+
+priv fn LoadedHook.close(move h: LoadedHook) needs { Sys } {
+    let LoadedHook { fd, .. } = move h
+    Sys.close_fd(std.os.into_raw(move fd))
+}
+
+priv fn close_hooks(move hooks: Vec<LoadedHook>) needs { Sys } {
+    Vec.drain_with(move hooks) { move h => LoadedHook.close(move h) }
+}
+
+/// Multiple tracing / LSM programs loaded from one unified ELF object sharing a single set of
+/// kernel maps (e.g. `scopes`, `fs_deny`, `net_allow`, `exec_allow`, `pathbuf`, `audit_rb`).
+pub linear struct TracingGroup {
+    priv hooks: Vec<LoadedHook>
+    priv maps: Vec<OwnedMap>
+    priv directory: Option<std.os.Fd> = .None
+}
+
+/// Linear owner for all BPF links returned by `TracingGroup.attach_all`.
+pub linear struct TracingLinks {
+    priv links: Vec<Link>
+}
+
+priv fn close_links(move links: Vec<Link>) needs { Sys } {
+    Vec.drain_with(move links) { move l => Link.close(move l) }
+}
+
+priv fn resolve_tracing_attach_cached(target: TraceTarget, mut cached_btf: Option<Vec<u8>>) -> TracingAttach needs { BtfSource } fails { ebpf.Error, std.sys.IoError } {
+    match target {
+        .Fentry { symbol } => {
+            if cached_btf is .None { cached_btf = .Some(BtfSource.vmlinux()?) }
+            let .Some(btf) = cached_btf else { fail ebpf.Error.MissingTargetBtf }
+            let id = ebpf.find_btf_func_id(btf.view_of(), symbol)? ?? fail ebpf.Error.MissingSymbol { name: symbol.clone() }
+            .Fentry(id)
+        }
+        .Fexit { symbol } => {
+            if cached_btf is .None { cached_btf = .Some(BtfSource.vmlinux()?) }
+            let .Some(btf) = cached_btf else { fail ebpf.Error.MissingTargetBtf }
+            let id = ebpf.find_btf_func_id(btf.view_of(), symbol)? ?? fail ebpf.Error.MissingSymbol { name: symbol.clone() }
+            .Fexit(id)
+        }
+        .Lsm { hook } => {
+            if cached_btf is .None { cached_btf = .Some(BtfSource.vmlinux()?) }
+            let .Some(btf) = cached_btf else { fail ebpf.Error.MissingTargetBtf }
+            let symbol = "bpf_lsm_$hook"
+            let id = ebpf.find_btf_func_id(btf.view_of(), symbol)? ?? fail ebpf.Error.MissingSymbol { name: symbol.clone() }
+            .Lsm(id)
+        }
+        _ => .None,
+    }
+}
+
+/// Load a multi-program tracing/LSM object into Linux, creating all shared maps once and
+/// loading every non-`.text` program with its own `attach_btf_id` and `.BTF.ext` `func_info`.
+pub fn load_tracing_multi(obj: ebpf.Object, loader: ebpf.Loader = ebpf.Loader.new(), pins: Option<str> = .None)
+    -> TracingGroup needs { Sys, BtfSource } fails { ebpf.Error, std.sys.IoError } {
+    if !std.os.linux() { fail kernel_error("BPF tracing multi", -ebpf.Errno.OpNotSupp.code(), "") }
+    validate_multi_tracing_object(obj, native_endian())?
+
+    let targets: Vec<TraceTarget> = []
+    let attaches: Vec<TracingAttach> = []
+    let cached_btf: Option<Vec<u8>> = .None
+    for p in obj.programs {
+        if is_subprog(p, obj.programs.len()) { continue }
+        let tgt = parse_trace_section(p.section())?
+        let att = resolve_tracing_attach_cached(tgt.clone(), mut cached_btf)?
+        targets.push(tgt)
+        attaches.push(att)
+    }
+
+    let dir_raw: Option<i32> = if pins is .Some(dir) {
+        let bytes = std.bytes.of_str(dir)
+        bytes.push(0)
+        let raw_dir = Sys.directory(bytes.view_of())
+        if raw_dir < 0 { fail kernel_error("open and lock private bpffs directory $dir", raw_dir, "") }
+        .Some(raw_dir)
+    } else { .None }
+    let directory: Option<std.os.Fd> = match dir_raw {
+        .Some(r) => .Some(std.os.from_raw(r))
+        .None => .None
+    }
+    errdefer close_dir_opt(move directory)
+
+    let maps: Vec<OwnedMap> = Vec.new_linear<OwnedMap>()
+    errdefer close_maps(move maps)
+
+    let hooks: Vec<LoadedHook> = Vec.new_linear<LoadedHook>()
+    errdefer close_hooks(move hooks)
+
+    let fds = Map.new<str, i32>()
+    for m in obj.maps {
+        let raw = match dir_raw {
+            .Some(dir_fd) => Sys.pinned(dir_fd, m.name, m.map_type.id(), m.key_size, m.value_size, m.max_entries, m.flags)
+            .None => Sys.create(m.map_type.id(), m.key_size, m.value_size, m.max_entries, m.flags)
+        }
+        if raw < 0 { fail kernel_error("create or reopen map ${m.name}", raw, "") }
+        let map_fd = std.os.from_raw(raw)
+        errdefer Sys.close_fd(std.os.into_raw(move map_fd))
+        let ring: Option<RingMapping> = if m.map_type is .RingBuf {
+            let handle = 0u64
+            let rc = Sys.ring_open(raw, m.max_entries, mut handle)
+            if rc < 0 { fail kernel_error("mmap ring buffer ${m.name}", rc, "") }
+            .Some(RingMapping { handle })
+        } else { .None }
+        maps.push_linear(OwnedMap { fd: move map_fd, def: m.clone(), ring: move ring })
+        fds.insert(m.name.clone(), raw)
+    }
+    let progs = loader.specialize_all(obj, fds)?
+    let endian = native_endian()
+    for i in 0u64..progs.len() {
+        let prog = progs[i]
+        let fis = ebpf.parse_btf_ext_func_info(obj.btf.view_of(), obj.btf_ext.view_of(), prog.section())?
+        let pfd = if ebpf.btf_has_global_subprog(obj.btf.view_of(), fis.view_of())? {
+            let fi_bytes = ebpf.encode_btf_func_info(fis.view_of(), endian)
+            load_code_btf(prog, attaches[i], obj.btf.view_of(), fi_bytes.view_of())?
+        } else {
+            load_code(prog, attaches[i])?
+        }
+        hooks.push_linear(LoadedHook {
+            fd: move pfd,
+            name: prog.name(),
+            section: prog.section(),
+            target: targets[i].clone(),
+        })
+    }
+    if hooks.len() == 0u64 {
+        fail ebpf.Error.MalformedElf { reason: "multi-hook tracing object has no programs" }
+    }
+    TracingGroup { hooks: move hooks, maps: move maps, directory: move directory }
+}
+
+/// Parse (with automatic CO-RE BTF resolution) and load a multi-hook LSM/tracing ELF object.
+pub fn load_lsm_multi_elf(bytes: [u8], loader: ebpf.Loader = ebpf.Loader.new(), pins: Option<str> = .None)
+    -> TracingGroup needs { Sys, BtfSource } fails { ebpf.Error, std.sys.IoError } {
+    let obj = parse_object(bytes)?
+    load_tracing_multi(obj, loader, pins)?
+}
+
+pub fn TracingGroup.sections(g: TracingGroup) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(g.hooks.len())
+    for i in 0u64..g.hooks.len() { out.push(g.hooks[i].section.clone()) }
+    out
+}
+
+pub fn TracingGroup.close(move g: TracingGroup) needs { Sys } {
+    let TracingGroup { hooks, maps, directory } = move g
+    close_hooks(move hooks)
+    close_maps(move maps)
+    close_dir_opt(move directory)
+}
+
+priv fn attach_hook_fd(fd: i32, section: str, target: TraceTarget) -> Link needs { Sys, std.sys.Fs } fails { ebpf.Error, std.sys.IoError } {
+    let rc = match target {
+        .Tracepoint { category, name } => {
+            let tp_id = read_tracepoint_id(category, name)?
+            Sys.attach_tracepoint(fd, tp_id)
+        }
+        .RawTracepoint { name } => Sys.attach_raw_tp(fd, name),
+        .Kprobe { symbol, retprobe } => {
+            let pmu_type = read_sysfs_u64("/sys/bus/event_source/devices/kprobe/type")?.to_u32()
+            Sys.attach_kprobe(fd, pmu_type, symbol, if retprobe { 1i32 } else { 0i32 })
+        }
+        .Fentry { .. } | .Fexit { .. } | .Lsm { .. } => {
+            let empty: Vec<u8> = []
+            Sys.attach_raw_tp(fd, empty.view_of())
+        }
+    }
+    if rc < 0 { fail kernel_error("BPF tracing attach ($section)", rc, "") }
+    Link { fd: std.os.from_raw(rc) }
+}
+
+/// Attach every loaded hook in `g`, returning a linear `TracingLinks` owner (partial
+/// failures automatically detach earlier links).
+pub fn TracingGroup.attach_all(g: TracingGroup) -> TracingLinks needs { Sys, std.sys.Fs } fails { ebpf.Error, std.sys.IoError } {
+    if !std.os.linux() { fail kernel_error("BPF tracing attach_all", -ebpf.Errno.OpNotSupp.code(), "") }
+    let links: Vec<Link> = Vec.new_linear<Link>()
+    errdefer close_links(move links)
+    for i in 0u64..g.hooks.len() {
+        let fd = g.hooks[i].fd.borrow().raw_fd()
+        links.push_linear(attach_hook_fd(fd, g.hooks[i].section, g.hooks[i].target)?)
+    }
+    TracingLinks { links: move links }
+}
+
+pub fn TracingGroup.detach_all(move links: TracingLinks) needs { Sys } {
+    let TracingLinks { links: inner } = move links
+    close_links(move inner)
+}
+
+priv fn TracingGroup.find_map_index(g: TracingGroup, name: str, ring: bool) -> u64 fails { ebpf.Error } {
+    for i in 0u64..g.maps.len() {
+        if g.maps[i].def.name == name {
+            if (g.maps[i].def.map_type is .RingBuf) != ring {
+                fail ebpf.Error.MalformedElf { reason: "wrong map kind for $name" }
+            }
+            return i
+        }
+    }
+    fail ebpf.Error.MissingMap { name: name.clone() }
+}
+
+pub fn TracingGroup.map_insert_raw(g: TracingGroup, name: str, key: [u8], value: [u8], mode: ebpf.UpdateMode = .Any) needs { Sys } fails { ebpf.Error } {
+    let idx = g.find_map_index(name, false)?
+    check_not_percpu_def(g.maps[idx].def)?
+    check_width(g.maps[idx].def.key_size, key.len())?
+    check_width(g.maps[idx].def.value_size, value.len())?
+    let rc = Sys.update(g.maps[idx].fd.borrow().raw_fd(), key, value, mode.flags())
+    if rc < 0 { fail kernel_error("BPF_MAP_UPDATE_ELEM ($name)", rc, "") }
+}
+
+pub fn TracingGroup.ringbuf_drain_raw(g: TracingGroup, name: str, width: u32) -> Vec<Vec<u8>> needs { Sys } fails { ebpf.Error } {
+    let idx = g.find_map_index(name, true)?
+    let .Some(ring) = g.maps[idx].ring else {
+        fail ebpf.Error.MalformedElf { reason: "missing ring mapping for $name" }
+    }
+    let max_entries = g.maps[idx].def.max_entries.to_u64()
+    let size = width.to_u64()
+    if size == 0 || size + 8 > max_entries {
+        fail ebpf.Error.InvalidSize { expected: max_entries, actual: size }
+    }
+    let cap = if size * 256 < max_entries { size * 256 } else { max_entries }
+    let events: Vec<Vec<u8>> = []
+    for _ in 0..16u64 {
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let count = Sys.ring_drain(ring.handle, width, mut buf.slice_mut(0, cap))
+        if count < 0 { fail kernel_error("ring buffer ($name)", count, "") }
+        if count == 0 { break }
+        for i in 0..count.to_u64() {
+            let rec: Vec<u8> = Vec.with_capacity<u8>(size)
+            let start = i * size
+            for k in 0..size { rec.push(buf[start + k]) }
+            events.push(move rec)
+        }
+    }
+    events
 }

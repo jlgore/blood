@@ -1,0 +1,412 @@
+namespace bxdp
+
+// Rung 5a — `ScopeMeta` (`enforce` vs `observe` shadow mode + `resolve_scope` ancestor walk)
+// and bee-wire-compatible 304-byte `AuditRecord` emission over `BPF_MAP_TYPE_RINGBUF`.
+//
+// Wire layouts mirror `bee/crates/common/src/{lib,layout}.rs` byte-for-byte:
+//   - `ScopeMeta` (8 bytes in `scopes` hash map keyed by cgroup id):
+//       [0]    mode: u8  (0 = enforce, 1 = observe)
+//       [1]    flags: u8 (bit 0 = NET_ENFORCED, bit 1 = FS_WRITE_DEFAULT_DENY, bit 2 = EXFIL_ENFORCED)
+//       [2..8] _pad: [u8; 6]
+//   - `AuditRecord` (304 bytes in `audit_rb` ring buffer):
+//       [0..8]    ts_ns: u64
+//       [8..16]   cgroup_id: u64
+//       [16..24]  executor_cgroup_id: u64
+//       [24..28]  pid: u32
+//       [28..32]  tgid: u32
+//       [32]      op: u8       (0 = FileOpen, 1 = Exec, 2 = Connect, 5 = PathUnlink, ...)
+//       [33]      decision: u8 (0 = Denied, 1 = Observed)
+//       [34]      access: u8   (0 = Unknown, 1 = Read, 2 = Write)
+//       [35]      _pad: u8
+//       [36..40]  errno: i32   (-13 on deny, 0 in observe mode)
+//       [40..42]  target_len: u16
+//       [42..48]  _pad2: [u8; 6]
+//       [48..304] target: [u8; 256]
+
+pub const SCOPE_MODE_ENFORCE: u8 = 0u8
+pub const SCOPE_MODE_OBSERVE: u8 = 1u8
+
+pub const FLAG_NET_ENFORCED: u8 = 1u8
+pub const FLAG_FS_WRITE_DEFAULT_DENY: u8 = 2u8
+pub const FLAG_EXFIL_ENFORCED: u8 = 4u8
+
+pub const OP_FILE_OPEN: u8 = 0u8
+pub const OP_EXEC: u8 = 1u8
+pub const OP_CONNECT: u8 = 2u8
+pub const OP_EXFIL: u8 = 3u8
+pub const OP_SENDMSG: u8 = 4u8
+pub const OP_PATH_UNLINK: u8 = 5u8
+pub const OP_PATH_RMDIR: u8 = 6u8
+pub const OP_PATH_MKDIR: u8 = 7u8
+pub const OP_PATH_MKNOD: u8 = 8u8
+pub const OP_PATH_SYMLINK: u8 = 9u8
+pub const OP_PATH_TRUNCATE: u8 = 10u8
+pub const OP_FILE_TRUNCATE: u8 = 11u8
+pub const OP_PATH_CHMOD: u8 = 12u8
+pub const OP_PATH_CHOWN: u8 = 13u8
+pub const OP_PATH_RENAME: u8 = 14u8
+pub const OP_PATH_LINK: u8 = 15u8
+
+pub const DECISION_DENIED: u8 = 0u8
+pub const DECISION_OBSERVED: u8 = 1u8
+
+pub const OPEN_ACCESS_UNKNOWN: u8 = 0u8
+pub const OPEN_ACCESS_READ: u8 = 1u8
+pub const OPEN_ACCESS_WRITE: u8 = 2u8
+
+pub const AUDIT_WITH_PATH: u64 = 128u64
+pub const AUDIT_RECORD_SIZE: u32 = 304u32
+pub const SCOPE_META_SIZE: u64 = 8u64
+priv const AUDIT_EACCES_U64: u64 = 0xffff_fff3u64 // (-13i32) as u32
+
+/// Managed scopes keyed by cgroup id -> 8-byte `ScopeMeta`.
+@derive(Copy, ebpf.ByteMap)
+@ebpf.ByteMap(name: "scopes", kind: "hash", entries: 1024, value_bytes: 8)
+pub struct Scopes {
+    pub key: u64
+}
+
+/// Per-CPU 304-byte staging buffer for assembling `AuditRecord` with zero BPF stack usage.
+@derive(Copy, ebpf.ByteMap)
+@ebpf.ByteMap(name: "audit_buf", kind: "percpu_array", entries: 1, value_bytes: 304)
+pub struct AuditBuf {
+    pub key: u32
+}
+
+/// Audit event ring buffer (`audit_rb`, 256 KiB, 304-byte `AuditRecord` payloads).
+@derive(Copy, ebpf.ByteRing)
+@ebpf.ByteRing(name: "audit_rb", bytes: 262144, record_bytes: 304)
+pub struct AuditRing {}
+
+/// Resolve the governing managed scope cgroup id for the current task (direct match first,
+/// then walking up to 16 ancestor cgroup levels). Returns 0 if unmanaged.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_resolve_scope() -> u64 {
+    ebpf.global_subprog()
+    let cur = ebpf.current_cgroup_id()
+    if Scopes.lookup(cur) != 0u64 { return cur }
+    let level = 0u64
+    while level < 16u64 {
+        let id = ebpf.current_ancestor_cgroup_id(level)
+        if id != 0u64 && id != cur && Scopes.lookup(id) != 0u64 {
+            return id
+        }
+        level += 1u64
+    }
+    0u64
+}
+
+/// Immediate child cgroup under `scope_cgid`, or `scope_cgid` itself for direct children.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_executor_cgroup_id(scope_cgid: u64) -> u64 {
+    ebpf.global_subprog()
+    let cur = ebpf.current_cgroup_id()
+    if cur == scope_cgid { return cur }
+    let level = 0u64
+    while level < 15u64 {
+        let id = ebpf.current_ancestor_cgroup_id(level)
+        if id == scope_cgid {
+            let child = ebpf.current_ancestor_cgroup_id(level + 1u64)
+            return if child != 0u64 { child } else { cur }
+        }
+        level += 1u64
+    }
+    cur
+}
+
+/// Assemble a 304-byte `bee::AuditRecord` in per-CPU `AuditBuf` and emit it to `audit_rb`.
+/// Global subprogram so Linux verifies the 255-byte target copy once independently of callers.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_emit_audit(cgid: u64, op: u64, observe: u64, errno_u64: u64, detail: u64) -> u64 {
+    ebpf.global_subprog()
+    let abuf = AuditBuf.lookup(0u32)
+    if abuf == 0u64 { return 0u64 }
+
+    // Zero target[0..256] so stale tail bytes from an earlier CPU event never leak.
+    let z = 0u64
+    while z < 256u64 {
+        let _ = AuditBuf.store_u64(abuf, 48u64 + z, 0u64)
+        z += 8u64
+    }
+
+    let ts = ebpf.ktime_ns()
+    let exec_cgid = lsm_executor_cgroup_id(cgid)
+    let pid_tgid = ebpf.pid_tgid()
+    let _ = AuditBuf.store_u64(abuf, 0u64, ts)
+    let _ = AuditBuf.store_u64(abuf, 8u64, cgid)
+    let _ = AuditBuf.store_u64(abuf, 16u64, exec_cgid)
+    let _ = AuditBuf.store_u64(abuf, 24u64, pid_tgid)
+    let _ = AuditBuf.store_u8(abuf, 32u64, op & 255u64)
+    let _ = AuditBuf.store_u8(abuf, 33u64, if observe != 0u64 { 1u64 } else { 0u64 })
+    let _ = AuditBuf.store_u8(abuf, 34u64, detail & 127u64)
+    let _ = AuditBuf.store_u8(abuf, 35u64, 0u64)
+    let _ = AuditBuf.store_u32(abuf, 36u64, if observe != 0u64 { 0u64 } else { errno_u64 & 0xffff_ffffu64 })
+
+    let tlen = 0u64
+    if (detail & AUDIT_WITH_PATH) != 0u64 {
+        let pbuf = PathBuf.lookup(0u32)
+        if pbuf != 0u64 {
+            let i = 0u64
+            while i < 255u64 {
+                let b = PathBuf.load_u8(pbuf, i)
+                if b == 0u64 { break }
+                let _ = AuditBuf.store_u8(abuf, 48u64 + i, b)
+                i += 1u64
+            }
+            tlen = i
+        }
+    }
+    let _ = AuditBuf.store_u64(abuf, 40u64, tlen & 65535u64)
+    AuditRing.output(abuf)
+}
+
+/// Single-rule global subprogram for `FsDeny[cgid]`: Linux verifies the 4-kind matcher ONCE
+/// (~65k insns) instead of 8× per hook, and returns the matched rule's mode byte (`0..=255`) from
+/// the SAME map lookup (eliminating cross-lookup TOCTOU races), or `-1` on miss.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_fs_rule_matches_cgid(cgid: u64, plen: u64, rule_off: u64) -> i32 {
+    ebpf.global_subprog()
+    let list = FsDeny.lookup(cgid)
+    if list == 0u64 { return -1i32 }
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 { return -1i32 }
+    if lsm_rule_matches(buf, plen & LSM_PATH_MASK, list, rule_off) != 0u64 {
+        FsDeny.load_u8(list, (rule_off & 2047u64) + 1u64).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+/// Global matcher wrapper scanning up to 8 rules in `FsDeny[cgid]` via `lsm_fs_rule_matches_cgid`.
+/// Returns: `>= 0` matched rule mode byte, `-1` no rule matched, `-2` no `FsDeny` entry,
+/// `-3` missing `PathBuf` (fail-closed).
+@inline(never)
+@overflow(wrap)
+pub fn lsm_fs_match_mode_cgid(cgid: u64, plen: u64) -> i32 {
+    ebpf.global_subprog()
+    let list = FsDeny.lookup(cgid)
+    if list == 0u64 { return -2i32 }
+    if PathBuf.lookup(0u32) == 0u64 { return -3i32 }
+    let count = FsDeny.load_u32(list, 0u64)
+    let i = 0u64
+    while i < 8u64 {
+        if i >= count { break }
+        let rule_off = 8u64 + i * 144u64
+        let matched = lsm_fs_rule_matches_cgid(cgid, plen, rule_off)
+        if matched >= 0i32 { return matched }
+        i += 1u64
+    }
+    -1i32
+}
+
+/// Evaluate `PathBuf[0..plen]` against `Scopes[cgid]` + `FsDeny[cgid]`, emitting an `AuditRecord`
+/// whenever a request would be denied. Returns `0` when allowed or in `observe` mode, `-13` in
+/// `enforce` mode when blocked.
+@inline(never)
+@overflow(wrap)
+pub fn lsm_mediate_file_open_audit(cgid: u64, plen: u64, is_write: u64) -> i32 {
+    ebpf.global_subprog()
+    let matched_mode = lsm_fs_match_mode_cgid(cgid, plen)
+    let meta = Scopes.lookup(cgid)
+    if meta == 0u64 { return 0i32 }
+    let observe = if Scopes.load_u8(meta, 0u64) == 1u64 { 1u64 } else { 0u64 }
+    let write_default_deny = (Scopes.load_u8(meta, 1u64) & 2u64) != 0u64
+
+    let blocked = if matched_mode == -3i32 {
+        true
+    } else if matched_mode >= 0i32 {
+        let mode = matched_mode.to_u64()
+        if (mode & 128u64) != 0u64 {
+            true
+        } else if is_write != 0u64 {
+            (mode & 2u64) == 0u64
+        } else {
+            (mode & 1u64) == 0u64
+        }
+    } else {
+        is_write != 0u64 && write_default_deny
+    }
+    if !blocked { return 0i32 }
+    let access = if is_write != 0u64 { 2u64 } else { 1u64 }
+    let _ = lsm_emit_audit(cgid, 0u64, observe, AUDIT_EACCES_U64, access | AUDIT_WITH_PATH)
+    if observe != 0u64 { 0i32 } else { -13i32 }
+}
+
+/// Helper for fail-closed unevaluated `file_open` errors (respects observe mode + emits audit).
+@inline(never)
+@overflow(wrap)
+pub fn lsm_deny_unevaluated_open(cgid: u64) -> i32 {
+    ebpf.global_subprog()
+    let meta = Scopes.lookup(cgid)
+    let observe = if meta != 0u64 && Scopes.load_u8(meta, 0u64) == 1u64 { 1u64 } else { 0u64 }
+    let _ = lsm_emit_audit(cgid, 0u64, observe, AUDIT_EACCES_U64, 0u64)
+    if observe != 0u64 { 0i32 } else { -13i32 }
+}
+
+/// Rung 5a `lsm/file_open` hook: multi-scope `ScopeMeta` (`enforce` + `observe` shadow mode,
+/// including descendant cgroup walk via `lsm_resolve_scope`) + 304B `AuditRecord` ring buffer.
+@overflow(wrap)
+pub fn file_open_audit() -> i32 {
+    let cgid = lsm_resolve_scope()
+    if cgid == 0u64 { return 0i32 }
+
+    let file = ebpf.ctx_arg0()
+    if file == 0u64 {
+        return if lsm_deny_unevaluated_open(cgid) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let f_mode = FileMode.read(file)
+    let is_write = if (f_mode & 2u64) != 0u64 { 1u64 } else { 0u64 }
+
+    let buf = PathBuf.lookup(0u32)
+    if buf == 0u64 {
+        return if lsm_deny_unevaluated_open(cgid) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let path_ptr = FilePathForMatch.addr(file)
+    let ret = PathBuf.d_path(buf, path_ptr)
+    if ret == 0u64 {
+        return if lsm_deny_unevaluated_open(cgid) != 0i32 { -13i32 } else { 0i32 }
+    }
+    let plen = (ret - 1u64) & LSM_PATH_MASK
+    if lsm_mediate_file_open_audit(cgid, plen, is_write) != 0i32 { -13i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Userspace CLI parsing, ScopeMeta encoding, and AuditRecord decoding
+// ---------------------------------------------------------------------------
+
+pub struct ScopeSpec {
+    pub cgid: u64
+    pub mode: u8
+    pub flags: u8
+}
+
+pub struct ScopedFsRuleSpec {
+    pub cgid: u64
+    pub rule: FsRuleSpec
+}
+
+pub struct DecodedAuditRecord {
+    pub ts_ns: u64
+    pub cgroup_id: u64
+    pub executor_cgroup_id: u64
+    pub pid: u32
+    pub tgid: u32
+    pub op: u8
+    pub decision: u8
+    pub access: u8
+    pub errno: i32
+    pub target: str
+}
+
+/// Parse `--scope CGID:MODE[:FLAGS]` (mode = `enforce`|`observe`, optional decimal flags).
+pub fn parse_scope_spec(raw: str) -> ScopeSpec fails { SampleMismatch } {
+    let parts = raw.split(":")
+    if parts.len() != 2u64 && parts.len() != 3u64 {
+        fail SampleMismatch { reason: "expected --scope CGID:MODE[:FLAGS] (got '$raw')" }
+    }
+    let cgid = std.text.parse_u64(parts[0u64]) ?? fail SampleMismatch { reason: "invalid scope cgid in '$raw'" }
+    let mode: u8 = if parts[1u64] == "enforce" { SCOPE_MODE_ENFORCE }
+        else if parts[1u64] == "observe" { SCOPE_MODE_OBSERVE }
+        else { fail SampleMismatch { reason: "unknown scope mode '${parts[1u64]}' (want enforce|observe)" } }
+    let flags: u8 = if parts.len() == 3u64 {
+        let f = std.text.parse_u64(parts[2u64]) ?? fail SampleMismatch { reason: "invalid scope flags in '$raw'" }
+        if f > 255u64 { fail SampleMismatch { reason: "scope flags exceed u8 in '$raw'" } }
+        f.to_u8()
+    } else { 0u8 }
+    ScopeSpec { cgid, mode, flags }
+}
+
+/// Parse `--scope-rule CGID:KIND:MODE:PATTERN`.
+pub fn parse_scoped_fs_rule_spec(raw: str) -> ScopedFsRuleSpec fails { SampleMismatch } {
+    let bytes = std.bytes.of_str(raw)
+    let first_colon: Option<u64> = .None
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 58u8 {
+            first_colon = .Some(i)
+            break
+        }
+    }
+    let .Some(c0) = first_colon else {
+        fail SampleMismatch { reason: "expected --scope-rule CGID:KIND:MODE:PATTERN (got '$raw')" }
+    }
+    let cgid = std.text.parse_u64(raw[0u64..c0]) ?? fail SampleMismatch { reason: "invalid scope-rule cgid in '$raw'" }
+    let rest = raw[(c0 + 1u64)..raw.len()].clone()
+    let rule = parse_fs_rule_spec(rest)?
+    ScopedFsRuleSpec { cgid, rule }
+}
+
+pub fn encode_scope_meta(mode: u8, flags: u8) -> Vec<u8> {
+    let out = Vec.filled<u8>(SCOPE_META_SIZE, 0u8)
+    out[0u64] = mode
+    out[1u64] = flags
+    out
+}
+
+pub fn decode_audit_record(raw: [u8]) -> DecodedAuditRecord fails { SampleMismatch } {
+    if raw.len() != AUDIT_RECORD_SIZE.to_u64() {
+        fail SampleMismatch { reason: "expected ${AUDIT_RECORD_SIZE}-byte AuditRecord, got ${raw.len()}" }
+    }
+    let ts_ns = std.bytes.load_u64_le(raw, 0u64)
+    let cgroup_id = std.bytes.load_u64_le(raw, 8u64)
+    let executor_cgroup_id = std.bytes.load_u64_le(raw, 16u64)
+    let pid = std.bytes.load_u32_le(raw, 24u64)
+    let tgid = std.bytes.load_u32_le(raw, 28u64)
+    let op = raw[32u64]
+    let decision = raw[33u64]
+    let access = raw[34u64]
+    let errno = std.bytes.load_u32_le(raw, 36u64).to_i32()
+    let tlen = std.bytes.load_u16_le(raw, 40u64).to_u64()
+    let clamped = if tlen <= 256u64 { tlen } else { 256u64 }
+    let is_net_op = op == OP_CONNECT || op == OP_EXFIL || op == OP_SENDMSG
+    let target = if is_net_op && clamped == 20u64 {
+        let fam = std.bytes.load_u16_le(raw, 48u64)
+        let port = ((raw[50u64].to_u16() << 8u16) | raw[51u64].to_u16())
+        if fam == 2u16 {
+            "${raw[52u64]}.${raw[53u64]}.${raw[54u64]}.${raw[55u64]}:${port}"
+        } else if fam == 10u16 {
+            "ipv6:${port}"
+        } else {
+            "fam_${fam}:${port}"
+        }
+    } else if is_net_op && clamped == 0u64 {
+        "non_ip"
+    } else {
+        std.text.from_utf8_lossy(raw[48u64..(48u64 + clamped)])
+    }
+    DecodedAuditRecord { ts_ns, cgroup_id, executor_cgroup_id, pid, tgid, op, decision, access, errno, target }
+}
+
+pub fn format_audit_record(r: DecodedAuditRecord) -> str {
+    let op_name = match r.op {
+        0u8 => "file_open"
+        1u8 => "exec"
+        2u8 => "connect"
+        3u8 => "exfil"
+        4u8 => "sendmsg"
+        5u8 => "path_unlink"
+        6u8 => "path_rmdir"
+        7u8 => "path_mkdir"
+        8u8 => "path_mknod"
+        9u8 => "path_symlink"
+        10u8 => "path_truncate"
+        11u8 => "file_truncate"
+        12u8 => "path_chmod"
+        13u8 => "path_chown"
+        14u8 => "path_rename"
+        15u8 => "path_link"
+        _ => "op_${r.op}"
+    }
+    let dec_name = if r.decision == DECISION_OBSERVED { "observed" } else { "denied" }
+    let acc_name = match r.access {
+        1u8 => "read"
+        2u8 => "write"
+        _ => "unknown"
+    }
+    let ts_ok = if r.ts_ns > 0u64 { 1u32 } else { 0u32 }
+    let safe_target = r.target.replace("\n", "\\n").replace("\r", "\\r")
+    "AUDIT op=${op_name} decision=${dec_name} access=${acc_name} errno=${r.errno} cgid=${r.cgroup_id} exec_cgid=${r.executor_cgroup_id} pid=${r.pid} tgid=${r.tgid} ts_ok=${ts_ok} target=${safe_target}"
+}
