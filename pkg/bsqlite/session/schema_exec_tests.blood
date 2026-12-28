@@ -314,3 +314,120 @@ test "incremental CREATE TABLE checks many autoindexes with keyed map and reject
         assert_catalog_matches_reload(mut db)?
     }
 }
+
+test "schema_exec: WAL BEGIN IMMEDIATE and EXCLUSIVE skip read-mark acquisition" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        let peer = Database.open_writer("/db", "/")?
+        defer Database.close(move peer)
+        let st_imm = writer.prepare("BEGIN IMMEDIATE")?
+        defer { let _ = wc_finish_stmt(move st_imm, mut writer) }
+        let st_excl = writer.prepare("BEGIN EXCLUSIVE")?
+        defer { let _ = wc_finish_stmt(move st_excl, mut writer) }
+        let all_marks = std.os.FlockMode.RangeExclusive {
+            start: GUARD_WAL_READ_LOCK,
+            len: GUARD_SHM_READERS,
+        }
+        // Advance the WAL after preparing so writer must refresh under the write lock.
+        let _ = peer.exec("UPDATE t SET v = 7 WHERE k = 1")?
+        {
+            let blocker = std.sys.Fs.open("/db-shm", .ReadWrite)?
+            defer std.sys.close_quiet(move blocker)
+            std.sys.Fs.lock(blocker, all_marks)?
+            for sql in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+                let _ = writer.exec(sql)?
+                assert writer.session.pager.tx_write_lock
+                assert !writer.session.pager.read_lock_held
+                assert wc_int(mut writer, "SELECT v FROM t WHERE k = 1")? == 7
+                assert (try peer.exec("BEGIN IMMEDIATE")) is .Err(.Busy)
+                let _ = writer.exec("ROLLBACK")?
+                assert !writer.session.pager.tx_write_lock
+                assert !writer.session.pager.read_lock_held
+            }
+        }
+        // Advance again so the prepared path also proves stale-snapshot refresh under WRITE.
+        let _ = peer.exec("UPDATE t SET v = 11 WHERE k = 1")?
+        {
+            let blocker = std.sys.Fs.open("/db-shm", .ReadWrite)?
+            defer std.sys.close_quiet(move blocker)
+            std.sys.Fs.lock(blocker, all_marks)?
+            assert st_imm.step(mut writer)? == .Done
+            assert writer.session.pager.tx_write_lock
+            assert !writer.session.pager.read_lock_held
+            assert wc_int(mut writer, "SELECT v FROM t WHERE k = 1")? == 11
+            let _ = writer.exec("ROLLBACK")?
+            assert st_excl.step(mut writer)? == .Done
+            assert writer.session.pager.tx_write_lock
+            assert !writer.session.pager.read_lock_held
+            let _ = writer.exec("ROLLBACK")?
+            assert !writer.session.pager.tx_write_lock
+        }
+        // Contended eager BEGIN still clears defer_foreign_keys and settles WalPending,
+        // and malformed BEGIN fails with a SQL error without waiting on WRITE.
+        let _ = peer.exec("BEGIN IMMEDIATE")?
+        let _ = writer.exec("PRAGMA defer_foreign_keys = ON")?
+        writer.session.settings.sync = .WalPending
+        assert (try writer.exec("BEGIN IMMEDIATE")) is .Err(.Busy)
+        assert !writer.session.rules.defer_all
+        assert writer.session.settings.sync is .AppleWal
+        let _ = writer.exec("PRAGMA defer_foreign_keys = ON")?
+        writer.session.settings.sync = .WalPending
+        st_imm.reset(mut writer)?
+        assert (try st_imm.step(mut writer)) is .Err(.Busy)
+        assert !writer.session.rules.defer_all
+        assert writer.session.settings.sync is .AppleWal
+        assert (try writer.exec("BEGIN IMMEDIATE bogus")) is .Err(.Sql)
+        assert !writer.session.pager.tx_write_lock
+        assert !writer.session.pager.read_lock_held
+        let _ = peer.exec("ROLLBACK")?
+    }
+}
+
+test "schema_exec: Database.exec samples the mapped WAL index without read_at" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ExpSwapMem } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-exec-shm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wc_seed(path, dir)?
+        let reader = Database.open(path)?
+        defer Database.close(move reader)
+        let writer = Database.open_writer(path, dir)?
+        defer Database.close(move writer)
+        assert shm_map_fits(reader.shm.view_linear(), reader.session.pager)
+        assert shm_map_fits(writer.shm.view_linear(), writer.session.pager)
+        let _ = reader.exec("SELECT 1")?
+        let _ = writer.exec("SELECT 1")?
+        provide { ExpSwapFs } {
+            ExpSwapCtrl.reset_counts()
+            let _ = reader.exec("SELECT 1; SELECT 2")?
+            let (_, reader_reads, _) = ExpSwapCtrl.counts()
+            assert reader_reads == 0
+            ExpSwapCtrl.reset_counts()
+            let _ = reader.exec("BEGIN; SELECT 1; COMMIT")?
+            let (_, reader_tx_reads, _) = ExpSwapCtrl.counts()
+            assert reader_tx_reads == 0
+            ExpSwapCtrl.reset_counts()
+            let _ = writer.exec("SELECT 1; BEGIN; SELECT 2; COMMIT")?
+            let (_, writer_reads, _) = ExpSwapCtrl.counts()
+            assert writer_reads == 0
+            ExpSwapCtrl.reset_counts()
+            let _ = writer.exec("BEGIN IMMEDIATE; ROLLBACK")?
+            let (_, eager_reads, _) = ExpSwapCtrl.counts()
+            assert eager_reads == 0
+        }
+        // Concurrent commits and a truncating checkpoint stay visible through Database.exec.
+        let _ = writer.exec("BEGIN IMMEDIATE; UPDATE t SET v = 42 WHERE k = 1; COMMIT")?
+        let _ = reader.exec("SELECT v FROM t WHERE k = 1")?
+        assert reader.session.pager.wal_token == writer.session.pager.wal_token
+        assert wc_int(mut reader, "SELECT v FROM t WHERE k = 1")? == 42
+        let _ = writer.exec("PRAGMA wal_checkpoint(TRUNCATE); UPDATE t SET v = 99 WHERE k = 1")?
+        let _ = reader.exec("BEGIN; SELECT v FROM t WHERE k = 1; COMMIT")?
+        assert reader.session.pager.wal_token == writer.session.pager.wal_token
+        assert wc_int(mut reader, "SELECT v FROM t WHERE k = 1")? == 99
+    }
+}

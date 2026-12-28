@@ -121,8 +121,7 @@ A trap can surface through `blood test` as one failed row (`fail 101 blood trap:
   in the Blood compiler repo).
 
 A native `main` may declare `fails { .. }`. On the LLVM backend an uncaught failure prints
-`blood failure: ..` and a trace to stderr, then exits 1. Trace entries can include source
-locations or expression IDs.
+`blood failure: <Type>` to stderr and exits 1.
 
 ## Silent-clone defaults & ownership traps
 

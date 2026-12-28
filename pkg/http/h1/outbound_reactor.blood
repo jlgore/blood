@@ -41,6 +41,11 @@ pub struct ClientReactorConfig {
     pub max_head_bytes: u64 = http.MAX_REPLY_HEAD,
     /// `None` allows unbounded streaming via `submit_open` + `submit_read`.
     pub max_stream_body_bytes: Option<u64> = .None,
+    /// Global cap on `active_count` (in-flight opens, queued per-host waiters, and open response
+    /// bodies until `submit_close` or detachment); `closing_count` and `idle_count` are separate.
+    /// `None` is unlimited; `Some(0)` rejects every `submit_open`. Unlike `max_conns_per_host`,
+    /// hitting this cap rejects `submit_open` immediately instead of queueing.
+    pub max_in_flight: Option<u64> = .None,
 }
 
 /// Default fail-closed `ClientReactorConfig`.
@@ -72,6 +77,12 @@ pub fn ClientReactorConfig.with_max_head_bytes(config: ClientReactorConfig, n: u
 pub fn ClientReactorConfig.with_max_stream_body_bytes(config: ClientReactorConfig, cap: Option<u64>) -> ClientReactorConfig {
     let out: ClientReactorConfig = config; out.max_stream_body_bytes = cap; out
 }
+pub fn ClientReactorConfig.with_max_in_flight(
+    config: ClientReactorConfig,
+    max_in_flight: Option<u64>,
+) -> ClientReactorConfig {
+    let out: ClientReactorConfig = config; out.max_in_flight = max_in_flight; out
+}
 
 priv fn reactor_read_chunk(cfg: ClientReactorConfig) -> u64 {
     if cfg.read_chunk_bytes == 0u64 { CLIENT_REACTOR_READ_CHUNK }
@@ -84,7 +95,7 @@ priv fn reactor_max_head(cfg: ClientReactorConfig) -> u64 {
     else { cfg.max_head_bytes }
 }
 
-/// Generation-stamped slot identifier returned by `submit_open` and `submit_close`.
+/// Generation-stamped slot identifier returned by `submit_open` and `Close.Draining`.
 @derive(std.Eq, std.Show, Copy)
 pub struct ReactorTicket {
     pub slot: u32,
@@ -304,6 +315,7 @@ priv struct ClientSlot {
 priv struct ClientReactorState {
     priv cfg: ClientReactorConfig,
     priv issuer: BodyMintCap,
+    priv native_tls: NativeClientTlsStore,
     priv token_mask: u64 = 0u64,
     priv timers: std.sys.TimerHeap,
     priv ready: Vec<std.sys.PollEvent>,
@@ -313,6 +325,7 @@ priv struct ClientReactorState {
     priv free: Vec<u32>,
     priv closed: Vec<u32>,
     priv rx_pool: Vec<std.bytes.Bytes>,
+    priv tls_rx_scratch: std.bytes.Bytes,
     priv events: Vec<ReactorEvent>,
     priv host_idle: Map<str, Vec<u32>>,
     priv global_idle: Vec<u32>,
@@ -342,6 +355,36 @@ priv struct StalePreparedOpen {
 pub struct ClientReactorCore {
     priv inner: ClientReactorState,
     priv poll: std.sys.Poller,
+}
+
+/// How [[ClientReactorCore.submit_close]] handles a draining TLS `close_notify`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ClientReactorCore.CloseMode {
+    /// Drain an already-started TLS `close_notify` (up to 50 ms) before releasing the slot.
+    Graceful,
+    /// Abort any draining TLS `close_notify` and release the slot immediately.
+    Abort,
+}
+
+/// Outcome of [[ClientReactorCore.submit_close]].
+@derive(Copy, std.Eq, std.Show)
+pub enum ClientReactorCore.Close {
+    /// Slot closed and released immediately; no `ReactorEvent.Closed` is queued.
+    Closed,
+    /// TLS `close_notify` is draining; `ReactorEvent.Closed` fires once done or cancelled.
+    Draining { ticket: ReactorTicket },
+}
+
+/// Outcome of [[ClientReactorCore.submit_cancel]].
+@derive(Copy, std.Eq, std.Show)
+pub enum ClientReactorCore.Cancel {
+    /// Ticket did not match a live cancellable slot (stale, free, idle-pooled, or `BodyDone`).
+    Missed,
+    /// In-flight open, queued waiter, or draining TLS close was cancelled and its event queued.
+    Cancelled,
+    /// Open body transport was aborted immediately; caller still owns the linear `BodyHandle`
+    /// and must pass it to `submit_close` to release the slot.
+    BodyAborted,
 }
 
 priv fn egress_next_gen(cur: u32) -> u32 {
@@ -556,6 +599,7 @@ priv fn client_state_open_shared(config: ClientReactorConfig, token_mask: u64) -
     ClientReactorState {
         cfg: config,
         issuer: next_client_issuer(),
+        native_tls: native_client_tls_store_new(),
         token_mask,
         timers: std.sys.TimerHeap.new(),
         ready: [],
@@ -565,6 +609,7 @@ priv fn client_state_open_shared(config: ClientReactorConfig, token_mask: u64) -
         free: [],
         closed: [],
         rx_pool: [],
+        tls_rx_scratch: std.bytes.Bytes.new(),
         events: Vec.new_linear<ReactorEvent>(),
         host_idle: Map.new<str, Vec<u32>>(),
         global_idle: [],
@@ -820,10 +865,6 @@ priv fn reactor_wipe_pending_err(move pending_err: Option<ClientError>) {
     }
 }
 
-priv fn reactor_abort_phase_no_poll(move p: ClientSlotPhase) needs { std.sys.Net } {
-    provide { http.ClientTls.Native } { reactor_abort_phase_no_poll_tls(move p) }
-}
-
 priv fn reactor_abort_phase_no_poll_tls(move p: ClientSlotPhase) needs { std.sys.Net, ClientTls } {
     match move p {
         ClientSlotPhase.Free | ClientSlotPhase.Queued => (),
@@ -888,7 +929,11 @@ priv fn put_slot_phase_tls(mut c: ClientReactorState, slot: u64, move next: Clie
 }
 
 priv fn put_slot_phase(mut c: ClientReactorState, slot: u64, move next: ClientSlotPhase) needs { std.sys.Net } {
-    provide { http.ClientTls.Native } { put_slot_phase_tls(mut c, slot, move next) }
+    let tls_store = native_client_tls_store_share(c.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        put_slot_phase_tls(mut c, slot, move next)
+    }
 }
 
 priv fn unwatch_slot_fd(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
@@ -1305,27 +1350,27 @@ priv fn finish_transport_clean(
 // Public commands
 // ---------------------------------------------------------------------------
 
-/// Submits a prepared request into the reactor. May complete or fail immediately (emitting a
-/// `ReactorEvent` before returning) when the socket connects/fails synchronously or hits cache.
+/// Submits a prepared request into the reactor.
+///
+/// Fails with `ClientError` without allocating a slot or queuing a `ReactorEvent` when policy
+/// checks, `max_in_flight`, or slot-table capacity reject the request (always zeroizing `prep`).
+/// Once a slot is allocated, returns a ticket with `gen != 0`; synchronous connect, failure, or
+/// pooled-connection outcomes still arrive as a `ReactorEvent` for that `(slot, gen)` ticket and
+/// may already be queued before `submit_open` returns.
 pub fn ClientReactorCore.submit_open(
     mut c: ClientReactorCore,
     move prep: PreparedOpen,
     now_ns: u64,
-) -> ReactorTicket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    client_state_submit_open_with_poll(mut c.inner, mut c.poll, move prep, now_ns)
+) -> ReactorTicket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    client_state_submit_open_with_poll(mut c.inner, mut c.poll, move prep, now_ns)?
 }
 
-priv fn reject_prepared_open(
-    mut c: ClientReactorState, move prep: PreparedOpen, move kind: RequestError,
-) -> ReactorTicket {
+priv fn reject_prepared_open(move prep: PreparedOpen, move kind: RequestError) -> ClientError {
     let err: ClientError = ClientError.Request {
         method: prep.method, url: prep.url_text.clone(), kind,
     }
     prep.zeroize()
-    push_event(mut c, ReactorEvent.OpenFailed {
-        slot: 0u32, gen: 0u32, err, retryable_stale: false,
-    })
-    ReactorTicket { slot: 0u32, gen: 0u32 }
+    err
 }
 
 priv fn client_state_submit_open_with_poll(
@@ -1333,8 +1378,12 @@ priv fn client_state_submit_open_with_poll(
     mut poll: std.sys.Poller,
     move prep: PreparedOpen,
     now_ns: u64,
-) -> ReactorTicket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    provide { http.ClientTls.Native } { client_state_submit_open_with_poll_tls(mut c, mut poll, move prep, now_ns) }
+) -> ReactorTicket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tls_store = native_client_tls_store_share(c.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        client_state_submit_open_with_poll_tls(mut c, mut poll, move prep, now_ns)?
+    }
 }
 
 priv fn client_state_submit_open_with_poll_tls(
@@ -1342,20 +1391,25 @@ priv fn client_state_submit_open_with_poll_tls(
     mut poll: std.sys.Poller,
     move prep: PreparedOpen,
     now_ns: u64,
-) -> ReactorTicket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
+) -> ReactorTicket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } fails { ClientError } {
     defer drain_deferred(mut c, mut poll, now_ns)
     if (!prep.secure || prep.allow_http) && !c.cfg.allow_http {
-        return reject_prepared_open(mut c, move prep, RequestError.Insecure)
+        fail reject_prepared_open(move prep, RequestError.Insecure)
     }
     if prep.allow_private_ips && !c.cfg.allow_private_ips {
-        return reject_prepared_open(mut c, move prep, RequestError.Connect {
+        fail reject_prepared_open(move prep, RequestError.Connect {
             detail: "request prepared with allow_private_ips cannot run on a reactor disallowing private addresses",
+        })
+    }
+    if c.cfg.max_in_flight is .Some(limit) && c.active_count >= limit {
+        fail reject_prepared_open(move prep, RequestError.Connect {
+            detail: "client reactor max_in_flight limit reached",
         })
     }
     let timeout: ClientTimeout = prep.timeout
     let .Some(slot) = alloc_slot(mut c) else {
         let detail: str = "client reactor slot table exhausted"
-        return reject_prepared_open(mut c, move prep, RequestError.Connect { detail })
+        fail reject_prepared_open(move prep, RequestError.Connect { detail })
     }
     let gen: u32 = c.gens[slot]
     let total_ns: Option<u64> = reactor_clamp_deadline(reactor_deadline_ms(now_ns, timeout.total_ms), prep.total_dl)
@@ -1376,7 +1430,10 @@ priv fn client_state_submit_open_with_poll_tls(
 }
 
 /// Starts a streaming body read of up to `max_bytes` bytes on `handle`.
-/// Returns immediately via `ReactorEvent.ReadDone` when `max_bytes == 0`, the body is already
+///
+/// At most one read may be in flight per `BodyHandle`; calling `submit_read` again before the
+/// prior read emits `ReadDone` or `ReadFailed` fails with `ClientError` without disturbing it.
+/// Completes immediately via `ReactorEvent.ReadDone` when `max_bytes == 0`, the body is already
 /// finished, or decoded bytes are already buffered. On `TimeoutPhase.Idle` before `total_ms`
 /// expires, emits `ReactorEvent.ReadFailed` and leaves the body open and idle with buffered state
 /// intact so callers may read again or close, matching [[HttpStream.next_chunk]]; if `total_ms`
@@ -1386,8 +1443,8 @@ pub fn ClientReactorCore.submit_read(
     handle: BodyHandle,
     max_bytes: u64,
     now_ns: u64,
-) -> Result<(), ClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    client_state_submit_read_with_poll(mut c.inner, mut c.poll, handle, max_bytes, now_ns)
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    client_state_submit_read_with_poll(mut c.inner, mut c.poll, handle, max_bytes, now_ns)?
 }
 
 priv fn client_state_submit_read_with_poll(
@@ -1396,8 +1453,12 @@ priv fn client_state_submit_read_with_poll(
     handle: BodyHandle,
     max_bytes: u64,
     now_ns: u64,
-) -> Result<(), ClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    provide { http.ClientTls.Native } { client_state_submit_read_with_poll_tls(mut c, mut poll, handle, max_bytes, now_ns) }
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tls_store = native_client_tls_store_share(c.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        client_state_submit_read_with_poll_tls(mut c, mut poll, handle, max_bytes, now_ns)?
+    }
 }
 
 priv fn client_state_submit_read_with_poll_tls(
@@ -1406,14 +1467,14 @@ priv fn client_state_submit_read_with_poll_tls(
     handle: BodyHandle,
     max_bytes: u64,
     now_ns: u64,
-) -> Result<(), ClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } fails { ClientError } {
     defer drain_deferred(mut c, mut poll, now_ns)
     let .Some((raw_slot, gen)) = BodyHandle.parts(c.issuer, handle) else {
-        return Result.Err(invalid_body_handle_error(Method.Get, "", "body handle belongs to a different client"))
+        fail invalid_body_handle_error(Method.Get, "", "body handle belongs to a different client")
     }
     let slot: u64 = raw_slot.to_u64()
     if slot >= c.slots.len_linear() || c.gens[slot] != gen {
-        return Result.Err(invalid_body_handle_error(Method.Get, "", "stale or closed body handle"))
+        fail invalid_body_handle_error(Method.Get, "", "stale or closed body handle")
     }
     let phase: ClientSlotPhase = take_slot_phase(mut c, slot)
     match move phase {
@@ -1423,18 +1484,17 @@ priv fn client_state_submit_read_with_poll_tls(
                 .Some(err) => push_event(mut c, ReactorEvent.ReadFailed { slot: raw_slot, gen, err }),
                 .None => push_event(mut c, ReactorEvent.ReadDone { slot: raw_slot, gen, chunk: ClientBodyChunk { data: [], done: true } }),
             }
-            Result.Ok(())
         },
         ClientSlotPhase.BodyIdle { transport, head, rem, chunked, empty_reads, total_read } => {
             if max_bytes == 0u64 {
                 put_slot_phase_tls(mut c, slot, ClientSlotPhase.BodyIdle { transport, head, rem, chunked, empty_reads, total_read })
                 push_event(mut c, ReactorEvent.ReadDone { slot: raw_slot, gen, chunk: ClientBodyChunk { data: [], done: false } })
-                return Result.Ok(())
+                return
             }
             if reactor_expired(now_ns, c.slots[slot].total_ns) {
                 unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
                 fail_read_err(mut c, slot, reactor_timeout_err(c.slots[slot].method, c.slots[slot].url_text, TimeoutPhase.Total))
-                return Result.Ok(())
+                return
             }
             let want: u64 = std.num.min<u64>(max_bytes, CLIENT_REACTOR_MAX_READ_CHUNK)
             let idle_ns: Option<u64> = reactor_deadline_ms(now_ns, c.slots[slot].timeout.idle_ms)
@@ -1444,17 +1504,16 @@ priv fn client_state_submit_read_with_poll_tls(
             )
             arm_slot_deadline(mut c, slot, dl)
             drive_reading_body(mut c, mut poll, slot, move transport, move head, rem, chunked, empty_reads, total_read, want, now_ns, false, false)
-            Result.Ok(())
         },
         ClientSlotPhase.ReadingBody { transport, head, rem, chunked, empty_reads, total_read, max_bytes: cur_max } => {
             let method: Method = c.slots[slot].method
             let url: str = c.slots[slot].url_text.clone()
             put_slot_phase_tls(mut c, slot, ClientSlotPhase.ReadingBody { transport, head, rem, chunked, empty_reads, total_read, max_bytes: cur_max })
-            Result.Err(invalid_body_handle_error(method, url, "body read already in progress"))
+            fail invalid_body_handle_error(method, url, "body read already in progress")
         },
         other => {
             put_slot_phase_tls(mut c, slot, move other)
-            Result.Err(invalid_body_handle_error(Method.Get, "", "body handle is not readable"))
+            fail invalid_body_handle_error(Method.Get, "", "body handle is not readable")
         },
     }
 }
@@ -1571,44 +1630,50 @@ priv fn client_core_take_complete_body(
     }
 }
 
-/// Consumes `handle` and releases its slot and underlying transport. Returns `(ticket, done_now)`;
-/// when `done_now` is `false`, a non-aborted TLS `close_notify` is still draining (up to 50 ms)
-/// and `ReactorEvent.Closed` will fire when it finishes or is cancelled. Closing while a
-/// `ReadingBody` read is in flight aborts the pending read without emitting `ReadFailed`,
-/// closes the transport immediately, and emits only `ReactorEvent.Closed`.
+/// Consumes `handle` and releases its slot and underlying transport.
+///
+/// Returns `.Closed` when the slot is released immediately, without queuing
+/// `ReactorEvent.Closed`. With `.Graceful`, returns `.Draining { ticket }` when a TLS
+/// `close_notify` is still draining (up to 50 ms); `ReactorEvent.Closed` fires once it finishes
+/// or is cancelled. Closing while a `ReadingBody` read is in flight aborts the pending read and
+/// transport immediately without emitting `ReadFailed` or `Closed`, returning `.Closed`.
 pub fn ClientReactorCore.submit_close(
     mut c: ClientReactorCore,
     move handle: BodyHandle,
-    abort: bool,
+    mode: ClientReactorCore.CloseMode,
     now_ns: u64,
-) -> Result<(ReactorTicket, bool), ClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    client_state_submit_close_with_poll(mut c.inner, mut c.poll, move handle, abort, now_ns)
+) -> ClientReactorCore.Close needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    client_state_submit_close_with_poll(mut c.inner, mut c.poll, move handle, mode, now_ns)?
 }
 
 priv fn client_state_submit_close_with_poll(
     mut c: ClientReactorState,
     mut poll: std.sys.Poller,
     move handle: BodyHandle,
-    abort: bool,
+    mode: ClientReactorCore.CloseMode,
     now_ns: u64,
-) -> Result<(ReactorTicket, bool), ClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    provide { http.ClientTls.Native } { client_state_submit_close_with_poll_tls(mut c, mut poll, move handle, abort, now_ns) }
+) -> ClientReactorCore.Close needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tls_store = native_client_tls_store_share(c.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        client_state_submit_close_with_poll_tls(mut c, mut poll, move handle, mode, now_ns)?
+    }
 }
 
 priv fn client_state_submit_close_with_poll_tls(
     mut c: ClientReactorState,
     mut poll: std.sys.Poller,
     move handle: BodyHandle,
-    abort: bool,
+    mode: ClientReactorCore.CloseMode,
     now_ns: u64,
-) -> Result<(ReactorTicket, bool), ClientError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
+) -> ClientReactorCore.Close needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } fails { ClientError } {
     defer drain_deferred(mut c, mut poll, now_ns)
     let .Some((raw_slot, gen)) = BodyHandle.unpack(c.issuer, move handle) else {
-        return Result.Err(invalid_body_handle_error(Method.Get, "", "body handle belongs to a different client"))
+        fail invalid_body_handle_error(Method.Get, "", "body handle belongs to a different client")
     }
     let slot: u64 = raw_slot.to_u64()
     if slot >= c.slots.len_linear() || c.gens[slot] != gen {
-        return Result.Err(invalid_body_handle_error(Method.Get, "", "stale or closed body handle"))
+        fail invalid_body_handle_error(Method.Get, "", "stale or closed body handle")
     }
     let ticket: ReactorTicket = ReactorTicket { slot: raw_slot, gen }
     let phase: ClientSlotPhase = take_slot_phase(mut c, slot)
@@ -1617,7 +1682,7 @@ priv fn client_state_submit_close_with_poll_tls(
             reactor_wipe_pending_err(move pending_err)
             c.open_body_count -= 1u64
             c.active_count -= 1u64
-            if !abort {
+            if mode is .Graceful {
                 if closing_ref is .Some(ct) {
                     let cs: u64 = ct.slot.to_u64()
                     if cs < c.slots.len_linear() && c.gens[cs] == ct.gen && c.slots[cs].phase is ClientSlotPhase.ClosingTls { .. } {
@@ -1636,14 +1701,13 @@ priv fn client_state_submit_close_with_poll_tls(
                                 set_slot_timer_at(mut c, slot, match due { .Some(d) => Option.Some(d), .None => Option.Some(now_ns) })
                                 c.slots[slot].deadline = Option.None
                                 put_slot_phase_tls(mut c, slot, ClientSlotPhase.ClosingTls { closing, notify_closed: true })
-                                return Result.Ok((ticket, false))
+                                return .Draining { ticket }
                             }
                             closing.close()
                             c.closing_count -= 1u64
                             if pool_release_host(mut c, slot) { pool_schedule_origin(mut c, orig) }
-                            push_event(mut c, ReactorEvent.Closed { slot: raw_slot, gen })
                             release_slot(mut c, slot)
-                            return Result.Ok((ticket, true))
+                            return .Closed
                             },
                             other => reactor_abort_phase_no_poll_tls(move other),
                         }
@@ -1651,41 +1715,40 @@ priv fn client_state_submit_close_with_poll_tls(
                 }
             }
             abort_closing_ref(mut c, mut poll, closing_ref)
-            push_event(mut c, ReactorEvent.Closed { slot: raw_slot, gen })
             release_slot(mut c, slot)
-            Result.Ok((ticket, true))
+            .Closed
         },
         ClientSlotPhase.BodyIdle { transport, .. } => {
-            Result.Ok((close_unread_body(mut c, mut poll, slot, raw_slot, gen, move transport), true))
+            close_unread_body(mut c, mut poll, slot, move transport)
+            .Closed
         },
         ClientSlotPhase.ReadingBody { transport, .. } => {
-            Result.Ok((close_unread_body(mut c, mut poll, slot, raw_slot, gen, move transport), true))
+            close_unread_body(mut c, mut poll, slot, move transport)
+            .Closed
         },
         other => {
             put_slot_phase_tls(mut c, slot, move other)
-            Result.Err(invalid_body_handle_error(Method.Get, "", "body handle is not closeable"))
+            fail invalid_body_handle_error(Method.Get, "", "body handle is not closeable")
         },
     }
 }
 
-priv fn close_unread_body(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, raw_slot: u32, gen: u32, move transport: LiveTransport) -> ReactorTicket
+priv fn close_unread_body(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, move transport: LiveTransport)
     needs { std.sys.Net, std.sys.Poll, ClientTls } {
     c.open_body_count -= 1u64
     c.active_count -= 1u64
     unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
     let orig: str = c.slots[slot].origin.clone()
     let released: bool = pool_release_host(mut c, slot)
-    push_event(mut c, ReactorEvent.Closed { slot: raw_slot, gen })
     release_slot(mut c, slot)
     if released { pool_schedule_origin(mut c, orig) }
-    ReactorTicket { slot: raw_slot, gen }
 }
 
-priv fn cancel_open_transport(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, method: Method, url: str, move transport: LiveTransport) -> bool
+priv fn cancel_open_transport(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, method: Method, url: str, move transport: LiveTransport) -> ClientReactorCore.Cancel
     needs { std.sys.Net, std.sys.Poll, ClientTls } {
     unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
     fail_open_err(mut c, slot, reactor_cancelled_err(method, url), false)
-    true
+    .Cancelled
 }
 
 priv fn timeout_open_transport(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, method: Method, url: str, tp: TimeoutPhase, move transport: LiveTransport)
@@ -1694,13 +1757,21 @@ priv fn timeout_open_transport(mut c: ClientReactorState, mut poll: std.sys.Poll
     fail_open_err(mut c, slot, reactor_timeout_err(method, url, tp), false)
 }
 
-/// Immediately cancels an in-flight open, read, queued waiter, or draining `ClosingTls` slot.
-/// Never sends `close_notify`. Returns `true` if the ticket matched a live cancellable slot.
+/// Immediately cancels an in-flight open, open body, queued waiter, or draining `ClosingTls` slot.
+/// Never sends `close_notify`.
+///
+/// - `.Cancelled`: queued waiter, in-flight open (queues `OpenFailed`), or draining `ClosingTls`
+///   (queues `Closed` for `Close.Draining` tickets; internal unowned drains emit no event).
+/// - `.BodyAborted`: `ReadingBody` queues `ReadFailed` with `RequestError.Cancelled`, while
+///   `BodyIdle` records `pending_err` for the next `submit_read` with no event queued. In both
+///   cases the caller still owns the linear `BodyHandle` and must call `submit_close`.
+/// - `.Missed`: stale, free, idle-pooled, or already `BodyDone` (still aborts any background
+///   `closing_ref` TLS drain without queuing an event).
 pub fn ClientReactorCore.submit_cancel(
     mut c: ClientReactorCore,
     ticket: ReactorTicket,
     now_ns: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> ClientReactorCore.Cancel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     client_state_submit_cancel_with_poll(mut c.inner, mut c.poll, ticket, now_ns)
 }
 
@@ -1709,8 +1780,12 @@ priv fn client_state_submit_cancel_with_poll(
     mut poll: std.sys.Poller,
     ticket: ReactorTicket,
     now_ns: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    provide { http.ClientTls.Native } { client_state_submit_cancel_with_poll_tls(mut c, mut poll, ticket, now_ns) }
+) -> ClientReactorCore.Cancel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let tls_store = native_client_tls_store_share(c.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        client_state_submit_cancel_with_poll_tls(mut c, mut poll, ticket, now_ns)
+    }
 }
 
 priv fn client_state_submit_cancel_with_poll_tls(
@@ -1718,39 +1793,39 @@ priv fn client_state_submit_cancel_with_poll_tls(
     mut poll: std.sys.Poller,
     ticket: ReactorTicket,
     now_ns: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
+) -> ClientReactorCore.Cancel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     defer drain_deferred(mut c, mut poll, now_ns)
     cancel_slot_inner(mut c, mut poll, ticket.slot.to_u64(), ticket.gen)
 }
 
-priv fn cancel_slot_inner(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, gen: u32) -> bool needs { std.sys.Net, std.sys.Poll, ClientTls } {
-    if slot >= c.slots.len_linear() || c.gens[slot] != gen { return false }
+priv fn cancel_slot_inner(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, gen: u32) -> ClientReactorCore.Cancel needs { std.sys.Net, std.sys.Poll, ClientTls } {
+    if slot >= c.slots.len_linear() || c.gens[slot] != gen { return .Missed }
     let phase: ClientSlotPhase = take_slot_phase(mut c, slot)
     let method: Method = c.slots[slot].method
     let url: str = c.slots[slot].url_text.clone()
     match move phase {
-        ClientSlotPhase.Free => false,
+        ClientSlotPhase.Free => .Missed,
         ClientSlotPhase.IdlePooled { key, transport, expires_ns } => {
             put_slot_phase_tls(mut c, slot, ClientSlotPhase.IdlePooled { key, transport, expires_ns })
-            false
+            .Missed
         },
         ClientSlotPhase.Queued => {
             let orig: str = c.slots[slot].origin.clone()
             pool_remove_waiter(mut c, orig, slot)
             fail_open_err(mut c, slot, reactor_cancelled_err(method, url), false)
-            true
+            .Cancelled
         },
         ClientSlotPhase.Connecting { fd, .. } => {
             unwatch_slot_fd(mut c, mut poll, slot, fd.borrow())
             std.sys.Net.close_quiet(move fd)
             fail_open_err(mut c, slot, reactor_cancelled_err(method, url), false)
-            true
+            .Cancelled
         },
         ClientSlotPhase.TlsHandshake { hs } => {
             unwatch_slot_fd(mut c, mut poll, slot, hs.borrow_fd())
             hs.close()
             fail_open_err(mut c, slot, reactor_cancelled_err(method, url), false)
-            true
+            .Cancelled
         },
         ClientSlotPhase.SendingHead { transport, .. } => cancel_open_transport(mut c, mut poll, slot, method, url, move transport),
         ClientSlotPhase.ExpectContinue { transport, .. } => cancel_open_transport(mut c, mut poll, slot, method, url, move transport),
@@ -1759,7 +1834,7 @@ priv fn cancel_slot_inner(mut c: ClientReactorState, mut poll: std.sys.Poller, s
         ClientSlotPhase.ReadingBody { transport, .. } => {
             unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
             fail_read_err(mut c, slot, reactor_cancelled_err(method, url))
-            true
+            .BodyAborted
         },
         ClientSlotPhase.BodyIdle { transport, .. } => {
             unwatch_and_abort_transport(mut c, mut poll, slot, move transport)
@@ -1769,18 +1844,18 @@ priv fn cancel_slot_inner(mut c: ClientReactorState, mut poll: std.sys.Poller, s
             let err: ClientError = reactor_cancelled_err(method, url)
             put_slot_phase_tls(mut c, slot, ClientSlotPhase.BodyDone { pending_err: Option.Some(err), closing_ref: Option.None })
             if released { pool_schedule_origin(mut c, orig) }
-            true
+            .BodyAborted
         },
         ClientSlotPhase.BodyDone { pending_err, closing_ref } => {
             abort_closing_ref(mut c, mut poll, closing_ref)
             put_slot_phase_tls(mut c, slot, ClientSlotPhase.BodyDone { pending_err, closing_ref: Option.None })
-            false
+            .Missed
         },
         ClientSlotPhase.ClosingTls { closing, notify_closed } => {
             unwatch_slot_fd(mut c, mut poll, slot, closing.borrow())
             closing.close()
             finish_closing_slot(mut c, slot, notify_closed)
-            true
+            .Cancelled
         },
     }
 }
@@ -1793,7 +1868,11 @@ pub fn ClientReactorCore.cancel_all(mut c: ClientReactorCore, now_ns: u64)
 
 priv fn client_state_cancel_all_with_poll(mut c: ClientReactorState, mut poll: std.sys.Poller, now_ns: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    provide { http.ClientTls.Native } { client_state_cancel_all_with_poll_tls(mut c, mut poll, now_ns) }
+    let tls_store = native_client_tls_store_share(c.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        client_state_cancel_all_with_poll_tls(mut c, mut poll, now_ns)
+    }
 }
 
 priv fn client_state_cancel_all_with_poll_tls(mut c: ClientReactorState, mut poll: std.sys.Poller, now_ns: u64)
@@ -1862,7 +1941,11 @@ priv fn client_state_dispatch_staged(
     mut poll: std.sys.Poller,
     now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    provide { http.ClientTls.Native } { client_state_dispatch_staged_tls(mut c, mut poll, now_ns) }
+    let tls_store = native_client_tls_store_share(c.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        client_state_dispatch_staged_tls(mut c, mut poll, now_ns)
+    }
 }
 
 priv fn client_state_dispatch_staged_tls(
@@ -1890,7 +1973,11 @@ priv fn client_state_dispatch_staged_tls(
 
 priv fn client_state_dispatch_ready_with_poll(mut c: ClientReactorState, mut poll: std.sys.Poller, now_ns: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    provide { http.ClientTls.Native } { client_state_dispatch_ready_with_poll_tls(mut c, mut poll, now_ns) }
+    let tls_store = native_client_tls_store_share(c.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        client_state_dispatch_ready_with_poll_tls(mut c, mut poll, now_ns)
+    }
 }
 
 priv fn client_state_dispatch_ready_with_poll_tls(mut c: ClientReactorState, mut poll: std.sys.Poller, now_ns: u64)
@@ -1932,11 +2019,19 @@ priv fn client_core_shutdown_tls(move c: ClientReactorCore) needs { std.sys.Net,
 }
 
 pub fn ClientReactorCore.shutdown(move c: ClientReactorCore) needs { std.sys.Net, std.sys.Poll } {
-    provide { http.ClientTls.Native } { client_core_shutdown_tls(move c) }
+    let tls_store = native_client_tls_store_share(c.inner.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        client_core_shutdown_tls(move c)
+    }
 }
 
 priv fn client_state_shutdown_shared(move c: ClientReactorState, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    provide { http.ClientTls.Native } { client_state_shutdown_shared_tls(move c, mut poll) }
+    let tls_store = native_client_tls_store_share(c.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        client_state_shutdown_shared_tls(move c, mut poll)
+    }
 }
 
 priv fn client_state_shutdown_shared_tls(move c: ClientReactorState, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, ClientTls } {
@@ -1974,7 +2069,11 @@ priv fn client_state_shutdown_shared_tls(move c: ClientReactorState, mut poll: s
 /// Fallback teardown when a shared [[ClientReactorState]] is dropped without its caller's `Poller`
 /// (closes sockets/TLS handles and consumes all linear events/slots).
 priv fn client_state_shutdown_no_poll(move c: ClientReactorState) needs { std.sys.Net } {
-    provide { http.ClientTls.Native } { client_state_shutdown_no_poll_tls(move c) }
+    let tls_store = native_client_tls_store_share(c.native_tls)
+    defer native_client_tls_store_release(move tls_store)
+    provide { NativeClientTlsFor(tls_store) } {
+        client_state_shutdown_no_poll_tls(move c)
+    }
 }
 
 priv fn client_state_shutdown_no_poll_tls(move c: ClientReactorState) needs { std.sys.Net, ClientTls } {
@@ -1988,7 +2087,10 @@ priv fn client_state_shutdown_no_poll_tls(move c: ClientReactorState) needs { st
 }
 
 priv fn client_state_drain_owned(move c: ClientReactorState) needs { std.sys.Net, ClientTls } {
-    let ClientReactorState { issuer, slots, events, stale_opens, .. } = move c
+    let ClientReactorState {
+        issuer, native_tls, slots, tls_rx_scratch, events, stale_opens, ..
+    } = move c
+    tls_rx_scratch.zeroize()
     client_state_wipe_stale_opens(move stale_opens)
     Vec.drain_with<ReactorEvent>(move events, |move ev: ReactorEvent| {
         reactor_drop_event(issuer, move ev)
@@ -1996,6 +2098,7 @@ priv fn client_state_drain_owned(move c: ClientReactorState) needs { std.sys.Net
     Vec.drain_with<ClientSlot>(move slots, |move s: ClientSlot| {
         reactor_drop_slot(move s)
     })
+    native_client_tls_store_release(move native_tls)
 }
 
 // ---------------------------------------------------------------------------
@@ -2171,7 +2274,7 @@ priv fn step_tls_handshake(mut c: ClientReactorState, mut poll: std.sys.Poller, 
     let before: HandshakeMark = reactor_handshake_mark(hs)
     unwatch_slot_fd(mut c, mut poll, slot, hs.borrow_fd())
     let res: Result<ReactorTlsDrive, tls.Error> = try {
-        Result.Ok(hs.advance()?)
+        Result.Ok(hs.advance(mut c.tls_rx_scratch)?)
     } catch {
         err => Result.Err(err),
     }
@@ -2355,6 +2458,9 @@ priv fn drive_sending(
                     tls.io.Flow.Failed { error } => { fault = Option.Some(fetch_fault(tls_socket_fault(move error))); break },
                 }
             }
+            if head_sent == head_len && body_sent == target_body {
+                reactor_wire_release_idle_tx(mut s.wire)
+            }
             cur = LiveTransport.Tls { stream: s }
         },
     }
@@ -2473,6 +2579,7 @@ priv enum RecvStep {
 priv fn recv_transport_once(
     move t: LiveTransport,
     mut into: std.bytes.Bytes,
+    mut tls_scratch: std.bytes.Bytes,
     spare: u64,
     allow_socket: bool,
 ) -> (LiveTransport, RecvStep) needs { std.sys.Net, ClientTls } {
@@ -2495,7 +2602,7 @@ priv fn recv_transport_once(
         },
         LiveTransport.Tls { stream } => {
             let (next_s, flow): (ReactorTlsStream, tls.io.Flow) = if allow_socket {
-                stream.read(mut into)
+                stream.read(mut into, mut tls_scratch)
             } else {
                 stream.read_buffered(mut into)
             }
@@ -2570,7 +2677,7 @@ priv fn drive_reading_head(
         if !can_recv_sock && !has_buffered_tls { break }
         ensure_rx_buf(mut c, slot)
         let used_sock: bool = can_recv_sock
-        let (next_t, step): (LiveTransport, RecvStep) = recv_transport_once(move cur, mut c.slots[slot].rx, spare, can_recv_sock)
+        let (next_t, step): (LiveTransport, RecvStep) = recv_transport_once(move cur, mut c.slots[slot].rx, mut c.tls_rx_scratch, spare, can_recv_sock)
         cur = move next_t
         can_recv_sock = false
         if used_sock {
@@ -2892,7 +2999,7 @@ priv fn drive_reading_body(
         if !can_recv_sock && !has_buffered_tls { break }
         let spare: u64 = if head.framing is http.BodyFraming.Chunked { reactor_read_chunk(c.cfg) } else { std.num.min<u64>(want, reactor_read_chunk(c.cfg)) }
         ensure_rx_buf(mut c, slot)
-        let (next_t, step): (LiveTransport, RecvStep) = recv_transport_once(move cur, mut c.slots[slot].rx, spare, can_recv_sock)
+        let (next_t, step): (LiveTransport, RecvStep) = recv_transport_once(move cur, mut c.slots[slot].rx, mut c.tls_rx_scratch, spare, can_recv_sock)
         cur = move next_t
         can_recv_sock = false
         match step {
@@ -2950,7 +3057,11 @@ priv fn flush_tls_if_writable(move t: LiveTransport) -> (LiveTransport, Option<F
         LiveTransport.Tls { stream } => {
             if !stream.wants_write() { return (LiveTransport.Tls { stream }, Option.None) }
             match stream.flush() {
-                tls.io.Flush.Done | tls.io.Flush.Pending => (LiveTransport.Tls { stream }, Option.None),
+                tls.io.Flush.Done => {
+                    reactor_wire_release_idle_tx(mut stream.wire)
+                    (LiveTransport.Tls { stream }, Option.None)
+                },
+                tls.io.Flush.Pending => (LiveTransport.Tls { stream }, Option.None),
                 tls.io.Flush.Failed { error } => (LiveTransport.Tls { stream }, Option.Some(fetch_fault(tls_socket_fault(move error)))),
             }
         },

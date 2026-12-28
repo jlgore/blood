@@ -1080,31 +1080,42 @@ test "ranked ReadOnly exact ExplicitRoots seal trusts untouched roots without lo
             let bogus_res = try warm.inspect_more(bogus_roots, bogus_q)
             assert bogus_res is .Err(.Producer { product, fault: .Inconsistent }) && product == bogus_k
 
-            // 2. Signature edit breaking `caller` disables trusting and matches cold.
+            // 2. Signature edit breaking `caller` drains `caller`, trusts untouched roots, and matches cold.
             let sig_src = "fn leaf(x: u64) -> bool { true }\n$ring_base$tail"
             let sig_warm = QuerySession.inspect(real_owner(sig_src)?, sel_q.clone())?
             defer sig_warm.close()
             assert sig_warm.reader.wave.sealed_bakes is .ExplicitRoots
-            assert !sig_warm.is_clean() && sig_warm.reader.wave.trusted_root_count == 0
+            assert !sig_warm.is_clean() && sig_warm.reader.wave.cut_frontier is .Exact
+            assert sig_warm.reader.wave.trusted_root_count == roots.len() - 2
+            ro_assert_untouched(sig_warm.reader.cache, sig_warm.result.stats, before, held, accepted)?
             let sig_cold = QuerySession.inspect(real_owner(sig_src)?, QueryRequest { mode: .Cold, ..sel_q.clone() })?
             defer sig_cold.close()
+            assert sig_warm.result.stats.failed_roots == sig_cold.result.stats.failed_roots
             assert ro_issues_match(sig_warm.result.issues.view_of(), sig_cold.result.issues.view_of())
+            assert sig_warm.memo_replay_evidence()?.0 == sig_cold.replay_evidence()?.0
 
-            // 3. Body-only type error inside `leaf` disables trusting and matches cold.
+            // 3. Body-only type error inside `leaf` drains blocked `caller`, trusts untouched roots, and matches cold.
             let err_src = "fn leaf(x: u64) -> u64 { true }\n$ring_base$tail"
             let err_warm = QuerySession.inspect(real_owner(err_src)?, sel_q.clone())?
             defer err_warm.close()
-            assert !err_warm.is_clean() && err_warm.reader.wave.trusted_root_count == 0
+            assert !err_warm.is_clean() && err_warm.reader.wave.cut_frontier is .Exact
+            assert err_warm.reader.wave.trusted_root_count == roots.len() - 2
+            assert !err_warm.reader.cache.loaded.contains(other_page)
+            ro_assert_untouched(err_warm.reader.cache, err_warm.result.stats, before, held, accepted)?
             let err_cold = QuerySession.inspect(real_owner(err_src)?, QueryRequest { mode: .Cold, ..sel_q.clone() })?
             defer err_cold.close()
+            assert err_warm.result.stats.failed_roots == err_cold.result.stats.failed_roots
             assert ro_issues_match(err_warm.result.issues.view_of(), err_cold.result.issues.view_of())
+            let err_cold_ev = err_cold.replay_evidence()?.0
+            assert err_warm.memo_replay_evidence()?.0 == err_cold_ev
+            assert err_warm.replay_evidence()?.0 == err_cold_ev
 
-            // 4. Editing a prior recursive ring member trips the `link_of` guard (no blind trust).
+            // 4. Editing a prior recursive ring member settles the closed 4-member ring and trusts the rest.
             let ring_edit = "fn r0(n: u64) -> u64 { if n == 0 { 10 } else { r1(n - 1) } }\nfn r1(n: u64) -> u64 { if n == 0 { 1 } else { r2(n - 1) } }\nfn r2(n: u64) -> u64 { if n == 0 { 2 } else { r3(n - 1) } }\nfn r3(n: u64) -> u64 { if n == 0 { 3 } else { r0(n - 1) } }\n"
             let ring_src = "fn leaf(x: u64) -> u64 { x + 1 }\n$ring_edit$tail"
             let ring_warm = QuerySession.inspect(real_owner(ring_src)?, sel_q.clone())?
             defer ring_warm.close()
-            assert ring_warm.is_clean() && ring_warm.reader.wave.trusted_root_count == 0
+            assert ring_warm.is_clean() && ring_warm.reader.wave.trusted_root_count == roots.len() - 4
             let ring_cold = QuerySession.inspect(real_owner(ring_src)?, QueryRequest { mode: .Cold, ..sel_q.clone() })?
             defer ring_cold.close()
             assert ring_warm.replay_evidence()?.0 == ring_cold.replay_evidence()?.0
@@ -1240,8 +1251,307 @@ test "ranked ReadOnly exact ExplicitRoots seal serves outputs for a ring past RE
             let .Some((at0, i0)) = read_memo_slot(mut warm.reader.cache, blood_core.Probe { domain: dom, product: ring[0] })? else { fail NotFound {} }
             assert !memo_slot_holds(mut warm.reader.cache, mut warm.reader.wave, at0, i0)?
 
+            // Refusing every member of the 4,097-member ring walks its `GroupLink` cycle once.
+            let rw = Wave { domains: ws_q.domains, parameters: Map.new(), ranked: true, publication: .ReadOnly }
+            for rp in ring {
+                let blk = blood_core.Proposal {
+                    fence: pin.fence,
+                    outputs: [blood_core.Output { facet: .Diagnostics, answer: .Blocked([1u8]) }],
+                    evidence: .RunOnly(.UnknownReach),
+                }
+                accept_task(mut warm.reader.cache, mut rw, rp, move blk)?
+            }
+            assert rw.ring_wake_hops == total - 1 && rw.woken_rings.len() == total
+            assert rw.cut_frontier is .Exact && produced_rings_ok(mut warm.reader.cache, rw, .RequireSettled)?
+
             warm.release_for_emit()
             assert warm.reader.wave.trusted_roots.len() == 0
+        }
+    }
+}
+
+priv fn store_ranked_access(
+    mut cache: Cache,
+    dom: blood_core.DomainDigest,
+    product: blood_core.Product,
+    rank: u32,
+    reads: Vec<u32>,
+    peers: Vec<Peer>,
+    out: blood_core.Output,
+) -> (u64, blood_core.ContentDigest) needs { std.sys.Fs } fails { CacheFault } {
+    let proj = blood_core.projection(out)
+    let facet = stage_blob(mut cache, product, out, proj, .None)?
+    let task = cache.ordinals.task(product)?
+    let probe = blood_core.Probe { domain: dom, product }
+    replace_memo(mut cache, task, .Some(Memo { rank, probe, reads: reads.clone(), peers: peers.clone(), outputs: [facet] }))?
+    (task, proj.digest)
+}
+
+test "dirty ranked wave wakes ring peers and absent readers and breaks frontier on gaps" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            let req = cutoff_request()
+            req.scope = .Workspace([])
+            let seed = real_check("fn seed() -> u64 { 1 }\n", req)?
+            assert seed.is_clean()
+            let pin = seed.result.evaluated
+            seed.close()
+
+            let dom = req.domains.access
+            let pa = pr_product(501, .Access)
+            let pb = pr_product(502, .Access)
+            let pc = pr_product(503, .Access)
+            let pu = pr_product(504, .Access)
+            let pm = pr_product(505, .Access)
+            let pn = pr_product(506, .Access)
+            let pm2 = pr_product(507, .Access)
+            let pn2 = pr_product(508, .Access)
+            let in_k = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 500 }, .Form)
+            let in_r = blood_core.Read { selector: .Input(in_k), seen: .Absent }
+            let loan_out = blood_core.Output { facet: .ControlFlowLoan, answer: .Ready(blood_core.packed(BodyFactsSig {})) }
+            let build = open_cache(pin, req)?
+            let ta = build.ordinals.task(pa)?
+            let tb = build.ordinals.task(pb)?
+            let ra = observe_node(mut build.ordinals, pa, in_r)?
+            let rb = observe_node(mut build.ordinals, pb, in_r)?
+            let ru = observe_node(mut build.ordinals, pu, in_r)?
+            let rm = observe_node(mut build.ordinals, pm, in_r)?
+            let rm2 = observe_node(mut build.ordinals, pm2, in_r)?
+            let (_, da) = store_ranked_access(mut build, dom, pa, 5, [ra], [Peer { task: tb.to_u32(), facet: .ControlFlowLoan }], loan_out)?
+            let (_, db) = store_ranked_access(mut build, dom, pb, 5, [rb], [Peer { task: ta.to_u32(), facet: .ControlFlowLoan }], loan_out)?
+            let rc = pr_out_read(mut build, pc, pb, .ControlFlowLoan, .Present(db))?
+            let _ = store_ranked_access(mut build, dom, pc, 10, [rc], [], loan_out)?
+            let _ = store_ranked_access(mut build, dom, pu, 3, [ru], [], loan_out)?
+            let _ = store_ranked_access(mut build, dom, pm, 2, [rm], [], loan_out)?
+            let rn = pr_out_read(mut build, pn, pm, .CheckedUnit, .Absent)?
+            let _ = store_ranked_access(mut build, dom, pn, 8, [rn], [], loan_out)?
+            let (tm2, _) = store_ranked_access(mut build, dom, pm2, 2, [rm2], [], loan_out)?
+            let rn2 = pr_out_read(mut build, pn2, pm2, .CheckedUnit, .Absent)?
+            let _ = store_ranked_access(mut build, dom, pn2, 9, [rn2], [], loan_out)?
+            set_link(mut build, GroupLink { task: ta, next: tb })?
+            set_link(mut build, GroupLink { task: tb, next: ta })?
+            // Flush and reopen so `cache.ordinals.missing` is populated from persisted frames.
+            let iw = Wave { domains: req.domains, parameters: Map.new() }
+            for p in [pa, pb, pc, pu, pm, pn, pm2, pn2] { iw.computed.insert(p, [loan_out.clone()]) }
+            let moved: Vec<Relocation> = []
+            install_log(mut build, req, pin.fence, mut iw, mut moved)?
+            build.close()
+
+            // 1. `.ReadOnly` failed `.RunOnly` on `pa` wakes ring peer `pb`, anchoring `clean_prefix`
+            //    at 5 so non-ring caller `pc` (rank 10) cannot skip while `pu` (rank 3) does.
+            let ro = open_cache(pin, req)?
+            ro.read_only = true
+            let w = Wave { domains: req.domains, parameters: Map.new(), ranked: true, publication: .ReadOnly }
+            let blk = blood_core.Proposal {
+                fence: pin.fence,
+                outputs: [blood_core.Output { facet: .Diagnostics, answer: .Blocked([1u8]) }],
+                evidence: .RunOnly(.UnknownReach),
+            }
+            accept_task(mut ro, mut w, pa, move blk)?
+            assert w.gap is .Some(.UnknownReach) && w.cut_frontier is .Exact
+            assert w.invalidated.contains(pb) && !w.invalidated.contains(pc)
+            assert clean_prefix(mut ro, mut w)? == 5u32
+            let (uat, ui) = read_memo_slot(mut ro, blood_core.Probe { domain: dom, product: pu })? ?? fail NotFound {}
+            let pr0 = ro.stats.work.proof_reads
+            assert memo_slot_holds(mut ro, mut w, uat, ui)? && ro.stats.work.proof_reads == pr0
+            let (cat, ci) = read_memo_slot(mut ro, blood_core.Probe { domain: dom, product: pc })? ?? fail NotFound {}
+            assert !memo_slot_holds(mut ro, mut w, cat, ci)?
+            assert !produced_rings_ok(mut ro, w, .RequireSettled)? && !produced_rings_ok(mut ro, w, .Forbid)?
+            w.computed.insert(pb, [loan_out.clone()])
+            assert produced_rings_ok(mut ro, w, .RequireSettled)? && !produced_rings_ok(mut ro, w, .Forbid)?
+
+            // 2. `.Absent` readers wake on refusal both with a live memo (`pm`) and without (`pm2`),
+            //    `wave.produced` rejects stale singleton memos below `cut`, and `from_ord` stays empty.
+            let blk_m = blood_core.Proposal { fence: pin.fence, outputs: [blood_core.Output { facet: .Diagnostics, answer: .Rejected([2u8]) }], evidence: .RunOnly(.UnknownReach) }
+            accept_task(mut ro, mut w, pm, move blk_m)?
+            assert w.invalidated.contains(pn) && clean_prefix(mut ro, mut w)? == 8u32
+            let _ = w.invalidated.remove(pm)
+            let (mat, mi) = read_memo_slot(mut ro, blood_core.Probe { domain: dom, product: pm })? ?? fail NotFound {}
+            let mm = ro.rows[mat].memos[mi].clone()
+            assert !memo_slot_holds(mut ro, mut w, mat, mi)? && !memo_holds(mut ro, mut w, move mm)?
+            let blk_new = blood_core.Proposal { fence: pin.fence, outputs: [blood_core.Output { facet: .Diagnostics, answer: .Rejected([3u8]) }], evidence: .RunOnly(.UnknownReach) }
+            accept_task(mut ro, mut w, pr_product(599, .Access), move blk_new)?
+            assert ro.ordinals.from_ord.len() == 0 && ro.dirty.len() == 0
+            // `wake_readonly_changed` wakes uncomputed ring peers only when a facet changes.
+            let w_chg = Wave { domains: req.domains, parameters: Map.new(), ranked: true, publication: .ReadOnly }
+            let probe_a = blood_core.Probe { domain: dom, product: pa }
+            wake_readonly_changed(mut ro, mut w_chg, probe_a, [blood_core.Projection { facet: .ControlFlowLoan, digest: da }])?
+            assert !w_chg.invalidated.contains(pb)
+            let alt = blood_core.ContentDigest { a: da.a ^ 1, ..da }
+            wake_readonly_changed(mut ro, mut w_chg, probe_a, [blood_core.Projection { facet: .ControlFlowLoan, digest: alt }])?
+            assert w_chg.invalidated.contains(pb)
+            ro.close()
+
+            // 3. `.WhenClean` refusal wakes `pb` without splicing `GroupLink` or dirtying rows;
+            //    dropping `pm2`'s memo still wakes `.Absent` reader `pn2` without interning.
+            let wc = open_cache(pin, req)?
+            let ww = Wave { domains: req.domains, parameters: Map.new(), ranked: true, publication: .WhenClean }
+            let blk_wc = blood_core.Proposal { fence: pin.fence, outputs: [blood_core.Output { facet: .Diagnostics, answer: .Rejected([4u8]) }], evidence: .RunOnly(.UnknownReach) }
+            accept_task(mut wc, mut ww, pa, move blk_wc)?
+            assert ww.invalidated.contains(pb) && wc.dirty.len() == 0
+            assert link_of(mut wc, ta)? == .Some(GroupLink { task: ta, next: tb })
+            assert link_of(mut wc, tb)? == .Some(GroupLink { task: tb, next: ta })
+            replace_memo(mut wc, tm2, .None)?
+            wc.read_only = true
+            let w_miss = Wave { domains: req.domains, parameters: Map.new(), ranked: true, publication: .ReadOnly }
+            let blk_m2 = blood_core.Proposal { fence: pin.fence, outputs: [blood_core.Output { facet: .Diagnostics, answer: .Rejected([5u8]) }], evidence: .RunOnly(.UnknownReach) }
+            accept_task(mut wc, mut w_miss, pm2, move blk_m2)?
+            assert w_miss.invalidated.contains(pn2) && wc.ordinals.from_ord.len() == 0
+
+            // 4. Non-failed `.RunOnly`, worker `t.gap`, severed ring, and lasso all break `cut_frontier`.
+            let w_ro = Wave { domains: req.domains, parameters: Map.new(), ranked: true, publication: .ReadOnly, cut: .Some(9) }
+            let ok_ro = blood_core.Proposal { fence: pin.fence, outputs: [loan_out.clone()], evidence: .RunOnly(.Unsealed) }
+            accept_task(mut wc, mut w_ro, pu, move ok_ro)?
+            assert w_ro.cut_frontier is .Broken && w_ro.cut is .None && clean_prefix(mut wc, mut w_ro)? == 0u32
+            let owner = blood.store_v2.recover_tip("/store")?
+            let w_gap = Wave { domains: req.domains, parameters: Map.new(), ranked: true, publication: .ReadOnly, cut: .Some(9) }
+            let fg = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0) }
+            let _ = fg.enqueue(pu, 1)
+            let tg = Ticket { index: 0, answer: .Blocked([6u8]), gap: .Some(.Unsealed), blocked_provider: .None }
+            frontier_ticket(mut fg, mut wc, mut owner, mut w_gap, QueryStage<WaveRecorder> {}, pu, move tg)?
+            assert w_gap.cut_frontier is .Broken && w_gap.cut is .None && clean_prefix(mut wc, mut w_gap)? == 0u32
+            wc.read_only = false
+            clear_link(mut wc, tb)?
+            let w_sev = Wave { domains: req.domains, parameters: Map.new(), ranked: true, publication: .ReadOnly, cut: .Some(9) }
+            let _ = w_sev.produced.insert(pa)
+            w_sev.computed.insert(pa, [loan_out.clone()])
+            w_sev.computed.insert(pb, [loan_out.clone()])
+            assert !produced_rings_ok(mut wc, w_sev, .RequireSettled)?
+            wake_ring(mut wc, mut w_sev, ta, .Observe)?
+            assert w_sev.cut_frontier is .Broken && w_sev.cut is .None
+            set_link(mut wc, GroupLink { task: tb, next: tb })?
+            let w_las = Wave { domains: req.domains, parameters: Map.new(), ranked: true, publication: .ReadOnly, cut: .Some(9) }
+            let _ = w_las.produced.insert(pa)
+            w_las.computed.insert(pa, [loan_out.clone()])
+            w_las.computed.insert(pb, [loan_out])
+            assert !produced_rings_ok(mut wc, w_las, .RequireSettled)?
+            wake_ring(mut wc, mut w_las, ta, .Observe)?
+            assert w_las.cut_frontier is .Broken && w_las.cut is .None
+            // A tail entering an already-covered closed cycle (`pa -> pb -> pb`) also breaks the cut.
+            let w_tail = Wave { domains: req.domains, parameters: Map.new(), ranked: true, publication: .ReadOnly, cut: .Some(9) }
+            wake_ring(mut wc, mut w_tail, tb, .Observe)?
+            assert w_tail.cut_frontier is .Exact && w_tail.woken_rings.contains(tb)
+            wake_ring(mut wc, mut w_tail, ta, .Observe)?
+            assert w_tail.cut_frontier is .Broken && w_tail.cut is .None && w_tail.ring_wake_hops == 0
+            wc.close()
+        }
+    }
+}
+
+priv fn dirty_explicit_src(scale_v: str, r0_b: str, a_b: str, b_b: str, h_b: str) -> str {
+    "fn scale() -> u32 { $scale_v }\nconst TTL: u32 = scale() * 10000000\nfn r0(n: u64) -> u64 { $r0_b }\nfn r1(n: u64) -> u64 { if n == 0 { 1 } else { r0(n - 1) } }\nfn rc(n: u64) -> u64 { r1(n) }\nfn bad_a() -> u64 { $a_b }\nfn bad_b() -> u64 { $b_b }\nfn helper() -> u64 { $h_b }\nfn use_h() -> u64 { helper() }\nfn quiet() -> u64 { 7 }\n"
+}
+
+test "dirty ExplicitRoots drains SCC and two-error edits and falls back on bake or outer deps" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            std.sys.Fs.make_dir_all("/ws-cache")?
+            std.sys.Fs.make_dir_all("/narrow-cache")?
+            let r0_ok = "if n == 0 { 0 } else { r1(n - 1) }"
+            let base = dirty_explicit_src("1", r0_ok, "1", "2", "3")
+            let ws_q = cutoff_request()
+            ws_q.cache_dir = "/ws-cache"
+            ws_q.copy_answers = false
+            ws_q.scope = .Workspace([])
+            ws_q.parameters.insert(
+                close_target_key(),
+                blood_core.packed(CloseTarget { triple: blood.drive_core.host_target_triple() }),
+            )
+            let ws = real_check(base, ws_q)?
+            assert ws.is_clean()
+            let names = ["scale", "TTL", "r0", "r1", "rc", "bad_a", "bad_b", "helper", "use_h", "quiet"]
+            let roots: Vec<blood_core.Product> = []
+            for name in names { roots.push(member_product(find_def_id(mut ws, name, 32)?, .Access)) }
+            let narrow_roots: Vec<blood_core.Product> = [roots[8], roots[9]]
+            ws.close()
+
+            let sel_q = QueryRequest { cache_dir: "/cache", scope: .Roots(roots.clone()), ..ws_q.clone() }
+            let s0 = QuerySession.check(blood.store_v2.recover_tip("/store")?, sel_q)?
+            assert s0.is_clean()
+            s0.close()
+            let narrow_q = QueryRequest { cache_dir: "/narrow-cache", scope: .Roots(narrow_roots), ..ws_q }
+            let n0 = QuerySession.check(blood.store_v2.recover_tip("/store")?, narrow_q)?
+            assert n0.is_clean()
+            n0.close()
+
+            // (src, expect_trusted): refused SCC `r0` -> `r1` -> `rc`; two-error edit;
+            // const-bake helper overflow (falls back because `Bake(TTL)` is `demand_only`);
+            // const-bake overflow alongside an unrelated body error.
+            let cases: Vec<(str, u64)> = [
+                (dirty_explicit_src("1", "true", "1", "2", "3"), roots.len() - 3),
+                (dirty_explicit_src("1", r0_ok, "true", "false", "3"), roots.len() - 2),
+                (dirty_explicit_src("1000", r0_ok, "1", "2", "3"), 0),
+                (dirty_explicit_src("1000", r0_ok, "true", "2", "3"), 0),
+            ]
+            let cold_q = QueryRequest { mode: .Cold, ..sel_q.clone() }
+            for (src, want_trusted) in cases {
+                let warm = QuerySession.inspect(real_owner(src)?, sel_q)?
+                defer warm.close()
+                let cold = QuerySession.inspect(real_owner(src)?, cold_q)?
+                defer cold.close()
+                assert !warm.is_clean() && warm.reader.wave.sealed_bakes is .ExplicitRoots
+                assert warm.reader.wave.cut_frontier is .Exact
+                assert warm.reader.wave.trusted_root_count == want_trusted
+                assert warm.result.stats.failed_roots == cold.result.stats.failed_roots
+                assert ro_issues_match(warm.result.issues.view_of(), cold.result.issues.view_of())
+                assert warm.memo_replay_evidence()?.0 == cold.replay_evidence()?.0
+            }
+
+            // Out-of-scope invalidated dependency (`helper` outside `narrow_roots`) falls back cleanly.
+            let outer_src = dirty_explicit_src("1", r0_ok, "1", "2", "true")
+            let nw = QuerySession.inspect(real_owner(outer_src)?, narrow_q)?
+            defer nw.close()
+            let nc = QuerySession.inspect(real_owner(outer_src)?, QueryRequest { mode: .Cold, ..narrow_q })?
+            defer nc.close()
+            assert !nw.is_clean() && nw.reader.wave.cut_frontier is .Exact
+            assert nw.reader.wave.trusted_root_count == 0
+            assert nw.result.stats.failed_roots == nc.result.stats.failed_roots
+            assert ro_issues_match(nw.result.issues.view_of(), nc.result.issues.view_of())
+        }
+    }
+}
+
+test "dirty ExplicitRoots drains a deep blocked chain in linear invalidation visits" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            ro_init_ws()?
+            std.sys.Fs.make_dir_all("/ws-cache")?
+            let depth: u64 = 24
+            let tail = "fn quiet() -> u64 { 7 }\n"
+            for i in 1..depth {
+                let prev = i - 1
+                tail.push("fn f$i() -> u64 { f$prev() }\n")
+            }
+            let ws_q = cutoff_request()
+            ws_q.cache_dir = "/ws-cache"
+            ws_q.copy_answers = false
+            ws_q.scope = .Workspace([])
+            ws_q.parameters.insert(
+                close_target_key(),
+                blood_core.packed(CloseTarget { triple: blood.drive_core.host_target_triple() }),
+            )
+            let ws = real_check("fn f0() -> u64 { 3 }\n$tail", ws_q)?
+            assert ws.is_clean()
+            let roots = Vec.with_capacity<blood_core.Product>(depth + 1)
+            for i in 0..depth { roots.push(member_product(find_def_id(mut ws, "f$i", 64)?, .Access)) }
+            roots.push(member_product(find_def_id(mut ws, "quiet", 64)?, .Access))
+            ws.close()
+
+            let sel_q = QueryRequest { cache_dir: "/cache", scope: .Roots(roots), ..ws_q }
+            let s0 = QuerySession.check(blood.store_v2.recover_tip("/store")?, sel_q)?
+            assert s0.is_clean()
+            s0.close()
+
+            let warm = QuerySession.inspect(real_owner("fn f0() -> u64 { true }\n$tail")?, sel_q)?
+            defer warm.close()
+            assert !warm.is_clean() && warm.reader.wave.sealed_bakes is .ExplicitRoots
+            assert warm.reader.wave.cut_frontier is .Exact
+            assert warm.reader.wave.trusted_root_count == 1
+            assert warm.result.stats.failed_roots == depth
+            let inv = warm.reader.wave.invalidated.len()
+            assert inv >= depth && warm.reader.wave.drain_visits <= 2 * inv
         }
     }
 }

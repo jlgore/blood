@@ -618,6 +618,324 @@ priv struct FlowOriginCtx {
     priv has_elem: bool
 }
 
+@derive(Copy, Eq)
+priv enum CandState { Absent, Present, Promoted }
+
+@derive(Copy, Eq)
+priv enum TlMask { Reaches, Cand }
+
+/// Non-cross-block `Root.Temp` view slots borrowed by non-`handed_out` `Mut` loans, forwarded
+/// across block edges only while an outgoing cross-block slot still reaches a loan borrowing that
+/// temporary (directly, through parent edges, or through promoted temporary chains).
+/// Late parent-edge waiters are keyed by unpromoted candidate temporary (never `(loan, block)`),
+/// gated by a single `w`-word `waiter_loans` summary, so unrelated outgoing loans never inflate
+/// watcher storage or `parent_users`.
+priv struct TempLenderCross {
+    priv cross: Vec<bool> = []
+    priv slot_cand: Vec<u32> = []
+    priv temp_cand: Vec<u32> = []
+    priv cand_off: Vec<u32> = []
+    priv cand_slots: Vec<u32> = []
+    priv cand_loans: Vec<u64> = []
+    priv reaches_cand: Vec<u64> = []
+    priv waiter_loans: Vec<u64> = []
+    priv prev_cand: Vec<u64> = []
+    priv wake_cands: Vec<u64> = []
+    priv has_wake: bool = false
+    priv cand_state: Vec<CandState> = []
+    priv seen: Vec<u64> = []
+    priv work: Vec<u32> = []
+    priv touched_cands: Vec<u32> = []
+    priv promoted_slots: Vec<u32> = []
+    /// Direct-parent entries and `parent_words` words inspected during the current block's walk.
+    priv parent_steps: u64 = 0
+    priv waiters: Vec<Vec<blood.cfg.BlockId>> = []
+    priv waiting: Set<u64>
+}
+
+@inline
+priv fn flow_tl_mut_lender_span(loans: LoanTable, meta: LoanMeta) -> (u64, u64) {
+    if !(meta.kind is blood.LoanKind.Mut) || meta.handed_out || meta.lender_len == 0 { return (0, 0) }
+    let off = meta.lender_off.to_u64()
+    let len = meta.lender_len.to_u64()
+    let pool_len = loans.lender_pool.len()
+    if off > pool_len || len > pool_len - off { return (0, 0) }
+    (off, off + len)
+}
+
+@inline
+priv fn flow_tl_path_temp(d: BodyDomains, path: OwnPathId, n_temps: u64) -> Option<u64> {
+    let pi = blood.Ordinal.index(path)
+    if pi >= d.tree.paths.len() { return .None }
+    let blood.cfg.Root.Temp { temp } = d.tree.paths[pi].root else { return .None }
+    let ti = blood.Ordinal.index(temp)
+    if ti < n_temps { .Some(ti) } else { .None }
+}
+
+@inline
+priv fn flow_tl_row_hits(words: Vec<u64>, base: u64, mask: Vec<u64>, w: u64) -> bool {
+    for k in 0..w { if (words[base + k] & mask[k]) != 0u64 { break true } } else { false }
+}
+
+priv fn flow_temp_lender_cross_new(
+    g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, w: u64,
+) -> TempLenderCross {
+    let n_temps = g.temps.rows.len()
+    let n_slots = d.view_slots.len()
+    let n_loans = loans.metas.len()
+    if w == 0 || n_temps == 0 || n_slots == 0 { return TempLenderCross { waiting: Set.new() } }
+    let used: Vec<bool> = []
+    for meta in loans.metas {
+        let (lo, hi) = flow_tl_mut_lender_span(loans, meta)
+        for j in lo..hi {
+            let .Some(ti) = flow_tl_path_temp(d, loans.lender_pool[j], n_temps) else { continue }
+            if used.len() == 0 { used = Vec.filled(n_temps, false) }
+            used[ti] = true
+        }
+    }
+    if used.len() == 0 { return TempLenderCross { waiting: Set.new() } }
+    let temp_cand = Vec.filled(n_temps, std.u32.MAX)
+    let slot_cand = Vec.filled(n_slots, std.u32.MAX)
+    let counts: Vec<u32> = []
+    let pairs: Vec<(u32, u32)> = []
+    for vi in 0..n_slots {
+        if d.view_slot_cross_block[vi] { continue }
+        let .Some(ti) = flow_tl_path_temp(d, d.view_slots[vi], n_temps) else { continue }
+        if !used[ti] { continue }
+        let ci = if temp_cand[ti] == std.u32.MAX {
+            let next = counts.len().to_u32()
+            temp_cand[ti] = next
+            counts.push(0u32)
+            next
+        } else { temp_cand[ti] }
+        counts[ci.to_u64()] = counts[ci.to_u64()] + 1u32
+        slot_cand[vi] = ci
+        pairs.push((ci, vi.to_u32()))
+    }
+    let n_cands = counts.len()
+    if n_cands == 0 { return TempLenderCross { waiting: Set.new() } }
+    let (cand_off, cand_slots) = live_shell_pack_csr(n_cands, mut counts, pairs)
+    let cand_loans = Vec.filled(w, 0u64)
+    for li in 0..n_loans {
+        let (lo, hi) = flow_tl_mut_lender_span(loans, loans.metas[li])
+        let hits = for j in lo..hi {
+            if flow_tl_path_temp(d, loans.lender_pool[j], n_temps) is .Some(ti) && temp_cand[ti] != std.u32.MAX {
+                break true
+            }
+        } else { false }
+        if hits { own_set(mut cand_loans, 0, li) }
+    }
+    let reaches_cand = cand_loans.clone()
+    if check_parent_words_valid(n_loans, w, loans.parent_words.len()) {
+        for li in 0..n_loans {
+            if !own_bit(reaches_cand, 0, li) && flow_tl_row_hits(loans.parent_words, li * w, cand_loans, w) {
+                own_set(mut reaches_cand, 0, li)
+            }
+        }
+    }
+    TempLenderCross {
+        cross: d.view_slot_cross_block.clone(), slot_cand, temp_cand, cand_off, cand_slots,
+        cand_loans, reaches_cand, waiter_loans: Vec.filled(w, 0u64),
+        prev_cand: Vec.filled(w, 0u64), wake_cands: Vec.filled(w, 0u64), has_wake: false,
+        cand_state: Vec.filled(n_cands, .Absent), seen: Vec.filled(w, 0u64),
+        waiters: Vec.filled(n_cands, Vec.new<blood.cfg.BlockId>()), waiting: Set.new(),
+    }
+}
+
+/// Applies one parent-edge batch and records any `cand_loans` bit newly reached by `lid`. Because
+/// `parent_words` is transitively closed before each block, the last edge on any newly created path
+/// to a candidate loan `c` gives its source `c` for the first time, so `wake_cands` captures every
+/// candidate loan newly reachable anywhere after `flow_close_parents_from`.
+priv fn flow_tl_apply_parent(
+    mut tl: TempLenderCross, mut loans: LoanTable, lid: blood.cfg.LoanId,
+    bits: Vec<u64>, boff: u64, w: u64,
+) -> bool {
+    let base = blood.Ordinal.index(lid) * w
+    for k in 0..w { tl.prev_cand[k] = loans.parent_words[base + k] & tl.cand_loans[k] }
+    if !flow_parents(mut loans, lid, bits, boff) { return false }
+    for k in 0..w {
+        let gain = (loans.parent_words[base + k] & tl.cand_loans[k]) & ~tl.prev_cand[k]
+        if gain != 0u64 { tl.wake_cands[k] = tl.wake_cands[k] | gain; tl.has_wake = true }
+    }
+    true
+}
+
+priv fn flow_tl_sync_parents(mut tl: TempLenderCross, loans: LoanTable, changed: Vec<blood.cfg.LoanId>, w: u64) {
+    if !tl.has_wake { return }
+    for loan in changed {
+        let li = blood.Ordinal.index(loan)
+        if !own_bit(tl.reaches_cand, 0, li) && flow_tl_row_hits(loans.parent_words, li * w, tl.cand_loans, w) {
+            own_set(mut tl.reaches_cand, 0, li)
+        }
+    }
+}
+
+priv fn flow_tl_push_masked(mut tl: TempLenderCross, words: Vec<u64>, off: u64, which: TlMask, w: u64, n_loans: u64) {
+    for k in 0..w {
+        let mask = if which is .Cand { tl.cand_loans[k] } else { tl.reaches_cand[k] }
+        let fresh = words[off + k] & mask & ~tl.seen[k]
+        if fresh == 0u64 { continue }
+        tl.seen[k] = tl.seen[k] | fresh
+        let rem = fresh
+        while rem != 0u64 {
+            let li = (k << 6) + rem.trailing_zeros()
+            rem = rem & (rem - 1u64)
+            if li >= n_loans { break }
+            tl.work.push(li.to_u32())
+        }
+    }
+}
+
+/// Promotes non-empty candidate `Root.Temp` slots reachable from `sc`'s outgoing cross-block slots.
+/// Call `flow_tl_finish` after joining successors to record waiters for still-unpromoted candidates
+/// and reset scratch in time proportional to what this block touched.
+priv fn flow_tl_mark_outgoing(
+    mut tl: TempLenderCross, d: BodyDomains, loans: LoanTable, sc: OriginScratch, w: u64,
+) -> bool {
+    for slot in sc.touched {
+        let ci_u = tl.slot_cand[blood.Ordinal.index(slot)]
+        if ci_u == std.u32.MAX { continue }
+        let ci = ci_u.to_u64()
+        if tl.cand_state[ci] is .Absent && flow_slot_any(sc, slot) {
+            tl.cand_state[ci] = .Present
+            tl.touched_cands.push(ci_u)
+        }
+    }
+    if tl.touched_cands.len() == 0 { return false }
+    let n_loans = loans.metas.len()
+    let n_temps = tl.temp_cand.len()
+    let has_pw = check_parent_words_valid(n_loans, w, loans.parent_words.len())
+    let remaining = tl.touched_cands.len()
+    for slot in sc.touched {
+        let vi = blood.Ordinal.index(slot)
+        if !d.view_slot_cross_block[vi] { continue }
+        let raw = sc.slot_off[vi]
+        if raw != std.u32.MAX { flow_tl_push_masked(mut tl, sc.words, raw.to_u64(), .Reaches, w, n_loans) }
+    }
+    let qi: u64 = 0
+    while qi < tl.work.len() && remaining > 0 {
+        let li = tl.work[qi].to_u64()
+        qi += 1
+        if own_bit(tl.cand_loans, 0, li) {
+            let (lo, hi) = flow_tl_mut_lender_span(loans, loans.metas[li])
+            for j in lo..hi {
+                let .Some(ti) = flow_tl_path_temp(d, loans.lender_pool[j], n_temps) else { continue }
+                let ci_u = tl.temp_cand[ti]
+                if ci_u == std.u32.MAX { continue }
+                let ci = ci_u.to_u64()
+                if !(tl.cand_state[ci] is .Present) { continue }
+                tl.cand_state[ci] = .Promoted
+                remaining -= 1
+                for si in tl.cand_off[ci].to_u64()..tl.cand_off[ci + 1].to_u64() {
+                    let vi = tl.cand_slots[si].to_u64()
+                    tl.cross[vi] = true
+                    tl.promoted_slots.push(vi.to_u32())
+                    if remaining > 0 {
+                        let raw = sc.slot_off[vi]
+                        if raw != std.u32.MAX { flow_tl_push_masked(mut tl, sc.words, raw.to_u64(), .Reaches, w, n_loans) }
+                    }
+                }
+                if remaining == 0 { break }
+            }
+            if remaining == 0 { break }
+        }
+        // Take `O(min(deg, w))` per popped loan: walk sparse `meta.parents` filtered by
+        // `reaches_cand` (avoiding full `w`-word scans on joined `split_at_mut` halves), and fall
+        // back to the closed `parent_words` row only when a loan has more than `w` direct parents.
+        let parents = loans.metas[li].parents
+        if !has_pw || parents.len() <= w {
+            tl.parent_steps += parents.len()
+            for p in parents {
+                let pi = blood.Ordinal.index(p)
+                if pi < n_loans && own_bit(tl.reaches_cand, 0, pi) && !own_bit(tl.seen, 0, pi) {
+                    own_set(mut tl.seen, 0, pi)
+                    tl.work.push(pi.to_u32())
+                }
+            }
+        } else {
+            tl.parent_steps += w
+            flow_tl_push_masked(mut tl, loans.parent_words, li * w, .Cand, w, n_loans)
+        }
+    }
+    tl.promoted_slots.len() > 0
+}
+
+/// Wakes blocks waiting on a candidate temporary whose borrowing loan became newly reachable from
+/// a loan previously observed in some waiter's outgoing slots, then clears `wake_cands`.
+priv fn flow_tl_wake(
+    mut tl: TempLenderCross, d: BodyDomains, loans: LoanTable,
+    changed: Vec<blood.cfg.LoanId>, self_bid: blood.cfg.BlockId, w: u64,
+    mut queue: Vec<blood.cfg.BlockId>, mut queued: Vec<bool>,
+) {
+    if !tl.has_wake { return }
+    tl.has_wake = false
+    if tl.waiting.len() > 0 {
+        let n_loans = loans.metas.len()
+        let n_temps = tl.temp_cand.len()
+        for k in 0..w { tl.prev_cand[k] = 0u64 }
+        for loan in changed {
+            let li = blood.Ordinal.index(loan)
+            if !own_bit(tl.waiter_loans, 0, li) { continue }
+            let base = li * w
+            for k in 0..w { tl.prev_cand[k] = tl.prev_cand[k] | (loans.parent_words[base + k] & tl.wake_cands[k]) }
+        }
+        for k in 0..w {
+            let rem = tl.prev_cand[k]
+            while rem != 0u64 {
+                let li = (k << 6) + rem.trailing_zeros()
+                rem = rem & (rem - 1u64)
+                if li >= n_loans { break }
+                let (lo, hi) = flow_tl_mut_lender_span(loans, loans.metas[li])
+                for j in lo..hi {
+                    let .Some(ti) = flow_tl_path_temp(d, loans.lender_pool[j], n_temps) else { continue }
+                    let ci_u = tl.temp_cand[ti]
+                    if ci_u == std.u32.MAX { continue }
+                    let ci = ci_u.to_u64()
+                    while tl.waiters[ci].len() > 0 {
+                        let wb = tl.waiters[ci].pop() ?? break
+                        let ui = blood.Ordinal.index(wb)
+                        let _ = tl.waiting.remove((ci << 32) | ui)
+                        if wb != self_bid && !queued[ui] { queue.push(wb); queued[ui] = true }
+                    }
+                }
+            }
+        }
+    }
+    for k in 0..w { tl.wake_cands[k] = 0u64 }
+}
+
+/// Registers `bid` only for non-empty candidate temporaries left unpromoted on exit (at most one
+/// entry per `(candidate, block)`), folds its outgoing loans into `waiter_loans`, and resets
+/// per-block scratch.
+priv fn flow_tl_finish(mut tl: TempLenderCross, sc: OriginScratch, bid: blood.cfg.BlockId, w: u64) {
+    let b = blood.Ordinal.index(bid)
+    let any_wait = false
+    for ci_u in tl.touched_cands {
+        let ci = ci_u.to_u64()
+        if tl.cand_state[ci] is .Present {
+            any_wait = true
+            if tl.waiting.insert((ci << 32) | b) { tl.waiters[ci].push(bid) }
+        }
+        tl.cand_state[ci] = .Absent
+    }
+    tl.touched_cands.truncate(0)
+    if any_wait {
+        for slot in sc.touched {
+            let vi = blood.Ordinal.index(slot)
+            if !tl.cross[vi] { continue }
+            let raw = sc.slot_off[vi]
+            if raw == std.u32.MAX { continue }
+            let soff = raw.to_u64()
+            for k in 0..w { tl.waiter_loans[k] = tl.waiter_loans[k] | sc.words[soff + k] }
+        }
+    }
+    for raw in tl.work { tl.seen[raw.to_u64() >> 6] = 0u64 }
+    tl.work.truncate(0)
+    for vi in tl.promoted_slots { tl.cross[vi.to_u64()] = false }
+    tl.promoted_slots.truncate(0)
+    tl.parent_steps = 0
+}
+
 /// FIFO fixpoint folding precompiled leaf gen/kill alongside origins and vacancies so leaf-only
 /// wakeups preserve exact visit order across nonmonotone `flow_sigma` `Held`, fallback, and `direct_parent`.
 priv fn flow_solve_origins(
@@ -643,6 +961,8 @@ priv fn flow_solve_origins(
     let changed_parents: Vec<blood.cfg.LoanId> = []
     let has_leaf_narrow = state_w > 0 && plan.narrow_leaf_kill.len() > 0
     let has_slot_narrow = w > 0 && plan.narrow_slot_kill.len() > 0
+    let tl = flow_temp_lender_cross_new(ctx.g, ctx.domains, loans, w)
+    let has_tl = tl.cand_slots.len() > 0
     let refs = origin_row_refs(slabs, w)
     let out_rows: Vec<OriginOutRow> = []
     let qi: u64 = 0
@@ -700,8 +1020,39 @@ priv fn flow_solve_origins(
         if succs_len > 0 && state_w > 0 {
             flow_eval_state_leaves(plan, slabs, b, state_w, fw, mut cur.leaves)
         }
+        // Apply parent edges discovered in this block before `flow_tl_mark_outgoing` so a
+        // `SplitHalf` or `handed_out` loan minted here already exposes its `Mut` temporary-lender
+        // parents; keep `parent_users` wakeups after pushing `succs` to preserve FIFO visit order.
+        changed_parents.truncate(0)
+        if w > 0 {
+            if cur.parent_reads.len() > 0 {
+                for loan in cur.parent_reads {
+                    let li = blood.Ordinal.index(loan)
+                    if !parent_users[li].contains(bid) { parent_users[li].push(bid) }
+                }
+            }
+            if cur.parent_edge_lids.len() > 0 {
+                for ei in 0..cur.parent_edge_lids.len() {
+                    let lid = cur.parent_edge_lids[ei]
+                    let grew = if has_tl {
+                        flow_tl_apply_parent(mut tl, mut loans, lid, cur.parent_edge_words, ei * w, w)
+                    } else {
+                        flow_parents(mut loans, lid, cur.parent_edge_words, ei * w)
+                    }
+                    if grew { changed_parents.push(lid) }
+                }
+                if changed_parents.len() > 0 {
+                    let closed = flow_close_parents_from(mut loans, changed_parents)
+                    for loan in closed { changed_parents.push(loan) }
+                    if has_tl { flow_tl_sync_parents(mut tl, loans, changed_parents, w) }
+                }
+            }
+        }
+        let tl_used = has_tl && succs_len > 0
+        let tl_promoted = tl_used && flow_tl_mark_outgoing(mut tl, ctx.domains, loans, cur.origins, w)
+        let cross = if tl_promoted { tl.cross.view_of() } else { ctx.domains.view_slot_cross_block.view_of() }
         if w > 1 && succs_len > 0 {
-            origin_prepare_out_rows_into(ctx.domains.view_slot_cross_block.view_of(), slabs, b, cur.origins, w, mut out_rows)
+            origin_prepare_out_rows_into(cross, slabs, b, cur.origins, w, mut out_rows)
         }
         for k in 0..succs_len {
             let s = ctx.mode.rpo.succs[b][k]
@@ -711,7 +1062,7 @@ priv fn flow_solve_origins(
             let sbase = si * fw
             let changed = flow_join_state_leaves(plan, has_leaf_narrow, e_lo + k, state_w, cur.leaves, mut slabs.block_leaves, sbase)
             let nso = flow_narrow_slot_off(plan, has_slot_narrow, e_lo + k)
-            if w > 0 && flow_join_origins_cursor_shared(ctx.domains.view_slot_cross_block.view_of(), mut slabs, cur.origins, si, nso, plan.narrow_slot_kill, mut joined, mut refs, mut out_rows) { changed = true }
+            if w > 0 && flow_join_origins_cursor_shared(cross, mut slabs, cur.origins, si, nso, plan.narrow_slot_kill, mut joined, mut refs, mut out_rows) { changed = true }
             if has_elem {
                 for wi in state_w..fw {
                     let old = slabs.block_leaves[sbase + wi]
@@ -724,30 +1075,15 @@ priv fn flow_solve_origins(
             }
             if (changed || is_new) && !queued[si] { queue.push(s); queued[si] = true }
         }
-        if w > 0 {
-            if cur.parent_reads.len() > 0 {
-                for loan in cur.parent_reads {
-                    let li = blood.Ordinal.index(loan)
-                    if !parent_users[li].contains(bid) { parent_users[li].push(bid) }
-                }
-            }
-            if cur.parent_edge_lids.len() > 0 {
-                changed_parents.truncate(0)
-                for ei in 0..cur.parent_edge_lids.len() {
-                    let lid = cur.parent_edge_lids[ei]
-                    if flow_parents(mut loans, lid, cur.parent_edge_words, ei * w) { changed_parents.push(lid) }
-                }
-                if changed_parents.len() > 0 {
-                    let closed = flow_close_parents_from(mut loans, changed_parents)
-                    for loan in closed { changed_parents.push(loan) }
-                    for loan in changed_parents {
-                        for user in parent_users[blood.Ordinal.index(loan)] {
-                            let ui = blood.Ordinal.index(user)
-                            if !queued[ui] { queue.push(user); queued[ui] = true }
-                        }
-                    }
+        if changed_parents.len() > 0 {
+            for loan in changed_parents {
+                for user in parent_users[blood.Ordinal.index(loan)] {
+                    let ui = blood.Ordinal.index(user)
+                    if !queued[ui] { queue.push(user); queued[ui] = true }
                 }
             }
         }
+        if has_tl && tl.has_wake { flow_tl_wake(mut tl, ctx.domains, loans, changed_parents, bid, w, mut queue, mut queued) }
+        if tl_used { flow_tl_finish(mut tl, cur.origins, bid, w) }
     }
 }

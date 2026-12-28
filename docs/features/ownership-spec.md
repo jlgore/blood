@@ -20,8 +20,8 @@ on purpose, so [`docs/package.blood`](../package.blood) lists those as `unloaded
 - A **view** is a read-only borrow of a place. `let w = v[0]` makes `w` a view of `v[0]`, and `w.clone()`
   copies the element. A `view T`, such as `view str`, and a slice `[T]` are views too, but cloning one
   only copies the borrow. For an owned copy, call `.to_owned()` on a `view T` or `.to_vec()` on a slice.
-  Patterns and enum `??`/`?` copy one `view` of `()`, `bool`, int or float to a value (unless
-  bare-annotated, expecting `view`, or re-lent); refined types like `std.text.Char` stay `view`.
+  Patterns and enum `??`/`?` copy one `view` of `()`, `bool`, int or float (unless bare-annotated,
+  expecting `view`, re-lent or `for x in mut`); refined types (`std.text.Char`) stay `view`.
 - A **holder** is anything that keeps a view: a local, a `view T` field, a `Vec<view T>` or a result.
 - A view's **origins** are the places it may point into. The checker infers them. A signature can also
   name them: `-> view str from { a, b }`.

@@ -70,11 +70,20 @@ engine on the highlighting path.
 
 ## Changes and ranges
 
-`-d` / `--diff` reads `git diff` for each file input (not stdin, and skipped for non-UTF-8 paths)
+`-d` / `--diff` diffs each file input against its staged git index blob in process via `pkg/git`
+(no `git` executable required; not stdin, and skipped for non-UTF-8 paths)
 and narrows the output to changed regions plus `--diff-context` lines (default `2`), marking
 added, modified and removed lines in the gutter when decorations and the `changes` style component
 are active (hidden by `--decorations=never`, non-TTY stdout under `auto`, or a style via
-`--style`/`-n`/`-p`/`BAT_STYLE` that omits `changes`).
+`--style`/`-n`/`-p`/`BAT_STYLE` that omits `changes`). Tracked files whose working-tree file or
+uncompressed indexed blob (including packed delta bases and intermediates) exceeds 4 MiB
+(`GIT_DIFF_LIMIT`) skip gutter markers even for small edits; Git LFS pointer probes in `pkg/git`
+are capped at 1 MiB of uncompressed object/delta data, and loose-object compressed reads remain
+capped by `pkg/git`'s 64 MiB limit while inflated output is capped at 4 MiB plus 64 bytes for the
+header. For non-binary, LF-only indexed text without bare CR, `bbat` ignores CRLF-vs-LF line
+endings in the gutter when the working-tree copy has no bare CR (so CRLF checkouts via repo/global
+config or `.gitattributes` show only real edits, while a pure LF-to-CRLF-only conversion is not
+marked); files with bare CR or CRLF in the index are compared byte-for-byte.
 `-r` and `-H` take `N`, `N:M`, `:M`, `N:` and `N:+K` specs, repeatably.
 
 Exit codes: `0` a file was printed, `1` an input could not be read or a fault, `2` a bad command line.

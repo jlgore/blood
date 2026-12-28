@@ -24,7 +24,7 @@ let w = n.wiggle(2.0, 0.5, 3, 0.5, t_seconds)
 | `Noise.worley2/3/4` | Euclidean cellular `f1`, `f2`, `f2_minus_f1` |
 | `Noise.fractal2/3/4` | normalized fBm, turbulence and ridged sums |
 | `Noise.warp2/3/4` + `Warp.pullback` | domain warp with chain-rule derivative pullback |
-| `Noise.curl2/3` | divergence-free 2D and 3D curl |
+| `Noise.curl2/3` | divergence-free 2D and 3D curl (unnormalized) |
 | `Noise.wiggle` / `.wiggle_sample` | AE-style multi-octave time wiggle, velocity in `gradient.x` |
 | `LayerFractal.sample` / `.pixel` | After Effects fractal-noise parameter model (17 recipes, 4 interpolation modes) |
 | `periodic_value2` / `periodic_perlin2` / `periodic_fbm2` | tileable 2D value, Perlin, and octave-doubling fBm wrapping strictly modulo `(px, py)` |
@@ -40,7 +40,10 @@ let w = n.wiggle(2.0, 0.5, 3, 0.5, t_seconds)
 - **Derivatives.** `Sample.gradient` holds partials in lattice (or layer) units.
   Cusps such as `|v|`, clip and wrap folds use zero or the symmetric derivative.
 - **Bounds.** Value/Perlin/Simplex fields stay within `[-1, 1]` (`Fractal` sums too);
-  Worley distances satisfy `0 <= f1 <= f2 <= 2` with `f2_minus_f1 >= 0`.
+  Worley distances satisfy `0 <= f1 <= f2 <= 2` with `f2_minus_f1 >= 0`. `curl2` and `curl3` are
+  unnormalized (unused axes `0`): `curl2` keeps `|x|`, `|y|`, and Euclidean length below `7.12`
+  (reaching `64/9` in length); `curl3` keeps `|x|`, `|y|`, and `|z|` below `8.5` and Euclidean
+  length below `14.7` (reaching `6 * sqrt(2)` and `6 * sqrt(6)` at a lattice corner).
 - **Cost.** All functions are allocation-free (checked by `@budget(max_heap_allocs: 0)`
   test wrappers) and keep every file under 750 lines. Tests live in
   `pkg/noise/noise_tests.blood` and `pkg/noise/periodic_tests.blood` (for `periodic.blood`).

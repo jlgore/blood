@@ -30,7 +30,7 @@ blood check compiler/own/ && blood lint compiler/own/ # finish gate (once at end
 blood build --dev blood.drive.main -o /tmp/blood-new  # omit --dev for a release self-build
 ```
 
-Set `BLOOD_STD_STORE=0` (or empty) to disable mounting the sealed `std-store`; an invalid explicit path fails closed.
+Set `BLOOD_STD_STORE=0` (or empty) to disable the sealed `std-store` ([blood-defaults.md](docs/blood-defaults.md)).
 
 **Finish & PR gate:** run `blood check`, `blood lint`, `blood-dev ci ratchet-diff --base REF --ratchet lint --scope std --scope compiler --include-advice`, and `BASE_REF=REF blood-dev kaizen --strict` (plus reaching tests, `blood build` for binaries). Use `blood rewrite` (Linux/macOS) for mechanical sweeps. Tag `pub` breaks with a column-0 `Breaking:` line in the commit and PR body. Wait for review and green CI before merging.
 

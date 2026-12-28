@@ -53,6 +53,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `mcp`, `mcp.stdio` (early): MCP server and stdio
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets
+- `tls.openssl` (early): Linux OpenSSL 3 `tls.Tls`
 
 ## Text and search
 
@@ -86,6 +87,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 - `bls` (early): BLS12-381 signatures, through the native `blst` library
 - `crypto` (early): swappable `Crypto` service
+- `crypto.openssl` (early): Linux OpenSSL 3 `crypto.Crypto`
 - `kzg` (early): KZG polynomial commitments, through `blst`
 - `merkle` (early): Merkle trees and inclusion proofs
 - `secp256k1` (early): ECDSA verification and key recovery, through `libsecp256k1`

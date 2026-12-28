@@ -271,14 +271,32 @@ priv fn stdio_enter_blocking() -> std.rt.BlockToken {
     }
 }
 
+priv const STDIN_EOF_PROBE_BYTES: u64 = 32
+
 priv fn sys_read_stdin_fd_max(raw_fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
     if max_bytes == 0u64 { return 0u64 };
     let tok = stdio_enter_blocking();
     defer std.rt.exit_blocking(tok);
     let want: u64 = stdio_read_cap(into, max_bytes);
+    let spare = into.cap() - into.len()
     let fd: std.os.Fd = std.os.from_raw(raw_fd);
     let got: std.os.Attempt<u64> = try {
-        std.os.Attempt.Done { value: provide { std.os.Libc } { into.read_from_fd_upto(fd, want)? } }
+        let n = if spare < want && want <= STDIN_EOF_PROBE_BYTES {
+            // Read small probes that exceed spare capacity into stack scratch so EOF or error never
+            // allocates or doubles `into`.
+            if std.u64.MAX - into.len() < want {
+                fail std.os.Errno { code: std.os.ENOMEM }
+            }
+            let scratch: [u8; 32] = [0; 32]
+            let read_n = provide { std.os.Libc } { fd.borrow().read(mut scratch[0..want])? }
+            if read_n > 0 {
+                into.push_bytes(scratch[0..read_n])
+            }
+            read_n
+        } else {
+            provide { std.os.Libc } { into.read_from_fd_upto(fd, want)? }
+        }
+        std.os.Attempt.Done { value: n }
     } catch {
         std.os.Errno { code } => std.os.Attempt.Err { code },
     };
@@ -445,14 +463,17 @@ pub fn std.sys.IoError.is_interrupted(e: std.sys.IoError) -> bool {
 /// stay bounded: the returned buffer starts at `min(cap, std.sys.READ_SPARE)` bytes and grows
 /// geometrically without exceeding `cap` in retained capacity (allocating a fresh `cap`-byte
 /// buffer on the final clamped step when doubling would exceed `cap`, so retained capacity is at
-/// most `cap` plus the separate 1-byte probe buffer, while the transient peak during that final
-/// copy briefly holds both the old buffer and the new `cap`-byte buffer — approaching `2 * cap`
-/// bytes before allocator rounding, as on a copying `realloc`). Once `cap` bytes have been read a
-/// separate 1-byte probe reads at most 1 additional byte to distinguish exact-cap EOF from
-/// overflow, leaving every byte past `cap + 1` unread on the stream. `cap == 0` probes 1 byte and
-/// returns an empty zero-capacity `Bytes` on EOF; `std.u64.MAX` reads to EOF without overflow or
-/// huge upfront allocation. Layers that do not override `read_in_max` fail `std.os.ENOTSUP`
-/// naming `"<stdin>"`.
+/// most `cap` plus a small reusable probe buffer (1 byte when `cap <= std.sys.READ_SPARE`,
+/// otherwise reused for probes of up to 32 bytes before growing a full or nearly full buffer so
+/// EOF at a capacity boundary does not double it), while the transient peak during that final copy
+/// briefly holds both the old buffer and the new `cap`-byte buffer, approaching `2 * cap` bytes
+/// before allocator rounding, as on a copying `realloc`). Once `cap` bytes have been read the
+/// probe reads at most 1 additional byte to distinguish exact-cap EOF from overflow, leaving every
+/// byte past `cap + 1` unread on the stream. Requires byte-stream input (not packet-mode
+/// descriptors such as Linux `O_DIRECT` pipes, where a short read or probe discards the rest of a
+/// packet). `cap == 0` probes 1 byte and returns an empty zero-capacity `Bytes` on EOF;
+/// `std.u64.MAX` reads to EOF without overflow or huge upfront allocation. Layers that do not
+/// override `read_in_max` fail `std.os.ENOTSUP` naming `"<stdin>"`.
 pub fn std.sys.Stdio.read_all_bytes(cap: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
     let init_cap: u64 = if cap < std.sys.READ_SPARE { cap } else { std.sys.READ_SPARE }
     let bytes: std.bytes.Bytes = if init_cap == 0u64 {
@@ -460,11 +481,16 @@ pub fn std.sys.Stdio.read_all_bytes(cap: u64) -> std.bytes.Bytes needs { std.sys
     } else {
         std.bytes.Bytes.with_capacity(init_cap)
     }
+    let probe = std.bytes.Bytes.new()
     loop {
         let len: u64 = bytes.len()
         if len > cap { fail std.sys.io(std.sys.IoKind.Invalid, "<stdin>") }
         if len == cap {
-            let probe: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+            if probe.cap() == 0 {
+                probe = std.bytes.Bytes.with_capacity(1)
+            } else {
+                probe.clear()
+            }
             let extra: u64 = std.sys.Stdio.read_in_max(mut probe, 1u64)?
             if extra > 0u64 || probe.len() > 0u64 {
                 fail std.sys.io(std.sys.IoKind.Invalid, "<stdin>")
@@ -476,23 +502,30 @@ pub fn std.sys.Stdio.read_all_bytes(cap: u64) -> std.bytes.Bytes needs { std.sys
         let spare_now: u64 = cur - len
         let min_step: u64 = if rem < 4u64 { rem } else { 4u64 }
         if spare_now == 0u64 || (spare_now < min_step && cur < cap) {
-            let doubled: u64 = if cur >= 9_223_372_036_854_775_808u64 {
-                std.u64.MAX
-            } else if cur == 0u64 {
-                std.sys.READ_SPARE
-            } else {
-                cur * 2u64
+            // Probe before growing so EOF at (or within 3 bytes of) capacity does not double
+            // `bytes`; `probe_want >= 4` when `rem >= 4` keeps Windows consoles off the spill slot.
+            probe.clear()
+            let probe_want = if rem < STDIN_EOF_PROBE_BYTES { rem } else { STDIN_EOF_PROBE_BYTES }
+            let probed = std.sys.Stdio.read_in_max(mut probe, probe_want)?
+            let probe_len = probe.len()
+            if probe_len > rem { fail std.sys.io(.Invalid, "<stdin>") }
+            if probe_len > spare_now {
+                let grown = next_grow_cap(cur, len + probe_len)
+                if grown > cap {
+                    let next = std.bytes.Bytes.with_capacity(cap)
+                    next.push_bytes(bytes.view_of())
+                    bytes = next
+                } else {
+                    bytes.reserve(grown - len)
+                }
             }
-            if doubled > cap {
-                let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
-                next.push_bytes(bytes.view_of())
-                bytes = next
-            } else {
-                bytes.reserve(doubled - len)
+            if probe_len > 0 {
+                bytes.push_bytes(probe.view_of())
             }
+            if probed == 0 { break }
+            continue
         }
-        let spare: u64 = bytes.cap() - len
-        let want: u64 = if rem < spare { rem } else { spare }
+        let want: u64 = if rem < spare_now { rem } else { spare_now }
         let n: u64 = std.sys.Stdio.read_in_max(mut bytes, want)?
         if bytes.len() > cap { fail std.sys.io(std.sys.IoKind.Invalid, "<stdin>") }
         if n == 0u64 { break }

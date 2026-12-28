@@ -734,3 +734,169 @@ test "otlp http validates backoff bounds honors Retry-After and saturates sleep 
         assert slept_err.len() == 1u64 && slept_err[0u64] == std.i64.MAX
     }
 }
+
+@derive(Copy)
+priv enum ResponseErrKind {
+    Malformed,
+    BodyTooLarge,
+}
+
+priv layer ResponseErrClient(
+    status: u16,
+    kind: ResponseErrKind,
+    calls: std.sync.Shared<std.sync.Mutex<u64>>,
+): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sync.Shared.with_mutex<u64, ()>(calls) { mut n => n += 1u64 }
+        let rkind: http.ResponseError = match kind {
+            .Malformed => .Malformed { detail: "secret-reply-detail" },
+            .BodyTooLarge => .BodyTooLarge { seen: 100u64, max: 64u64 },
+        }
+        fail http.ClientError.Response {
+            method: req.method,
+            url: req.url.clone(),
+            status,
+            headers: http.ClientHeaders.new(),
+            body: [],
+            kind: rkind,
+        }
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = max_bytes
+        let _ = http.BodyHandle.parts(cap, handle)
+        http.ClientBodyChunk { data: [], done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = reqs
+        let _ = max_in_flight
+        []
+    }
+}
+
+test "otlp http exporter maps status-less ClientError.Response to None without retrying" {
+    let res: otel.Resource = otel.Resource.with_service_name("resp-err-svc")
+    let s1: otel.SpanData = sample_rich_span("svc", "op")?
+    let cases: [(u16, ResponseErrKind, Option<u16>, str); 3] = [
+        (0u16, .Malformed, .None, "OTLP malformed response"),
+        (0u16, .BodyTooLarge, .None, "OTLP response too large"),
+        (502u16, .Malformed, .Some(502u16), "OTLP malformed response"),
+    ]
+    for (status, kind, want_status, want_msg) in cases {
+        let calls = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex<u64>(move calls)
+        provide { std.sys.Clock.Fixed, ResponseErrClient(status, kind, calls) } {
+            let exp: Exporter = Exporter.new(Config { max_retries: 2u32 })
+            let got: Option<Error> = export_spans_http_err(mut exp, res, [s1.clone()])?
+            assert got == .Some(.Transport {
+                status: want_status,
+                retryable: false,
+                message: want_msg.clone(),
+            })
+        }
+        assert std.sync.Shared.with_mutex<u64, u64>(calls) { mut n => n } == 1u64
+    }
+}
+
+test "otlp http exporter exports metrics and logs over protobuf and rejects json" {
+    let metrics_req = otel.ExportMetricsRequest {
+        resource_metrics: [otel.ResourceMetrics {
+            resource: otel.Resource.with_service_name("m-svc"),
+            scope_metrics: [otel.ScopeMetrics {
+                scope: otel.Scope.new("app"),
+                metrics: [otel.Metric {
+                    name: "requests",
+                    data: .Gauge(otel.Gauge {
+                        data_points: [otel.NumberDataPoint { time_unix_nano: 10u64, value: .Some(.Int(7i64)) }],
+                    }),
+                }],
+            }],
+        }],
+    }
+    let bad_metrics = otel.ExportMetricsRequest {
+        resource_metrics: [otel.ResourceMetrics {
+            scope_metrics: [otel.ScopeMetrics {
+                metrics: [otel.Metric { name: "", data: .Gauge(otel.Gauge {}) }],
+            }],
+        }],
+    }
+    let logs_req = otel.ExportLogsRequest {
+        resource_logs: [otel.ResourceLogs {
+            resource: otel.Resource.with_service_name("l-svc"),
+            scope_logs: [otel.ScopeLogs {
+                scope: otel.Scope.new("app"),
+                log_records: [otel.LogRecord {
+                    time_unix_nano: 20u64,
+                    severity_number: otel.SeverityNumber.from_level(.Info),
+                    severity_text: "INFO",
+                    body: .Some(.Str("hello")),
+                }],
+            }],
+        }],
+    }
+    let want_metrics: Vec<u8> = otel.encode_export_metrics_request(metrics_req)?
+    let want_logs: Vec<u8> = otel.encode_export_logs_request(logs_req)
+
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_bytes(.Post, .Exact { path: "/v1/metrics" }, 200u16, partial_success_response(1u64, "drop"))
+        http.ClientStubCtrl.on_bytes(.Post, .Exact { path: "/v1/logs" }, 200u16, partial_success_response(2u64, "lag"))
+
+        let exp: Exporter = Exporter.new(Config {
+            endpoint: .Base("http://collector.local:4318"),
+            compression: .Gzip,
+        })
+        assert exp.export_metrics(otel.ExportMetricsRequest {})?.partial_success is .None
+        assert exp.export_logs(otel.ExportLogsRequest {})?.partial_success is .None
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let mresp = exp.export_metrics(metrics_req)?
+        assert mresp.partial_success == .Some(otel.MetricsPartialSuccess {
+            rejected_data_points: 1i64,
+            error_message: "drop",
+        })
+        let lresp = exp.export_logs(logs_req)?
+        assert lresp.partial_success == .Some(otel.LogsPartialSuccess {
+            rejected_log_records: 2i64,
+            error_message: "lag",
+        })
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].url == "http://collector.local:4318/v1/metrics"
+        assert reqs[0u64].headers.get("Content-Type") == .Some("application/x-protobuf")
+        assert reqs[0u64].headers.get("Content-Encoding") == .Some("gzip")
+        let got_m = std.compress.gzip.decompress(sent_body(reqs[0u64].clone()).view_of(), 65_536u64)?
+        assert std.bytes.eq(got_m.view_of(), want_metrics.view_of())
+
+        assert reqs[1u64].url == "http://collector.local:4318/v1/logs"
+        assert reqs[1u64].headers.get("Content-Type") == .Some("application/x-protobuf")
+        assert reqs[1u64].headers.get("Content-Encoding") == .Some("gzip")
+        let got_l = std.compress.gzip.decompress(sent_body(reqs[1u64].clone()).view_of(), 65_536u64)?
+        assert std.bytes.eq(got_l.view_of(), want_logs.view_of())
+
+        // Empty 200 body decodes as full success.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/metrics", 200u16, "")
+        http.ClientStubCtrl.on_post("/v1/logs", 200u16, "")
+        assert exp.export_metrics(metrics_req)?.partial_success is .None
+        assert exp.export_logs(logs_req)?.partial_success is .None
+
+        // Protocol.Json and invalid Config are rejected before encoding or sending.
+        http.ClientStubCtrl.clear_requests()
+        let json_exp: Exporter = Exporter.new(Config { protocol: .Json })
+        let m_json: bool = try { let _ = json_exp.export_metrics(bad_metrics)?; false } catch { Error.UnsupportedProtocol => true, _ => ? }
+        let l_json: bool = try { let _ = json_exp.export_logs(logs_req)?; false } catch { Error.UnsupportedProtocol => true, _ => ? }
+        assert m_json && l_json
+
+        let bad_cfg_exp: Exporter = Exporter.new(Config { headers: [hdr("Host", "override.example")] })
+        let m_cfg: bool = try { let _ = bad_cfg_exp.export_metrics(bad_metrics)?; false } catch { Error.InvalidHeader { name } => name == "Host", _ => ? }
+        assert m_cfg
+
+        let m_enc: bool = try { let _ = exp.export_metrics(bad_metrics)?; false } catch { otel.Error.Encode => true, _ => ? }
+        assert m_enc
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}

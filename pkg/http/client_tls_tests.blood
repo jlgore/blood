@@ -1,0 +1,926 @@
+/// Tests for shared TLS receive scratch lending, exact tail spills, TLS 1.2 framing, and idle tx
+/// release in the outbound HTTP/1.1 reactor.
+namespace http
+
+/// Pass-through `ClientTls` test backend framing raw 5-byte TLS records (0x16 handshake,
+/// 0x17 application data, 0x15 close_notify; first payload byte 0xff injects a failure).
+priv layer CtFakeTls: ClientTls {
+    let issuer: ClientTls.Issuer = ClientTls.Issuer.next()
+    fn uses_platform_roots() -> bool { true }
+    fn open(
+        _host: ClientTlsHost, _port: u16, _alpn: [str], _roots: ClientTlsRoots,
+        _seed: [u8; 32], _now: std.time.Timestamp,
+    ) -> ClientTls.Conn fails { ClientTlsError } { ClientTls.Conn.mint(issuer, 0, 1) }
+
+    fn step(
+        h: ClientTls.Conn, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes,
+    ) -> ClientTlsStep fails { ClientTlsError } {
+        if ClientTls.Conn.parts(h, issuer) is .None { fail ClientTlsError.of(TlsErrorKind.Closed) }
+        if rx.len() < 5u64 { return .NeedMore }
+        let v = rx.view_of()
+        let blen = (v[3u64].to_u64() << 8u64) | v[4u64].to_u64()
+        if rx.len() < 5u64 + blen { return .NeedMore }
+        if blen > 0u64 && v[5u64] == 0xffu8 { fail ClientTlsError.of(TlsErrorKind.Handshake) }
+        rx.consume(5u64 + blen)
+        tx.push_bytes([0x16u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0x46u8, 0x4eu8])
+        .Established { alpn: .Some("http/1.1") }
+    }
+
+    fn open_record(
+        h: ClientTls.Conn,
+        mut rx: std.bytes.Bytes,
+        mut plain: std.bytes.Bytes,
+        mut _tx: std.bytes.Bytes,
+    ) -> ClientTlsOpen fails { ClientTlsError } {
+        if ClientTls.Conn.parts(h, issuer) is .None { fail ClientTlsError.of(TlsErrorKind.Closed) }
+        if rx.len() < 5u64 { return .NeedMore }
+        let v = rx.view_of()
+        let blen = (v[3u64].to_u64() << 8u64) | v[4u64].to_u64()
+        let total = 5u64 + blen
+        if rx.len() < total { return .NeedMore }
+        if v[0u64] == 0x15u8 { rx.consume(total); return .PeerClosed }
+        // Leave bytes in `rx` on failure so callers prove scratch is still wiped and reclaimed.
+        if blen > 0u64 && v[5u64] == 0xffu8 { fail ClientTlsError.of(TlsErrorKind.Protocol) }
+        plain.push_bytes(v[5u64..total])
+        rx.consume(total)
+        .Data
+    }
+
+    fn seal_pair(
+        h: ClientTls.Conn, head: [u8], body: [u8], mut tx: std.bytes.Bytes,
+    ) fails { ClientTlsError } {
+        if ClientTls.Conn.parts(h, issuer) is .None { fail ClientTlsError.of(TlsErrorKind.Closed) }
+        let n = head.len() + body.len()
+        tx.push_bytes([0x17u8, 0x03u8, 0x03u8, ((n >> 8u64) & 0xffu64).to_u8(), (n & 0xffu64).to_u8()])
+        tx.push_bytes(head)
+        tx.push_bytes(body)
+    }
+
+    fn close_notify(move h: ClientTls.Conn, mut tx: std.bytes.Bytes) -> bool {
+        match ClientTls.Conn.into_parts(move h, issuer) {
+            .Ok(_) => {
+                tx.push_bytes([0x15u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0x01u8, 0x00u8])
+                true
+            }
+            .Err(foreign) => {
+                ClientTls.Conn.abandon(move foreign)
+                false
+            }
+        }
+    }
+    fn close(move h: ClientTls.Conn) {
+        if ClientTls.Conn.into_parts(move h, issuer) is .Err(foreign) {
+            ClientTls.Conn.abandon(move foreign)
+        }
+    }
+}
+
+priv fn ct_rec(ctype: u8, payload: [u8]) -> std.bytes.Bytes {
+    let n = payload.len()
+    let b = std.bytes.Bytes.with_capacity(5u64 + n)
+    b.push_bytes([ctype, 0x03u8, 0x03u8, ((n >> 8u64) & 0xffu64).to_u8(), (n & 0xffu64).to_u8()])
+    b.push_bytes(payload)
+    b
+}
+
+priv fn ct_open_fake() -> ClientTls.Conn needs { ClientTls } fails { ClientTlsError } {
+    let roots = ClientTlsRoots { store: .None }
+    let res: Result<ClientTls.Conn, ClientTlsError> = try ClientTls.open(
+        .Dns { name: "example.test" }, 443, [], roots, [0u8; 32], std.time.Timestamp { ns: 0 },
+    )
+    let ClientTlsRoots { store } = move roots
+    reactor_release_shared_roots(move store)
+    match move res {
+        .Ok(conn) => conn
+        .Err(err) => fail err
+    }
+}
+
+priv fn ct_handshake(move fd: std.os.Fd) -> ReactorTlsHandshake
+    needs { std.sys.Net, ClientTls } fails { ClientTlsError } {
+    match try ct_open_fake() {
+        .Ok(handle) => ReactorTlsHandshake { handle, wire: reactor_wire_new(move fd) }
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+priv fn ct_stream(move fd: std.os.Fd) -> ReactorTlsStream
+    needs { std.sys.Net, ClientTls } fails { ClientTlsError } {
+    match try ct_open_fake() {
+        .Ok(handle) => ReactorTlsStream {
+            handle,
+            wire: reactor_wire_new(move fd),
+            alpn: .Some("http/1.1"),
+            alive: true,
+            peer_closed: false,
+        }
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+}
+
+priv fn ct_send(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    assert (try std.sys.Net.send(fd, data)) is .Ok(())
+}
+
+priv fn ct_assert_scratch_ready(scratch: std.bytes.Bytes) {
+    assert scratch.len() == 0u64
+    assert scratch.cap() == REACTOR_TLS_MAX_RECORD
+}
+
+priv fn ct_slot_tls_caps(phase: ClientSlotPhase) -> Option<(u64, u64)> {
+    match phase {
+        .ReadingHead { transport: .Tls { stream } }
+        | .BodyIdle { transport: .Tls { stream }, .. }
+        | .ReadingBody { transport: .Tls { stream }, .. }
+        | .IdlePooled { transport: .Tls { stream }, .. } => .Some((stream.wire.rx.cap(), stream.wire.tx.cap())),
+        _ => .None,
+    }
+}
+
+test "reactor TLS scratch handles complete, coalesced, and split reads with exact tail caps" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(201)
+        let (ln, port) = outbound_listen_local()?
+        defer orc_close_fd(move ln)
+        let (c_fd, s_fd) = connect_nonblocking_pair(ln, port)?
+        defer orc_close_fd(move s_fd)
+        let scratch = std.bytes.Bytes.new()
+        defer scratch.zeroize()
+        let plain = std.bytes.Bytes.new()
+
+        // Complete record: 0 per-conn rx cap, scratch kept at exact REACTOR_TLS_MAX_RECORD.
+        ct_send(s_fd, ct_rec(0x17u8, "hello-sse").view_of())
+        let (s1, f1) = ct_stream(move c_fd)?.read(mut plain, mut scratch)
+        assert f1 == tls.io.Flow.Moved { n: 9u64 } && plain.view_of() == b"hello-sse"
+        assert s1.wire.rx.cap() == 0u64
+        ct_assert_scratch_ready(scratch)
+
+        // Coalesced records + 1 B partial tail: read_buffered shrinks tail to exact cap, then 0.
+        let r_a = ct_rec(0x17u8, "one")
+        let r_b = ct_rec(0x17u8, "two")
+        let r_c = ct_rec(0x17u8, "split-payload")
+        let batch = std.bytes.Bytes.new()
+        batch.push_bytes(r_a.view_of())
+        batch.push_bytes(r_b.view_of())
+        batch.push_bytes(r_c.view_of()[0u64..1u64])
+        ct_send(s_fd, batch.view_of())
+
+        plain.clear()
+        let (s2, f2) = s1.read(mut plain, mut scratch)
+        assert f2 == tls.io.Flow.Moved { n: 3u64 } && plain.view_of() == b"one"
+        assert s2.wire.rx.len() == r_b.len() + 1u64 && s2.wire.rx.cap() == r_b.len() + 1u64
+        ct_assert_scratch_ready(scratch)
+
+        plain.clear()
+        let (s3, f3) = s2.read_buffered(mut plain)
+        assert f3 == tls.io.Flow.Moved { n: 3u64 } && plain.view_of() == b"two"
+        assert s3.wire.rx.len() == 1u64 && s3.wire.rx.cap() == 1u64
+
+        // Completing a partial tail with a fresh (cap == 0) scratch must not double past 18,437.
+        let fresh = std.bytes.Bytes.new()
+        defer fresh.zeroize()
+        ct_send(s_fd, r_c.view_of()[1u64..r_c.len()])
+        plain.clear()
+        let (s4, f4) = s3.read(mut plain, mut fresh)
+        assert f4 == tls.io.Flow.Moved { n: 13u64 } && plain.view_of() == b"split-payload"
+        assert s4.wire.rx.cap() == 0u64
+        ct_assert_scratch_ready(fresh)
+
+        // Coalesced records with no trailing byte: read_buffered releases rx capacity to 0.
+        let pair = std.bytes.Bytes.new()
+        pair.push_bytes(ct_rec(0x17u8, "aa").view_of())
+        pair.push_bytes(ct_rec(0x17u8, "bb").view_of())
+        ct_send(s_fd, pair.view_of())
+        plain.clear()
+        let (s5, f5) = s4.read(mut plain, mut scratch)
+        assert f5 == tls.io.Flow.Moved { n: 2u64 } && plain.view_of() == b"aa"
+        plain.clear()
+        let (s6, f6) = s5.read_buffered(mut plain)
+        assert f6 == tls.io.Flow.Moved { n: 2u64 } && plain.view_of() == b"bb"
+        assert s6.wire.rx.len() == 0u64 && s6.wire.rx.cap() == 0u64
+        s6.close()
+    }
+}
+
+test "reactor TLS preserves TLS 1.2 18437-byte framing and spills 1-byte tail at exact cap" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(203)
+        let (ln, port) = outbound_listen_local()?
+        defer orc_close_fd(move ln)
+        let (c_fd, s_fd) = connect_nonblocking_pair(ln, port)?
+        defer orc_close_fd(move s_fd)
+        let scratch = std.bytes.Bytes.new()
+        defer scratch.zeroize()
+        let plain = std.bytes.Bytes.new()
+
+        // 2,031 B partial tail + 16,406 B recv = 18,436 B record (18,431 B payload) + 1 B leftover.
+        let big = ct_rec(0x17u8, std.bytes.Bytes.zeroed(18_431u64).view_of())
+        let max_rec = ct_rec(0x17u8, std.bytes.Bytes.zeroed(REACTOR_TLS_MAX_CIPHER).view_of())
+        assert big.len() == 18_436u64 && max_rec.len() == REACTOR_TLS_MAX_RECORD
+        ct_send(s_fd, big.view_of()[0u64..2_031u64])
+        let (s1, f1) = ct_stream(move c_fd)?.read(mut plain, mut scratch)
+        assert f1 == tls.io.Flow.Blocked && s1.wire.rx.len() == 2_031u64 && s1.wire.rx.cap() == 2_031u64
+        ct_assert_scratch_ready(scratch)
+
+        let second = std.bytes.Bytes.new()
+        second.push_bytes(big.view_of()[2_031u64..18_436u64])
+        second.push_bytes(max_rec.view_of()[0u64..1u64])
+        assert second.len() == 16_406u64
+        ct_send(s_fd, second.view_of())
+        let (s2, f2) = s1.read(mut plain, mut scratch)
+        assert f2 == tls.io.Flow.Moved { n: 18_431u64 }
+        assert s2.wire.rx.len() == 1u64 && s2.wire.rx.cap() == 1u64
+        ct_assert_scratch_ready(scratch)
+
+        // Finish the 18,437 B TLS 1.2 max record (above TLS 1.3's 16,645 B cap).
+        plain.clear()
+        ct_send(s_fd, max_rec.view_of()[1u64..max_rec.len()])
+        let (s3, f3) = s2.read(mut plain, mut scratch)
+        assert f3 == tls.io.Flow.Moved { n: REACTOR_TLS_MAX_CIPHER } && s3.wire.rx.cap() == 0u64
+        ct_assert_scratch_ready(scratch)
+
+        // 18,433 B payload (0x4801) overflows; scratch stays empty and retains exact capacity.
+        ct_send(s_fd, [0x17u8, 0x03u8, 0x03u8, 0x48u8, 0x01u8])
+        let (s4, f4) = s3.read(mut plain, mut scratch)
+        assert f4 is tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.RecordOverflow, .. } }
+        assert s4.wire.rx.cap() == 0u64
+        ct_assert_scratch_ready(scratch)
+        s4.close()
+    }
+}
+
+test "reactor TLS errors and EOF reclaim empty scratch with exact cap and no bleed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(204)
+        let (ln, port) = outbound_listen_local()?
+        defer orc_close_fd(move ln)
+        let scratch = std.bytes.Bytes.new()
+        defer scratch.zeroize()
+        let plain = std.bytes.Bytes.new()
+
+        // Stream open_record error.
+        let (c1, s1) = connect_nonblocking_pair(ln, port)?
+        defer orc_close_fd(move s1)
+        ct_send(s1, ct_rec(0x17u8, [0xffu8, 0x41u8]).view_of())
+        let (st1, f1) = ct_stream(move c1)?.read(mut plain, mut scratch)
+        assert f1 is tls.io.Flow.Failed { .. } && st1.wire.rx.cap() == 0u64
+        ct_assert_scratch_ready(scratch)
+        st1.close()
+
+        // Stream EOF after partial header in Lent mode, then in InPlace mode.
+        let (c2l, s2l) = connect_nonblocking_pair(ln, port)?
+        ct_send(s2l, [0x17u8, 0x03u8])
+        orc_close_fd(move s2l)
+        let (st2l, f2l) = ct_stream(move c2l)?.read(mut plain, mut scratch)
+        assert f2l is tls.io.Flow.Failed { error: tls.Error.Truncated { .. } } && st2l.wire.rx.cap() == 0u64
+        ct_assert_scratch_ready(scratch)
+        st2l.close()
+
+        let (c2, s2) = connect_nonblocking_pair(ln, port)?
+        ct_send(s2, [0x17u8, 0x03u8])
+        let st2_init = match try ct_stream(move c2) {
+            .Ok(st) => st
+            .Err(err) => {
+                orc_close_fd(move s2)
+                fail err
+            }
+        }
+        let (st2a, f2a) = st2_init.read(mut plain, mut scratch)
+        assert f2a == tls.io.Flow.Blocked && st2a.wire.rx.len() == 2u64
+        orc_close_fd(move s2)
+        let (st2, f2) = st2a.read(mut plain, mut scratch)
+        assert f2 is tls.io.Flow.Failed { error: tls.Error.Truncated { .. } } && st2.wire.rx.cap() == 0u64
+        ct_assert_scratch_ready(scratch)
+        st2.close()
+
+        // Handshake step failure.
+        let (c3, s3) = connect_nonblocking_pair(ln, port)?
+        defer orc_close_fd(move s3)
+        ct_send(s3, ct_rec(0x16u8, [0xffu8, 0x01u8]).view_of())
+        let hs = ct_handshake(move c3)?
+        match try hs.advance(mut scratch) {
+            .Err(_) => (),
+            .Ok(.Waiting { hs: rem }) => { rem.close(); assert false },
+            .Ok(.Open { stream: rem }) => { rem.close(); assert false },
+        }
+        ct_assert_scratch_ready(scratch)
+
+        // Next healthy slot sees only its own record.
+        let (c4, s4) = connect_nonblocking_pair(ln, port)?
+        defer orc_close_fd(move s4)
+        ct_send(s4, ct_rec(0x17u8, "clean").view_of())
+        let (st4, f4) = ct_stream(move c4)?.read(mut plain, mut scratch)
+        assert f4 == tls.io.Flow.Moved { n: 5u64 } && plain.view_of() == b"clean" && st4.wire.rx.cap() == 0u64
+        ct_assert_scratch_ready(scratch)
+        st4.close()
+    }
+}
+
+test "reactor TLS reuses tx across consecutive writes and releases when idle" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(205)
+        let (ln, port) = outbound_listen_local()?
+        defer orc_close_fd(move ln)
+        let (c_fd, s_fd) = connect_nonblocking_pair(ln, port)?
+        defer orc_close_fd(move s_fd)
+        let scratch = std.bytes.Bytes.new()
+        defer scratch.zeroize()
+
+        ct_send(s_fd, ct_rec(0x16u8, "SH").view_of())
+        let hs = ct_handshake(move c_fd)?
+        let s0 = match hs.advance(mut scratch)? {
+            .Open { stream } => stream,
+            .Waiting { hs: rem } => { rem.close(); assert false; return },
+        }
+        assert s0.wire.rx.cap() == 0u64 && s0.wire.tx.cap() == 0u64
+        ct_assert_scratch_ready(scratch)
+
+        let chunk = std.bytes.Bytes.zeroed(4096u64)
+        let (s1, w1) = s0.write(chunk.view_of())
+        let cap1 = s1.wire.tx.cap()
+        assert w1 == tls.io.Flow.Moved { n: 4096u64 } && !s1.wants_write() && cap1 > 0u64
+        let (s2, w2) = s1.write(chunk.view_of())
+        assert w2 == tls.io.Flow.Moved { n: 4096u64 } && s2.wire.tx.cap() == cap1
+        reactor_wire_release_idle_tx(mut s2.wire)
+        assert s2.wire.tx.cap() == 0u64
+
+        // flush_tls_if_writable releases tx once a queued write finishes draining.
+        s2.wire.tx.push_bytes(ct_rec(0x17u8, "ku").view_of())
+        let (flushed, ferr) = flush_tls_if_writable(.Tls { stream: s2 })
+        assert ferr is .None
+        match move flushed {
+            .Tls { stream } => { assert stream.wire.tx.cap() == 0u64; stream.close() },
+            .Clear { fd } => { orc_close_fd(move fd); assert false },
+        }
+    }
+}
+
+test "reactor shares one TLS scratch across two live slots and keeps idle pooled caps zero" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, CtFakeTls } {
+        std.sim.TapeCtrl.seed(206)
+        let (ln, port) = outbound_listen_local()?
+        defer orc_close_fd(move ln)
+        let cfg = ClientReactorConfig.default().with_allow_private_ips(true).with_max_idle_per_host(4u64).with_max_idle_total(4u64)
+        let core = ClientReactorCore.open(cfg)?
+        defer client_core_shutdown_tls(move core)
+
+        let url = "https://127.0.0.1:${port}/ok"
+        let p1 = prepare_request_shared_with_roots(cfg, ClientRequest.get(url), .None, ["127.0.0.1"], true)?
+        let t1 = client_state_submit_open_with_poll_tls(mut core.inner, mut core.poll, move p1, std.sys.Clock.now())?
+        let p2 = prepare_request_shared_with_roots(cfg, ClientRequest.get(url), .None, ["127.0.0.1"], true)?
+        let t2 = client_state_submit_open_with_poll_tls(mut core.inner, mut core.poll, move p2, std.sys.Clock.now())?
+        let peer1 = std.sys.Net.accept_nonblocking(ln)?
+        defer orc_close_fd(move peer1)
+        let peer2 = std.sys.Net.accept_nonblocking(ln)?
+        defer orc_close_fd(move peer2)
+
+        // Complete both handshakes and send HTTP/1.1 keep-alive response heads (body in next record).
+        let sh = ct_rec(0x16u8, "SH")
+        ct_send(peer1, sh.view_of())
+        ct_send(peer2, sh.view_of())
+        let _ = core.wait_poll(.Some(0u64))?
+        client_state_dispatch_ready_with_poll_tls(mut core.inner, mut core.poll, std.sys.Clock.now())
+        // Both slots finished sending their GET request and are now waiting in ReadingHead.
+        assert ct_slot_tls_caps(core.inner.slots[t1.slot.to_u64()].phase) == .Some((0u64, 0u64))
+        assert ct_slot_tls_caps(core.inner.slots[t2.slot.to_u64()].phase) == .Some((0u64, 0u64))
+        ct_assert_scratch_ready(core.inner.tls_rx_scratch)
+
+        let head = ct_rec(0x17u8, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+        ct_send(peer1, head.view_of())
+        ct_send(peer2, head.view_of())
+        let _ = core.wait_poll(.Some(0u64))?
+        client_state_dispatch_ready_with_poll_tls(mut core.inner, mut core.poll, std.sys.Clock.now())
+        assert ct_slot_tls_caps(core.inner.slots[t1.slot.to_u64()].phase) == .Some((0u64, 0u64))
+        assert ct_slot_tls_caps(core.inner.slots[t2.slot.to_u64()].phase) == .Some((0u64, 0u64))
+        ct_assert_scratch_ready(core.inner.tls_rx_scratch)
+
+        // Deliver bodies, drain both handles, and close cleanly into the idle pool.
+        let body = ct_rec(0x17u8, "ok")
+        ct_send(peer1, body.view_of())
+        ct_send(peer2, body.view_of())
+        let opened = 0u64
+        let evs = client_state_take_events(mut core.inner)
+        Vec.drain_with<ReactorEvent>(move evs, |move ev: ReactorEvent| {
+            match move ev {
+                .Opened { response, .. } => {
+                    opened += 1u64
+                    let (_, _, bh) = OpenedResponse.into_parts(move response)
+                    let now = std.sys.Clock.now()
+                    let _ = try client_state_submit_read_with_poll_tls(mut core.inner, mut core.poll, bh, 64u64, now)
+                    let _ = try core.wait_poll(.Some(0u64))
+                    client_state_dispatch_ready_with_poll_tls(mut core.inner, mut core.poll, now)
+                    let _ = try client_state_submit_close_with_poll_tls(mut core.inner, mut core.poll, move bh, .Graceful, now)
+                },
+                .OpenFailed { .. } | .ReadDone { .. } | .ReadFailed { .. } | .Closed { .. } => (),
+            }
+        })
+        assert opened == 2u64 && core.inner.idle_count == 2u64
+        let pooled = 0u64
+        for i in 0u64..core.inner.slots.len_linear() {
+            if core.inner.slots[i].phase is .IdlePooled { .. } {
+                assert ct_slot_tls_caps(core.inner.slots[i].phase) == .Some((0u64, 0u64))
+                pooled += 1u64
+            }
+        }
+        assert pooled == 2u64
+        ct_assert_scratch_ready(core.inner.tls_rx_scratch)
+    }
+}
+
+test "reactor TLS 1-byte fragmented records grow geometrically without O(N^2) churn" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, CtFakeTls } {
+        std.sim.TapeCtrl.seed(207)
+        let (ln, port) = outbound_listen_local()?
+        defer orc_close_fd(move ln)
+        let scratch = std.bytes.Bytes.new()
+        defer scratch.zeroize()
+
+        // Stream read: full 18,437 B TLS 1.2 max record delivered 1 byte per turn.
+        let (c1, s1) = connect_nonblocking_pair(ln, port)?
+        defer orc_close_fd(move s1)
+        let rec = ct_rec(0x17u8, std.bytes.Bytes.zeroed(REACTOR_TLS_MAX_CIPHER).view_of())
+        let rv = rec.view_of()
+        let plain = std.bytes.Bytes.new()
+        let st = ct_stream(move c1)?
+        let prev_cap = 0u64
+        let cap_changes = 0u64
+        for i in 0u64..(rv.len() - 1u64) {
+            ct_send(s1, rv[i..i + 1u64])
+            let (next, flow) = st.read(mut plain, mut scratch)
+            st = move next
+            let cap = st.wire.rx.cap()
+            assert flow == tls.io.Flow.Blocked && st.wire.rx.len() == i + 1u64
+            assert cap >= prev_cap && cap <= REACTOR_TLS_MAX_RECORD
+            if i + 1u64 == 3u64 { assert cap == 4u64 }
+            if cap != prev_cap { cap_changes += 1u64; prev_cap = cap }
+            ct_assert_scratch_ready(scratch)
+        }
+        assert cap_changes <= 16u64
+        ct_send(s1, rv[rv.len() - 1u64..rv.len()])
+        let (done, df) = st.read(mut plain, mut scratch)
+        assert df == tls.io.Flow.Moved { n: REACTOR_TLS_MAX_CIPHER } && done.wire.rx.cap() == 0u64
+        ct_assert_scratch_ready(scratch)
+        done.close()
+
+        // Handshake advance: 4,096 B record (4,091 B payload) delivered 1 byte per turn.
+        let (c2, s2) = connect_nonblocking_pair(ln, port)?
+        defer orc_close_fd(move s2)
+        let hs_rec = ct_rec(0x16u8, std.bytes.Bytes.zeroed(4_091u64).view_of())
+        let hv = hs_rec.view_of()
+        let hs = ct_handshake(move c2)?
+        let hs_prev = 0u64
+        let hs_changes = 0u64
+        for i in 0u64..(hv.len() - 1u64) {
+            ct_send(s2, hv[i..i + 1u64])
+            hs = match hs.advance(mut scratch)? {
+                .Waiting { hs: next } => next,
+                .Open { stream } => { stream.close(); assert false; return },
+            }
+            let cap = hs.wire.rx.cap()
+            assert hs.wire.rx.len() == i + 1u64 && cap >= hs_prev && cap <= REACTOR_TLS_MAX_RECORD
+            if i + 1u64 == 3u64 { assert cap == 4u64 }
+            if cap != hs_prev { hs_changes += 1u64; hs_prev = cap }
+            ct_assert_scratch_ready(scratch)
+        }
+        assert hs_changes <= 13u64
+        ct_send(s2, hv[hv.len() - 1u64..hv.len()])
+        match hs.advance(mut scratch)? {
+            .Open { stream } => { assert stream.wire.rx.cap() == 0u64; stream.close() },
+            .Waiting { hs: rem } => { rem.close(); assert false },
+        }
+        ct_assert_scratch_ready(scratch)
+    }
+}
+
+priv fn ct_test_now() -> std.time.Timestamp {
+    std.time.Timestamp { ns: 1_750_000_000i64 * 1_000_000_000i64 }
+}
+
+priv fn ct_shared_roots() -> std.sync.Shared<tls.TrustStore>
+    fails { tls.CertWriteError, tls.CertRejected } {
+    std.sync.Shared.new<tls.TrustStore>(orc_make_roots_with(sock_test_root()?)?)
+}
+
+priv fn ct_native_open(roots: std.sync.Shared<tls.TrustStore>) -> ClientTls.Conn
+    needs { ClientTls } fails { ClientTlsError } {
+    let arg = ClientTlsRoots { store: .Some(std.sync.Shared.share<tls.TrustStore>(roots)) }
+    let res: Result<ClientTls.Conn, ClientTlsError> = try ClientTls.open(
+        .Dns { name: "localhost" }, 443, ["http/1.1"], arg, sock_test_key(9), ct_test_now(),
+    )
+    let ClientTlsRoots { store } = move arg
+    reactor_release_shared_roots(move store)
+    match move res {
+        .Ok(conn) => conn
+        .Err(err) => fail err
+    }
+}
+
+priv fn ct_assert_closed_ops(handle: ClientTls.Conn) needs { ClientTls } {
+    let closed = ClientTlsError.of(TlsErrorKind.Closed)
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    assert (try ClientTls.step(handle, mut rx, mut tx)) == .Err(closed.clone())
+    assert (try ClientTls.open_record(handle, mut rx, mut plain, mut tx)) == .Err(closed.clone())
+    assert (try ClientTls.seal_pair(handle, b"a", b"b", mut tx)) == .Err(closed)
+    assert tx.is_empty()
+}
+
+test "ClientTls.Issuer gates parts and into_parts returns the handle on mismatch" {
+    let a = ClientTls.Issuer.next()
+    let b = ClientTls.Issuer.next()
+    assert a.id() != 0
+    assert b.id() != 0
+    assert a != b
+    assert a.id() != b.id()
+
+    let c1 = ClientTls.Conn.mint(a, 5, 9)
+    assert ClientTls.Conn.parts(c1, a) == .Some((5, 9))
+    assert ClientTls.Conn.parts(c1, b) is .None
+    let unpacked: Option<(u32, u32)> = match ClientTls.Conn.into_parts(move c1, a) {
+        .Ok(parts) => .Some(parts)
+        .Err(back) => {
+            ClientTls.Conn.abandon(move back)
+            .None
+        }
+    }
+    assert unpacked == .Some((5, 9))
+
+    let c2 = ClientTls.Conn.mint(a, 5, 9)
+    let returned: Option<(u32, u32)> = match ClientTls.Conn.into_parts(move c2, b) {
+        .Ok(_) => .None
+        .Err(back) => {
+            let p = ClientTls.Conn.parts(back, a)
+            ClientTls.Conn.abandon(move back)
+            p
+        }
+    }
+    assert returned == .Some((5, 9))
+}
+
+test "ClientTls.Native isolates handles across nested provide scopes" {
+    let roots = ct_shared_roots()?
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    assert std.sync.Shared.strong_count<tls.TrustStore>(roots) == 1
+    let foreign = ClientTls.Issuer.next()
+
+    provide { http.ClientTls.Native } {
+        let conn_a = ct_native_open(roots)?
+        let conn_a_cn = match try ct_native_open(roots) {
+            .Ok(c) => c
+            .Err(err) => {
+                ClientTls.close(move conn_a)
+                fail err
+            }
+        }
+        let conn_a_cl = match try ct_native_open(roots) {
+            .Ok(c) => c
+            .Err(err) => {
+                ClientTls.close(move conn_a_cn)
+                ClientTls.close(move conn_a)
+                fail err
+            }
+        }
+        let (slot_a, gen_a) = (conn_a.slot, conn_a.gen)
+        assert std.sync.Shared.strong_count<tls.TrustStore>(roots) == 4
+
+        let inner_res: Result<(), ClientTlsError> = provide { http.ClientTls.Native } {
+            match try ct_native_open(roots) {
+                .Err(err) => {
+                    ClientTls.close(move conn_a_cn)
+                    ClientTls.close(move conn_a_cl)
+                    .Err(err)
+                }
+                .Ok(conn_b) => {
+                    assert conn_b.slot == slot_a
+                    assert conn_b.gen == gen_a
+                    assert std.sync.Shared.strong_count<tls.TrustStore>(roots) == 5
+
+                    ct_assert_closed_ops(conn_a)
+                    let foreign_cn = ClientTls.Conn.mint(foreign, slot_a, gen_a)
+                    ct_assert_closed_ops(foreign_cn)
+
+                    let tx = std.bytes.Bytes.new()
+                    assert !ClientTls.close_notify(move foreign_cn, mut tx)
+                    assert tx.is_empty()
+                    ClientTls.close(ClientTls.Conn.mint(foreign, slot_a, gen_a))
+
+                    assert !ClientTls.close_notify(move conn_a_cn, mut tx)
+                    assert tx.is_empty()
+                    ClientTls.close(move conn_a_cl)
+                    assert std.sync.Shared.strong_count<tls.TrustStore>(roots) == 5
+
+                    let rx_b = std.bytes.Bytes.new()
+                    let tx_b = std.bytes.Bytes.new()
+                    assert (try ClientTls.step(conn_b, mut rx_b, mut tx_b)) == .Ok(.NeedMore)
+                    assert tx_b.len() > 0
+                    ClientTls.close(move conn_b)
+                    .Ok(())
+                }
+            }
+        }
+        if inner_res is .Err(err) {
+            ClientTls.close(move conn_a)
+            fail err
+        }
+
+        // Scope A's slots remain intact after scope B exits, including handles abandoned in B.
+        assert std.sync.Shared.strong_count<tls.TrustStore>(roots) == 4
+        let tx_f = std.bytes.Bytes.new()
+        assert !ClientTls.close_notify(ClientTls.Conn.mint(foreign, slot_a, gen_a), mut tx_f)
+        assert tx_f.is_empty()
+        ClientTls.close(ClientTls.Conn.mint(foreign, slot_a, gen_a))
+        assert std.sync.Shared.strong_count<tls.TrustStore>(roots) == 4
+
+        let rx_a = std.bytes.Bytes.new()
+        let tx_a = std.bytes.Bytes.new()
+        assert (try ClientTls.step(conn_a, mut rx_a, mut tx_a)) == .Ok(.NeedMore)
+        assert tx_a.len() > 0
+        ClientTls.close(move conn_a)
+        assert std.sync.Shared.strong_count<tls.TrustStore>(roots) == 3
+    }
+    assert std.sync.Shared.strong_count<tls.TrustStore>(roots) == 1
+}
+
+test "ClientTls.Native releases slots on scope exit and preserves buffers across adapter ops" {
+    let roots = ct_shared_roots()?
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    let escaped: ClientTls.Conn = provide { http.ClientTls.Native } {
+        let c = ct_native_open(roots)?
+        assert std.sync.Shared.strong_count<tls.TrustStore>(roots) == 2
+        c
+    }
+    assert std.sync.Shared.strong_count<tls.TrustStore>(roots) == 1
+
+    provide { http.ClientTls.Native } {
+        ct_assert_closed_ops(escaped)
+        let esc_tx = std.bytes.Bytes.new()
+        assert !ClientTls.close_notify(move escaped, mut esc_tx)
+        assert esc_tx.is_empty()
+
+        let empty_roots = ClientTlsRoots { store: .None }
+        let disabled: Result<ClientTls.Conn, ClientTlsError> = try ClientTls.open(
+            .Dns { name: "localhost" }, 443, ["http/1.1"], empty_roots,
+            sock_test_key(11), ct_test_now(),
+        )
+        let ClientTlsRoots { store: empty_store } = move empty_roots
+        reactor_release_shared_roots(move empty_store)
+        let disabled_err: Option<ClientTlsError> = match move disabled {
+            .Ok(c) => {
+                ClientTls.close(move c)
+                .None
+            }
+            .Err(err) => .Some(err)
+        }
+        assert disabled_err == .Some(ClientTlsError.of(TlsErrorKind.Disabled))
+
+        // Handshake failure preserves fatal alert bytes in `tx` and keeps `rx.cap()` intact.
+        let srv = sock_test_server(["http/1.1"], 83)?
+        defer srv.close()
+        let bad = ct_native_open(roots)?
+        let rx = std.bytes.Bytes.with_capacity(REACTOR_TLS_MAX_RECORD)
+        let tx = std.bytes.Bytes.new()
+        let first = try ClientTls.step(bad, mut rx, mut tx)
+        assert first == .Ok(.NeedMore)
+        assert rx.cap() == REACTOR_TLS_MAX_RECORD
+        let srv_hs = srv.handshake(sock_test_key(13))
+        let srv_step = try srv_hs.step(mut tx, mut rx)
+        match move srv_step {
+            .Ok(.NeedMore(next)) => { let _ = next.abort() }
+            .Ok(.Established { session, .. }) => session.abort()
+            .Err(err) => {
+                ClientTls.close(move bad)
+                fail err
+            }
+        }
+        tx.clear()
+        let fail_res = try ClientTls.step(bad, mut rx, mut tx)
+        ClientTls.close(move bad)
+        assert fail_res is .Err(ClientTlsError { err: .Cert { fault: .NameMismatch, .. } })
+        assert !tx.is_empty()
+        assert rx.cap() == REACTOR_TLS_MAX_RECORD
+
+        // `open_record` preserves `rx`/`plain` capacities (including with a trailing byte), and
+        // `close_notify` appends the alert into `tx`.
+        let .Some((conn, srv_sess)) = orc_open_client_tls_pair(srv, 15)? else {
+            assert false
+            return
+        }
+        defer srv_sess.abort()
+        let rec_rx = std.bytes.Bytes.with_capacity(REACTOR_TLS_MAX_RECORD)
+        let sealed = srv_sess.seal_pair(b"hi", b"", mut rec_rx)
+        assert sealed is .Ok(())
+        rec_rx.push_byte(0x17)
+        let plain = std.bytes.Bytes.with_capacity(256)
+        let rec_tx = std.bytes.Bytes.with_capacity(128)
+        let allocs_before = std.perf.heap_allocs()
+        let opened = try ClientTls.open_record(conn, mut rec_rx, mut plain, mut rec_tx)
+        let allocs_after = std.perf.heap_allocs()
+        assert opened == .Ok(.Data)
+        assert plain.view_of() == b"hi"
+        assert plain.cap() == 256
+        assert rec_rx.len() == 1
+        assert rec_rx.cap() == REACTOR_TLS_MAX_RECORD
+        assert rec_tx.cap() == 128
+        assert allocs_after == allocs_before
+
+        // Repeated 1-byte application records accumulate in place without reallocating.
+        let one_rx = std.bytes.Bytes.with_capacity(64)
+        let one_plain = std.bytes.Bytes.with_capacity(4096)
+        let one_tx = std.bytes.Bytes.with_capacity(64)
+        let count: u64 = if std.perf.steps() == 0 { 64 } else { 8 }
+        let want = std.bytes.Bytes.with_capacity(count)
+        let one_allocs: u64 = 0
+        for i in 0..count {
+            let byte = ((i * 3 + 1) & 0xff).to_u8()
+            let msg: [u8; 1] = [byte]
+            one_rx.clear()
+            assert srv_sess.seal_pair(msg, b"", mut one_rx) is .Ok(())
+            let before = std.perf.heap_allocs()
+            let step_open = try ClientTls.open_record(conn, mut one_rx, mut one_plain, mut one_tx)
+            one_allocs += std.perf.heap_allocs() - before
+            assert step_open == .Ok(.Data)
+            assert one_rx.is_empty()
+            want.push_byte(byte)
+        }
+        assert one_allocs == 0
+        assert one_plain.cap() == 4096
+        assert one_plain.view_of() == want.view_of()
+        assert one_rx.cap() == 64
+        assert one_tx.cap() == 64
+
+        rec_tx.push_bytes(b"pre")
+        assert ClientTls.close_notify(move conn, mut rec_tx)
+        assert rec_tx.len() > 3
+        assert rec_tx.view_range(0, 3) == b"pre"
+        assert rec_tx.cap() == 128
+    }
+}
+
+priv layer CtTestRoots(der: Vec<u8>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        .Der { certs: [der.clone()] }
+    }
+}
+
+priv fn ct_serve_https_once(
+    listener: std.os.Fd,
+    gate: std.sync.WaitFlag,
+    dl: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let srv_opt: Option<tls.TlsServer> = try sock_test_server(["http/1.1"], 77)
+    let .Some(srv) = move srv_opt else { return "server init error" }
+    defer srv.close()
+    let fd = try { sock_test_accept_before(listener, dl)? } catch {
+        std.sys.IoError { .. } => return "accept error",
+    }
+    let hs = tls.io.Handshake.server_manual(srv, move fd, sock_test_key(77))
+    let sock_res: Result<http.Socket, str> = try {
+        .Ok(http.Socket.handshake(move hs, dl)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("handshake io error"),
+        tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. }
+        | tls.Error.Truncated { .. } | tls.Error.Io { .. } => .Err("handshake tls error"),
+    }
+    let sock = match move sock_res {
+        .Ok(s) => s
+        .Err(msg) => return msg
+    }
+    defer sock.close_before(dl)
+    try {
+        loop {
+            let .Some(line) = sock.read_line_str(256, dl)? else { return "early eof" }
+            if line.is_empty() { break }
+        }
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello", dl)?
+        let now = std.sys.Clock.now()
+        let wait_ns = if now < dl { dl - now } else { 0 }
+        if !gate.wait_timeout(wait_ns) { return "gate timeout" }
+        sock.write_all(b"world", dl)?
+        let tail = std.bytes.Bytes.new()
+        let n = sock.read(mut tail, 16, dl)?
+        if n == 0 { "" } else { "unexpected trailing data" }
+    } catch {
+        std.sys.IoError { .. } => "io error",
+        std.io.TooLong { .. } => "too long",
+        std.Malformed { .. } => "malformed",
+        tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. }
+        | tls.Error.Truncated { .. } | tls.Error.Io { .. } => "tls error",
+    }
+}
+
+test "reactor instances use distinct native TLS issuers and share one across HTTPS calls" {
+    let cfg = er_cfg_local().with_allow_http(false)
+    provide {
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    } {
+        let core_a = ClientReactorCore.open(cfg)?
+        defer core_a.shutdown()
+        let core_b = ClientReactorCore.open(cfg)?
+        defer core_b.shutdown()
+        let iss_ca = native_client_tls_store_issuer(core_a.inner.native_tls)
+        let iss_cb = native_client_tls_store_issuer(core_b.inner.native_tls)
+        assert iss_ca.id() != 0
+        assert iss_ca != iss_cb
+
+        let hub_a = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub_a)
+        let hub_b = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub_b)
+        let st_a1 = reactor_hub_native_tls(hub_a)
+        let iss_ha1 = native_client_tls_store_issuer(st_a1)
+        native_client_tls_store_release(move st_a1)
+        let st_b = reactor_hub_native_tls(hub_b)
+        let iss_hb = native_client_tls_store_issuer(st_b)
+        native_client_tls_store_release(move st_b)
+        assert iss_ha1 != iss_hb
+
+        scope {
+            let tok = std.tasks.scope_token()
+            reactor_ensure_open(
+                hub_a, cfg, .Get, "https://127.0.0.1/", ClientTimeout.default(),
+                .None, .None, tok, 0,
+            )?
+        }
+        let core_iss = std.sync.Mutex.with<ReactorHub, Option<ClientTls.Issuer>>(hub_a) { mut h =>
+            match h.core {
+                .Some(c) => .Some(native_client_tls_store_issuer(c.inner.native_tls))
+                .None => .None
+            }
+        }
+        assert core_iss == .Some(iss_ha1)
+    }
+
+    if std.perf.steps() != 0 { return }
+    let root_der = sock_test_root()?
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        LiteralLookup, CtTestRoots(root_der),
+    } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let gate = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move gate)
+        let dl = http.read_deadline(std.sys.Clock.now(), 5_000)
+
+        let srv_err = scope {
+            let srv_task = fork { ct_serve_https_once(listener, gate, dl) }
+            let client_res: Result<(), ClientError> = try {
+                defer gate.notify_all()
+                provide { Client.Reactor(cfg) } {
+                    let opened = Client.open(ClientRequest.get("https://127.0.0.1:${port}/ok"))?
+                    let (status, _, body) = OpenedResponse.into_parts(move opened)
+                    assert status == 200
+                    let first = match try Client.read_body(mut body, 16) {
+                        .Ok(ch) => ch
+                        .Err(err) => {
+                            Client.close_body_quiet(move body)
+                            fail err
+                        }
+                    }
+                    assert first.data.view_of() == b"hello"
+                    assert !first.done
+                    gate.notify_all()
+                    let rest = std.bytes.Bytes.new()
+                    loop {
+                        let ch = match try Client.read_body(mut body, 16) {
+                            .Ok(next) => next
+                            .Err(err) => {
+                                Client.close_body_quiet(move body)
+                                fail err
+                            }
+                        }
+                        rest.push_bytes(ch.data.view_of())
+                        if ch.done { break }
+                    }
+                    assert rest.view_of() == b"world"
+                    Client.close_body(move body)?
+                    ClientReactorCtrl.close_idle()
+                    ClientReactorCtrl.close()
+                }
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            let joined = std.tasks.Task.join<str, std.tasks.NoError>(move srv_task)
+            if client_res is .Err(err) { fail err }
+            match joined {
+                .Ok(msg) => msg
+                .Err(_) => "join error"
+            }
+        }
+        assert srv_err == ""
+    }
+}

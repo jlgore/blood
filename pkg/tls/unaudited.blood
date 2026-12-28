@@ -1,8 +1,8 @@
 /// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 /// APIs will change.
 ///
-/// Opt-in, unaudited pure-Blood TLS 1.3 `Tls` layer (`Unaudited`) backed by `TlsHandshake` and
-/// `Session`.
+/// Opt-in, unaudited pure-Blood TLS 1.3 `Tls` layers (`Unaudited`, `UnauditedFromStore`) and
+/// shared store (`UnauditedStore`) backed by `TlsHandshake` and `Session`.
 /// Tests: service_tests.blood.
 namespace tls
 
@@ -43,8 +43,64 @@ priv struct UnauditedLease {
 priv fn unaudited_internal_error(at: Phase) -> Error { Error.Protocol { rule: .InternalError, at } }
 priv fn unaudited_dead_error() -> Error { Error.Protocol { rule: .SeqOverflow, at: .Connected } }
 
-priv fn unaudited_state_new() -> std.sync.Mutex<std.SlotMap<UnauditedSlot>> {
-    std.sync.Mutex.new<std.SlotMap<UnauditedSlot>>(std.SlotMap.new<UnauditedSlot>())
+priv struct UnauditedStoreInner {
+    priv issuer: Conn.Issuer,
+    priv slots: std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
+}
+
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+///
+/// Shared, reference-counted connection table backing `Unaudited` and `UnauditedFromStore`.
+///
+/// Each store owns a fresh non-zero `Conn.Issuer` and a mutex-guarded `std.SlotMap` of slot
+/// metadata, keeping each live `TlsHandshake` or `Session` in a keyed `std.hot` shared box.
+/// `UnauditedStore` is structurally linear via `std.sync.Shared`: it cannot be copied or dropped
+/// implicitly. Duplicate handles with `UnauditedStore.share` and consume every handle once with
+/// `UnauditedStore.release`.
+///
+/// Keep `UnauditedStore` owned strictly by the provider or adapter, and never pass it to callers
+/// inside `provide { tls.UnauditedFromStore(store) }`.
+pub struct UnauditedStore {
+    priv inner: std.sync.Shared<UnauditedStoreInner>,
+}
+
+/// Creates an empty `UnauditedStore` with a fresh non-zero `Conn.Issuer`.
+pub fn UnauditedStore.new() -> UnauditedStore {
+    UnauditedStore {
+        inner: std.sync.Shared.new<UnauditedStoreInner>(UnauditedStoreInner {
+            issuer: Conn.Issuer.next(),
+            slots: std.sync.Mutex.new<std.SlotMap<UnauditedSlot>>(
+                std.SlotMap.new<UnauditedSlot>(),
+            ),
+        }),
+    }
+}
+
+/// Returns another owned handle to the same `UnauditedStore`, incrementing its reference count.
+pub fn UnauditedStore.share(store: UnauditedStore) -> UnauditedStore {
+    UnauditedStore { inner: std.sync.Shared.share<UnauditedStoreInner>(store.inner) }
+}
+
+/// Returns this store's `Conn.Issuer` mint and inspect capability (`Conn.mint`, `Conn.parts`,
+/// `Conn.into_parts`).
+///
+/// Because this capability can mint and inspect `Conn` handles for this store, keep
+/// `UnauditedStore` confined to the owning provider or adapter and never pass it to callers
+/// inside `provide { tls.UnauditedFromStore(store) }`.
+pub fn UnauditedStore.issuer(store: UnauditedStore) -> Conn.Issuer {
+    std.sync.Shared.with<UnauditedStoreInner, Conn.Issuer>(store.inner) { st => st.issuer }
+}
+
+/// Releases one owned handle to `store`.
+///
+/// When the last handle is released, every remaining connection is aborted and volatile-zeroed
+/// via `std.hot.box_retire_wipe`.
+pub fn UnauditedStore.release(move store: UnauditedStore) {
+    let UnauditedStore { inner } = move store
+    std.sync.Shared.release_with<UnauditedStoreInner>(move inner) { move st =>
+        let UnauditedStoreInner { issuer: _, slots } = move st
+        unaudited_shutdown(move slots)
+    }
 }
 
 /// Packs a `SlotMap.Key` (generation in high 32 bits, slot in low 32 bits) into a `Conn`.
@@ -252,12 +308,8 @@ priv fn unaudited_claim_session(
 
 /// Consumes `c` (abandoning foreign handles), removes an idle or failed slot, or marks a leased
 /// slot closing. Returns the `std.hot` box handle to retire now, or `0` when none is ready.
-priv fn unaudited_take_for_close(
-    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
-    issuer: Conn.Issuer,
-    move c: Conn,
-) -> u64 {
-    let (slot, gen) = match c.into_parts(issuer) {
+priv fn unaudited_take_for_close(store: UnauditedStore, move c: Conn) -> u64 {
+    let (slot, gen) = match c.into_parts(store.issuer()) {
         .Ok(parts) => parts
         .Err(foreign) => {
             Conn.abandon(move foreign)
@@ -265,22 +317,24 @@ priv fn unaudited_take_for_close(
         }
     }
     let .Some(key) = unaudited_key(slot, gen) else { return 0 }
-    std.sync.Mutex.with<std.SlotMap<UnauditedSlot>, u64>(state) { mut map =>
-        let remove_now = false
-        let retire_raw: u64 = 0
-        match (try map.update(key) { mut s =>
-            match s {
-                .Open { box_raw, .. } => {
-                    remove_now = true
-                    retire_raw = box_raw
+    std.sync.Shared.with<UnauditedStoreInner, u64>(store.inner) { st =>
+        std.sync.Mutex.with<std.SlotMap<UnauditedSlot>, u64>(st.slots) { mut map =>
+            let remove_now = false
+            let retire_raw: u64 = 0
+            match (try map.update(key) { mut s =>
+                match s {
+                    .Open { box_raw, .. } => {
+                        remove_now = true
+                        retire_raw = box_raw
+                    }
+                    .Failed { .. } => { remove_now = true }
+                    .Leased { box_raw, .. } => { s = .Closing { box_raw } }
+                    .Closing { .. } => ()
                 }
-                .Failed { .. } => { remove_now = true }
-                .Leased { box_raw, .. } => { s = .Closing { box_raw } }
-                .Closing { .. } => ()
-            }
-        }) { .Ok(()) | .Err(NotFound {}) => () }
-        if remove_now { let _ = map.remove(key) }
-        retire_raw
+            }) { .Ok(()) | .Err(NotFound {}) => () }
+            if remove_now { let _ = map.remove(key) }
+            retire_raw
+        }
     }
 }
 
@@ -302,8 +356,7 @@ priv fn unaudited_checked_seal_spare(head_len: u64, body_len: u64, tx_len: u64) 
 }
 
 priv fn unaudited_open_client(
-    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
-    issuer: Conn.Issuer,
+    store: UnauditedStore,
     server_name: ServerName,
     roots: std.sync.Shared<TrustStore>,
     alpn: [str],
@@ -328,18 +381,17 @@ priv fn unaudited_open_client(
             fail unaudited_internal_error(.ClientHello)
         }
     }
-    let inserted = std.sync.Mutex.with<
-        std.SlotMap<UnauditedSlot>,
-        Option<std.SlotMap.Key<UnauditedSlot>>,
-    >(state) { mut map =>
-        if map.len() >= std.u32.MAX.to_u64() {
-            .None
-        } else {
-            .Some(map.insert(.Open { box_raw, kind: .Handshake }))
+    let minted = std.sync.Shared.with<UnauditedStoreInner, Option<Conn>>(store.inner) { st =>
+        std.sync.Mutex.with<std.SlotMap<UnauditedSlot>, Option<Conn>>(st.slots) { mut map =>
+            if map.len() >= std.u32.MAX.to_u64() {
+                .None
+            } else {
+                .Some(unaudited_mint(st.issuer, map.insert(.Open { box_raw, kind: .Handshake })))
+            }
         }
     }
-    match inserted {
-        .Some(key) => unaudited_mint(issuer, key)
+    match move minted {
+        .Some(conn) => conn
         .None => {
             unaudited_retire_box(box_raw)
             fail unaudited_internal_error(.ClientHello)
@@ -347,35 +399,156 @@ priv fn unaudited_open_client(
     }
 }
 
-priv fn unaudited_query(
-    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
-    issuer: Conn.Issuer,
+priv fn unaudited_step(
+    store: UnauditedStore,
     c: Conn,
-    flag: UnauditedFlag,
-) -> bool {
-    let claimed = try unaudited_claim(state, issuer, c, .Connected)
-    let .Ok((held, entry)) = move claimed else { return false }
-    let (back, answer) = match move entry {
-        .Open { session } => {
-            let ok = match flag {
-                .Alive => session.is_alive()
-                .PeerClosed => session.peer_closed()
+    mut rx: Vec<u8>,
+    mut tx: Vec<u8>,
+) -> Step fails { Error } {
+    let out = std.sync.Shared.with<UnauditedStoreInner, Result<Step, Error>>(store.inner) { st =>
+        try {
+            let (held, entry) = unaudited_claim(st.slots, st.issuer, c, .ClientHello)?
+            let hs = match move entry {
+                .Handshaking { hs } => hs
+                .Open { session } => {
+                    unaudited_restore(st.slots, move held, .Open { session })
+                    fail unaudited_internal_error(.Connected)
+                }
             }
-            (UnauditedEntry.Open { session }, ok)
+            let rx_buf = unaudited_take_bytes(mut rx)
+            let tx_buf = unaudited_take_bytes(mut tx)
+            let res: Result<Progress, Error> = try hs.step(mut rx_buf, mut tx_buf)
+            rx = rx_buf.into_vec()
+            tx = tx_buf.into_vec()
+            match move res {
+                .Ok(.NeedMore { hs: next }) => {
+                    unaudited_restore(st.slots, move held, .Handshaking { hs: next })
+                    .Ok(.NeedMore)
+                }
+                .Ok(.Established { session, peer }) => {
+                    unaudited_restore(st.slots, move held, .Open { session })
+                    .Ok(.Established { peer })
+                }
+                .Err(err) => {
+                    unaudited_retire_failed(st.slots, move held, .Handshake)
+                    .Err(err)
+                }
+            }
+        } catch {
+            err => .Err(err)
         }
-        .Handshaking { hs } => (UnauditedEntry.Handshaking { hs }, false)
     }
-    unaudited_restore(state, move held, move back)
-    answer
+    out?
 }
 
-priv fn unaudited_close_notify(
-    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
-    issuer: Conn.Issuer,
-    move c: Conn,
+priv fn unaudited_open_record(
+    store: UnauditedStore,
+    c: Conn,
+    mut rx: Vec<u8>,
+    mut plain: Vec<u8>,
     mut tx: Vec<u8>,
-) -> bool {
-    let box_raw = unaudited_take_for_close(state, issuer, move c)
+) -> Opened fails { Error } {
+    let out = std.sync.Shared.with<UnauditedStoreInner, Result<Opened, Error>>(store.inner) { st =>
+        try {
+            let (held, session) = unaudited_claim_session(st.slots, st.issuer, c, false)?
+            let rx_buf = unaudited_take_bytes(mut rx)
+            let plain_buf = unaudited_take_bytes(mut plain)
+            let tx_buf = unaudited_take_bytes(mut tx)
+            let res: Result<Opened, Error> = try session.open(mut rx_buf, mut plain_buf, mut tx_buf)
+            rx = rx_buf.into_vec()
+            plain = plain_buf.into_vec()
+            tx = tx_buf.into_vec()
+            match res {
+                .Ok(opened) => {
+                    unaudited_restore(st.slots, move held, .Open { session })
+                    .Ok(opened)
+                }
+                .Err(err) => {
+                    unaudited_fail_session(st.slots, move held, move session)
+                    .Err(err)
+                }
+            }
+        } catch {
+            err => .Err(err)
+        }
+    }
+    out?
+}
+
+priv fn unaudited_seal_pair(
+    store: UnauditedStore,
+    c: Conn,
+    head: [u8],
+    body: [u8],
+    mut tx: Vec<u8>,
+) fails { Error } {
+    let out = std.sync.Shared.with<UnauditedStoreInner, Result<(), Error>>(store.inner) { st =>
+        try {
+            let (held, session) = unaudited_claim_session(st.slots, st.issuer, c, true)?
+            let .Some(need) = unaudited_checked_seal_spare(head.len(), body.len(), tx.len()) else {
+                unaudited_restore(st.slots, move held, .Open { session })
+                fail unaudited_internal_error(.Connected)
+            }
+            let tx_buf = unaudited_take_bytes(mut tx)
+            // `Bytes.from_vec` exposes `len` as `Bytes.cap()`, so reserve on `tx_buf` afterward.
+            if need > 0 { tx_buf.reserve(need) }
+            let res: Result<(), Error> = session.seal_pair(head, body, mut tx_buf)
+            tx = tx_buf.into_vec()
+            unaudited_finish_write(st.slots, move held, move session, move res)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+    }
+    out?
+}
+
+priv fn unaudited_update_keys(
+    store: UnauditedStore,
+    c: Conn,
+    request: UpdateRequest,
+    mut tx: Vec<u8>,
+) fails { Error } {
+    let out = std.sync.Shared.with<UnauditedStoreInner, Result<(), Error>>(store.inner) { st =>
+        try {
+            let (held, session) = unaudited_claim_session(st.slots, st.issuer, c, true)?
+            if std.u64.MAX - tx.len() < KEY_UPDATE_RECORD_LEN {
+                unaudited_restore(st.slots, move held, .Open { session })
+                fail unaudited_internal_error(.Connected)
+            }
+            let tx_buf = unaudited_take_bytes(mut tx)
+            let res: Result<(), Error> = session.update_keys(request, mut tx_buf)
+            tx = tx_buf.into_vec()
+            unaudited_finish_write(st.slots, move held, move session, move res)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+    }
+    out?
+}
+
+priv fn unaudited_query(store: UnauditedStore, c: Conn, flag: UnauditedFlag) -> bool {
+    std.sync.Shared.with<UnauditedStoreInner, bool>(store.inner) { st =>
+        let claimed = try unaudited_claim(st.slots, st.issuer, c, .Connected)
+        let .Ok((held, entry)) = move claimed else { return false }
+        let (back, answer) = match move entry {
+            .Open { session } => {
+                let ok = match flag {
+                    .Alive => session.is_alive()
+                    .PeerClosed => session.peer_closed()
+                }
+                (UnauditedEntry.Open { session }, ok)
+            }
+            .Handshaking { hs } => (UnauditedEntry.Handshaking { hs }, false)
+        }
+        unaudited_restore(st.slots, move held, move back)
+        answer
+    }
+}
+
+priv fn unaudited_close_notify(store: UnauditedStore, move c: Conn, mut tx: Vec<u8>) -> bool {
+    let box_raw = unaudited_take_for_close(store, move c)
     if box_raw == 0 { return false }
     let .Claimed(ticket) = std.hot.try_box_ticket<UnauditedEntry>(box_raw, UNAUDITED_BOX_KEY) else {
         return false
@@ -403,29 +576,21 @@ priv fn unaudited_close_notify(
     queued
 }
 
-priv fn unaudited_close(
-    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
-    issuer: Conn.Issuer,
-    move c: Conn,
-) {
-    unaudited_retire_box(unaudited_take_for_close(state, issuer, move c))
+priv fn unaudited_close(store: UnauditedStore, move c: Conn) {
+    unaudited_retire_box(unaudited_take_for_close(store, move c))
 }
 
-/// Unaudited pure-Blood TLS 1.3 `Tls` layer. Do not use in production.
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 ///
-/// Opt-in backend for development, tests, and `wasm32`, requiring no host capabilities. Each
-/// `provide { tls.Unaudited }` scope creates an isolated, mutex-guarded `std.SlotMap` with a fresh
-/// non-zero `Conn.Issuer` for slot and generation tracking, and stores each live `TlsHandshake` or
-/// `Session` in a keyed `std.hot` shared box so `std.SlotMap` holds only handle metadata. Entries
-/// are checked out across TLS operations with the mutex unlocked, and are aborted and
-/// volatile-zeroed via `std.hot.box_retire_wipe` on failure, close, and scope exit. Handles from
-/// another `provide` scope or provider are rejected without touching this scope's slots. Live
-/// connections share the process-wide `std.hot` table cap (65536 slots on native, 1024 on
-/// freestanding `wasm32`, minus reserved slot 0).
-pub layer Unaudited: Tls {
-    let issuer: Conn.Issuer = Conn.Issuer.next()
-    let state: std.sync.Mutex<std.SlotMap<UnauditedSlot>> = unaudited_state_new()
-    defer unaudited_shutdown(move state)
+/// Unaudited pure-Blood TLS 1.3 `Tls` layer borrowing an existing `UnauditedStore`.
+///
+/// Holds a shared reference to `store` for the duration of the `provide` scope without creating a
+/// new `Conn.Issuer` and without draining `store` when `provide` exits; only the last
+/// `UnauditedStore.release` drains and wipes remaining slots. Handles from any other store or
+/// provider are rejected without touching `store`.
+pub layer UnauditedFromStore(store: UnauditedStore): Tls {
+    let held: UnauditedStore = UnauditedStore.share(store)
+    defer UnauditedStore.release(move held)
 
     fn open_client(
         server_name: ServerName,
@@ -435,37 +600,11 @@ pub layer Unaudited: Tls {
         seed: [u8; 32],
         now: std.time.Timestamp,
     ) -> Conn fails { Error } {
-        unaudited_open_client(state, issuer, server_name, roots, alpn, sig_schemes, seed, now)?
+        unaudited_open_client(held, server_name, roots, alpn, sig_schemes, seed, now)?
     }
 
     fn step(c: Conn, mut rx: Vec<u8>, mut tx: Vec<u8>) -> Step fails { Error } {
-        let (held, entry) = unaudited_claim(state, issuer, c, .ClientHello)?
-        let hs = match move entry {
-            .Handshaking { hs } => hs
-            .Open { session } => {
-                unaudited_restore(state, move held, .Open { session })
-                fail unaudited_internal_error(.Connected)
-            }
-        }
-        let rx_buf = unaudited_take_bytes(mut rx)
-        let tx_buf = unaudited_take_bytes(mut tx)
-        let res: Result<Progress, Error> = try hs.step(mut rx_buf, mut tx_buf)
-        rx = rx_buf.into_vec()
-        tx = tx_buf.into_vec()
-        match move res {
-            .Ok(.NeedMore { hs: next }) => {
-                unaudited_restore(state, move held, .Handshaking { hs: next })
-                .NeedMore
-            }
-            .Ok(.Established { session, peer }) => {
-                unaudited_restore(state, move held, .Open { session })
-                .Established { peer }
-            }
-            .Err(err) => {
-                unaudited_retire_failed(state, move held, .Handshake)
-                fail err
-            }
-        }
+        unaudited_step(held, c, mut rx, mut tx)?
     }
 
     fn open_record(
@@ -474,58 +613,80 @@ pub layer Unaudited: Tls {
         mut plain: Vec<u8>,
         mut tx: Vec<u8>,
     ) -> Opened fails { Error } {
-        let (held, session) = unaudited_claim_session(state, issuer, c, false)?
-        let rx_buf = unaudited_take_bytes(mut rx)
-        let plain_buf = unaudited_take_bytes(mut plain)
-        let tx_buf = unaudited_take_bytes(mut tx)
-        let res: Result<Opened, Error> = try session.open(mut rx_buf, mut plain_buf, mut tx_buf)
-        rx = rx_buf.into_vec()
-        plain = plain_buf.into_vec()
-        tx = tx_buf.into_vec()
-        match res {
-            .Ok(opened) => {
-                unaudited_restore(state, move held, .Open { session })
-                opened
-            }
-            .Err(err) => {
-                unaudited_fail_session(state, move held, move session)
-                fail err
-            }
-        }
+        unaudited_open_record(held, c, mut rx, mut plain, mut tx)?
     }
 
     fn seal_pair(c: Conn, head: [u8], body: [u8], mut tx: Vec<u8>) fails { Error } {
-        let (held, session) = unaudited_claim_session(state, issuer, c, true)?
-        let .Some(need) = unaudited_checked_seal_spare(head.len(), body.len(), tx.len()) else {
-            unaudited_restore(state, move held, .Open { session })
-            fail unaudited_internal_error(.Connected)
-        }
-        let tx_buf = unaudited_take_bytes(mut tx)
-        // `Bytes.from_vec` exposes `len` as `Bytes.cap()`, so reserve on `tx_buf` afterward.
-        if need > 0 { tx_buf.reserve(need) }
-        let res: Result<(), Error> = session.seal_pair(head, body, mut tx_buf)
-        tx = tx_buf.into_vec()
-        unaudited_finish_write(state, move held, move session, move res)?
+        unaudited_seal_pair(held, c, head, body, mut tx)?
     }
 
     fn update_keys(c: Conn, request: UpdateRequest, mut tx: Vec<u8>) fails { Error } {
-        let (held, session) = unaudited_claim_session(state, issuer, c, true)?
-        if std.u64.MAX - tx.len() < KEY_UPDATE_RECORD_LEN {
-            unaudited_restore(state, move held, .Open { session })
-            fail unaudited_internal_error(.Connected)
-        }
-        let tx_buf = unaudited_take_bytes(mut tx)
-        let res: Result<(), Error> = session.update_keys(request, mut tx_buf)
-        tx = tx_buf.into_vec()
-        unaudited_finish_write(state, move held, move session, move res)?
+        unaudited_update_keys(held, c, request, mut tx)?
     }
 
-    fn is_alive(c: Conn) -> bool { unaudited_query(state, issuer, c, .Alive) }
-    fn peer_closed(c: Conn) -> bool { unaudited_query(state, issuer, c, .PeerClosed) }
+    fn is_alive(c: Conn) -> bool { unaudited_query(held, c, .Alive) }
+    fn peer_closed(c: Conn) -> bool { unaudited_query(held, c, .PeerClosed) }
 
     fn close_notify(move c: Conn, mut tx: Vec<u8>) -> bool {
-        unaudited_close_notify(state, issuer, move c, mut tx)
+        unaudited_close_notify(held, move c, mut tx)
     }
 
-    fn close(move c: Conn) { unaudited_close(state, issuer, move c) }
+    fn close(move c: Conn) { unaudited_close(held, move c) }
+}
+
+/// Unaudited pure-Blood TLS 1.3 `Tls` layer. Do not use in production.
+///
+/// Opt-in backend for development, tests, and `wasm32`, requiring no host capabilities. Each
+/// `provide { tls.Unaudited }` scope creates an isolated `UnauditedStore` (a mutex-guarded
+/// `std.SlotMap` with a fresh non-zero `Conn.Issuer` for slot and generation tracking) and stores
+/// each live `TlsHandshake` or `Session` in a keyed `std.hot` shared box so `std.SlotMap` holds
+/// only handle metadata. Entries are checked out across TLS operations with the mutex unlocked, and
+/// are aborted and volatile-zeroed via `std.hot.box_retire_wipe` on failure, close, and scope exit.
+/// Handles from another `provide` scope or provider are rejected without touching this scope's
+/// slots. Live connections share the process-wide `std.hot` table cap (65536 slots on native, 1024
+/// on freestanding `wasm32`, minus reserved slot 0).
+pub layer Unaudited: Tls {
+    let store: UnauditedStore = UnauditedStore.new()
+    defer UnauditedStore.release(move store)
+
+    fn open_client(
+        server_name: ServerName,
+        roots: std.sync.Shared<TrustStore>,
+        alpn: [str],
+        sig_schemes: [SigScheme],
+        seed: [u8; 32],
+        now: std.time.Timestamp,
+    ) -> Conn fails { Error } {
+        unaudited_open_client(store, server_name, roots, alpn, sig_schemes, seed, now)?
+    }
+
+    fn step(c: Conn, mut rx: Vec<u8>, mut tx: Vec<u8>) -> Step fails { Error } {
+        unaudited_step(store, c, mut rx, mut tx)?
+    }
+
+    fn open_record(
+        c: Conn,
+        mut rx: Vec<u8>,
+        mut plain: Vec<u8>,
+        mut tx: Vec<u8>,
+    ) -> Opened fails { Error } {
+        unaudited_open_record(store, c, mut rx, mut plain, mut tx)?
+    }
+
+    fn seal_pair(c: Conn, head: [u8], body: [u8], mut tx: Vec<u8>) fails { Error } {
+        unaudited_seal_pair(store, c, head, body, mut tx)?
+    }
+
+    fn update_keys(c: Conn, request: UpdateRequest, mut tx: Vec<u8>) fails { Error } {
+        unaudited_update_keys(store, c, request, mut tx)?
+    }
+
+    fn is_alive(c: Conn) -> bool { unaudited_query(store, c, .Alive) }
+    fn peer_closed(c: Conn) -> bool { unaudited_query(store, c, .PeerClosed) }
+
+    fn close_notify(move c: Conn, mut tx: Vec<u8>) -> bool {
+        unaudited_close_notify(store, move c, mut tx)
+    }
+
+    fn close(move c: Conn) { unaudited_close(store, move c) }
 }

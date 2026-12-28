@@ -38,8 +38,12 @@ typedef struct {
     LayerRequest request;
     uint32_t requested_w, requested_h;
     bool closed;
+    bool remapping;
+    uint64_t remap_retry_ns;
     char app_id[256]; // from the opening title: later titles do not rename the app
 } WaylandRegistry;
+
+#define WL_LAYER_REMAP_BACKOFF_NS 1000000000uLL
 
 static WaylandRegistry *wayland_registry(const LinuxShell *s) {
     return s->wl_reg ? wl_registry_get_user_data(s->wl_reg) : NULL;
@@ -50,7 +54,7 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
     BORROW_SHELL(s, handle);
     if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND) return 0;
     WaylandRegistry *reg = wayland_registry(s);
-    return reg && reg->surface;
+    return reg && reg->manager;
 }
 #endif
 
@@ -106,17 +110,23 @@ static uint64_t        g_wl_clip_nonce = 0uLL;
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
 
+// Caller holds g_wl_clip_mu.
+static WlClipState *wl_clip_find_locked(const LinuxShell *s) {
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        if (g_wl_clip[i].owner == s) return &g_wl_clip[i];
+    }
+    return NULL;
+}
+
 static WlClipState *wl_clip_find(const LinuxShell *s) {
     if (!s) return NULL;
     pthread_mutex_lock(&g_wl_clip_mu);
-    WlClipState *found = NULL;
-    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
-        if (g_wl_clip[i].owner == s) { found = &g_wl_clip[i]; break; }
-    }
+    WlClipState *found = wl_clip_find_locked(s);
     pthread_mutex_unlock(&g_wl_clip_mu);
     return found;
 }
 
+// Caller holds g_wl_clip_mu.
 static void wl_clip_clear_pend(WlClipState *cs) {
     free(cs->pend);
     cs->pend = NULL;
@@ -266,9 +276,13 @@ static bool wl_clip_peer_matches(
 
 // Dispatches queued wl_data_source events (send/cancelled) without blocking or reading the fd.
 static bool wl_clip_dispatch_src_pending(const LinuxShell *s) {
-    WlClipState *cs = wl_clip_find(s);
-    if (!cs || !cs->src_queue) return true;
-    return wl_display_dispatch_queue_pending(s->wl_dpy, cs->src_queue) >= 0;
+    if (!s) return true;
+    pthread_mutex_lock(&g_wl_clip_mu);
+    WlClipState *cs = wl_clip_find_locked(s);
+    struct wl_event_queue *q = cs ? cs->src_queue : NULL;
+    pthread_mutex_unlock(&g_wl_clip_mu);
+    if (!q) return true;
+    return wl_display_dispatch_queue_pending(s->wl_dpy, q) >= 0;
 }
 
 // Copies the selection directly from a same-thread sibling window whose live wl_data_source
@@ -428,12 +442,12 @@ static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_
     cs->sel_mime[0] = '\0';
     cs->sel_rank = 0;
     cs->sel_token = 0uLL;
-    wl_clip_clear_pend(cs);
     if (id) {
         cs->sel_offer = id;
         (void)wl_clip_take_pending(cs, id, cs->sel_mime, &cs->sel_rank, &cs->sel_token);
     }
     pthread_mutex_lock(&g_wl_clip_mu);
+    wl_clip_clear_pend(cs);
     if (!cs->owns_sel) {
         cs->has_local = false;
         free(cs->buf);
@@ -617,16 +631,32 @@ static bool wl_clip_flush_receive(LinuxShell *s, int read_fd) {
 static void wl_clip_ds_target(void *d, struct wl_data_source *src, const char *mime) { (void)d; (void)src; (void)mime; }
 static void wl_clip_ds_send(void *d, struct wl_data_source *src, const char *mime, int32_t fd) {
     WlClipState *cs = (WlClipState *)d;
-    if (cs && cs->src == src && cs->buf && cs->len > 0u && wl_clip_mime_rank(mime) > 0) {
-        wl_clip_write_fd(fd, cs->buf, cs->len);
+    uint8_t *snap = NULL;
+    size_t snap_len = 0u;
+    if (cs && src && fd >= 0 && wl_clip_mime_rank(mime) > 0) {
+        pthread_mutex_lock(&g_wl_clip_mu);
+        if (cs->src == src && cs->buf && cs->len > 0u) {
+            snap = malloc(cs->len);
+            if (snap) {
+                memcpy(snap, cs->buf, cs->len);
+                snap_len = cs->len;
+            }
+        }
+        pthread_mutex_unlock(&g_wl_clip_mu);
+    }
+    if (snap) {
+        wl_clip_write_fd(fd, snap, snap_len);
+        ui_linux_scrub(snap, snap_len);
+        free(snap);
     }
     if (fd >= 0) close(fd);
 }
 static void wl_clip_ds_cancelled(void *d, struct wl_data_source *src) {
     WlClipState *cs = (WlClipState *)d;
+    bool destroy = false;
     if (cs) {
         pthread_mutex_lock(&g_wl_clip_mu);
-        if (cs->src == src) {
+        if (src && cs->src == src) {
             cs->src = NULL;
             cs->owns_sel = false;
             cs->has_local = false;
@@ -634,10 +664,13 @@ static void wl_clip_ds_cancelled(void *d, struct wl_data_source *src) {
             free(cs->buf);
             cs->buf = NULL;
             cs->len = 0u;
+            destroy = true;
         }
         pthread_mutex_unlock(&g_wl_clip_mu);
+    } else if (src) {
+        destroy = true;
     }
-    if (src) wl_data_source_destroy(src);
+    if (destroy) wl_data_source_destroy(src);
 }
 static void wl_clip_ds_dnd_drop(void *d, struct wl_data_source *src) { (void)d; (void)src; }
 static void wl_clip_ds_dnd_fin(void *d, struct wl_data_source *src) { (void)d; (void)src; }
@@ -1164,11 +1197,43 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
                 height ? wayland_points(s, height) : s->h_pt);
 }
 
+static void destroy_layer(WaylandRegistry *reg) {
+    if (!reg || !reg->surface) return;
+    zwlr_layer_surface_v1_destroy(reg->surface);
+    reg->surface = NULL;
+    reg->requested_w = 0;
+    reg->requested_h = 0;
+}
+
 static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
     (void)surface;
     LinuxShell *s = data;
-    wayland_registry(s)->closed = true;
-    if (s->gpu) shell_die(s);
+    WaylandRegistry *reg = wayland_registry(s);
+    if (!reg) return;
+    bool was_configured = s->configured;
+    reg->closed = true;
+    destroy_layer(reg);
+    s->configured = false;
+    if (!s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire)) return;
+    // Keep the shell alive across output unplug/DPMS so a later show recreates the layer surface.
+    if (s->frame_cb) ui_gpu_retire_swapchain(s->gpu);
+    wayland_drop_frame(s);
+    if (s->ptr_inside) pointer_left(s);
+    if (s->focused) {
+        reset_keyboard_state(s);
+        set_focus(s, false);
+    }
+    if (s->wl_surf) {
+        wl_surface_attach(s->wl_surf, NULL, 0, 0);
+        wl_surface_commit(s->wl_surf);
+    }
+    bool was_visible = ui_shell_core_is_visible(&s->core);
+    ui_shell_core_set_visible(&s->core, false);
+    if (was_visible && was_configured && !reg->remapping) {
+        // Notify the app/Runner without treating an output close as a user-initiated EV_QUIT.
+        ui_linux_push(s, (HostEvent){ .kind = UI_EV_HIDDEN, .t_ns = mono_ns() });
+        ui_linux_wake(s);
+    }
 }
 static const struct zwlr_layer_surface_v1_listener layer_l = {
     .configure = layer_configure, .closed = layer_closed
@@ -1191,6 +1256,8 @@ static void layer_size(LinuxShell *s, WaylandRegistry *reg, bool initial) {
 static void layer_apply(LinuxShell *s, WaylandRegistry *reg) {
     const LayerRequest *r = &reg->request;
     struct zwlr_layer_surface_v1 *surface = reg->surface;
+    if (zwlr_layer_surface_v1_get_version(surface) >= ZWLR_LAYER_SURFACE_V1_SET_LAYER_SINCE_VERSION)
+        zwlr_layer_surface_v1_set_layer(surface, r->layer);
     zwlr_layer_surface_v1_set_anchor(surface, r->anchors);
     layer_size(s, reg, true);
     zwlr_layer_surface_v1_set_margin(surface, r->top, r->right, r->bottom, r->left);
@@ -1202,10 +1269,35 @@ static void layer_apply(LinuxShell *s, WaylandRegistry *reg) {
     zwlr_layer_surface_v1_set_keyboard_interactivity(surface, keyboard);
 }
 
+// Gives the bufferless surface its layer-shell role object; the caller commits.
+static bool create_layer(LinuxShell *s, WaylandRegistry *reg) {
+    uint32_t index = reg->request.output;
+    struct wl_output *output = index < s->out_n ? s->wl_out[index] : NULL;
+    reg->closed = false;
+    reg->surface = zwlr_layer_shell_v1_get_layer_surface(reg->manager, s->wl_surf,
+        output, reg->request.layer, reg->app_id);
+    if (!reg->surface || zwlr_layer_surface_v1_add_listener(reg->surface, &layer_l, s) < 0) {
+        destroy_layer(reg);
+        return false;
+    }
+    layer_apply(s, reg);
+    return true;
+}
+
+static void apply_empty_input_region(LinuxShell *s) {
+    if (!s->ignores_mouse || !s->wl_comp || !s->wl_surf) return;
+    struct wl_region *empty = wl_compositor_create_region(s->wl_comp);
+    if (empty) {
+        wl_surface_set_input_region(s->wl_surf, empty);
+        wl_region_destroy(empty);
+    }
+}
+
 static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
     WaylandRegistry *state = d;
     LinuxShell *s = state->shell;
-    if (s->is_panel && !state->manager && strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+    // Freeze role before s->wl_surf exists; Wayland forbids changing a surface's role.
+    if (s->is_panel && !s->wl_surf && !state->manager && strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         state->manager = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4u ? ver : 4u);
     } else if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
         uint32_t bind_ver = ver < 4u ? ver : 4u;
@@ -1241,6 +1333,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
             wl_clip_ensure_device(s);
         }
     } else if (strcmp(iface, wl_output_interface.name) == 0 && ver >= 2u) {
+        state->remap_retry_ns = 0uLL;
         uint32_t i = 0;
         while (i < s->out_n && s->wl_out[i]) i++;
         struct wl_output *out = i < MAX_OUTPUTS ? wl_registry_bind(reg, name, &wl_output_interface, ver < 3u ? ver : 3u) : NULL;
@@ -1335,7 +1428,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
 #endif
     WaylandRegistry *reg = wayland_registry(s);
-    if (reg && reg->surface) zwlr_layer_surface_v1_destroy(reg->surface);
+    destroy_layer(reg);
     if (reg && reg->manager) {
         if (zwlr_layer_shell_v1_get_version(reg->manager) >= ZWLR_LAYER_SHELL_V1_DESTROY_SINCE_VERSION)
             zwlr_layer_shell_v1_destroy(reg->manager);
@@ -1411,12 +1504,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
             .keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND,
             .output = UINT32_MAX,
         };
-        uint32_t index = reg->request.output;
-        struct wl_output *output = index < s->out_n ? s->wl_out[index] : NULL;
-        reg->surface = zwlr_layer_shell_v1_get_layer_surface(reg->manager, s->wl_surf,
-            output, reg->request.layer, reg->app_id);
-        if (!reg->surface || zwlr_layer_surface_v1_add_listener(reg->surface, &layer_l, s) < 0) goto fail;
-        layer_apply(s, reg);
+        if (!create_layer(s, reg)) goto fail;
     } else if (!create_toplevel(s, reg->app_id)) {
         goto fail;
     }
@@ -1426,13 +1514,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
         if (s->ti) zwp_text_input_v3_add_listener(s->ti, &ti_l, s);
     }
 #endif
-    if (s->ignores_mouse) {
-        struct wl_region *empty = wl_compositor_create_region(s->wl_comp);
-        if (empty) {
-            wl_surface_set_input_region(s->wl_surf, empty);
-            wl_region_destroy(empty);
-        }
-    }
+    apply_empty_input_region(s);
     wl_surface_commit(s->wl_surf);
     for (int i = 0; i < 50 && !s->configured; i++) {
         if (wl_display_roundtrip(s->wl_dpy) < 0 || reg->closed) goto fail;
@@ -1565,9 +1647,15 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
     return !s->frame_cb && !atomic_load_explicit(&s->dead, memory_order_acquire) && !ui_shell_core_is_closing(&s->core);
 }
 
+UI_LINUX_INTERNAL void wayland_clear_remap_backoff(LinuxShell *s) {
+    WaylandRegistry *reg = wayland_registry(s);
+    if (reg) reg->remap_retry_ns = 0uLL;
+}
+
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
     WaylandRegistry *reg = wayland_registry(s);
     if (!ui_shell_core_is_visible(&s->core)) {
+        if (reg) reg->remap_retry_ns = 0uLL;
         // Let the last presentation finish before unmapping. Otherwise the
         // Vulkan FIFO can wait forever for its frame callback on remap.
         // A window no output shows gets no callback: its swapchain cannot be used again.
@@ -1575,29 +1663,54 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         if (s->dead) return 0;
         wayland_drop_frame(s);
         if (s->ptr_inside) pointer_left(s);
-        // Unmapping resets the toplevel and voids any configure still on its way: acking one would
-        // be a fatal error, so drop the object it is addressed to. Showing makes a new one.
+        if (s->focused && ((reg && reg->surface) || s->xdg_top)) {
+            reset_keyboard_state(s);
+            set_focus(s, false);
+        }
+        // Unmapping resets the role object and voids any configure still on its way: acking one
+        // would be a fatal error, so drop the object it is addressed to. Showing makes a new one.
+        destroy_layer(reg);
         destroy_toplevel(s);
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
         if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
         s->configured = false;
     } else if (!s->configured) {
-        // Unmapping resets all layer state and hiding destroyed the toplevel. Replay the one or
-        // recreate the other before the empty remap commit.
+        // Unmapping resets all layer state and hiding destroyed the toplevel (or layer surface).
+        // Replay or recreate the role object and input region before the empty remap commit.
         if (!reg) goto fail;
-        if (reg->surface) layer_apply(s, reg);
-        else if (!create_toplevel(s, reg->app_id)) goto fail;
+        // Avoid a delete_id wakeup busy-loop when the compositor immediately closes layer remaps.
+        if (reg->manager && reg->remap_retry_ns != 0uLL && mono_ns() < reg->remap_retry_ns) {
+            ui_shell_core_set_visible(&s->core, false);
+            return 0;
+        }
+        reg->remapping = true;
+        if (reg->manager) {
+            if (!create_layer(s, reg)) goto fail;
+        } else if (!create_toplevel(s, reg->app_id)) {
+            goto fail;
+        }
+        apply_empty_input_region(s);
         wl_surface_commit(s->wl_surf);
         for (int i = 0; i < 50 && !s->configured; i++) {
             if (wl_display_roundtrip(s->wl_dpy) < 0 ||
                 !wl_clip_dispatch_src_pending(s) || s->dead) { shell_die(s); goto fail; }
+            if (reg->manager && reg->closed) goto fail;
         }
         if (!s->configured) goto fail;
+        reg->remapping = false;
+        reg->remap_retry_ns = 0uLL;
     }
     return 1;
 fail:
     ui_shell_core_set_visible(&s->core, false);
+    if (reg) {
+        reg->remapping = false;
+        if (reg->manager) {
+            destroy_layer(reg);
+            if (!s->dead) reg->remap_retry_ns = mono_ns() + WL_LAYER_REMAP_BACKOFF_NS;
+        }
+    }
     destroy_toplevel(s);
     if (!s->dead && s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
     return 0;
@@ -1705,8 +1818,8 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t 
         cs->src_token = 0uLL;
         struct wl_data_source *old_src = cs->src;
         cs->src = NULL;
-        pthread_mutex_unlock(&g_wl_clip_mu);
         wl_clip_clear_pend(cs);
+        pthread_mutex_unlock(&g_wl_clip_mu);
         bool submitted = false;
         if (cs->dev && cs->has_serial) {
             wl_data_device_set_selection(cs->dev, NULL, cs->last_serial);
@@ -1721,54 +1834,77 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t 
             shell_die(s);
             return 0uLL;
         }
+        pthread_mutex_lock(&g_wl_clip_mu);
         cs->has_local = true;
+        pthread_mutex_unlock(&g_wl_clip_mu);
         return 1uLL;
     }
-    if (cs->mgr && cs->dev && cs->has_serial && !cs->src_queue) {
-        struct wl_event_queue *q = wl_display_create_queue(s->wl_dpy);
-        if (!q) return 0uLL;
+    struct wl_event_queue *src_q = NULL;
+    if (cs->mgr && cs->dev && cs->has_serial) {
         pthread_mutex_lock(&g_wl_clip_mu);
-        cs->src_queue = q;
+        src_q = cs->src_queue;
         pthread_mutex_unlock(&g_wl_clip_mu);
+        if (!src_q) {
+            struct wl_event_queue *q = wl_display_create_queue(s->wl_dpy);
+            if (!q) return 0uLL;
+            pthread_mutex_lock(&g_wl_clip_mu);
+            if (!cs->src_queue) {
+                cs->src_queue = q;
+                src_q = q;
+                q = NULL;
+            } else {
+                src_q = cs->src_queue;
+            }
+            pthread_mutex_unlock(&g_wl_clip_mu);
+            if (q) wl_event_queue_destroy(q);
+        }
     }
     uint8_t *dup = malloc(nbytes);
     if (!dup) return 0uLL;
     memcpy(dup, text, nbytes);
+    struct wl_data_source *nsrc = NULL;
+    uint64_t tok = 0uLL;
+    if (src_q) {
+        nsrc = wl_data_device_manager_create_data_source(cs->mgr);
+        if (!nsrc) {
+            ui_linux_scrub(dup, nbytes);
+            free(dup);
+            return 0uLL;
+        }
+        wl_proxy_set_queue((struct wl_proxy *)nsrc, src_q);
+        uint64_t nonce = wl_clip_process_nonce();
+        // Bound the marker MIME to the window slot (1..UI_MAX_WINDOWS) so repeated copies do
+        // not intern an unbounded number of XWayland atoms; owns_sel gates live ownership
+        // (a write rejected for a stale last_serial is not distinguished per source).
+        tok = (uint64_t)(cs - g_wl_clip) + 1uLL;
+        char marker[WL_CLIP_SELF_CAP];
+        int mn = snprintf(marker, sizeof(marker), WL_CLIP_SELF_PREFIX "%lx-%llx-%llx",
+                          (unsigned long)getpid(), (unsigned long long)nonce,
+                          (unsigned long long)tok);
+        wl_data_source_add_listener(nsrc, &wl_clip_ds_l, cs);
+        wl_data_source_offer(nsrc, "text/plain;charset=utf-8");
+        wl_data_source_offer(nsrc, "UTF8_STRING");
+        wl_data_source_offer(nsrc, "text/plain");
+        if (mn > 0 && (size_t)mn < sizeof(marker)) wl_data_source_offer(nsrc, marker);
+    }
+    struct wl_data_source *old = NULL;
     pthread_mutex_lock(&g_wl_clip_mu);
     free(cs->buf);
     cs->buf = dup;
     cs->len = nbytes;
     cs->has_local = true;
-    pthread_mutex_unlock(&g_wl_clip_mu);
     wl_clip_clear_pend(cs);
-    if (cs->mgr && cs->dev && cs->has_serial) {
-        struct wl_data_source *nsrc = wl_data_device_manager_create_data_source(cs->mgr);
-        if (nsrc) {
-            wl_proxy_set_queue((struct wl_proxy *)nsrc, cs->src_queue);
-            uint64_t nonce = wl_clip_process_nonce();
-            // Bound the marker MIME to the window slot (1..UI_MAX_WINDOWS) so repeated copies do
-            // not intern an unbounded number of XWayland atoms; owns_sel gates live ownership
-            // (a write rejected for a stale last_serial is not distinguished per source).
-            uint64_t tok = (uint64_t)(cs - g_wl_clip) + 1uLL;
-            char marker[WL_CLIP_SELF_CAP];
-            int mn = snprintf(marker, sizeof(marker), WL_CLIP_SELF_PREFIX "%lx-%llx-%llx",
-                              (unsigned long)getpid(), (unsigned long long)nonce,
-                              (unsigned long long)tok);
-            wl_data_source_add_listener(nsrc, &wl_clip_ds_l, cs);
-            wl_data_source_offer(nsrc, "text/plain;charset=utf-8");
-            wl_data_source_offer(nsrc, "UTF8_STRING");
-            wl_data_source_offer(nsrc, "text/plain");
-            if (mn > 0 && (size_t)mn < sizeof(marker)) wl_data_source_offer(nsrc, marker);
-            pthread_mutex_lock(&g_wl_clip_mu);
-            struct wl_data_source *old = cs->src;
-            cs->src = nsrc;
-            cs->src_token = tok;
-            cs->owns_sel = true;
-            pthread_mutex_unlock(&g_wl_clip_mu);
-            wl_data_device_set_selection(cs->dev, nsrc, cs->last_serial);
-            if (old) wl_data_source_destroy(old);
-            if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
-        }
+    if (nsrc) {
+        old = cs->src;
+        cs->src = nsrc;
+        cs->src_token = tok;
+        cs->owns_sel = true;
+    }
+    pthread_mutex_unlock(&g_wl_clip_mu);
+    if (nsrc) {
+        wl_data_device_set_selection(cs->dev, nsrc, cs->last_serial);
+        if (old) wl_data_source_destroy(old);
+        if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
     }
     return 1uLL;
 }
@@ -1784,14 +1920,21 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, u
         shell_die(s);
         return 0uLL;
     }
-    if (cs->owns_sel || cs->has_local) return wl_clip_copy_out(cs->buf, cs->len, out, cap);
+    pthread_mutex_lock(&g_wl_clip_mu);
+    if (cs->owns_sel || cs->has_local) {
+        uint64_t ret = wl_clip_copy_out(cs->buf, cs->len, out, cap);
+        pthread_mutex_unlock(&g_wl_clip_mu);
+        return ret;
+    }
     if (out && cap > 0uLL && cs->pend && cs->pend_len > 0u) {
         bool fresh = (mono_ns() - cs->pend_ns) <= WL_CLIP_PEND_TTL_NS;
         uint64_t ret = fresh ? wl_clip_copy_out(cs->pend, cs->pend_len, out, cap) : 0uLL;
         wl_clip_clear_pend(cs);
+        pthread_mutex_unlock(&g_wl_clip_mu);
         if (fresh) return ret;
-    } else if (cs->pend) {
-        wl_clip_clear_pend(cs);
+    } else {
+        if (cs->pend) wl_clip_clear_pend(cs);
+        pthread_mutex_unlock(&g_wl_clip_mu);
     }
     if (!cs->sel_offer || cs->sel_mime[0] == '\0') return 0uLL;
     if (cs->sel_token != 0uLL) {
@@ -1818,9 +1961,17 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, u
         return 0uLL;
     }
     if (!out || cap == 0uLL) {
-        cs->pend = tmp;
-        cs->pend_len = got_len;
-        cs->pend_ns = mono_ns();
+        uint64_t now = mono_ns();
+        pthread_mutex_lock(&g_wl_clip_mu);
+        wl_clip_clear_pend(cs);
+        if (!cs->owns_sel && !cs->has_local) {
+            cs->pend = tmp;
+            cs->pend_len = got_len;
+            cs->pend_ns = now;
+            tmp = NULL;
+        }
+        pthread_mutex_unlock(&g_wl_clip_mu);
+        free(tmp);
         return (uint64_t)got_len;
     }
     uint64_t ret = wl_clip_copy_out(tmp, got_len, out, cap);

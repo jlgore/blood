@@ -187,7 +187,42 @@ priv fn validate_mark_enqueue(
 }
 
 @derive(Copy)
-priv enum ValidateChildKind { Array, Object }
+priv enum ValidateChildKind { SchemaArray, SchemaMap, Dependencies }
+
+priv fn cursor_is_str_array(c: std.json.Cursor) -> bool {
+    try {
+        if !(c.kind()? is .Array) { return false }
+        let it = c
+        while it.next_elem()? is .Some(el) {
+            if !(el.kind()? is .Str) { return false }
+        }
+        true
+    } catch { std.json.Bad => false }
+}
+
+priv fn validate_keyword_shape(
+    ks: str,
+    val: std.json.Cursor,
+    vk: std.json.Kind,
+    dialect: u32,
+) -> bool {
+    if ks == "type" { return parse_type_keyword_bits(val) is .Some(_) }
+    if ks == "enum" { return vk is .Array }
+    if ks == "pattern" { return vk is .Str }
+    if ks == "format" { return dialect == DIALECT_RFC8259 || (vk is .Str) }
+    if ks == "required" { return cursor_is_str_array(val) }
+    if ks == "dependentRequired" {
+        if !(vk is .Object) { return false }
+        return try {
+            let it = val
+            while it.next_field()? is .Some(df) {
+                if !cursor_is_str_array(df.value) { return false }
+            }
+            true
+        } catch { std.json.Bad => false }
+    }
+    true
+}
 
 priv fn validate_enqueue_children(
     root_raw: [u8],
@@ -203,14 +238,27 @@ priv fn validate_enqueue_children(
         let it = std.json.Cursor.new(root_raw[span_s..span_e])
         let cnt: u64 = 0
         loop {
-            let (vlen, is_obj) = if kind is .Array {
-                let .Some(el) = it.next_elem()? else { break }
-                let eraw = el.raw()?
-                (eraw.len(), eraw.len() > 0 && eraw[0] == '{')
-            } else {
-                let .Some(mf) = it.next_field()? else { break }
-                let mraw = mf.value.raw()?
-                (mraw.len(), mraw.len() > 0 && mraw[0] == '{')
+            let (vlen, is_obj) = match kind {
+                .SchemaArray => {
+                    let .Some(el) = it.next_elem()? else { break }
+                    let eraw = el.raw()?
+                    if eraw.len() == 0 { return .None }
+                    let b0 = eraw[0]
+                    if b0 != '{' && b0 != 't' && b0 != 'f' { return .None }
+                    (eraw.len(), b0 == '{')
+                }
+                .SchemaMap | .Dependencies => {
+                    let .Some(mf) = it.next_field()? else { break }
+                    let mraw = mf.value.raw()?
+                    if mraw.len() == 0 { return .None }
+                    let b0 = mraw[0]
+                    if (kind is .Dependencies) && b0 == '[' {
+                        if !cursor_is_str_array(std.json.Cursor.new(mraw)) { return .None }
+                    } else if b0 != '{' && b0 != 't' && b0 != 'f' {
+                        return .None
+                    }
+                    (mraw.len(), b0 == '{')
+                }
             }
             cnt += 1
             if is_obj {
@@ -231,14 +279,19 @@ priv fn validate_enqueue_children(
 /// `additionalItems`, `additionalProperties`, `contains`, `propertyNames`,
 /// `unevaluatedProperties`, `unevaluatedItems`, `properties`, `patternProperties`,
 /// `dependentSchemas`, `dependencies` (object values only), and single-hop `$$ref` targets
-/// (via `find_json_pointer_span`). Skips `const`, `enum`, annotations, and unreferenced
+/// (via `resolve_json_pointer_span`). Skips `const`, `enum`, annotations, and unreferenced
 /// `$$defs`/`definitions`. Each object byte offset is visited at most once (bitset-memoized),
 /// preventing recursion-depth overflow on deep trees and exponential blowup on DAGs/cycles.
 /// Marks `ERR_SYNTAX` if `root_cur.raw()` fails to parse; marks `ERR_SCHEMA_UNSUPPORTED` on
 /// duplicate/non-array/empty `allOf`/`oneOf`/`anyOf`, duplicate/non-string/unresolvable `$$ref`,
-/// non-schema `$$ref` target (neither object nor boolean), or JSON parse failure inside a
-/// reachable object.
+/// non-schema `$$ref` target or child subschema (neither object nor boolean), invalid `type`,
+/// wrong-typed structural keywords (`enum`, `pattern`, non-RFC8259 `format`, `required`,
+/// `dependentRequired`, `dependencies`, `prefixItems`, `items`, and subschema/map keywords), or
+/// JSON parse failure inside a reachable object.
+/// Replaces and populates `b.ptr_index` for `root_cur` without restoring it; nested callers must
+/// enter via `enter_schema_root` to save and restore an outer root's index.
 priv fn validate_schema_tree(root_cur: std.json.Cursor, mut b: Builder) -> bool {
+    b.ptr_index = new_json_pointer_index()
     let raw_opt: Option<[u8]> = try { .Some(root_cur.raw()?) } catch { std.json.Bad { .. } => .None };
     let .Some(root_raw) = raw_opt else { mark_err(mut b, ERR_SYNTAX); return false };
     let n_bytes: u64 = root_raw.len();
@@ -261,37 +314,35 @@ priv fn validate_schema_tree(root_cur: std.json.Cursor, mut b: Builder) -> bool 
             let it = std.json.Cursor.new(root_raw[s_off..e_off])
             let seen_kw: u8 = 0
             loop {
-                let (ks, vtag, vlen, rstr): (str, u8, u64, str) = match it.next_field()? {
+                let (ks, vk, vlen, rstr, shape_ok): (str, std.json.Kind, u64, str, bool) = match it.next_field()? {
                     .None => break true,
                     .Some(f) => {
                         let k0 = f.key_str()?
-                        let vt: u8 = match f.value.kind()? {
-                            .Object => 1,
-                            .Array => 2,
-                            .Str => 3,
-                            .Null | .Bool | .Number => 0,
-                        }
-                        let vl = if vt == 1 || vt == 2 { f.value.raw()?.len() } else { 0 }
-                        let rs = if k0 == "$$ref" && vt == 3 { f.value.as_str()? } else { "" }
-                        (k0, vt, vl, rs)
+                        let k1 = f.value.kind()?
+                        let sok = validate_keyword_shape(k0, f.value, k1, b.dialect)
+                        let vl = if sok && (k1 is .Object || k1 is .Array) { f.value.raw()?.len() } else { 0 }
+                        let rs = if k0 == "$$ref" && (k1 is .Str) { f.value.as_str()? } else { "" }
+                        (k0, k1, vl, rs, sok)
                     }
                 }
+                if !shape_ok { break false }
                 let rel_end = it.offset()
                 if rel_end < vlen { break false }
                 let ce = s_off + rel_end
                 let cs = ce - vlen
-                if ks == "allOf" || ks == "oneOf" || ks == "anyOf" {
-                    let bit: u8 = if ks == "allOf" { 1 } else if ks == "oneOf" { 2 } else { 4 }
-                    if vtag != 2 || (seen_kw & bit) != 0 { break false }
+                if applicator_bit(ks) is .Some(bit) {
+                    if !(vk is .Array) || (seen_kw & bit) != 0 { break false }
                     seen_kw = seen_kw | bit
                     let .Some(ecnt) = validate_enqueue_children(
-                        root_raw, cs, ce, .Array, mut visited, mut work_s, mut work_e,
+                        root_raw, cs, ce, .SchemaArray, mut visited, mut work_s, mut work_e,
                     ) else { break false }
                     if ecnt == 0 { break false }
                 } else if ks == "$$ref" {
-                    if vtag != 3 || (seen_kw & 8) != 0 { break false }
-                    seen_kw = seen_kw | 8
-                    let .Some((ts, te)) = find_json_pointer_span(root_raw, rstr) else {
+                    if !(vk is .Str) || (seen_kw & APP_BIT_REF) != 0 { break false }
+                    seen_kw = seen_kw | APP_BIT_REF
+                    let .Some((ts, te)) = resolve_json_pointer_span(
+                        mut b.ptr_index, root_raw, rstr,
+                    ) else {
                         break false
                     }
                     if ts >= n_bytes { break false }
@@ -302,24 +353,30 @@ priv fn validate_schema_tree(root_cur: std.json.Cursor, mut b: Builder) -> bool 
                         break false
                     }
                 } else if ks == "prefixItems" || ks == "items" {
-                    if vtag == 2 {
+                    if vk is .Array {
                         if validate_enqueue_children(
-                            root_raw, cs, ce, .Array, mut visited, mut work_s, mut work_e,
+                            root_raw, cs, ce, .SchemaArray, mut visited, mut work_s, mut work_e,
                         ) is .None { break false }
-                    } else if ks == "items" && vtag == 1 {
+                    } else if ks == "items" && (vk is .Object) {
                         validate_mark_enqueue(cs, ce, n_bytes, mut visited, mut work_s, mut work_e)
+                    } else if !(ks == "items" && (vk is .Bool)) {
+                        break false
                     }
                 } else if ks == "not" || ks == "if" || ks == "then" || ks == "else"
                     || ks == "additionalItems" || ks == "additionalProperties"
                     || ks == "contains" || ks == "propertyNames"
                     || ks == "unevaluatedProperties" || ks == "unevaluatedItems" {
-                    if vtag == 1 {
+                    if vk is .Object {
                         validate_mark_enqueue(cs, ce, n_bytes, mut visited, mut work_s, mut work_e)
+                    } else if !(vk is .Bool) {
+                        break false
                     }
                 } else if ks == "properties" || ks == "patternProperties"
                     || ks == "dependentSchemas" || ks == "dependencies" {
-                    if vtag == 1 && validate_enqueue_children(
-                        root_raw, cs, ce, .Object, mut visited, mut work_s, mut work_e,
+                    if !(vk is .Object) { break false }
+                    let ck: ValidateChildKind = if ks == "dependencies" { .Dependencies } else { .SchemaMap }
+                    if validate_enqueue_children(
+                        root_raw, cs, ce, ck, mut visited, mut work_s, mut work_e,
                     ) is .None { break false }
                 }
             }

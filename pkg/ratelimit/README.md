@@ -23,7 +23,15 @@ if lim.allow(now_ns) {
 
 match lim.check_n(now_ns, 4) {
     .Allowed => { /* consumed 4 tokens */ },
-    .Denied { retry_after_ns } => { /* retry at now_ns + retry_after_ns */ },
+    .Denied { retry_after_ns } => {
+        // Overflow-safe ceiling to HTTP Retry-After seconds (safe for 0 and std.u64.MAX).
+        let retry_after_s = if retry_after_ns == 0 {
+            0
+        } else {
+            (retry_after_ns - 1) / ratelimit.NS_PER_SEC + 1
+        }
+        // retry at max(now_ns, last_ns) + retry_after_ns (see Semantics below)
+    },
     .ExceedsBurst => { /* weight > burst or depleted zero-rate bucket */ },
 }
 
@@ -38,7 +46,13 @@ match lim.reserve_n(now_ns, 2, 50 * ratelimit.NS_PER_MS) {
 
 ## Semantics, Precision & Limitations
 
-- **Explicit timestamps (`u64` nanoseconds):** No hidden ambient clock or OS syscalls. Backwards timestamps (`now_ns < last_ns`) never trap, underflow, or refund tokens.
+- **Explicit timestamps (`u64` nanoseconds):** No hidden ambient clock or OS syscalls. Backwards
+  timestamps (`now_ns < last_ns`) never trap, underflow, or refund tokens. On a backwards `now_ns`,
+  `retry_after_ns` is measured from `max(now_ns, last_ns)` in `Limiter`, `KeyedLimiter`, and
+  `ShardedKeyedLimiter` overflow-map entries (where `last_ns` is the bucket's latest recorded
+  timestamp; denials do not advance it, and migrating a key from the fast table, including on a
+  denied reservation, initializes `last_ns` to `0`), from `max(now_ns, origin_ns)` in
+  `AtomicLimiter`, and from `now_ns` on `ShardedKeyedLimiter` lock-free fast-table hits.
 - **Overflow safety:** `Limiter` and `KeyedLimiter` use exact 128-bit rational nanosecond arithmetic (`RatTime`) with zero floats across the full `u64` range of `tokens`, `period_ns`, `burst`, `weight`, `now_ns`, and `max_wait_ns`.
 - **`AtomicLimiter` precision & horizon:**
   - Exact for `Rate.unlimited()`, `Rate.zero()`, every `1 / tau_ns` rate, and reduced rational rates with numerator `<= 1024` whose `burst * period_ns` fits in `u64`.

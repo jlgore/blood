@@ -126,25 +126,43 @@ priv fn winp_on_cancelled_read_packet(mut p: WinReadPipe, mut out: std.Vec<u8>, 
     }
 }
 
-/// Cancels an in-flight overlapped read on `stream` and drains its IOCP completion up to
-/// `WINP_STUCK_REAP_MS` without closing the pipe on `ERROR_OPERATION_ABORTED`, preserving any bytes
-/// that completed before `CancelIoEx` took effect. If the completion cannot be confirmed, closes
-/// the handle via [[winp_finalize_cancelled_read_pipe]] while leaving the pinned block allocated.
-priv fn winp_cancel_and_drain_read(
+@derive(Copy)
+priv enum PipeDrainTarget {
+    Stdout,
+    Stderr,
+    Stdin,
+}
+
+priv fn pipe_drain_state(wp: WinPipeChild, target: PipeDrainTarget) -> (bool, u64, u64) {
+    match target {
+        .Stdout => (wp.child.out_pipe.in_flight, wp.child.out_pipe.handle, wp.child.out_pipe.block),
+        .Stderr => (wp.child.err_pipe.in_flight, wp.child.err_pipe.handle, wp.child.err_pipe.block),
+        .Stdin => (wp.stdin_pipe.in_flight, wp.stdin_pipe.handle, wp.stdin_pipe.block),
+    }
+}
+
+priv fn finalize_stuck_drain_pipe(mut wp: WinPipeChild, target: PipeDrainTarget) {
+    match target {
+        .Stdout => winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe),
+        .Stderr => winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe),
+        .Stdin => winp_finalize_write_pipe(mut wp.stdin_pipe),
+    }
+}
+
+/// Cancels an in-flight overlapped read or `stdin` write on `target` and drains its IOCP completion
+/// up to `WINP_STUCK_REAP_MS`, buffering concurrent `stdout`/`stderr` completions and job exit
+/// notifications. Cancelled reads keep the pipe open on `ERROR_OPERATION_ABORTED` and preserve
+/// bytes completed before `CancelIoEx` took effect. If the completion cannot be confirmed before
+/// the bound or on IOCP failure, closes the handle via [[winp_finalize_cancelled_read_pipe]] or
+/// [[winp_finalize_write_pipe]] while leaving the pinned `OVERLAPPED` block allocated.
+priv fn cancel_and_drain_pipe(
     mut wp: WinPipeChild,
-    stream: PipeStream,
+    target: PipeDrainTarget,
     program: str,
     mut out_bytes: std.Vec<u8>,
     mut err_bytes: std.Vec<u8>,
 ) {
-    let target_key: u64 = match stream {
-        PipeStream.Stdout => 0u64,
-        PipeStream.Stderr => 1u64,
-    }
-    let (in_flight, handle, block): (bool, u64, u64) = match stream {
-        PipeStream.Stdout => (wp.child.out_pipe.in_flight, wp.child.out_pipe.handle, wp.child.out_pipe.block),
-        PipeStream.Stderr => (wp.child.err_pipe.in_flight, wp.child.err_pipe.handle, wp.child.err_pipe.block),
-    }
+    let (in_flight, handle, block) = pipe_drain_state(wp, target)
     if !in_flight {
         return
     }
@@ -152,20 +170,12 @@ priv fn winp_cancel_and_drain_read(
         let _ = winp_cancel_io_ex(handle, block)
     }
     if wp.iocp == 0u64 || wp.entries_ptr == 0u64 {
-        match stream {
-            PipeStream.Stdout => winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe),
-            PipeStream.Stderr => winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe),
-        }
+        finalize_stuck_drain_pipe(mut wp, target)
         return
     }
     let drain_end: u64 = pipe_deadline_from(std.rt.monotonic_ns(), WINP_STUCK_REAP_MS.to_u64() * 1_000_000u64)
     let polled: bool = false
-    loop {
-        let still_in_flight: bool = match stream {
-            PipeStream.Stdout => wp.child.out_pipe.in_flight,
-            PipeStream.Stderr => wp.child.err_pipe.in_flight,
-        }
-        if !still_in_flight { break }
+    while pipe_drain_state(wp, target).0 {
         let rem: i32 = std.os.remaining_ms(drain_end, std.rt.monotonic_ns())
         let raw_ms: u32 = if !polled {
             0u32
@@ -194,15 +204,18 @@ priv fn winp_cancel_and_drain_read(
         for k: u64 in 0u64..dr.to_u64() {
             let off: u64 = k * WINP_OV_BYTES
             let key: u64 = winp_rt_load_u64(wp.entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
-            if key == target_key {
-                match stream {
-                    PipeStream.Stdout => winp_on_cancelled_read_packet(mut wp.child.out_pipe, mut out_bytes, program),
-                    PipeStream.Stderr => winp_on_cancelled_read_packet(mut wp.child.err_pipe, mut err_bytes, program),
+            if key == 0u64 {
+                if target is .Stdout {
+                    winp_on_cancelled_read_packet(mut wp.child.out_pipe, mut out_bytes, program)
+                } else {
+                    winp_drain_read_quiet(mut wp.child.out_pipe, mut out_bytes, program)
                 }
-            } else if key == 0u64 {
-                winp_drain_read_quiet(mut wp.child.out_pipe, mut out_bytes, program)
             } else if key == 1u64 {
-                winp_drain_read_quiet(mut wp.child.err_pipe, mut err_bytes, program)
+                if target is .Stderr {
+                    winp_on_cancelled_read_packet(mut wp.child.err_pipe, mut err_bytes, program)
+                } else {
+                    winp_drain_read_quiet(mut wp.child.err_pipe, mut err_bytes, program)
+                }
             } else if key == 2u64 {
                 winp_on_job_notification(mut wp.child, wp.entries_ptr, off)
             } else if key == 3u64 {
@@ -210,82 +223,25 @@ priv fn winp_cancel_and_drain_read(
             }
         }
     }
-    match stream {
-        PipeStream.Stdout => if wp.child.out_pipe.in_flight {
-            winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe)
-        },
-        PipeStream.Stderr => if wp.child.err_pipe.in_flight {
-            winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe)
-        },
+    if pipe_drain_state(wp, target).0 {
+        finalize_stuck_drain_pipe(mut wp, target)
     }
 }
 
-/// Cancels an in-flight overlapped `stdin` write and drains its IOCP completion up to
-/// `WINP_STUCK_REAP_MS`, buffering concurrent `stdout`/`stderr` completions and job exit
-/// notifications. If the completion cannot be confirmed before the bound or on IOCP failure,
-/// finalizes the write pipe via [[winp_finalize_write_pipe]] so its handle is closed immediately
-/// while the pinned `OVERLAPPED` block stays allocated until the kernel releases it.
-priv fn winp_cancel_and_drain_write(
+/// Cancels an in-flight overlapped read on `stream` and drains its IOCP completion via
+/// [[cancel_and_drain_pipe]].
+priv fn winp_cancel_and_drain_read(
     mut wp: WinPipeChild,
+    stream: PipeStream,
     program: str,
     mut out_bytes: std.Vec<u8>,
     mut err_bytes: std.Vec<u8>,
 ) {
-    if !wp.stdin_pipe.in_flight {
-        return
+    let target: PipeDrainTarget = match stream {
+        .Stdout => .Stdout,
+        .Stderr => .Stderr,
     }
-    if wp.stdin_pipe.handle != 0u64 && wp.stdin_pipe.block != 0u64 {
-        let _ = winp_cancel_io_ex(wp.stdin_pipe.handle, wp.stdin_pipe.block)
-    }
-    if wp.iocp == 0u64 || wp.entries_ptr == 0u64 {
-        winp_finalize_write_pipe(mut wp.stdin_pipe)
-        return
-    }
-    let drain_end: u64 = pipe_deadline_from(std.rt.monotonic_ns(), WINP_STUCK_REAP_MS.to_u64() * 1_000_000u64)
-    let polled: bool = false
-    while wp.stdin_pipe.in_flight {
-        let rem: i32 = std.os.remaining_ms(drain_end, std.rt.monotonic_ns())
-        let raw_ms: u32 = if !polled {
-            0u32
-        } else if rem <= 0i32 {
-            break
-        } else {
-            rem.to_u32()
-        }
-        polled = true
-        let (wait_ms, pool_sliced): (u32, bool) = winp_slice_wait_ms(raw_ms)
-        let dr: u32 = 0u32
-        let (got, err): (i32, u32) = winp_poll_completions(
-            wp.iocp,
-            wp.entries_ptr,
-            mut dr,
-            wait_ms,
-            std.Option.Some { value: drain_end },
-            pool_sliced,
-        )
-        if got == 0 {
-            if err == WINP_WAIT_TIMEOUT && std.rt.monotonic_ns() < drain_end {
-                continue
-            }
-            break
-        }
-        for k: u64 in 0u64..dr.to_u64() {
-            let off: u64 = k * WINP_OV_BYTES
-            let key: u64 = winp_rt_load_u64(wp.entries_ptr, off + WINP_OV_ENTRY_OFF_KEY)
-            if key == 3u64 {
-                winp_on_write_drained_completion(mut wp.stdin_pipe)
-            } else if key == 0u64 {
-                winp_drain_read_quiet(mut wp.child.out_pipe, mut out_bytes, program)
-            } else if key == 1u64 {
-                winp_drain_read_quiet(mut wp.child.err_pipe, mut err_bytes, program)
-            } else if key == 2u64 {
-                winp_on_job_notification(mut wp.child, wp.entries_ptr, off)
-            }
-        }
-    }
-    if wp.stdin_pipe.in_flight {
-        winp_finalize_write_pipe(mut wp.stdin_pipe)
-    }
+    cancel_and_drain_pipe(mut wp, target, program, mut out_bytes, mut err_bytes)
 }
 
 priv fn win_spawn_stdin(cmd: std.sys.Command) -> WinPipeChild fails { std.sys.IoError } {
@@ -471,13 +427,13 @@ priv fn win_pipe_write_all(
             let scope_state: u8 = std.rt.cancel_scope_state()
             if scope_state == std.rt.CANCEL_SCOPE_CANCELLED {
                 write_err = std.Option.Some { value: std.sys.io_of(std.os.EINTR, program) }
-                winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
+                cancel_and_drain_pipe(mut wp, .Stdin, program, mut out_bytes, mut err_bytes)
                 break
             }
             let raw_ms: u32 = match winp_budget_wait_ms(wp.child.budget) {
                 .Some(0u32) => {
                     write_err = std.Option.Some { value: std.sys.io(std.sys.IoKind.TimedOut, program) }
-                    winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
+                    cancel_and_drain_pipe(mut wp, .Stdin, program, mut out_bytes, mut err_bytes)
                     break
                 },
                 .Some(ms) => if ms > WINP_IOCP_SLICE_MS { WINP_IOCP_SLICE_MS } else { ms },
@@ -498,7 +454,7 @@ priv fn win_pipe_write_all(
             if got == 0 {
                 if err == WINP_WAIT_TIMEOUT { continue }
                 write_err = std.Option.Some { value: std.sys.win_error_to_io(err, program) }
-                winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
+                cancel_and_drain_pipe(mut wp, .Stdin, program, mut out_bytes, mut err_bytes)
                 break
             }
             for i: u64 in 0u64..removed.to_u64() {
@@ -540,7 +496,7 @@ priv fn win_pipe_write_all(
                 }
             }
             if write_err is .Some(_) && wp.stdin_pipe.in_flight {
-                winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
+                cancel_and_drain_pipe(mut wp, .Stdin, program, mut out_bytes, mut err_bytes)
                 break
             }
         }
@@ -580,7 +536,7 @@ priv fn win_pipe_close_exit(
     if wp.stdin_pipe.in_flight && wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
         // Drain any queued or freshly cancelled key-3 stdin write completion before
         // `winp_drain_single_child` polls the shared IOCP, since it only dispatches keys 0-2.
-        winp_cancel_and_drain_write(mut wp, program, mut out_bytes, mut err_bytes)
+        cancel_and_drain_pipe(mut wp, .Stdin, program, mut out_bytes, mut err_bytes)
     }
     let drain_err: std.Option<std.sys.IoError> = try {
         winp_drain_single_child(wp.iocp, wp.entries_ptr, mut wp.child, program, mut out_bytes, mut err_bytes)?

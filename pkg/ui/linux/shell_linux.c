@@ -21,6 +21,7 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #include "../ui_clips.h"
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
+#include <sys/eventfd.h>
 
 #ifndef UI_LINUX_SHELL_SEPARATE_TU
 #define UI_LINUX_SHELL_UNITY 1
@@ -234,6 +235,12 @@ static bool push_locked(LinuxShell *s, HostEvent ev) {
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns);
         return true;
     }
+    if (ev.kind == UI_EV_HIDDEN) {
+        if (!s->ev_hidden_pending && push_core_locked(s, ev)) return true;
+        s->ev_hidden_pending = true;
+        if (ev.t_ns > s->ev_hidden_pending_ns) s->ev_hidden_pending_ns = ev.t_ns;
+        return true;
+    }
     return push_core_locked(s, ev);
 }
 
@@ -246,6 +253,14 @@ static bool flush_quit_locked(LinuxShell *s) {
         return true;
     }
     return false;
+}
+
+static void flush_hidden_locked(LinuxShell *s) {
+    if (!s->ev_hidden_pending) return;
+    if (push_core_locked(s, (HostEvent){ .kind = UI_EV_HIDDEN, .t_ns = s->ev_hidden_pending_ns })) {
+        s->ev_hidden_pending = false;
+        s->ev_hidden_pending_ns = 0uLL;
+    }
 }
 
 static bool repaint_live_locked(const LinuxShell *s) {
@@ -276,7 +291,7 @@ static bool repaint_due_locked(const LinuxShell *s) {
 // With no shell event waiting, every queued post is older than the next one to arrive.
 // Runs on posting threads too, so it reads only what s->mu guards.
 static void sync_post_lead_locked(LinuxShell *s) {
-    if (s->head != s->tail || s->repaint_pending) return;
+    if (s->head != s->tail || s->ev_hidden_pending || s->repaint_pending) return;
     LinuxPosts *p = &s->posts;
     p->lead = (p->tail + INBOX_CAP - p->head) % INBOX_CAP + (p->quit_pending ? 1u : 0u);
 }
@@ -484,6 +499,10 @@ UI_LINUX_INTERNAL bool ui_linux_push_locked(LinuxShell *s, HostEvent ev) {
 
 UI_LINUX_INTERNAL void ui_linux_push(LinuxShell *s, HostEvent ev) {
     push(s, ev);
+}
+
+UI_LINUX_INTERNAL void ui_linux_wake(LinuxShell *s) {
+    signal_wake(s);
 }
 
 UI_LINUX_INTERNAL void ui_linux_request_repaint(LinuxShell *s) {
@@ -1213,10 +1232,40 @@ static void reset_fd_watches(uint64_t host) {
     for (uint32_t i = 0; i < count; i++) close(fds[i]);
 }
 
+// Process-global wake eventfd for blood_linux_wake_ui(): polled by 0-window blood_ui_wait and
+// by blocking (host != 0 && timeout > 0) polls, and skipped during host == 0 protocol-only waits
+// and non-blocking (timeout == 0) polls so an external wake is not consumed before a real wait.
+static pthread_once_t g_global_wake_once = PTHREAD_ONCE_INIT;
+static int            g_global_wake_fd = -1;
+static UiShellWake    g_global_wake = UI_SHELL_WAKE_INIT;
+
+static void init_global_wake(void) {
+    g_global_wake_fd = eventfd(0u, EFD_NONBLOCK | EFD_CLOEXEC);
+}
+
+static int global_wake_fd(void) {
+    (void)pthread_once(&g_global_wake_once, init_global_wake);
+    return g_global_wake_fd;
+}
+
+static void drain_global_wake(void) {
+    int fd = global_wake_fd();
+    if (fd >= 0) {
+        uint64_t val = 0u;
+        for (;;) {
+            ssize_t rd = read(fd, &val, sizeof(val));
+            if (rd > 0) continue;
+            if (rd < 0 && errno == EINTR) continue;
+            break;
+        }
+    }
+    ui_shell_wake_clear(&g_global_wake);
+}
+
 // Wait on the display, wake pipe and this window's armed watches together. A zero
-// host is a Wayland protocol-only wait: it must not consume a wake-only watch.
+// host is a Wayland protocol-only wait: it must not consume a wake-only watch or global wake.
 UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout) {
-    struct pollfd fds[2 + UI_FD_WATCH_CAP];
+    struct pollfd fds[3 + UI_FD_WATCH_CAP];
     uint64_t handles[UI_FD_WATCH_CAP];
     fds[0] = display ? *display : (struct pollfd){ .fd = -1 };
     fds[1] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
@@ -1234,12 +1283,21 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
         s->fd_waiting = timeout > 0;
         pthread_mutex_unlock(&g_fd_mu);
     }
+    nfds_t watch_end = n;
+    nfds_t g_idx = 0;
+    if (host && timeout > 0) {
+        int gw = global_wake_fd();
+        if (gw >= 0) {
+            g_idx = n;
+            fds[n++] = (struct pollfd){ .fd = gw, .events = POLLIN };
+        }
+    }
 
     int ready = poll(fds, n, timeout);
     if (host) {
         pthread_mutex_lock(&g_fd_mu);
         s->fd_waiting = false;
-        for (nfds_t i = 2; ready > 0 && i < n; i++) {
+        for (nfds_t i = 2; ready > 0 && i < watch_end; i++) {
             if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
             LinuxFdWatch *w = fd_watch_locked(handles[i - 2]);
             if (!w || !w->armed) continue;
@@ -1249,6 +1307,7 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
         pthread_mutex_unlock(&g_fd_mu);
     }
     if (ready > 0 && (fds[1].revents & POLLIN)) drain_wake(s);
+    if (ready > 0 && g_idx != 0 && (fds[g_idx].revents & POLLIN)) drain_global_wake();
     if (display && ready >= 0) display->revents = fds[0].revents;
     return ready;
 }
@@ -1307,6 +1366,7 @@ static inline uint64_t linux_finish_drain_repaint(
 static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
+    flush_hidden_locked(s);
     (void)flush_quit_locked(s);
     while (written < ev_cap) {
         bool shell_event = s->head != s->tail;
@@ -1333,6 +1393,13 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             if (repaint_live_locked(s)) s->repaint_pending = resize_queued_locked(s);
         }
         ev_buf[written++] = popped;
+    }
+    if (s->ev_hidden_pending && s->head == s->tail && written < ev_cap) {
+        ev_buf[written++] = (HostEvent){ .kind = UI_EV_HIDDEN, .t_ns = s->ev_hidden_pending_ns };
+        s->ev_hidden_pending = false;
+        s->ev_hidden_pending_ns = 0uLL;
+    } else {
+        flush_hidden_locked(s);
     }
     written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
     if (s->quit_pending) (void)flush_quit_locked(s);
@@ -1383,7 +1450,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     if (s->kind == UI_SURFACE_HEADLESS) {
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;
-        bool empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
+        bool empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
         bool bounded = custom && s->max_frames > 0;
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
@@ -1393,7 +1460,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         uint64_t n = drain_events(s, host, ev_buf, ev_cap);
         if (n > 0 || !bounded) return n;
         pthread_mutex_lock(&s->mu);
-        bool still_empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
+        bool still_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
         if (ui_shell_core_is_closing(&s->core) || !still_empty || s->max_frames <= 0) {
             pthread_mutex_unlock(&s->mu);
             return 0;
@@ -1415,7 +1482,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     uint64_t now = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
-    bool inbox_empty = s->head == s->tail && !s->quit_pending;
+    bool inbox_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending;
     bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
@@ -1877,7 +1944,7 @@ static uint64_t present_scene(
     if (s->kind == UI_SURFACE_WAYLAND) {
         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
         uint32_t w = s->w_pt, h = s->h_pt;
-        if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
+        if (!wayland_frame_ready(s) || !ui_shell_core_is_visible(&s->core) || s->w_pt != w || s->h_pt != h) return 0;
         wayland_request_frame(s);
     }
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
@@ -1955,14 +2022,17 @@ uint64_t blood_linux_present(
                          strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli);
 }
 
-// Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
-
-// Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
-// again once the compositor configures the next commit and a present attaches a frame.
+// Shows or hides the window; returns 1 when a live windowed shell is in the requested state
+// (0 when invalid, dead, headless, or a Wayland remap fails). Wayland unmaps by committing no
+// buffer, and maps again once the compositor configures the next commit and a present attaches.
 uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible) {
     BORROW_SHELL(s, host);
     bool want_visible = visible != 0;
-    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS || ui_shell_core_is_visible(&s->core) == want_visible) return 0;
+    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS) return 0;
+    if (ui_shell_core_is_visible(&s->core) == want_visible) {
+        if (!want_visible && s->kind == UI_SURFACE_WAYLAND) wayland_clear_remap_backoff(s);
+        return 1;
+    }
     ui_shell_core_set_visible(&s->core, want_visible);
     if (s->kind == UI_SURFACE_XCB) {
         x11_set_visible(s);
@@ -2100,6 +2170,30 @@ uint64_t blood_linux_close(uint64_t host) {
     return 0;
 }
 
+static bool visit_wake_shell(void *ptr, void *ctx) {
+    (void)ctx;
+    signal_wake((LinuxShell *)ptr);
+    return false;
+}
+
+void blood_linux_wake_ui(void) {
+    int fd = global_wake_fd();
+    if (fd < 0) {
+        (void)ui_host_table_for_each(&g_shells, visit_wake_shell, NULL);
+        return;
+    }
+    if (!ui_shell_wake_claim(&g_global_wake)) return;
+    uint64_t one = 1u;
+    for (;;) {
+        ssize_t wr = write(fd, &one, sizeof(one));
+        if (wr == (ssize_t)sizeof(one)) return;
+        if (wr < 0 && errno == EINTR) continue;
+        if (!(wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            ui_shell_wake_cancel(&g_global_wake);
+        }
+        return;
+    }
+}
 
 uint64_t blood_ui_capabilities(void) {
 #if !UI_LINUX_HAS_WGPU
@@ -2190,6 +2284,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->quit_pending = false;
     s->quit_pending_mods = 0u;
     s->quit_pending_ns = 0uLL;
+    s->ev_hidden_pending = false;
+    s->ev_hidden_pending_ns = 0uLL;
     s->repaint_pending = false;
     s->repaint_turn = 0u;
     for (uint32_t src = s->head; src != s->tail; src = (src + 1u) % INBOX_CAP) {
@@ -2504,8 +2600,8 @@ uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (vo
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 0u; }
 uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
     BORROW_SHELL(s, host);
-    return s && !s->dead && s->kind == UI_SURFACE_XCB && s->is_panel
-        && ui_shell_core_is_visible(&s->core) && s->focused;
+    return s && !s->dead && (s->kind == UI_SURFACE_XCB || s->kind == UI_SURFACE_WAYLAND)
+        && s->is_panel && ui_shell_core_is_visible(&s->core) && s->focused;
 }
 
 uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
@@ -2627,7 +2723,14 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
 void blood_ui_wait(uint64_t wait_ms) {
     if (wait_ms == 0uLL || tl_linux_in_live_cb) return;
     int timeout = wait_ms > 2000uLL ? 2000 : (int)wait_ms;
-    (void)poll(NULL, 0, timeout);
+    int fd = global_wake_fd();
+    if (fd < 0) {
+        (void)poll(NULL, 0, timeout);
+        return;
+    }
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    int ready = poll(&pfd, 1, timeout);
+    if (ready > 0 && (pfd.revents & POLLIN)) drain_global_wake();
 }
 
 #ifndef UI_LINUX_SHELL_UNITY
@@ -2765,6 +2868,8 @@ uint64_t blood_linux_close(uint64_t host) {
     if (host != 0) errno = ENOSYS;
     return 0;
 }
+
+void blood_linux_wake_ui(void) {}
 
 // Unified WindowHost ABI (blood_ui_*, headless build without Wayland/XCB headers).
 uint64_t blood_ui_capabilities(void) { return 0uLL; }

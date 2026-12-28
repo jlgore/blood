@@ -14,7 +14,7 @@ One writer or many readers, with **no lifetime syntax**: a place is a local or a
 | `mut x: T` | exclusive borrow; may write |
 | `move x: T` | takes ownership (`let File { fd, .. } = move f`) |
 
-Write read param: `cannot_mutate_immutable_borrow`; move out: `moved_read_param`. `for x in move xs` items pass with or without `move`; sinks (`Vec.push`, `Map.insert`) store by `move`.
+Write read param: `cannot_mutate_immutable_borrow`; move out: `moved_read_param`. `for x in move xs` items pass with or without `move`; sinks (`Vec.push`, `Map.insert`) store by `move`. Even when `total` takes `[T]`, `total([r])` moves a non-`Copy` `r` because `[r]` builds an owned `[T; 1]` temporary before borrowing it as `[T]`.
 
 ## Rules (refusal)
 1. Call states access; direct arg-0 `mut` args evaluate first (`v.push(v.len())`), rest reserve (`call_aliases`, `aliased_call_arguments`).

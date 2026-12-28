@@ -67,6 +67,10 @@
 // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
 // windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
 #define UI_EV_REOPEN      19u
+// Host or compositor unmapped a previously visible window without closing it (for example,
+// Wayland zwlr_layer_surface_v1.closed on output removal); mods and a are 0.
+// Matches ui.EV_HIDDEN in pkg/ui/host/abi.blood.
+#define UI_EV_HIDDEN      20u
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.

@@ -51,12 +51,13 @@ static const GUID UI_IID_IDXGIFactory6 = {
 #define FRAME_LATENCY_WAIT_MS  100u
 #define FENCE_WAIT_TIMEOUT_MS  5000u
 #define MAX_QUADS          4096u
-#define MAX_TRIS           4096u
 #define MAX_GLYPHS         32768u
 #define MAX_CLIPS          16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define MAX_STROKES        4096u
-// Initial image-instance capacity; grows dynamically per ring slot up to MAX_IMAGE_INST_BYTES.
+// Initial triangle/image capacities; each grows per ring slot up to its byte ceiling.
+#define INITIAL_TRIS           4096u
+#define MAX_TRI_INST_BYTES     (2048uLL * 1024uLL * 1024uLL)
 #define INITIAL_IMAGE_INSTS    1024u
 #define MAX_IMAGE_INST_BYTES   (2048uLL * 1024uLL * 1024uLL)
 // Per-window CPU shadow-copy budget for re-uploading images[] across DXGI_ERROR_DEVICE_REMOVED.
@@ -801,7 +802,6 @@ struct UiGpu {
     uint64_t                    ring_slot_bytes;
     uint64_t                    off_uni;
     uint64_t                    off_quads;
-    uint64_t                    off_tris;
     uint64_t                    off_glyphs;
     uint64_t                    off_clips;
     uint64_t                    off_strokes;
@@ -859,6 +859,12 @@ struct UiGpu {
     UiText                     *text;
     QuadInst                   *quads;
     TriInst                    *tris;
+    uint32_t                    tris_cap;
+    uint64_t                    tri_max_bytes;
+    ID3D12Resource             *tri_buf[RING_COUNT];
+    uint8_t                    *tri_ptr[RING_COUNT];
+    uint32_t                    tri_cap[RING_COUNT];
+    bool                        tri_short_reported;
     GlyphInst                  *glyphs;
     ClipRect                   *clips;
     StrokeInst                 *strokes;
@@ -1824,6 +1830,13 @@ static void release_tex_slot(UiGpu *g, TexSlot *slot) {
     retire_srv(g, old.srv_slot, old.draw_fence);
 }
 
+static void release_ring_buf(ID3D12Resource **buf, uint8_t **ptr, uint32_t *cap) {
+    if (*buf && *ptr) ID3D12Resource_Unmap(*buf, 0u, NULL);
+    *ptr = NULL;
+    COM_RELEASE(*buf);
+    *cap = 0u;
+}
+
 // Returns false without releasing live GPU objects when draining fails on a live device.
 static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     if (g->upload_state == UPLOAD_RECORDING) {
@@ -1906,12 +1919,8 @@ static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     }
     COM_RELEASE(g->ring_buf);
     for (uint32_t i = 0u; i < RING_COUNT; i++) {
-        if (g->img_buf[i] && g->img_ptr[i]) {
-            ID3D12Resource_Unmap(g->img_buf[i], 0u, NULL);
-        }
-        g->img_ptr[i] = NULL;
-        COM_RELEASE(g->img_buf[i]);
-        g->img_cap[i] = 0u;
+        release_ring_buf(&g->tri_buf[i], &g->tri_ptr[i], &g->tri_cap[i]);
+        release_ring_buf(&g->img_buf[i], &g->img_ptr[i], &g->img_cap[i]);
     }
     COM_RELEASE(g->cmd);
     for (uint32_t i = 0u; i < RING_COUNT; i++) COM_RELEASE(g->allocs[i]);
@@ -1921,47 +1930,94 @@ static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     return true;
 }
 
-static uint32_t next_image_inst_cap(uint32_t cur, uint32_t need, uint64_t max_bytes) {
-    if (need <= cur) return cur;
+typedef struct UiInstSpec {
+    uint32_t    initial;
+    uint32_t    stride;
+    uint32_t    srv_off;
+    uint64_t    max_bytes;
+    const char *label;
+} UiInstSpec;
+
+static UiInstSpec tri_inst_spec(const UiGpu *g) {
+    return (UiInstSpec){
+        .initial = INITIAL_TRIS,
+        .stride = (uint32_t)sizeof(TriInst),
+        .srv_off = 1u,
+        .max_bytes = g->tri_max_bytes,
+        .label = "triangles",
+    };
+}
+
+static UiInstSpec image_inst_spec(const UiGpu *g) {
+    return (UiInstSpec){
+        .initial = INITIAL_IMAGE_INSTS,
+        .stride = (uint32_t)sizeof(ImageInst),
+        .srv_off = 5u,
+        .max_bytes = g->image_max_bytes,
+        .label = "images",
+    };
+}
+
+static uint32_t next_inst_cap(
+    uint32_t cur, uint32_t need, uint32_t initial, uint32_t stride, uint64_t max_bytes
+) {
+    if (need <= cur || stride == 0u) return cur;
     uint64_t bound = max_bytes < (uint64_t)SIZE_MAX ? max_bytes : (uint64_t)SIZE_MAX;
-    uint64_t limit = bound / sizeof(ImageInst);
+    uint64_t limit = bound / (uint64_t)stride;
     if (limit > UINT32_MAX) limit = UINT32_MAX;
     if (cur >= limit) return cur;
-    uint64_t next = cur > 0u ? (uint64_t)cur : (uint64_t)INITIAL_IMAGE_INSTS;
+    uint64_t next = cur > 0u ? (uint64_t)cur : (uint64_t)initial;
+    if (next == 0u) return cur;
     while (next < (uint64_t)need && next < limit) next *= 2uLL;
     if (next > limit) next = limit;
     return (uint32_t)next;
 }
 
-static void report_image_short(UiGpu *g, uint32_t cap, uint32_t need) {
-    if (g->image_short_reported) return;
-    g->image_short_reported = true;
+static void report_inst_short(bool *reported, const char *label, uint32_t cap, uint32_t need) {
+    if (*reported) return;
+    *reported = true;
     fprintf(
         stderr,
-        "ui d3d12: a frame is too large to draw all images: room for %u of %u\n",
-        cap, need
+        "ui d3d12: a frame is too large to draw all %s: room for %u of %u\n",
+        label, cap, need
     );
 }
 
-static void reserve_image_scratch(UiGpu *g, uint32_t need) {
-    uint32_t next = next_image_inst_cap(g->imgs_cap, need, g->image_max_bytes);
-    if (next <= g->imgs_cap) return;
-    ImageInst *items = calloc((size_t)next, sizeof(ImageInst));
-    if (!items) return;
-    free(g->imgs);
-    g->imgs = items;
-    g->imgs_cap = next;
+static void *reserve_inst_scratch(
+    void *items, uint32_t *cap, uint32_t need, const UiInstSpec *spec
+) {
+    uint32_t next = next_inst_cap(*cap, need, spec->initial, spec->stride, spec->max_bytes);
+    if (next <= *cap) return items;
+    void *grown = calloc((size_t)next, (size_t)spec->stride);
+    if (!grown) return items;
+    free(items);
+    *cap = next;
+    return grown;
 }
 
-// Grows ring slot `ri`'s image upload buffer and rewrites its t5 SRV. Call only while `ri` is
-// idle (from create_gpu_objects or after wait_fence_value on ring_fence[ri]). On failure, leaves
-// the previous buffer and SRV intact; returns true iff the slot now holds at least `need` items.
-static bool grow_image_ring_buf(UiGpu *g, uint32_t ri, uint32_t need) {
-    if (need <= g->img_cap[ri]) return true;
+static uint32_t clamp_layer_counts(uint32_t cap, uint32_t *base_n, uint32_t *ov_n) {
+    if (*base_n > cap) {
+        *base_n = cap;
+        *ov_n = 0u;
+    } else {
+        *ov_n = cap - *base_n;
+    }
+    return *base_n + *ov_n;
+}
+
+// Grows ring slot `ri`'s upload buffer and rewrites its SRV at `ri * SRV_RING_STRIDE + srv_off`.
+// Call only while `ri` is idle (from create_gpu_objects or after wait_fence_value on
+// ring_fence[ri]). On failure, leaves the previous buffer and SRV intact; returns true iff the
+// slot now holds at least `need` items.
+static bool grow_inst_ring_buf(
+    UiGpu *g, uint32_t ri, uint32_t need, const UiInstSpec *spec,
+    ID3D12Resource **buf_slot, uint8_t **ptr_slot, uint32_t *cap_slot
+) {
+    if (need <= *cap_slot) return true;
     if (!g->shared || !g->shared->device || !g->srv_heap) return false;
-    uint32_t next = next_image_inst_cap(g->img_cap[ri], need, g->image_max_bytes);
-    if (next <= g->img_cap[ri]) return false;
-    uint64_t bytes = (uint64_t)next * sizeof(ImageInst);
+    uint32_t next = next_inst_cap(*cap_slot, need, spec->initial, spec->stride, spec->max_bytes);
+    if (next <= *cap_slot) return false;
+    uint64_t bytes = (uint64_t)next * (uint64_t)spec->stride;
     ID3D12Resource *buf = create_buffer(
         g->shared->device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ
     );
@@ -1975,16 +2031,13 @@ static bool grow_image_ring_buf(UiGpu *g, uint32_t ri, uint32_t need) {
         return false;
     }
     write_buf_srv(
-        g->shared->device, buf, 0uLL, next, sizeof(ImageInst),
-        srv_cpu(g, ri * SRV_RING_STRIDE + 5u)
+        g->shared->device, buf, 0uLL, next, spec->stride,
+        srv_cpu(g, ri * SRV_RING_STRIDE + spec->srv_off)
     );
-    if (g->img_buf[ri] && g->img_ptr[ri]) {
-        ID3D12Resource_Unmap(g->img_buf[ri], 0u, NULL);
-    }
-    COM_RELEASE(g->img_buf[ri]);
-    g->img_buf[ri] = buf;
-    g->img_ptr[ri] = ptr;
-    g->img_cap[ri] = next;
+    release_ring_buf(buf_slot, ptr_slot, cap_slot);
+    *buf_slot = buf;
+    *ptr_slot = ptr;
+    *cap_slot = next;
     return next >= need;
 }
 
@@ -2047,7 +2100,6 @@ static bool create_gpu_objects(UiGpu *g) {
     uint64_t off = 0uLL;
     g->off_uni     = off; off = align_up_any(off + 256uLL, RING_ALIGN);
     g->off_quads   = off; off = align_up_any(off + (uint64_t)MAX_QUADS * sizeof(QuadInst), RING_ALIGN);
-    g->off_tris    = off; off = align_up_any(off + (uint64_t)MAX_TRIS * sizeof(TriInst), RING_ALIGN);
     g->off_glyphs  = off; off = align_up_any(off + (uint64_t)MAX_GLYPHS * sizeof(GlyphInst), RING_ALIGN);
     g->off_clips   = off; off = align_up_any(off + (uint64_t)MAX_CLIPS * sizeof(ClipRect), RING_ALIGN);
     g->off_strokes = off; off = align_up_any(off + (uint64_t)MAX_STROKES * sizeof(StrokeInst), RING_ALIGN);
@@ -2059,16 +2111,24 @@ static bool create_gpu_objects(UiGpu *g) {
     if (FAILED(ID3D12Resource_Map(g->ring_buf, 0u, &zero_r, (void **)&g->ring_ptr)) || !g->ring_ptr) return false;
     g->ring_gpu = ID3D12Resource_GetGPUVirtualAddress(g->ring_buf);
 
+    UiInstSpec tri_spec = tri_inst_spec(g);
+    UiInstSpec img_spec = image_inst_spec(g);
     for (uint32_t ri = 0u; ri < RING_COUNT; ri++) {
         uint64_t base = (uint64_t)ri * g->ring_slot_bytes;
         uint32_t s = ri * SRV_RING_STRIDE;
         write_buf_srv(dev, g->ring_buf, base + g->off_quads,   MAX_QUADS,       sizeof(QuadInst),    srv_cpu(g, s + 0u));
-        write_buf_srv(dev, g->ring_buf, base + g->off_tris,    MAX_TRIS,        sizeof(TriInst),     srv_cpu(g, s + 1u));
+        if (!grow_inst_ring_buf(
+            g, ri, INITIAL_TRIS, &tri_spec, &g->tri_buf[ri], &g->tri_ptr[ri], &g->tri_cap[ri]
+        )) return false;
         write_buf_srv(dev, g->ring_buf, base + g->off_glyphs,  MAX_GLYPHS,      sizeof(GlyphInst),   srv_cpu(g, s + 2u));
         write_buf_srv(dev, g->ring_buf, base + g->off_clips,   MAX_CLIPS,       sizeof(ClipRect),    srv_cpu(g, s + 3u));
         write_buf_srv(dev, g->ring_buf, base + g->off_strokes, MAX_STROKES,     sizeof(StrokeInst),  srv_cpu(g, s + 4u));
-        if (!grow_image_ring_buf(g, ri, INITIAL_IMAGE_INSTS)) return false;
+        if (!grow_inst_ring_buf(
+            g, ri, INITIAL_IMAGE_INSTS, &img_spec,
+            &g->img_buf[ri], &g->img_ptr[ri], &g->img_cap[ri]
+        )) return false;
     }
+    g->tri_short_reported = false;
     g->image_short_reported = false;
 
     // 4. R8 2048x2048 glyph atlas texture + upload buffer.
@@ -2148,7 +2208,9 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
 
     g->fence_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     g->quads    = calloc(MAX_QUADS, sizeof(QuadInst));
-    g->tris     = calloc(MAX_TRIS, sizeof(TriInst));
+    g->tris     = calloc(INITIAL_TRIS, sizeof(TriInst));
+    if (g->tris) g->tris_cap = INITIAL_TRIS;
+    g->tri_max_bytes = MAX_TRI_INST_BYTES;
     g->glyphs   = calloc(MAX_GLYPHS, sizeof(GlyphInst));
     g->clips    = calloc(MAX_CLIPS, sizeof(ClipRect));
     g->imgs     = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
@@ -3736,9 +3798,12 @@ uint64_t ui_gpu_render(
     qn = base_q + ov_q;
 
     // 2. Partition images (base then overlay, band-sorted).
+    UiInstSpec img_spec = image_inst_spec(g);
     uint32_t img_need = images ? image_count : 0u;
-    reserve_image_scratch(g, img_need);
-    if (img_need > g->imgs_cap) report_image_short(g, g->imgs_cap, img_need);
+    g->imgs = reserve_inst_scratch(g->imgs, &g->imgs_cap, img_need, &img_spec);
+    if (img_need > g->imgs_cap) {
+        report_inst_short(&g->image_short_reported, img_spec.label, g->imgs_cap, img_need);
+    }
     uint32_t base_i = 0u, base_i_max = 0u, ov_i = 0u, ov_i_max = 0u;
     ui_partition_images_banded(images, img_need, fb_cn, g->imgs, g->imgs_cap,
         &base_i, &base_i_max, part_base_m, &ov_i, &ov_i_max, part_ov_m);
@@ -3747,8 +3812,14 @@ uint64_t ui_gpu_render(
     uint32_t in_n = base_i + ov_i;
 
     // 3. Partition triangles (base then overlay, band-sorted, dropping out-of-range clip slots).
+    UiInstSpec tri_spec = tri_inst_spec(g);
+    uint32_t tri_need = tris ? tri_count : 0u;
+    g->tris = reserve_inst_scratch(g->tris, &g->tris_cap, tri_need, &tri_spec);
+    if (tri_need > g->tris_cap) {
+        report_inst_short(&g->tri_short_reported, tri_spec.label, g->tris_cap, tri_need);
+    }
     uint32_t base_t = 0u, base_t_max = 0u, ov_t = 0u, ov_t_max = 0u;
-    ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, MAX_TRIS,
+    ui_partition_tris_banded(tris, tri_need, fb_cn, g->tris, g->tris_cap,
         &base_t, &base_t_max, part_base_m, &ov_t, &ov_t_max, part_ov_m);
     ui_band_mask_or(base_mask, part_base_m);
     ui_band_mask_or(ov_mask, part_ov_m);
@@ -3924,7 +3995,16 @@ uint64_t ui_gpu_render(
             any_ct_glyph = b_any || o_any;
         }
     }
-    if (tn > 0u) memcpy(slot_cpu + g->off_tris, g->tris, (size_t)tn * sizeof(TriInst));
+    if (tn > 0u) {
+        if (tn > g->tri_cap[ri] && !grow_inst_ring_buf(
+            g, ri, tn, &tri_spec, &g->tri_buf[ri], &g->tri_ptr[ri], &g->tri_cap[ri]
+        )) {
+            uint32_t cap = g->tri_cap[ri];
+            report_inst_short(&g->tri_short_reported, tri_spec.label, cap, tn);
+            tn = clamp_layer_counts(cap, &base_t, &ov_t);
+        }
+        if (tn > 0u) memcpy(g->tri_ptr[ri], g->tris, (size_t)tn * sizeof(TriInst));
+    }
     if (gn > 0u) memcpy(slot_cpu + g->off_glyphs, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn > 0u) memcpy(slot_cpu + g->off_clips, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
@@ -3932,16 +4012,12 @@ uint64_t ui_gpu_render(
     lf->base_s_band_n = collect_stroke_bands(s_src, 0u, base_s, base_max_band, lf->base_s_bands);
     lf->ov_s_band_n = collect_stroke_bands(s_src, base_s, ov_s, ov_max_band, lf->ov_s_bands);
     if (in_n > 0u) {
-        if (in_n > g->img_cap[ri] && !grow_image_ring_buf(g, ri, in_n)) {
+        if (in_n > g->img_cap[ri] && !grow_inst_ring_buf(
+            g, ri, in_n, &img_spec, &g->img_buf[ri], &g->img_ptr[ri], &g->img_cap[ri]
+        )) {
             uint32_t cap = g->img_cap[ri];
-            report_image_short(g, cap, in_n);
-            if (base_i > cap) {
-                base_i = cap;
-                ov_i = 0u;
-            } else {
-                ov_i = cap - base_i;
-            }
-            in_n = base_i + ov_i;
+            report_inst_short(&g->image_short_reported, img_spec.label, cap, in_n);
+            in_n = clamp_layer_counts(cap, &base_i, &ov_i);
         }
         if (in_n > 0u) {
             snap_1to1_images(g, g->imgs, in_n, kx, ky);
