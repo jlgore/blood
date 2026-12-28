@@ -121,8 +121,20 @@ priv fn update_json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
     got
 }
 
-/// Parse and validate the stable channel manifest JSON for target_key.
-pub fn update_parse_manifest(text: str, target_key: str) -> Result<UpdateReleaseInfo, str> {
+/// Whether `current_ver` is already equal to or newer than `release_ver`.
+priv fn update_is_current_or_newer(current_ver: str, release_ver: str) -> bool {
+    release_ver == current_ver
+        || (pkg_toolchain_version_ok(current_ver) && tc_ver_lt(release_ver, current_ver))
+}
+
+/// Parse and validate the stable channel manifest JSON for `target_key`. Leaves `sha256` empty
+/// when rollout is paused, or when `current_ver` is at or ahead of the manifest version and
+/// `targets` or `targets[target_key]` is absent; present target entries are still validated.
+pub fn update_parse_manifest(
+    text: str,
+    target_key: str,
+    current_ver: Option<str> = .None,
+) -> Result<UpdateReleaseInfo, str> {
     let root: std.json.Value = try {
         std.json.decode_value_bytes(std.bytes.of_str(text), 16u64)?
     } catch {
@@ -169,19 +181,21 @@ pub fn update_parse_manifest(text: str, target_key: str) -> Result<UpdateRelease
         }
         Option.None => UpdateRollout.Full,
     }
-    if rollout is UpdateRollout.Paused {
-        return Result.Ok(UpdateReleaseInfo {
-            version: version,
-            rollout: UpdateRollout.Paused,
-            sha256: "",
-            notes_url: notes_url,
-        })
+    let at_or_ahead = current_ver is .Some(cur) && update_is_current_or_newer(cur, version)
+    if rollout is .Paused {
+        return .Ok(UpdateReleaseInfo { version, rollout, sha256: "", notes_url })
     }
-    let Option.Some(targets) = update_json_get(release, "targets") else {
-        return Result.Err("release $version has no prebuilt archive for $target_key")
+    let .Some(targets) = update_json_get(release, "targets") else {
+        if at_or_ahead {
+            return .Ok(UpdateReleaseInfo { version, rollout, sha256: "", notes_url })
+        }
+        return .Err("release $version has no prebuilt archive for $target_key")
     }
-    let Option.Some(target) = update_json_get(targets, target_key) else {
-        return Result.Err("release $version has no prebuilt archive for $target_key")
+    let .Some(target) = update_json_get(targets, target_key) else {
+        if at_or_ahead && targets is .Object {
+            return .Ok(UpdateReleaseInfo { version, rollout, sha256: "", notes_url })
+        }
+        return .Err("release $version has no prebuilt archive for $target_key")
     }
     let Option.Some(sha_val) = update_json_get(target, "sha256") else {
         return Result.Err("release $version target $target_key is missing sha256")
@@ -209,20 +223,14 @@ priv fn update_ascii_lower(s: str) -> str {
 /// Quote one PowerShell single-quoted literal, rejecting control bytes and UTF-8 curly single
 /// quotes (U+2018..U+201B) that PowerShell also parses as quote delimiters.
 priv fn update_ps_single_quote(s: str) -> Result<str, str> {
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b < 0x20u8 || b == 0x7fu8 {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20 || b == 0x7f || is_ps_curly_single_quote(bytes, i) {
             return Result.Err("install path contains unsafe characters for PowerShell command")
         }
-        if b == 0xE2u8 && i + 2u64 < s.len() && s.byte(i + 1u64) == 0x80u8 {
-            let third = s.byte(i + 2u64)
-            if third >= 0x98u8 && third <= 0x9Bu8 {
-                return Result.Err("install path contains unsafe characters for PowerShell command")
-            }
-        }
     }
-    let escaped = s.replace("'", "''")
-    Result.Ok("'$escaped'")
+    Result.Ok(ps_single_quote(s))
 }
 
 /// Normalize a Windows path to backslashes and trim trailing separators while preserving roots.
@@ -315,37 +323,133 @@ priv fn update_win_install_root(self_exe: str, tc_root: str, version: str) -> Op
     Option.None
 }
 
-/// PowerShell 7 arguments pinned to the selected release, repo, digest, and managed install root.
-/// Shared by the full Windows install guidance and the partial-rollout manual override hint.
-priv fn update_win_install_ps1_args(version: str, repo: str, sha256: str, self_exe: str, tc_root: str) -> Result<(str, Option<str>), str> {
+priv const UPDATE_INSTALL_MANIFEST_FILE: str = ".blood-install-manifest.json"
+
+/// Whether a Windows `install.ps1` upgrade command should pass `-NoPathUpdate` for an install
+/// root outside the managed `toolchains\` layout.
+@derive(Copy, std.Eq, std.Show)
+priv enum UpdateWinPathUpdate {
+    Default
+    Skip
+}
+
+/// Read `path_updated` from a Windows `.blood-install-manifest.json` document.
+/// Returns `.Skip` only when `product` is `"blood"` and `path_updated` is explicitly the JSON
+/// boolean `false`; missing, wrong-product, non-boolean, `true`, and malformed manifests return
+/// `.Default` (matching `install.ps1` and `uninstall.ps1`).
+priv fn update_parse_win_install_path_update(text: str) -> UpdateWinPathUpdate {
+    let root: std.json.Value = try {
+        std.json.decode_value_bytes(std.bytes.of_str(text), 16)?
+    } catch {
+        std.json.Bad => return .Default
+    }
+    let .Some(product) = update_json_get(root, "product") else { return .Default }
+    if product.as_str() != .Some("blood") { return .Default }
+    let .Some(field) = update_json_get(root, "path_updated") else { return .Default }
+    if field.as_bool() == .Some(false) { .Skip } else { .Default }
+}
+
+/// Inspect `<root>/.blood-install-manifest.json` without following symlinks and return whether
+/// `install.ps1` recorded `path_updated: false`. Missing, symlinked, oversized, or unreadable
+/// roots and manifests return `.Default`.
+priv fn update_win_manifest_path_update(root: str) -> UpdateWinPathUpdate needs { std.os.Libc } {
+    if root == "" { return .Default }
+    let open_res: Result<std.os.DirFd, std.os.Errno> = try {
+        .Ok(std.os.DirFd.open_dir_nofollow(root)?)
+    } catch {
+        std.os.Errno { code } => .Err(std.os.Errno { code })
+    }
+    let .Ok(root_fd) = open_res else { return .Default }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let .Some(text) = tc_read_small_file_at_nofollow(
+        root_fd.borrow_dir(),
+        UPDATE_INSTALL_MANIFEST_FILE,
+        UPDATE_MAX_MANIFEST_BYTES,
+    ) else {
+        return .Default
+    }
+    update_parse_win_install_path_update(text)
+}
+
+/// Format validated PowerShell 7 `install.ps1` arguments for `install_root` and `path_update`.
+/// Omits `-ExpectedSha256` when `sha256` is `.None` (paused or missing-target downgrade manifest)
+/// and omits the `blood toolchain use` suggestion when `version` is below `OLDEST_CHECKOUT_PIN`.
+priv fn update_win_install_ps1_args_for_root(
+    version: str,
+    repo: str,
+    sha256: Option<str>,
+    install_root: Option<(str, bool)>,
+    path_update: UpdateWinPathUpdate,
+) -> Result<(str, Option<str>), str> {
+    let sha_flag = match sha256 {
+        .Some(digest) => " -ExpectedSha256 '$digest'"
+        .None => ""
+    }
+    let flags = ""
+    let activation: Option<str> = .None
+    if install_root is .Some((root, is_dispatcher)) {
+        let q_root = update_ps_single_quote(root)?
+        if is_dispatcher {
+            flags = " -InstallRoot $q_root -NoPathUpdate"
+            let l1 = "Then activate it in PowerShell 7 with:\n"
+            let l2 = "  $$env:BLOOD_TOOLCHAIN = '$version'\n"
+            let l3 = if tc_pin_too_old(version) {
+                ""
+            } else {
+                "(Or pin a project with: blood toolchain use $version)\n"
+            }
+            activation = .Some("$l1$l2$l3")
+        } else if path_update is .Skip {
+            flags = " -InstallRoot $q_root -NoPathUpdate"
+        } else {
+            flags = " -InstallRoot $q_root"
+        }
+    }
+    .Ok(("-Version '$version' -Repo '$repo'$sha_flag$flags", activation))
+}
+
+/// PowerShell 7 arguments pinned to the selected release, repo, optional digest, and install root.
+/// Shared by Windows install guidance, partial-rollout overrides, and downgrade hints.
+priv fn update_win_install_ps1_args(
+    version: str,
+    repo: str,
+    sha256: Option<str>,
+    self_exe: str,
+    tc_root: str,
+) -> Result<(str, Option<str>), str> needs { std.os.Libc } {
     if !pkg_toolchain_version_ok(version) {
-        return Result.Err("invalid release version '$version'")
+        return .Err("invalid release version '$version'")
     }
     tc_check_repo_slug(repo)?
-    if !tc_is_hex64(sha256) {
-        return Result.Err("release $version has an invalid SHA-256 digest")
+    if sha256 is .Some(digest) && !tc_is_hex64(digest) {
+        return .Err("release $version has an invalid SHA-256 digest")
     }
-    let flags: str = ""
-    let activation: Option<str> = Option.None
-    match update_win_install_root(self_exe, tc_root, version) {
-        Option.Some(pair) => {
-            let (root, is_dispatcher) = pair
-            let q_root = update_ps_single_quote(root)?
-            if is_dispatcher {
-                flags = " -InstallRoot $q_root -NoPathUpdate"
-                activation = Option<str>.Some("Then activate it in PowerShell 7 with:\n  $$env:BLOOD_TOOLCHAIN = '$version'\n(Or pin a project with: blood toolchain use $version)\n")
-            } else {
-                flags = " -InstallRoot $q_root"
+    let install_root = update_win_install_root(self_exe, tc_root, version)
+    let path_update: UpdateWinPathUpdate = if std.os.target() is .Windows {
+        match install_root {
+            .Some((root, false)) => {
+                let _ = update_ps_single_quote(root)?
+                update_win_manifest_path_update(root)
             }
+            .Some | .None => .Default
         }
-        Option.None => {}
+    } else {
+        .Default
     }
-    Result.Ok(("-Version '$version' -Repo '$repo' -ExpectedSha256 '$sha256'$flags", activation))
+    update_win_install_ps1_args_for_root(version, repo, sha256, install_root, path_update)
 }
 
 /// Render inspectable PowerShell 7 instructions pinned to the selected release, repo, and digest.
-priv fn update_win_install_instructions(version: str, repo: str, sha256: str, self_exe: str, tc_root: str) -> Result<str, str> {
-    let (args, activation_opt) = update_win_install_ps1_args(version, repo, sha256, self_exe, tc_root)?
+priv fn update_win_install_instructions(
+    version: str,
+    repo: str,
+    sha256: str,
+    self_exe: str,
+    tc_root: str,
+) -> Result<str, str> needs { std.os.Libc } {
+    let (args, activation_opt) = update_win_install_ps1_args(
+        version, repo, .Some(sha256.clone()), self_exe, tc_root,
+    )?
     let url = "https://raw.githubusercontent.com/$repo/v$version/tools/install/install.ps1"
     let activation: str = match activation_opt {
         Option.Some(a) => a,
@@ -454,13 +558,77 @@ priv fn update_manifest_paths_for(dir: str, style: PathStyle) -> (str, str) {
     (join_root_rel_for(dir, "headers.txt", style), join_root_rel_for(dir, "body.json", style))
 }
 
-/// Upgrade guide path under `<clean_root>/toolchains/v<version>/share/migrations/UPGRADE.md`
-/// for `style`, using the same verbatim-safe version directory join as toolchain installs.
-priv fn update_upgrade_guide_path_for(clean_root: str, version: str, style: PathStyle) -> str {
+priv const UPDATE_PKG_HINT: str = "Note: to update project dependencies, run 'blood pkg update'.\n"
+
+/// One-line migration hint for `os`; omits `blood rewrite` on Windows where it is unsupported.
+priv fn update_migrate_hint_for(os: std.os.Os) -> str {
+    if os is .Windows { return "Migrate: run 'blood lint --fix'.\n" }
+    "Migrate: preview changes with 'blood rewrite --pass <name>' (see 'blood rewrite --list'; pass --apply to write) and run 'blood lint --fix'.\n"
+}
+
+@derive(Copy, Eq)
+priv enum UpdateReleaseDoc { UpgradeGuide, ApiDiff, AgentSkill }
+
+priv fn update_release_doc_spec(doc: UpdateReleaseDoc) -> (str, str, str) {
+    match doc {
+        .UpgradeGuide => ("Upgrade guide", "migrations", "UPGRADE.md"),
+        .ApiDiff => ("API diff", "migrations", "api-diff.txt"),
+        .AgentSkill => ("Agent skill", "skill", "SKILL.md"),
+    }
+}
+
+/// Share root holding `migrations/` and `skill/` under `<clean_root>/toolchains/v<version>/`:
+/// `share` on POSIX, `share\blood` on Windows (matching `install.ps1` and Windows archives).
+priv fn update_share_root_for(clean_root: str, version: str, style: PathStyle) -> str {
+    let share_dir = join_root_rel_for(tc_version_dir_for(style, clean_root, version), "share", style)
+    if style is PathStyle.Windows { join_root_rel_for(share_dir, "blood", style) } else { share_dir }
+}
+
+/// Bundled release-doc path under `update_share_root_for`, using verbatim-safe joins.
+priv fn update_release_doc_path_for(clean_root: str, version: str, doc: UpdateReleaseDoc, style: PathStyle) -> str {
+    let (_, subdir, name) = update_release_doc_spec(doc)
+    let sub_dir = join_root_rel_for(update_share_root_for(clean_root, version, style), subdir, style)
+    join_root_rel_for(sub_dir, name, style)
+}
+
+/// Returns concise `Upgrade guide:` / `API diff:` / `Agent skill:` lines for installed release
+/// files that exist as regular files under non-symlink toolchain share directories.
+priv fn update_release_docs_lines(clean_root: str, version: str, style: PathStyle) -> str needs { std.os.Libc } {
+    let tcs_dir = tc_toolchains_dir_for(style, clean_root)
     let ver_dir = tc_version_dir_for(style, clean_root, version)
     let share_dir = join_root_rel_for(ver_dir, "share", style)
-    let migrations_dir = join_root_rel_for(share_dir, "migrations", style)
-    join_root_rel_for(migrations_dir, "UPGRADE.md", style)
+    if !tc_is_dir_nofollow(tcs_dir) || !tc_is_dir_nofollow(ver_dir) || !tc_is_dir_nofollow(share_dir) {
+        return ""
+    }
+    let doc_root = update_share_root_for(clean_root, version, style)
+    if (style is PathStyle.Windows) && !tc_is_dir_nofollow(doc_root) { return "" }
+    let out = ""
+    for doc in [UpdateReleaseDoc.UpgradeGuide, UpdateReleaseDoc.ApiDiff, UpdateReleaseDoc.AgentSkill] {
+        let (label, subdir, _) = update_release_doc_spec(doc)
+        if !tc_is_dir_nofollow(join_root_rel_for(doc_root, subdir, style)) { continue }
+        let file_path = update_release_doc_path_for(clean_root, version, doc, style)
+        if tc_is_regular_file_nofollow(file_path) {
+            out.push("$label: $file_path\n")
+        }
+    }
+    out
+}
+
+/// Whether jumping from `current_ver` to `target_ver` may skip one or more intermediate releases
+/// (a patch gap > 1, or any minor/major bump where the prior line's final patch is unknown).
+priv fn update_skips_release(current_ver: str, target_ver: str) -> bool {
+    let Option.Some(cur) = (try lock_semver(current_ver)).ok() else { return false }
+    let Option.Some(tgt) = (try lock_semver(target_ver)).ok() else { return false }
+    if cur.pre.len() != 0 || tgt.pre.len() != 0 { return false }
+    if tgt.major != cur.major { return tgt.major > cur.major }
+    if tgt.minor != cur.minor { return tgt.minor > cur.minor }
+    tgt.patch > cur.patch && tgt.patch - cur.patch > 1
+}
+
+/// One-line pointer to the releases index when `current_ver -> target_ver` may skip releases.
+priv fn update_skipped_notes_line(current_ver: str, target_ver: str, repo: str) -> str {
+    if !update_skips_release(current_ver, target_ver) { return "" }
+    "Older release notes: https://github.com/$repo/releases (notes above cover only v$target_ver)\n"
 }
 
 /// Cached manifest ETag recorded for current_ver and base_url, when the cache is present and valid.
@@ -807,7 +975,7 @@ priv fn update_handle_body(
     text: str,
     etag: Option<str>,
 ) -> (str, u8) needs { std.os.Libc } {
-    let info = match update_parse_manifest(text, target_key) {
+    let info = match update_parse_manifest(text, target_key, .Some(current_ver.clone())) {
         Result.Ok(v) => v,
         Result.Err(msg) => return ("blood: $msg\n", 2u8),
     }
@@ -818,8 +986,30 @@ priv fn update_handle_body(
         }
         return ("blood $current_ver is up to date\n", 0u8)
     }
-    if pkg_toolchain_version_ok(current_ver) && tc_ver_lt(info.version, current_ver) {
-        return ("blood $current_ver is newer than stable (${info.version}); use 'blood toolchain install ${info.version}' and 'blood toolchain default ${info.version}' to downgrade\n", 0u8)
+    if update_is_current_or_newer(current_ver, info.version) {
+        let (guidance, activation_note) = if os is .Windows {
+            let repo = match toolchain_release_repo() {
+                .Ok(r) => r
+                .Err(msg) => return ("blood: $msg\n", 2)
+            }
+            let sha: Option<str> = if info.sha256 != "" {
+                .Some(info.sha256.clone())
+            } else {
+                .None
+            }
+            let (args, activation) = match update_win_install_ps1_args(
+                info.version, repo, sha, self_exe, tc_root,
+            ) {
+                .Ok(v) => v
+                .Err(msg) => return ("blood: $msg\n", 2)
+            }
+            ("install.ps1 $args", activation ?? "")
+        } else {
+            let inst = "'blood toolchain install ${info.version}'"
+            ("$inst and 'blood toolchain default ${info.version}'", "")
+        }
+        let head = "blood $current_ver is newer than stable (${info.version})"
+        return ("$head; use $guidance to downgrade\n$activation_note", 0)
     }
     match info.rollout {
         UpdateRollout.Paused => {
@@ -832,7 +1022,9 @@ priv fn update_handle_body(
                         Result.Ok(r) => r,
                         Result.Err(msg) => return ("blood: $msg\n", 2u8),
                     }
-                    let (args, activation) = match update_win_install_ps1_args(info.version, repo, info.sha256, self_exe, tc_root) {
+                    let (args, activation) = match update_win_install_ps1_args(
+                        info.version, repo, .Some(info.sha256.clone()), self_exe, tc_root,
+                    ) {
                         Result.Ok(v) => v,
                         Result.Err(msg) => return ("blood: $msg\n", 2u8),
                     }
@@ -854,7 +1046,12 @@ priv fn update_handle_body(
         Option.None => "https://github.com/$TOOLCHAIN_DEFAULT_REPO/releases/tag/v${info.version}",
     }
     if check_only {
-        let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n"
+        let notes_repo = match toolchain_release_repo() {
+            Result.Ok(r) => r,
+            Result.Err(_) => TOOLCHAIN_DEFAULT_REPO,
+        }
+        let skipped = update_skipped_notes_line(current_ver, info.version, notes_repo)
+        let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n$skipped"
         match update_read_manifest_pin(cwd) {
             Result.Ok(Option.Some(pair)) => {
                 let (pin, pin_path) = pair
@@ -876,7 +1073,8 @@ priv fn update_handle_body(
             Result.Ok(g) => g,
             Result.Err(msg) => return ("blood: $msg\n", 2u8),
         }
-        return ("blood $current_ver -> ${info.version}\nNotes: $notes\n$guidance", 0u8)
+        let skipped = update_skipped_notes_line(current_ver, info.version, repo)
+        return ("blood $current_ver -> ${info.version}\nNotes: $notes\n$skipped$guidance", 0u8)
     }
     if tc_root == "" {
         return ("blood: cannot determine toolchain directory (HOME/LOCALAPPDATA is unset)\n", 2u8)
@@ -912,24 +1110,27 @@ priv fn update_handle_body(
         Option.Some(et) => update_write_cached_etag(clean_root, info.version, base_url, et),
         Option.None => {}
     }
-    let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n"
-    let guide = update_upgrade_guide_path_for(clean_root, info.version, host_path_style())
-    if tc_is_regular_file_nofollow(guide) {
-        out.push("Upgrade guide: $guide\n")
-    }
+    let skipped = update_skipped_notes_line(current_ver, info.version, repo)
+    let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n$skipped"
+    out.push(update_release_docs_lines(clean_root, info.version, host_path_style()))
     match update_read_manifest_pin(cwd) {
         Result.Ok(Option.Some(pair)) => {
             let (pin, pin_path) = pair
             if pin != info.version {
                 out.push(update_pin_notice(pin, pin_path, info.version))
             }
+            out.push(update_migrate_hint_for(os))
+            out.push(UPDATE_PKG_HINT)
         }
         Result.Ok(Option.None) => {
+            out.push(update_migrate_hint_for(os))
             if update_pkg_root_exists(cwd) {
-                out.push("Note: to update project dependencies, run 'blood pkg update'.\n")
+                out.push(UPDATE_PKG_HINT)
             }
         }
-        Result.Err(_) => {}
+        Result.Err(_) => {
+            out.push(update_migrate_hint_for(os))
+        }
     }
     (out, 0u8)
 }

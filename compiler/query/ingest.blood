@@ -42,28 +42,67 @@ pub struct MemberInput {
     pub targets: Vec<blood.ingest.Target>
 }
 
+/// Retention ceiling for the reusable scratch buffer passed to [[draft_definition_with_scratch]];
+/// larger drafts still succeed and drop the oversized buffer instead of pinning it on a worker.
+priv const DRAFT_SCRATCH_MAX: u64 = 256 * 1024
+
+@inline
+priv fn reset_draft_scratch(mut scratch: Vec<u8>) {
+    if scratch.cap() > DRAFT_SCRATCH_MAX { scratch = [] } else { scratch.clear() }
+}
+
+/// Append one encoded form (`flags`, `SlotForm`, packed `FormSidecar`, and `u32` LE sidecar byte
+/// length) to `out`. Shared by [[encode_form]] and [[draft_definition_with_scratch]].
+priv fn encode_form_into(
+    visibility: Visibility,
+    trust: blood.PackageTrust,
+    batch: FormBatch,
+    form: blood.ingest.SlotForm,
+    sidecar: FormSidecar,
+    mut out: Vec<u8>,
+) fails { QueryFault } {
+    if sidecar.version != FORM_VERSION || sidecar.kinds.len() != form.slots.len() { fail QueryFault.Invalid }
+    if out.cap() == 0 {
+        out.reserve(128 + form.canon.len() + sidecar.docs.len() + sidecar.kinds.len())
+    }
+    let flags = blood.realm_byte(trust)
+    if visibility is .Private { flags |= FORM_FLAG_PRIVATE }
+    if batch is .Test { flags |= FORM_FLAG_TEST_BATCH }
+    out.push(flags)
+    blood.ingest.slot_form_encode_into(form, mut out)
+    let fields_at = out.len()
+    bind.Pack.pack(sidecar, mut out.items)
+    let fields_len = out.len() - fields_at
+    if fields_len > std.u32.MAX.to_u64() { fail QueryFault.Invalid }
+    blood.codec.put_le(mut out, fields_len, 4)
+}
+
 /// Bit 7 is privacy, bit 6 marks a definition from a `.Test`-marked batch (so ordinary forms stay
 /// byte-identical), and bits 0..5 are `blood.realm_byte`.
 /// The sidecar belongs to this form, never to a separately addressed cell.
 pub fn encode_form(visibility: Visibility, trust: blood.PackageTrust, batch: FormBatch, form: blood.ingest.SlotForm, sidecar: FormSidecar) -> Vec<u8> fails { QueryFault } {
-    if sidecar.version != FORM_VERSION || sidecar.kinds.len() != form.slots.len() { fail QueryFault.Invalid }
-    let slots = blood.ingest.slot_form_encode(form)
-    let fields = blood_core.packed(sidecar)
-    if fields.len() > std.u32.MAX.to_u64() { fail QueryFault.Invalid }
-    let bytes = std.bytes.Bytes.with_capacity(5 + slots.len() + fields.len())
-    let flags = blood.realm_byte(trust)
-    if visibility is .Private { flags |= FORM_FLAG_PRIVATE }
-    if batch is .Test { flags |= FORM_FLAG_TEST_BATCH }
-    bytes.push_byte(flags)
-    bytes.push_bytes(slots.view_of())
-    bytes.push_bytes(fields.view_of())
-    bytes.push_u32_le(fields.len().to_u32())
-    bytes.into_vec()
+    let out: Vec<u8> = []
+    encode_form_into(visibility, trust, batch, form, sidecar, mut out)?
+    out
 }
 
-pub fn draft_definition(move member: SemanticDraft) -> blood_core.DefDraft fails { QueryFault } {
-    let slots: Vec<blood_core.DraftTarget> = []
-    let kinds: Vec<SlotKind> = []
+/// Like [[draft_definition]], encoding the form, sidecar, and sorted bucket trailer into `scratch`
+/// before copying out one `DefDraft.form` sized to its final byte length (up to the allocator's
+/// size class). `scratch` absorbs `bind.Pack` growth and `buf<T>` reserve hints, is cleared on
+/// entry and before returning (including on failure), and is dropped if its capacity exceeds
+/// 256 KiB.
+pub fn draft_definition_with_scratch(move member: SemanticDraft, mut scratch: Vec<u8>) -> blood_core.DefDraft fails { QueryFault } {
+    let n = member.targets.len()
+    if n != member.form.slots.len() {
+        reset_draft_scratch(mut scratch)
+        fail QueryFault.Invalid
+    }
+    let follow_count: u64 = 0
+    for target in member.targets {
+        if target is .Follow(_) { follow_count += 1 }
+    }
+    let slots: Vec<blood_core.DraftTarget> = Vec.with_capacity<blood_core.DraftTarget>(follow_count)
+    let kinds: Vec<SlotKind> = Vec.with_capacity<SlotKind>(n)
     for target in member.targets {
         match target {
             .Follow(t) => { slots.push(t); kinds.push(.Follow) }
@@ -74,10 +113,27 @@ pub fn draft_definition(move member: SemanticDraft) -> blood_core.DefDraft fails
         owner: member.owner, kinds, docs: move member.docs, member_docs: move member.member_docs
         locals: move member.locals, type_params: move member.type_params, op_params: move member.op_params
     }
-    let payload = encode_form(member.visibility, member.trust, member.batch, member.form, fields)?
-    let form = try { blood.store_v2.indexed_form(move payload, move member.buckets)? }
+    let buf = std.mem.take(mut scratch)
+    buf.clear()
+    try { encode_form_into(member.visibility, member.trust, member.batch, member.form, fields, mut buf)? } catch {
+        fault => {
+            reset_draft_scratch(mut buf)
+            scratch = move buf
+            fail fault
+        }
+    }
+    let indexed = try { blood.store_v2.indexed_form(move buf, move member.buckets)? }
         catch { conflict => fail QueryFault.Conflict(conflict) }
+    let form: Vec<u8> = Vec.with_capacity<u8>(indexed.len())
+    form.push_bytes(indexed.view_of())
+    reset_draft_scratch(mut indexed)
+    scratch = move indexed
     blood_core.DefDraft { form, slots }
+}
+
+pub fn draft_definition(move member: SemanticDraft) -> blood_core.DefDraft fails { QueryFault } {
+    let scratch: Vec<u8> = []
+    draft_definition_with_scratch(move member, mut scratch)?
 }
 
 /// The binder's row ids are temporary. Candidate keys use semantic nominal origins,
@@ -115,16 +171,28 @@ priv fn companion_origin_bytes(name: blood_core.DefName) -> [u8; 16] {
     blood.resolve.origin("${name.pkg}:${name.ns}", name.label, 2u32)
 }
 
+/// Semantic nominal origin of a stored struct, enum, refinement, or derived companion
+/// struct/enum stub, shared by `MethodIndex.register` and post-wave dot-call hints.
+priv fn def_nominal_origin(name: blood_core.DefName, d: blood.Def) -> Option<blood.NominalOrigin> {
+    let origin = match d.kind {
+        .Struct { origin, .. } | .Enum { origin, .. } | .Refined { origin, .. } => origin
+        .Impl { derive_site: .Some(site), .. } => {
+            let comp = blood.ingest.parse_companion_derive_site(site) ?? return .None
+            if !(comp.kind is .Struct | .Enum) { return .None }
+            companion_origin_bytes(name)
+        }
+        _ => return .None
+    }
+    .Some(blood.check.sn_origin(origin))
+}
+
 pub fn MethodIndex.register(mut ix: MethodIndex, lin: blood.ingest.Lineage, name: blood_core.DefName, visibility: Visibility, form: blood.ingest.SlotForm, targets: Vec<blood.ingest.Target>) fails { QueryFault } {
     if form.canon.len() == 0 { fail QueryFault.Invalid }
     let tag = blood.codec.def_tag_of(form.canon[0])
     if tag is .Some(.Impl) {
         if !blood.ingest.canon_has_companion_tag(form.canon.view_of()) { return }
         let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
-        let .Impl { derive_site: .Some(site), .. } = d.kind else { return }
-        let .Some(comp) = blood.ingest.parse_companion_derive_site(site) else { return }
-        if comp.kind is blood.OutKind.Struct || comp.kind is blood.OutKind.Enum {
-            let o = blood.check.sn_origin(companion_origin_bytes(name))
+        if d.kind is .Impl && def_nominal_origin(name, d) is .Some(o) {
             ix.origins.insert(lin, o)
             if visibility is .Public { ix.owners.insert(name.clone(), o) }
         }
@@ -132,18 +200,15 @@ pub fn MethodIndex.register(mut ix: MethodIndex, lin: blood.ingest.Lineage, name
     }
     if !(tag is .Some(.Trait) | .Some(.Struct) | .Some(.Enum) | .Some(.Refined)) { return }
     let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
-    match d.kind {
-        .Struct { origin, .. } | .Enum { origin, .. } | .Refined { origin, .. } => {
-            let o = blood.check.sn_origin(origin)
-            ix.origins.insert(lin, o)
-            if visibility is .Public { ix.owners.insert(name.clone(), o) }
-        }
-        .Trait { origin, ops, .. } => {
-            ix.origins.insert(lin, blood.check.sn_origin(origin))
-            ix.operations.insert(lin, [op.name.clone() for op in ops])
-            if visibility is .Public { let _ = ix.traits.insert(name.clone()) }
-        }
-        _ => fail QueryFault.Invalid
+    if d.kind is .Trait { origin, ops, .. } {
+        ix.origins.insert(lin, blood.check.sn_origin(origin))
+        ix.operations.insert(lin, [op.name.clone() for op in ops])
+        if visibility is .Public { let _ = ix.traits.insert(name.clone()) }
+    } else if !(d.kind is .Impl) && def_nominal_origin(name, d) is .Some(o) {
+        ix.origins.insert(lin, o)
+        if visibility is .Public { ix.owners.insert(name.clone(), o) }
+    } else {
+        fail QueryFault.Invalid
     }
 }
 
@@ -196,6 +261,25 @@ priv fn companion_owner_fold(name: blood_core.DefName) -> Option<blood_core.DefN
     .Some(blood.store_v2.named(name.pkg, ns, label))
 }
 
+/// Emit `Method` (and `StdMethod` when `pkg == "std"`) so `QtScope.StdOnly` reads only the
+/// `std` subset while `.Pkg`, `.All`, and LSP callers stay a single bucket read.
+priv fn push_method_buckets(
+    pkg: str, op: str, head: blood_core.ContentDigest, mut out: Vec<blood_core.ContentDigest>,
+) {
+    out.push(method_bucket(op, head).id())
+    if pkg == "std" { out.push(CandidateBucket.id(.StdMethod { op: op.clone(), head })) }
+}
+
+priv fn push_open_dot_buckets(pkg: str, op: str, mut out: Vec<blood_core.ContentDigest>) {
+    out.push(CandidateBucket.id(.OpenDot { op: op.clone() }))
+    if pkg == "std" { out.push(CandidateBucket.id(.StdOpenDot { op: op.clone() })) }
+}
+
+priv fn push_trait_helper_buckets(pkg: str, op: str, mut out: Vec<blood_core.ContentDigest>) {
+    out.push(CandidateBucket.id(.TraitHelper { op: op.clone() }))
+    if pkg == "std" { out.push(CandidateBucket.id(.StdTraitHelper { op: op.clone() })) }
+}
+
 /// Index a companion under the receiver heads that can call it. An array can borrow
 /// as a slice, but only a byte slice can call a `std.bytes` companion directly. A helper in
 /// a trait's namespace names that trait, never a receiver, so it answers `TraitHelper` alone.
@@ -207,7 +291,11 @@ priv fn companion_buckets(ix: MethodIndex, pkg: str, owner: str, member: str) ->
         .NominalCandidate => {
             let origin = loop (cur: blood_core.DefName = companion_owner(pkg, owner)) {
                 // A trait namespace does not make a function a blanket implementation.
-                if ix.traits.contains(cur) { return [CandidateBucket.id(.TraitHelper { op: member.clone() })] }
+                if ix.traits.contains(cur) {
+                    let out: Vec<blood_core.ContentDigest> = []
+                    push_trait_helper_buckets(pkg, member, mut out)
+                    return out
+                }
                 if ix.owners.get_cloned(cur) is .Some(origin) { break origin }
                 let .Some(next) = companion_owner_fold(cur) else { return [] }
                 continue(next)
@@ -215,10 +303,11 @@ priv fn companion_buckets(ix: MethodIndex, pkg: str, owner: str, member: str) ->
             ImplHead.from_origin(origin)
         }
     }
-    let buckets: Vec<blood_core.ContentDigest> = [method_bucket(member, qt_head_digest(receiver)).id()]
+    let buckets: Vec<blood_core.ContentDigest> = []
+    push_method_buckets(pkg, member, qt_head_digest(receiver), mut buckets)
     if kind is .Builtin { head } {
-        buckets.push(CandidateBucket.id(.OpenDot { op: member.clone() }))
-        if head is .Slice { buckets.push(method_bucket(member, qt_head_digest(.Array)).id()) }
+        push_open_dot_buckets(pkg, member, mut buckets)
+        if head is .Slice { push_method_buckets(pkg, member, qt_head_digest(.Array), mut buckets) }
     }
     buckets
 }
@@ -272,7 +361,9 @@ pub fn MethodIndex.contribution(ix: MethodIndex, name: blood_core.DefName, form:
     if tag is .Some(.Trait) {
         let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
         let .Trait { ops, .. } = d.kind else { fail QueryFault.Invalid }
-        let buckets = [CandidateBucket.id(.OpenDot { op: op.name.clone() }) for op in ops]
+        let cap = if name.pkg == "std" { ops.len() * 2 } else { ops.len() }
+        let buckets = Vec.with_capacity<blood_core.ContentDigest>(cap)
+        for op in ops { push_open_dot_buckets(name.pkg, op.name, mut buckets) }
         if member_name_bucket(name, visibility) is .Some(pb) { buckets.push(pb) }
         return (.Ordinary, buckets)
     }
@@ -309,7 +400,13 @@ pub fn MethodIndex.contribution(ix: MethodIndex, name: blood_core.DefName, form:
     }
     if self_type.id >= d.types.len() { fail QueryFault.Invalid }
     let lin = method_ref(d, target) ?? fail QueryFault.Invalid
-    let trait_origin = ix.origin(lin) ?? fail QueryFault.Invalid
+    let .Some(trait_origin) = ix.origin(lin) else {
+        // Non-nominal targets (fn, const, service, layer, bundle) carry no origin and answer no
+        // dispatch buckets; let Contract (or Expand on callable targets) report the non-trait error.
+        let owner: ImplOwnership = if derive_site is .Some(_) || visibility is .Private { .Marker }
+            else { .Ordinary }
+        return (owner, [])
+    }
     let head = qt_head_digest(method_head(ix, d, d.types[self_type.id]))
     let claim = CandidateBucket.id(.Impl { trait_origin, head })
     // Only a blanket impl asks for the entire family. Concrete checks
@@ -317,18 +414,19 @@ pub fn MethodIndex.contribution(ix: MethodIndex, name: blood_core.DefName, form:
     let buckets: Vec<blood_core.ContentDigest> = [claim, CandidateBucket.id(.ImplFamily { trait_origin })]
     let fallback: Vec<str> = if derive_site is .Some(_) { [] } else { [op.name.clone() for op in ops] }
     let names: Vec<str> = ix.operations.get_cloned(lin) ?? ix.library.operations.probe(lin) ?? fallback
-    for op in names { buckets.push(method_bucket(op, head).id()) }
+    for op in names { push_method_buckets(name.pkg, op, head, mut buckets) }
     let owner: ImplOwnership = if derive_site is .Some(_) || visibility is .Private { .Marker }
         else { .WrittenHead(claim) }
     (owner, buckets)
 }
 
 
-/// The `@export`/`@c_fn` C symbol name of a `DefTag.Fn` slot form, if any. Plain functions with no
-/// export/target/intrinsic/lang trailer end with `tail == 0`, while every such trailer ends with a
-/// non-zero byte (`put_fn_at` + `LANG_TRAILER`), so the fast check avoids hydrating ordinary fns.
+/// The `@export`/`@c_fn` C symbol name of a `DefTag.Fn` slot form, if any. Uses
+/// `blood.codec.fn_may_have_trailer` to skip hydrating plain functions, and fails closed with
+/// `QueryFault.Invalid` on an empty canonical slice.
 pub fn fn_export_name(form: blood.ingest.SlotForm, targets: Vec<blood.ingest.Target>) -> Option<str> fails { QueryFault } {
-    if form.canon.len() == 0 || form.canon[form.canon.len() - 1] == 0u8 { return .None }
+    if form.canon.len() == 0 { fail QueryFault.Invalid }
+    if !blood.codec.fn_may_have_trailer(form.canon.view_of()) { return .None }
     let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
     match d.kind {
         .Fn { func } => func.export_name
@@ -336,20 +434,176 @@ pub fn fn_export_name(form: blood.ingest.SlotForm, targets: Vec<blood.ingest.Tar
     }
 }
 
+/// True when a `DefTag.Fn` slot form declares `@export`/`@c_fn` or `@intrinsic`, using
+/// `blood.codec.fn_may_have_trailer` to skip hydrating plain functions and failing closed with
+/// `QueryFault.Invalid` on an empty canonical slice.
+priv fn fn_export_or_intrinsic(
+    form: blood.ingest.SlotForm, targets: Vec<blood.ingest.Target>,
+) -> bool fails { QueryFault } {
+    if form.canon.len() == 0 { fail QueryFault.Invalid }
+    if !blood.codec.fn_may_have_trailer(form.canon.view_of()) { return false }
+    let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
+    let .Fn { func } = d.kind else { fail QueryFault.Invalid }
+    func.export_name is .Some || func.intrinsic is .Some
+}
+
+priv const PINNED_SET_MIN: u64 = 16
+
+/// Optional lookup sets built once per `scan_form_refs` call when target slices reach
+/// `PINNED_SET_MIN`, avoiding `O(slots * targets)` scans on wide multi-target queries.
+priv struct PinnedWantSets {
+    priv ids: Option<Set<blood_core.DefId>> = .None
+    priv stems: Option<Set<blood.Hash>> = .None
+}
+
+/// Build lookup sets for `want_ids` / `want_stems` once either reaches `PINNED_SET_MIN`.
+priv fn pinned_want_sets(
+    want_ids: [blood_core.DefId], want_stems: [blood.Hash],
+) -> PinnedWantSets {
+    let ids: Option<Set<blood_core.DefId>> = if want_ids.len() >= PINNED_SET_MIN {
+        let s = Set.with_capacity<blood_core.DefId>(want_ids.len())
+        for id in want_ids { let _ = s.insert(id) }
+        .Some(move s)
+    } else { .None }
+    let stems: Option<Set<blood.Hash>> = if want_stems.len() >= PINNED_SET_MIN {
+        let s = Set.with_capacity<blood.Hash>(want_stems.len())
+        for h in want_stems { let _ = s.insert(h) }
+        .Some(move s)
+    } else { .None }
+    PinnedWantSets { ids, stems }
+}
+
+priv fn pinned_ids_contain(
+    want: [blood_core.DefId], set: Option<Set<blood_core.DefId>>, id: blood_core.DefId,
+) -> bool {
+    match set {
+        .Some(s) => s.contains(id)
+        .None => {
+            for w in want { if w == id { return true } }
+            false
+        }
+    }
+}
+
+priv fn pinned_stems_contain(
+    want: [blood.Hash], set: Option<Set<blood.Hash>>, stem: blood.Hash,
+) -> bool {
+    match set {
+        .Some(s) => s.contains(stem)
+        .None => {
+            for w in want { if w == stem { return true } }
+            false
+        }
+    }
+}
+
+/// Advance `r` past the `DefContent.form` byte-vector field and return its `(start, end)` range
+/// inside `bytes` without copying. Shared with `reach.blood`'s `unpack_def_slots_into`.
+priv fn read_def_content_form_span(
+    bytes: [u8], mut r: bind.Reader,
+) -> (u64, u64) fails { std.Malformed } {
+    let count = bind.open_vec_header<u8>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if r.at > bytes.len() || count > bytes.len() - r.at {
+        fail std.Malformed { at: bytes.len() }
+    }
+    let start = r.at
+    r.at = start + count
+    (start, start + count)
+}
+
+/// Split a bucket-indexed `DefContent.form` envelope into `(cut, side_end, buckets)`, where
+/// `bytes[1..cut]` holds the `SlotForm` payload, `bytes[cut..side_end]` holds only the packed
+/// `FormSidecar`, and `bytes[side_end..side_end + 4]` holds its 4-byte LE length trailer
+/// immediately before the bucket suffix.
+priv fn split_form_envelope(
+    bytes: [u8],
+) -> (u64, u64, Vec<blood_core.ContentDigest>) fails { std.Malformed } {
+    let (end, buckets) = try { blood.store_v2.form_buckets(bytes)? } catch {
+        _ => fail std.Malformed { at: bytes.len() }
+    }
+    if end == bytes.len() || end < 10 { fail std.Malformed { at: end } }
+    let size = std.bytes.load_u32_le(bytes, end - 4).to_u64()
+    if size > end - 10 { fail std.Malformed { at: end - 4 } }
+    let side_end = end - 4
+    (side_end - size, side_end, buckets)
+}
+
+/// Check only the `FormSidecar` prefix (`version`, `owner`, `kinds`) for a `SlotKind.Pinned`
+/// entry matching `want_stems`, reusing `bind.Pack.unpack` for `SlotKind` instead of hardcoding
+/// variant tag bytes and keeping `FormSidecar`'s 8-field prefix locked in
+/// `wire_variant_lock_tests.blood`.
+priv fn form_sidecar_pinned_matches(
+    form_bytes: [u8], n_follow: u64, want_stems: [blood.Hash], stem_set: Option<Set<blood.Hash>>,
+) -> bool fails { std.Malformed } {
+    let (cut, side_end, _) = split_form_envelope(form_bytes)?
+    let side = form_bytes[cut..side_end]
+    let r = try { bind.reader(side)? } catch {
+        bind.TooLarge => fail std.Malformed { at: 0 }
+    }
+    bind.enter_record(mut r, 8)?
+    defer bind.leave(mut r)
+    let version: u8 = bind.Pack.unpack(side, mut r)?
+    if version != FORM_VERSION { fail std.Malformed { at: 0 } }
+    let _owner: ImplOwnership = bind.Pack.unpack(side, mut r)?
+    let n_kinds = bind.open_vec_header<SlotKind>(side, mut r)?
+    defer bind.leave(mut r)
+    if n_kinds < n_follow { fail std.Malformed { at: r.at } }
+    let follow_seen: u64 = 0
+    let found = false
+    for _ in 0..n_kinds {
+        let kind: SlotKind = bind.Pack.unpack(side, mut r)?
+        match kind {
+            .Follow => follow_seen += 1
+            .Pinned(h) => if !found && pinned_stems_contain(want_stems, stem_set, h) {
+                found = true
+            }
+        }
+    }
+    if follow_seen != n_follow { fail std.Malformed { at: r.at } }
+    found
+}
+
+/// Inspect packed `DefContent` bytes without copying `form` or hydrating `SlotForm`: returns
+/// whether any `.Follow` slot is in `want_ids` or any sidecar `.Pinned` slot is in `want_stems`.
+/// Non-matching rows intentionally skip decoding the inner `SlotForm` payload (matching lazy
+/// `show` / `map --sig`), so `sidecar.kinds.len() == form.slots.len()` is checked only when a
+/// matched candidate is later decoded via [[decode_form]]; `.Follow` matches return right after
+/// verifying the `DefContent` record boundary for the same reason.
+priv fn packed_def_content_refs_any(
+    bytes: [u8], want_ids: [blood_core.DefId], want_stems: [blood.Hash],
+    sets: PinnedWantSets = PinnedWantSets {},
+) -> bool fails { std.Malformed } {
+    let r = try { bind.reader(bytes)? } catch {
+        bind.TooLarge => fail std.Malformed { at: 0 }
+    }
+    bind.enter_record(mut r, 2)?
+    defer bind.leave(mut r)
+    let (form_start, form_end) = read_def_content_form_span(bytes, mut r)?
+    let n_slots = bind.open_vec_header<blood_core.DefId>(bytes, mut r)?
+    let hit = false
+    for _ in 0..n_slots {
+        let id: blood_core.DefId = bind.Pack.unpack(bytes, mut r)?
+        if !hit && pinned_ids_contain(want_ids, sets.ids, id) { hit = true }
+    }
+    bind.leave(mut r)
+    bind.finished(bytes, r)?
+    if hit { return true }
+    if want_stems.len() == 0 { return false }
+    form_sidecar_pinned_matches(bytes[form_start..form_end], n_slots, want_stems, sets.stems)?
+}
+
 /// Decode `content` and keep the validated trailing bucket list so callers parse `form_buckets`
 /// once while still verifying `content.slots` against `sidecar.kinds` in the same order.
 priv fn decode_form_with_buckets(move name: blood_core.DefName, content: blood_core.DefContent) -> (MemberInput, Vec<blood_core.ContentDigest>) fails { blood_core.ReadFault } {
     let bytes = content.form.view_of()
-    let (end, buckets) = blood.store_v2.form_buckets(bytes) ?? fail blood_core.ReadFault.Inconsistent
-    if end == bytes.len || end < 10 { fail blood_core.ReadFault.Inconsistent }
-    let size = std.bytes.load_u32_le(bytes, end - 4).to_u64()
-    if size > end - 10 { fail blood_core.ReadFault.Inconsistent }
-    let cut = end - 4 - size
+    let (cut, side_end, buckets) = split_form_envelope(bytes)
+        ?? fail blood_core.ReadFault.Inconsistent
     let visibility: Visibility = if (bytes[0] & FORM_FLAG_PRIVATE) != 0 { .Private } else { .Public }
     let batch: FormBatch = if (bytes[0] & FORM_FLAG_TEST_BATCH) != 0 { .Test } else { .Ordinary }
     let trust = decode_answer<blood.PackageTrust>([bytes[0] & FORM_REALM_MASK])?
     let form = blood.ingest.slot_form_decode_view(bytes[1..cut]) ?? fail blood_core.ReadFault.Inconsistent
-    let sidecar = decode_answer<FormSidecar>(bytes[cut..end - 4])?
+    let sidecar = decode_answer<FormSidecar>(bytes[cut..side_end])?
     if sidecar.version != FORM_VERSION || sidecar.kinds.len() != form.slots.len() { fail blood_core.ReadFault.Inconsistent }
     let targets: Vec<blood.ingest.Target> = []
     let next: u64 = 0
@@ -457,14 +711,36 @@ pub fn member_companion_stub(member: MemberInput) -> Option<(blood.OutKind, bloo
     companion_stub_of(member, d)
 }
 
+/// Classification of a non-companion `@derive` impl stub, regardless of whether its `self_type`
+/// is a `.Named` nominal.
+@derive(Copy, Eq)
+priv enum DeriveStub {
+    NotStub
+    UnboundTrait
+    Trait(blood_core.DefId)
+}
+
+/// Classify a non-companion `@derive` impl stub and resolve its trait id when bound, so non-named
+/// targets like `E.A` or `u64` still reach `stage_expand` and fail with `"unnamed derive target"`
+/// instead of slipping past `front_expand_own`.
+priv fn member_derive_stub(member: MemberInput) -> DeriveStub {
+    if !(member.sidecar.owner is .Marker) { return .NotStub }
+    let .Some(def) = expand_hydrate(member) else { return .NotStub }
+    if def.kind is .Impl { derive_site: .Some(site), .. } && blood.ingest.derive_site_is_companion(site) { return .NotStub }
+    let .Some(tr) = expand_stub_trait(def) else { return .NotStub }
+    match expand_ref_id(def, tr, member.targets) {
+        .Some(tid) => .Trait(tid)
+        .None => .UnboundTrait
+    }
+}
+
 /// The trait a marker attached-derive stub names (never a companion placeholder), resolved to
 /// its target definition id, for checking `blood.structural_trait_sig`.
 pub fn member_attached_derive_trait(member: MemberInput) -> Option<blood_core.DefId> {
-    if !(member.sidecar.owner is .Marker) { return .None }
-    let .Some(def) = expand_hydrate(member) else { return .None }
-    if def.kind is .Impl { derive_site: .Some(site), .. } && blood.ingest.derive_site_is_companion(site) { return .None }
-    let .Some(tr) = expand_stub_trait(def) else { return .None }
-    expand_ref_id(def, tr, member.targets)
+    match member_derive_stub(member) {
+        .Trait(tid) => .Some(tid)
+        .NotStub | .UnboundTrait => .None
+    }
 }
 
 priv fn resolve_companion_content<R: blood_core.Reads>(mut ctx: R, primary_id: blood_core.DefId, index: u64) -> blood_core.DefContent fails { blood_core.ReadFault } {

@@ -113,9 +113,10 @@ At pin `5a5272720107`:
 
 Exit codes:
 
-- `0`: zero unexpected failures, zero stale `xfail.tsv` entries, zero stale `skips.tsv` rules, and
-  zero schema/digest errors.
-- `1`: any unexpected false-accept or false-reject, `xfail.tsv` direction mismatch, stale
+- `0`: at least one testcase ran, with zero unexpected failures, zero stale `xfail.tsv` entries,
+  zero stale `skips.tsv` rules, and zero schema/digest errors.
+- `1`: zero testcases ran (for example a zero-match `--filter`, empty suite, or all-skipped run),
+  any unexpected false-accept or false-reject, `xfail.tsv` direction mismatch, stale
   `xfail.tsv` entry (starts passing or disappears), stale `skips.tsv` rule (matches 0 testcases),
   digest mismatch, or schema/unsupported-constraint error.
 - `2`: invalid CLI arguments or malformed `skips.tsv` / `xfail.tsv`.

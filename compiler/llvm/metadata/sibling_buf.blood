@@ -1,0 +1,278 @@
+/// Scoped pairwise `!alias.scope` / `!noalias` metadata for call-free, non-reallocating,
+/// single-entry loops indexing distinct sibling `buf<T>` fields of the same exclusively owned
+/// struct or tuple root (for example `s.a[i]` and `s.b[i]` on `mut s: S`).
+///
+/// Plugs into [[append_loop_noalias]] and [[scan_noalias_loop_body]] in
+/// `compiler/llvm/metadata/loops.blood`. Never tags `str`, `[T]` slices, `view T`, `buf` headers,
+/// cross-root buffers, or arbitrary pointers.
+namespace compiler;
+
+/// Whether [[plan_triangular_noalias]] may also run the same-root sibling-buffer classifier.
+@derive(Copy, Eq)
+priv enum SiblingBufMode { Off, Enabled }
+
+/// Whether `op` is a raw runtime, atomic, cell, volatile, fork, or foreign-call op that
+/// disqualifies the enclosing function from sibling-buffer scoped `noalias`.
+priv fn sibling_buf_is_raw_op(op: BirOp) -> bool {
+    op is .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64
+        | .RtMemcpy | .RtMemmove | .RtMemcmp | .RtAlloc | .RtFree | .RtFreeGuarded
+        | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64
+        | .RtStateGet | .RtStateSet | .RtTrap
+        | .RtStrParts | .RtStrFromParts | .RtSliceFromParts | .RtJobParts
+        | .RtBufFromParts | .RtCellAddr | .RtSlicePtr | .RtBindBorrow
+        | .AtomicLoad | .AtomicStore | .AtomicRmw | .AtomicCmpXchg | .AtomicFence | .AtomicAddr
+        | .CellLoad | .CellStore | .Park
+        | .VolatileZero | .VolatileLoad | .VolatileStore
+        | .CCall | .Fork
+}
+
+/// Whether `c.f` is outside runtime-export, `CellDrop`, and signal-safe boundaries.
+/// Direct-unit lowering (`plan_unit.blood`, `prepare_direct.blood`) erases the zero-op `std.Unsafe`
+/// marker service and clears `needs`/`wired`/`call_caps`, so those checks only guard unstripped
+/// `UnitInput`s; in compiled units, [[sibling_buf_is_raw_op]] rejects every raw runtime, atomic,
+/// cell, park, volatile, fork, and FFI op (matching [[slice_origins_disjoint]]'s Zero-RC
+/// contract).
+priv fn sibling_buf_fn_allowed(c: FnCtx) -> bool {
+    let f = c.f
+    if f.signal_safe || !f.needs.is_empty() || !f.wired.is_empty() || !f.call_caps.is_empty() {
+        return false
+    }
+    if f.export_name is .Some(cn) && blood.internal_runtime_symbol(cn) { return false }
+    for sl in f.slots {
+        if sl.ownership is .CellDrop { return false }
+    }
+    true
+}
+
+/// Whether every block in `body` belongs to `h.body` (for an enclosing `CowHoist`).
+priv fn sib_hoist_covers_body(h: CowHoist, body: buf<bool>) -> bool {
+    for bi in 0..body.len() {
+        if body.get(bi) && !h.body.contains(bi.to_u32()) { return false }
+    }
+    true
+}
+
+/// Whether a `CowHoist` at `lp_header` or an enclosing loop covering all of `body` (with no
+/// `LoopIdiom` shadowing `h.header`) guarantees `place[0..upto]` is detached from static `.rodata`
+/// in block `b`.
+priv fn sib_cow_hoisted(
+    cow_hoists: Vec<CowHoist>, loop_idioms: Vec<LoopIdiom>, lp_header: u64, body: buf<bool>,
+    b: u64, place: BirPlace, upto: u64,
+) -> bool {
+    let bid = b.to_u32()
+    for h in cow_hoists {
+        let hh = h.header.to_u64()
+        if hh >= body.len() || hh == b || !h.body.contains(bid) { continue }
+        if find_loop_idiom(loop_idioms, h.header) is .Some { continue }
+        if !cow_place_matches_key(place, upto, h.buf.key) { continue }
+        if hh == lp_header || (!body.get(hh) && sib_hoist_covers_body(h, body)) { return true }
+    }
+    false
+}
+
+/// Whether any `CowHoist` sits strictly inside `body` (excluding `lp_header`), or any `LoopIdiom`
+/// sits anywhere in `body` (including `lp_header`, so it cannot shadow a `CowHoist` precheck).
+priv fn sib_has_inner_loop_pre(
+    cow_hoists: Vec<CowHoist>, loop_idioms: Vec<LoopIdiom>, lp_header: u64, body: buf<bool>,
+) -> bool {
+    for h in cow_hoists {
+        let hh = h.header.to_u64()
+        if hh != lp_header && hh < body.len() && body.get(hh) { return true }
+    }
+    for id in loop_idioms {
+        let ih = id.header.to_u64()
+        if ih < body.len() && body.get(ih) { return true }
+    }
+    false
+}
+
+/// Whether `place` is a plain, non-union `Field`-only read (no `Deref`/`Index`/`Variant`) on a
+/// `SlotStorage.Ptr` root, safe to leave untagged inside a sibling-buffer loop.
+priv fn sib_untagged_field_read_ok(
+    f: BirFunction, m: BirModule, mut abi: AbiMemo, frame: ValueFrame,
+    place: BirPlace, own: Option<OwnershipOp>, dst: u32,
+) -> bool {
+    let ru = place.root.to_u64()
+    let du = dst.to_u64()
+    if ru >= f.slots.len() || du >= f.reg_types.len() || !buf_field_path(place) { return false }
+    if !(frame.slots[ru] is .Ptr) || !tri_place_read_own_ok(own, dst, place) { return false }
+    let cur_ty = f.slots[ru].ty
+    for proj in place.projections {
+        let .Field { field_idx, field_ty } = proj else { return false }
+        let .Some(want) = field_ty_at_in(m, abi, cur_ty, field_idx) else { return false }
+        if want != field_ty { return false }
+        if m.types[cur_ty.to_u64()] is .Struct(def) {
+            let .Some(row) = memo_struct_row(abi, def) else { return false }
+            if !(m.structs[row.to_u64()].repr is .Default | .C | .Transparent) { return false }
+        }
+        cur_ty = field_ty
+    }
+    tri_plain_value_ty(m, mut abi, f.reg_types[du], 0)
+}
+
+/// Finds or inserts `(root, fields)` in `scan.origins` (up to `SLICE_MAX_ORIGINS`).
+priv fn sib_intern_origin(
+    root: u32, move fields: Vec<u64>, elem_ty: u32, mut scan: SliceBodyScan,
+) -> Option<u64> {
+    for oi in 0..scan.origins.len() {
+        if scan.origins[oi].buf_root == root && scan.origins[oi].fields == fields {
+            return .Some(oi)
+        }
+    }
+    if scan.origins.len() >= SLICE_MAX_ORIGINS { return .None }
+    let idx = scan.origins.len()
+    scan.origins.push(SliceOrigin {
+        slice_slot: 0, buf_root: root, root_kind: .Exclusive,
+        fields: move fields, elem_ty, access: .ReadOnly, slice_pos: 0, store_pos: 0,
+    })
+    scan.written.push(false)
+    .Some(idx)
+}
+
+/// Records one `buf<T>` element access at `place[0..upto]` (either a `BufGet`/`BufSet` with
+/// `upto == place.projections.len()`, or a `LoadPlace`/`StorePlace` with `upto == idx_pos`).
+/// Returns `false` to abort the loop; a read on a non-`Exclusive` or `interior_mut` root may stay
+/// untagged when it is a plain value read that cannot mutate or reallocate.
+priv fn sib_record_buf_access(
+    c: FnCtx, m: BirModule, mut abi: AbiMemo, frame: ValueFrame, slot_homes: Vec<SlotHome>,
+    env: SliceNoaliasEnv, cow_hoists: Vec<CowHoist>, loop_idioms: Vec<LoopIdiom>,
+    lp_header: u64, body: buf<bool>, b: u64, flat: u64, place: BirPlace, upto: u64, reg: u32,
+    access: LoopBufAccess, mut scan: SliceBodyScan,
+) -> bool {
+    let f = c.f
+    let ru = place.root.to_u64()
+    let gu = reg.to_u64()
+    if ru >= f.slots.len() || gu >= f.reg_types.len() { return false }
+    let val_ty = f.reg_types[gu]
+    let root_ty = f.slots[ru].ty
+    let is_excl = classify_slice_buf_root(c, frame, slot_homes, env.param_of, lp_header, place.root, .Writable) is .Some(.Exclusive)
+        && !interior_mut(m, mut abi, root_ty)
+    let walked: Option<(Vec<u64>, u32)> = if upto == 0 {
+        .None
+    } else {
+        walk_buf_field_prefix(m, mut abi, root_ty, place, upto)
+    }
+    let .Some((fields, elem_ty)) = walked else {
+        return access is .ReadOnly && upto == place.projections.len()
+            && buf_field_path(place) && (frame.slots[ru] is .Ptr)
+            && tri_plain_value_ty(m, mut abi, val_ty, 0)
+    }
+    if upto < place.projections.len() {
+        if buf_elem_tail_ty(m, mut abi, place, upto, elem_ty) != .Some(val_ty) { return false }
+    } else if val_ty != elem_ty {
+        return false
+    }
+    if !is_excl {
+        return access is .ReadOnly && (frame.slots[ru] is .Ptr)
+            && tri_plain_value_ty(m, mut abi, val_ty, 0)
+    }
+    if access is .Writable {
+        let non_static = buf_never_static_at(c, place, upto)
+            || sib_cow_hoisted(cow_hoists, loop_idioms, lp_header, body, b, place, upto)
+        if !non_static { return false }
+    }
+    let .Some(oi) = sib_intern_origin(place.root, move fields, elem_ty, mut scan) else {
+        return false
+    }
+    if access is .Writable {
+        scan.written[oi] = true
+        scan.origins[oi].access = .Writable
+    } else if frame.homes[gu] is .Dead | .BorrowPlace | .InlinePlace | .BorrowedPtr {
+        return true
+    }
+    if !uses_reg_cell(m, mut abi, val_ty) && type_size_align(m, mut abi, val_ty).size != 0 {
+        scan.uses.push(SliceLoopUse { flat, origin_idx: oi, access })
+    }
+    true
+}
+
+/// Classifies one non-common instruction inside [[scan_noalias_loop_body]] for sibling-buffer
+/// mode, rejecting calls, reallocations, and any store to a buffer header or ancestor.
+priv fn sib_classify_loop_op(
+    c: FnCtx, m: BirModule, mut abi: AbiMemo, frame: ValueFrame, slot_homes: Vec<SlotHome>,
+    env: SliceNoaliasEnv, cow_hoists: Vec<CowHoist>, loop_idioms: Vec<LoopIdiom>,
+    lp_header: u64, body: buf<bool>, b: u64, flat: u64,
+    op: BirOp, own: Option<OwnershipOp>, mut scan: SliceBodyScan,
+) -> bool {
+    let f = c.f
+    match op {
+        .BufGet { dst, source: .Place(place), take: false, .. } =>
+            own is .None && sib_record_buf_access(
+                c, m, mut abi, frame, slot_homes, env, cow_hoists, loop_idioms, lp_header, body,
+                b, flat, place, place.projections.len(), dst, .ReadOnly, mut scan,
+            )
+        .BufGet { dst, source: .Const, take: false, .. } =>
+            own is .None && dst.to_u64() < f.reg_types.len()
+                && tri_plain_value_ty(m, mut abi, f.reg_types[dst.to_u64()], 0)
+        .BufSet { place, elem, .. } =>
+            own is .None && sib_record_buf_access(
+                c, m, mut abi, frame, slot_homes, env, cow_hoists, loop_idioms, lp_header, body,
+                b, flat, place, place.projections.len(), elem, .Writable, mut scan,
+            )
+        .LoadPlace { dst, place } => {
+            if slice_private_access_ok(f, m, mut abi, env, slot_homes, frame, place, own, dst, .ReadOnly)
+                || slice_borrowed_field_read_ok(c, frame, own, dst, place)
+                || sib_untagged_field_read_ok(f, m, mut abi, frame, place, own, dst)
+            {
+                true
+            } else if cow_first_index(place) is .Some(ip) {
+                tri_place_read_own_ok(own, dst, place) && sib_record_buf_access(
+                    c, m, mut abi, frame, slot_homes, env, cow_hoists, loop_idioms, lp_header, body,
+                    b, flat, place, ip, dst, .ReadOnly, mut scan,
+                )
+            } else {
+                false
+            }
+        }
+        .StorePlace { place, src } => {
+            if slice_private_access_ok(f, m, mut abi, env, slot_homes, frame, place, own, src, .Writable) {
+                true
+            } else if cow_first_index(place) is .Some(ip) {
+                slice_plain_store_own_ok(own, src, place) && sib_record_buf_access(
+                    c, m, mut abi, frame, slot_homes, env, cow_hoists, loop_idioms, lp_header, body,
+                    b, flat, place, ip, src, .Writable, mut scan,
+                )
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Restricts `scan` to the single written `buf_root` so every tagged pair is strictly a pair of
+/// distinct sibling `Field`-only `buf<T>` fields of the same struct/tuple root (reads of other
+/// roots remain untagged; writes to multiple distinct roots are rejected).
+priv fn sib_filter_single_root(move scan: SliceBodyScan) -> Option<SliceBodyScan> {
+    let n = scan.origins.len()
+    let writer_root: Option<u32> = .None
+    for i in 0..n {
+        if !scan.written[i] { continue }
+        let r = scan.origins[i].buf_root
+        match writer_root {
+            .None => writer_root = .Some(r)
+            .Some(wr) => if wr != r { return .None }
+        }
+    }
+    let wr = writer_root?
+    let remap = Vec.filled<u64>(n, std.u64.MAX)
+    let out = SliceBodyScan {}
+    let SliceBodyScan { origins, written, uses } = move scan
+    let i: u64 = 0
+    for orig in move origins {
+        if orig.buf_root == wr {
+            remap[i] = out.origins.len()
+            out.origins.push(move orig)
+            out.written.push(written[i])
+        }
+        i += 1
+    }
+    if out.origins.len() < 2 { return .None }
+    for u in uses {
+        let ni = remap[u.origin_idx]
+        if ni != std.u64.MAX {
+            out.uses.push(SliceLoopUse { flat: u.flat, origin_idx: ni, access: u.access })
+        }
+    }
+    .Some(out)
+}

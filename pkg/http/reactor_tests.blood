@@ -235,6 +235,182 @@ test "a peer that stops reading is not read from and is closed at write_ms" {
     }
 }
 
+test "write-only non-writable hangup closes stalled HTTP writes after zero progress" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(0, 0)
+        let app = Greet { hits: 0 }
+        let r: Reactor = reactor_with(3, 0, mut t, mut app)?
+        defer r.close(mut t)
+        let rd_hup = std.sys.ReadySet.of(.Readable).with(.Hangup)
+        let wr_hup = std.sys.ReadySet.of(.Writable).with(.Hangup)
+
+        // 1. dispatch_service Phase.Writing: hangup on the read turn stays open, writable hangup
+        //    and partial-progress non-writable hangup stay open, zero-progress closes.
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], rd_hup, 1)?
+        assert !t.peers[0].closed && r.slots[0].conn.phase() is Phase.Writing { .. }
+        assert std.sys.test_poll_interest(r.poll, 100) == .Some(std.sys.Interest.of(.Writable))
+        turn(mut r, mut t, mut app, [100], wr_hup, 2)?
+        assert !t.peers[0].closed && t.peers[0].got.len == 0
+        t.peers[0].room = 5
+        turn(mut r, mut t, mut app, [100], rd_hup, 3)?
+        assert !t.peers[0].closed && t.peers[0].got.len == 5
+        turn(mut r, mut t, mut app, [100], rd_hup, 4)?
+        assert t.peers[0].closed && r.failed == 0
+
+        // 2. dispatch_service Phase.Body with pending outbound bytes closes on stalled hangup.
+        set_state(mut r.slots[1].conn, PHASE_BODY, 30_000, 0, 0)
+        r.slots[1].conn.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        provide { NoSocketTransport } { settle(mut r, mut t, 1, Phase.Reading { until_ms: 0 }) }
+        assert std.sys.test_poll_interest(r.poll, 101) == .Some(std.sys.Interest.of(.Writable))
+        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Hangup), 5)?
+        assert t.peers[1].closed && r.failed == 0
+
+        // 3. dispatch_with Phase.Writing: draining a first reply before a pipelined second reply
+        //    blocks stays open; the next zero-progress non-writable hangup closes it.
+        let raw = RawBin { hits: 0 }
+        t.peers[2].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        std.sys.test_poll_ready(mut r.poll, 102, std.sys.ReadySet.of(.Readable))?
+        r.wait(6)?
+        r.dispatch_with(mut t, mut raw, clock(6))?
+        assert !t.peers[2].closed && std.sys.test_poll_interest(r.poll, 102) == .Some(std.sys.Interest.of(.Writable))
+        t.peers[2].room = r.slots[2].conn.tx.len()
+        r.slots[2].conn.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        std.sys.test_poll_ready(mut r.poll, 102, rd_hup)?
+        r.wait(7)?
+        r.dispatch_with(mut t, mut raw, clock(7))?
+        assert !t.peers[2].closed && raw.hits == 2 && r.slots[2].conn.phase() is Phase.Writing { .. }
+        std.sys.test_poll_ready(mut r.poll, 102, rd_hup)?
+        r.wait(8)?
+        r.dispatch_with(mut t, mut raw, clock(8))?
+        assert t.peers[2].closed && r.open == 0 && r.failed == 0
+    }
+}
+
+priv layer SocketTransportOps.PendingWrite(rem: std.sync.Atomic<u64>, step: u64, write_only: bool): SocketTransportOps {
+    fn accept() -> Option<Accepted> { .None }
+    fn read(_fd: i32, mut _rx: std.bytes.Bytes, _spare: u64) -> Option<Flow> { .None }
+    fn write(_fd: i32, _tx: std.bytes.Bytes, _from: u64) -> Option<Flow> {
+        let cur = rem.load(.Acquire)
+        rem.store(std.u64.saturating_sub(cur, step), .Release)
+        .Some(.Blocked)
+    }
+    fn shutdown_write(_fd: i32) -> bool { false }
+    fn close(_fd: i32) -> bool { false }
+    fn is_live() -> bool { false }
+    fn interest(_fd: i32, base: std.sys.Interest) -> std.sys.Interest {
+        if rem.load(.Acquire) == 0 { base } else if write_only { std.sys.Interest.of(.Writable) } else { base.with(.Writable) }
+    }
+    fn flush_pending(_fd: i32) -> Flow {
+        let cur = rem.load(.Acquire)
+        let next = std.u64.saturating_sub(cur, step)
+        rem.store(next, .Release)
+        if next == 0 { .Moved { n: 0 } } else { .Blocked }
+    }
+    fn pending_write(_fd: i32) -> u64 { rem.load(.Acquire) }
+}
+
+priv fn check_layered_write_hup(rem: std.sync.Atomic<u64>) needs { std.sys.Poll, std.test.Asserts } fails { std.sys.IoError } {
+    let t = mem_net(0, 0)
+    let app = Greet { hits: 0 }
+    let r: Reactor = reactor_with(3, 0, mut t, mut app)?
+    defer r.close(mut t)
+    let raw = RawBin { hits: 0 }
+
+    // 1. Split [writable, readable+hangup] batch (kqueue): ev0 reads GET / and narrows
+    //    r.watched[0] from Readable|Writable to Writable; ev1 in the same batch stays open.
+    let tok0 = slot_token(0, r.gens[0])
+    let ev0_wr = std.sys.PollEvent { token: tok0, readable: false, writable: true, hangup: false, error: false }
+    let ev0_hup = std.sys.PollEvent { token: tok0, readable: true, writable: false, hangup: true, error: false }
+    t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    provide { SocketTransportOps.PendingWrite(rem, 0, false), NoConnHandlerOps } {
+        settle(mut r, mut t, 0, Phase.Reading { until_ms: 0 })
+        assert r.watched[0] == std.sys.Interest.of(.Readable).with(.Writable)
+        r.ready.clear(); r.ready.push(ev0_wr); r.ready.push(ev0_hup)
+        dispatch_with_core(mut r, mut t, mut raw, clock(1))?
+        assert !t.peers[0].closed && r.watched[0] == std.sys.Interest.of(.Writable)
+        // Reversed [readable+hangup, writable] batch also folds to writable and stays open.
+        r.ready.clear(); r.ready.push(ev0_hup); r.ready.push(ev0_wr)
+        dispatch_with_core(mut r, mut t, mut raw, clock(2))?
+        assert !t.peers[0].closed
+    }
+
+    // 2. Phase.Writing with conn.tx blocked: partial layered drain (64 -> 48) stays open;
+    //    zero layered drain (48 -> 48) closes.
+    rem.store(64, .Release)
+    provide { SocketTransportOps.PendingWrite(rem, 16, true), NoConnHandlerOps } {
+        r.ready.clear(); r.ready.push(ev0_hup)
+        dispatch_with_core(mut r, mut t, mut raw, clock(3))?
+        assert !t.peers[0].closed && r.slots[0].conn.sent == 0 && rem.load(.Acquire) == 48
+    }
+    provide { SocketTransportOps.PendingWrite(rem, 0, true), NoConnHandlerOps } {
+        r.ready.clear(); r.ready.push(ev0_hup)
+        dispatch_with_core(mut r, mut t, mut raw, clock(4))?
+        assert t.peers[0].closed
+    }
+
+    // 3. Empty conn.tx with layered write-only drain (Phase.Closing and Phase.Reading) via
+    //    dispatch_service_core: partial drain stays open, stalled drain closes.
+    set_state(mut r.slots[1].conn, PHASE_CLOSING, 30_000, 0, 0)
+    let ev1_hup = std.sys.PollEvent { token: slot_token(1, r.gens[1]), readable: true, writable: false, hangup: true, error: false }
+    let ev2_hup = std.sys.PollEvent { token: slot_token(2, r.gens[2]), readable: true, writable: false, hangup: true, error: false }
+    provide { GreetLayer } {
+        let router = must_compile_app()
+        rem.store(32, .Release)
+        provide { SocketTransportOps.PendingWrite(rem, 16, true), NoHeadGateOps } {
+            provide { AppDispatchOps } {
+                settle(mut r, mut t, 1, Phase.Closing { until_ms: 30_000 })
+                settle(mut r, mut t, 2, Phase.Reading { until_ms: 30_000 })
+                assert r.watched[1] == std.sys.Interest.of(.Writable) && r.watched[2] == std.sys.Interest.of(.Writable)
+                r.ready.clear(); r.ready.push(ev1_hup)
+                dispatch_service_core(mut r, mut t, router, clock(5))?
+                assert !t.peers[1].closed && rem.load(.Acquire) == 16
+            }
+        }
+        provide { SocketTransportOps.PendingWrite(rem, 0, true), NoHeadGateOps } {
+            provide { AppDispatchOps } {
+                r.ready.clear(); r.ready.push(ev1_hup); r.ready.push(ev2_hup)
+                dispatch_service_core(mut r, mut t, router, clock(6))?
+                assert t.peers[1].closed && t.peers[2].closed && r.open == 0
+            }
+        }
+    }
+}
+
+priv fn check_tls_pending_write(tt: TlsServerTransport) needs { std.sys.Net, std.test.Asserts } {
+    provide { TlsSocketTransport(tt) } {
+        assert SocketTransportOps.pending_write(-1) == 0
+        assert SocketTransportOps.pending_write(11) == 3
+        assert SocketTransportOps.pending_write(12) == 4
+        assert SocketTransportOps.pending_write(13) == 0
+    }
+}
+
+test "write-only hangup respects split same-token batches and layered transport pending_write" {
+    let rem = std.sync.Atomic.new<u64>(64)
+    provide { std.sys.Poll.Test } { check_layered_write_hup(rem)? }
+    // 4. TlsSocketTransport.pending_write reports queued bytes for Open/Draining and 0 otherwise.
+    provide { UrMockNet } {
+        let srv = sock_test_server(["http/1.1"], 29u8)?
+        let tt = tls_server_transport_new(move srv, -1, 1_000, 1_000, 0)
+        defer tls_server_transport_close(move tt)
+        let ok = std.sync.Mutex.with<TlsServerState, bool>(tt.state, { mut st: TlsServerState =>
+            let .Some((cli_s, srv_s)) = open_tls_probe_sessions(tt.server, 31u8)? else { return false }
+            cli_s.abort()
+            let ow = tls.io.Wire.new(std.os.from_raw(11))
+            ow.queue_write(b"xyz")
+            let dw = tls.io.Wire.new(std.os.from_raw(12))
+            dw.queue_write(b"abcd")
+            tls_insert_peer(mut st, 11, .Open { stream: tls.io.Stream.from_session(move ow, move srv_s, .None), rx_buf: std.bytes.Bytes.new(), rx_at: 0, write_dl: .None })
+            tls_insert_peer(mut st, 12, .Draining { wire: move dw, deadline_ms: 1_000 })
+            tls_insert_peer(mut st, 13, .HalfClosed { fd: std.os.from_raw(13), drained: 0 })
+            true
+        })
+        assert ok
+        check_tls_pending_write(tt)
+    }
+}
+
 /// A pipelined burst that fills [[PIPE_CAP]] leaves whole requests in `rx`; the reactor answers
 /// them on later `Writable` wakes (the peer reading), so it never flips to `Readable` while
 /// requests are buffered and never parks until `idle_ms` sends a bogus `408`.
@@ -1248,8 +1424,14 @@ test "a drain answers the request in flight at once and refuses the connection s
         turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
         assert r.open == 2u64
         assert t.peers[1].got == ""
+        t.peers[1].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Readable), 500)?
+        assert app.hits == 1
+        assert t.peers[1].got.contains("200 OK")
+        assert !t.peers[1].closed
+        assert r.slots[1].conn.phase() is .Reading
         turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1000)?
-        assert app.hits == 0u64
+        assert app.hits == 1
         assert !t.peers[0].closed
         t.backlog.push(102)
         std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
@@ -1266,7 +1448,7 @@ test "a drain answers the request in flight at once and refuses the connection s
         assert !t.peers[2].closed
         t.peers[0].inbox = "Host: x\r\n\r\n"
         turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1100)?
-        assert app.hits == 1u64
+        assert app.hits == 2
         assert t.peers[0].shut
         assert !t.peers[0].closed
         assert r.slots[0].conn.phase() == Phase.Closing { until_ms: 3100u64 }
@@ -1349,6 +1531,120 @@ test "a zero drain window closes the connection in flight at once" {
         r.begin_drain(mut t, 1000, 0)
         assert t.peers[0].closed
         assert r.open == 0u64
+        assert r.is_drained()
+    }
+}
+
+test "a drain answers a queued first request and drops a pipelined second request" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(2, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        defer r.close(mut t)
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert r.open == 2
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        t.peers[1].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        r.begin_drain(mut t, 1000, 500)
+        assert !t.peers[0].closed
+        assert !t.peers[1].closed
+        assert r.open == 2
+        assert !r.is_drained()
+
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1000)?
+        assert app.hits == 1
+        assert t.peers[0].shut
+        assert !t.peers[0].closed
+        assert r.slots[0].conn.phase() == .Closing { until_ms: 3000 }
+        assert t.peers[0].got.contains("200 OK")
+        assert t.peers[0].got.contains("Connection: close\r\n")
+        assert t.peers[0].got.contains("hi\n")
+
+        turn(mut r, mut t, mut app, [101], std.sys.ReadySet.of(.Readable), 1010)?
+        assert app.hits == 2
+        assert t.peers[1].shut
+        assert !t.peers[1].closed
+        assert r.slots[1].conn.phase() == .Closing { until_ms: 3010 }
+        assert t.peers[1].got.contains("200 OK")
+        assert t.peers[1].got.contains("Connection: close\r\n")
+        assert t.peers[1].got.contains("hi\n")
+        assert t.peers[1].got.len() == t.peers[0].got.len()
+
+        t.peers[0].gone = true
+        t.peers[1].gone = true
+        let hangup = std.sys.ReadySet.of(.Readable).with(.Hangup)
+        turn(mut r, mut t, mut app, [100, 101], hangup, 1050)?
+        assert t.peers[0].closed
+        assert t.peers[1].closed
+        assert r.open == 0
+        assert r.is_drained()
+    }
+}
+
+test "a drain answers a partial first request before drain_ms and closes stalled ones at drain_ms" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(3, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        defer r.close(mut t)
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        assert r.open == 3
+        r.begin_drain(mut t, 1000, 250)
+        assert r.open == 3
+        assert !r.is_drained()
+        r.wait_until(1000, .None)?
+        assert std.sys.test_poll_last_timeout(r.poll) == .Some(250_000_000)
+
+        // Peer 0 starts a request and completes it before drain_ms; peer 1 sends its first byte
+        // mid-drain and stalls; peer 2 stays completely silent.
+        t.peers[0].inbox = "GET / HTTP/1.1\r\n"
+        t.peers[1].inbox = "G"
+        turn(mut r, mut t, mut app, [100, 101], std.sys.ReadySet.of(.Readable), 1050)?
+        assert app.hits == 0
+        assert r.open == 3
+
+        t.peers[0].inbox = "Host: x\r\n\r\n"
+        turn(mut r, mut t, mut app, [100], std.sys.ReadySet.of(.Readable), 1100)?
+        assert app.hits == 1
+        assert t.peers[0].shut
+        assert t.peers[0].got.contains("200 OK")
+        assert t.peers[0].got.contains("Connection: close\r\n")
+        assert t.peers[0].got.contains("hi\n")
+        t.peers[0].gone = true
+        let hangup = std.sys.ReadySet.of(.Readable).with(.Hangup)
+        turn(mut r, mut t, mut app, [100], hangup, 1120)?
+        assert t.peers[0].closed
+        assert r.open == 2
+
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 1249)?
+        assert !t.peers[1].closed
+        assert !t.peers[2].closed
+        assert r.open == 2
+        assert !r.is_drained()
+
+        turn(mut r, mut t, mut app, [], std.sys.ReadySet.empty(), 1250)?
+        assert t.peers[1].closed
+        assert t.peers[2].closed
+        assert t.peers[1].got == ""
+        assert t.peers[2].got == ""
+        assert r.open == 0
+        assert r.is_drained()
+    }
+}
+
+test "a zero drain window closes an unanswered connection at once" {
+    provide { std.sys.Poll.Test } {
+        let t = mem_net(1, 1 << 20)
+        let app = Greet { hits: 0 }
+        let r: Reactor = Reactor.open(Config {}, MEM_LISTENER, 10)?
+        defer r.close(mut t)
+        turn(mut r, mut t, mut app, [MEM_LISTENER], std.sys.ReadySet.of(.Readable), 0)?
+        t.peers[0].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        assert r.open == 1
+        r.begin_drain(mut t, 1000, 0)
+        assert t.peers[0].closed
+        assert t.peers[0].got == ""
+        assert r.open == 0
         assert r.is_drained()
     }
 }
@@ -1769,17 +2065,26 @@ test "dispatch_with drains a Handler with linear state, emits Connection close, 
         r.dispatch_with(mut t, mut state, clock(0))?
         assert r.open == 2u64
         assert t.peers[1].got == ""
+        t.peers[1].inbox = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        std.sys.test_poll_ready(mut r.poll, 101, std.sys.ReadySet.of(.Readable))?
+        r.wait(500)?
+        r.dispatch_with(mut t, mut state, clock(500))?
+        assert state.hits == 1
+        assert t.peers[1].got.contains("200 OK")
+        assert !t.peers[1].closed
+        assert r.slots[1].conn.phase() is .Reading
+        let idle_reply_len = t.peers[1].got.len()
         std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
         r.wait(1000)?
         r.dispatch_with(mut t, mut state, clock(1000))?
-        assert state.hits == 0u64
+        assert state.hits == 1
         // Push peer 2 and arm listener event, then start drain: idle peer 1 closes and peer 2 is not accepted.
         t.backlog.push(102)
         std.sys.test_poll_ready(mut r.poll, MEM_LISTENER, std.sys.ReadySet.of(.Readable))?
         r.wait(1000)?
         r.begin_drain(mut t, 1000, 500)
         assert t.peers[1].closed
-        assert t.peers[1].got == ""
+        assert t.peers[1].got.len() == idle_reply_len
         assert r.open == 1u64
         r.dispatch_with(mut t, mut state, clock(1000))?
         assert t.backlog.len() == 1u64
@@ -1789,7 +2094,7 @@ test "dispatch_with drains a Handler with linear state, emits Connection close, 
         std.sys.test_poll_ready(mut r.poll, 100, std.sys.ReadySet.of(.Readable))?
         r.wait(1100)?
         r.dispatch_with(mut t, mut state, clock(1100))?
-        assert state.hits == 1u64
+        assert state.hits == 2
         assert t.peers[0].shut
         assert t.peers[0].got.contains("200 OK")
         assert t.peers[0].got.contains("Connection: close\r\n")
@@ -2255,7 +2560,7 @@ test "accept_answer and Poll reactor retry unclassified accept errnos and back o
         let t = SocketTransport { listener: MEM_LISTENER }
 
         // Transient unclassified errnos retry under SocketTransport.accept (including EPERM,
-        // which std.sys.io_of maps to IoKind.Denied and errno_of folds to EIO).
+        // which std.sys.io_of maps to IoKind.NotPermitted and errno_of folds to EIO).
         provide { LiveSocketTransport(t) } {
             AcceptErrnoCtrl.reset(std.os.EPERM.to_u64(), 1u64, 0u64)
             let got_eperm: Accepted = SocketTransportOps.accept() ?? Accepted.Failed { code: -1 }

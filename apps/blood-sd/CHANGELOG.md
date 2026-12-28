@@ -23,6 +23,9 @@
 
 - Removed `--self-update` (along with `--check` and `--allow-downgrade`, shipped in 0.1.0); self-updates remain on
   the `blood` CLI only.
+- Removed the `-s` short flag for `--stdin` (it collided with legacy `sd` 0.7's `-s` fixed-strings flag and
+  silently ran regex mode on standard input). Use `--stdin` (or omit file operands) for standard input, and
+  `-F` / `--fixed-strings` for literal matching.
 
 ## 0.1.0 — 2026-12-10
 

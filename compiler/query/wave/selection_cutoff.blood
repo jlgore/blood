@@ -1,0 +1,387 @@
+namespace blood.query
+
+// Early cutoff for warm `.Selection` waves before `mark_readers` walks the full
+// transitive reverse closure.
+//
+// Soundness (SCC-DAG unique-minimum invariant):
+// Let `G` be the committed parent dependency graph. `settled_groups` splits
+// every solved ring into exact strongly connected components, keeping
+// same-SCC edges in `memo.peers` and cross-SCC edges in `memo.reads`.
+// Maintain the unsettled frontier `U` (initially all direct readers of
+// `wave.changed`) and the already-settled set `S` (stored in `wave.computed`
+// and `wave.affected`, with all prior readers of their changed facets already
+// added to `U` via `store_ticket` -> `wake_task`). Every potentially dirty
+// unsettled product in `G` lies in the reverse closure of `U`.
+//
+// Pick `u` in `U` with `u.peers` empty such that every other `v` in `U` can
+// reach `u` through prior `memo.reads`/`memo.peers` edges inside `U`. For any
+// prior output provider `q` of `u` with `q` not in `S`, `q` (and any member of
+// `q`'s converged ring) cannot lie in the reverse closure of `U`: otherwise
+// `u -> q ->* v ->* u` would be a directed cycle through `u` and `q != u` in
+// `G`, contradicting `u.peers` being empty. Hence `q`'s committed parent memo
+// is still valid at the new snapshot, and any certified pure-library memo
+// (`reads == [cache.library]`, `peers == []`) is likewise valid when
+// `cache.library` is unchanged.
+//
+// If `u` demands any other output provider, refuses, reports a gap, records a
+// peer, or fails, `attempt_task` stops without calling `accept_task` (so an
+// undemanded member never emits a diagnostic) and `mark_readers` expands the
+// remaining frontier normally.
+
+priv const SELECTION_CUTOFF_MAX_CHANGED: u64 = 16u64
+priv const SELECTION_CUTOFF_MAX_FRONTIER: u64 = 16u64
+priv const SELECTION_CUTOFF_MAX_STEPS: u64 = 8u64
+priv const SELECTION_CUTOFF_MAX_READS: u64 = 4096u64
+
+@derive(Copy, Eq)
+priv enum CutoffStep {
+    Settled
+    Bail
+}
+
+priv struct PriorOutputs {
+    providers: Set<blood_core.Product> = Set.new()
+    seen: Map<blood_core.OutputKey, blood_core.Presence> = Map.new()
+}
+
+/// Output-supply guard passed into `attempt_task` while evaluating one
+/// unique-minimum candidate.
+priv struct CutoffScope {
+    product: blood_core.Product
+    todo: view Set<blood_core.Product>
+    prior: PriorOutputs
+}
+
+priv fn cutoff_phase_eligible(p: blood_core.Product) -> bool {
+    p.phase is .Contract | .Check | .Access &&
+        p.specialization is .None &&
+        p.subject is .Member(_)
+}
+
+priv fn can_selection_cutoff(
+    mut cache: Cache,
+    mut owner: blood.store_v2.Session,
+    wave: Wave,
+    request: QueryRequest,
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if !wave.selection || wave.reconcile || wave.bake_consts { return false }
+    if !(cache.mode is .Incremental) || !(wave.publication is .WhenClean) { return false }
+    if request.collect_dependencies || request.copy_answers { return false }
+    if cache.options_changed || cache.instance_changed || cache.seed is .Some(_) { return false }
+    if cache.seed_parent || cache.foreign || cache.ancestor { return false }
+    if cache.dirty.len() != 0 || wave.removed.len() != 0 { return false }
+    if wave.invalidated.len() != 0 || wave.affected.len() != 0 { return false }
+    if wave.issues.len() != 0 || wave.gap is .Some { return false }
+    let changed_len = wave.changed.len()
+    if changed_len == 0 || changed_len > SELECTION_CUTOFF_MAX_CHANGED { return false }
+    let .Some(seal) = cache.parent else { return false }
+    if seal.mixed || seal.domains != request.domains || seal.library != cache.library {
+        return false
+    }
+    if cache.library != 0 &&
+        library_keys_changed(
+            mut cache, mut owner, request, cache.pin.fence, wave.changed.items_view(),
+        )?
+    {
+        return false
+    }
+    true
+}
+
+priv fn cutoff_word_index(words: [u32], target: u32) -> Option<u64> {
+    for j in 0..words.len() {
+        if words[j] == target { return .Some(j) }
+    }
+    .None
+}
+
+/// Return the index of a unique-minimum eligible task in `todo`, if every
+/// other task in `todo` transitively depends on it via prior memo edges within
+/// `todo` and the candidate has no prior peers or self-loop.
+priv fn pick_cutoff_minimum(
+    mut cache: Cache,
+    wave: Wave,
+    todo: [blood_core.Product],
+) -> Option<u64> needs { std.sys.Fs } fails { CacheFault } {
+    let n = todo.len()
+    if n == 0 || n > SELECTION_CUTOFF_MAX_FRONTIER { return .None }
+    let any_eligible = for p in todo {
+        if cutoff_phase_eligible(p) { break true }
+    } else { false }
+    if !any_eligible { return .None }
+
+    let words = Vec.with_capacity<u32>(n)
+    for p in todo {
+        let w = cache.ordinals.task(p)?
+        if w > std.u32.MAX.to_u64() { return .None }
+        words.push(w.to_u32())
+    }
+    let eligible = Vec.filled<bool>(n, false)
+    let reach = Vec.filled<u64>(n, 0u64)
+    for i in 0..n {
+        let p = todo[i]
+        let probe = blood_core.Probe { product: p, domain: wave.domains.at(p.phase) }
+        let .Some((at, si)) = read_memo_slot(mut cache, probe)? else { return .None }
+        let read_len = cache.rows[at].memos[si].reads.len()
+        if read_len > SELECTION_CUTOFF_MAX_READS { return .None }
+        let peer_len = cache.rows[at].memos[si].peers.len()
+        let op_len = cache.rows[at].memos[si].operands.len()
+        let out_len = cache.rows[at].memos[si].outputs.len()
+        if cutoff_phase_eligible(p) && peer_len == 0 && op_len == 0 &&
+            read_len != 0 && out_len != 0 &&
+            !wave.computed.contains(p) && !wave.affected.contains(p)
+        {
+            eligible[i] = true
+        }
+        let mask = 0u64
+        for k in 0..read_len {
+            let ref = cache.rows[at].memos[si].reads[k]
+            if ref != 0 && ref == cache.library { continue }
+            if cache.ordinals.observation(ref)? is .Output { task, .. } {
+                if cutoff_word_index(words.view_of(), task) is .Some(j) {
+                    mask = mask | (1u64 << j)
+                }
+            }
+        }
+        for k in 0..peer_len {
+            let task = cache.rows[at].memos[si].peers[k].task
+            if cutoff_word_index(words.view_of(), task) is .Some(j) {
+                mask = mask | (1u64 << j)
+            }
+        }
+        reach[i] = mask
+    }
+    // Transitive closure over `n <= 16` bitmasks.
+    for mid in 0..n {
+        let bit = 1u64 << mid
+        for i in 0..n {
+            if (reach[i] & bit) != 0u64 { reach[i] = reach[i] | reach[mid] }
+        }
+    }
+    for c in 0..n {
+        if !eligible[c] { continue }
+        let bit = 1u64 << c
+        if (reach[c] & bit) != 0u64 { continue }
+        let dominates = for i in 0..n {
+            if i != c && (reach[i] & bit) == 0u64 { break false }
+        } else { true }
+        if dominates { return .Some(c) }
+    }
+    .None
+}
+
+priv fn collect_prior_outputs(
+    mut cache: Cache,
+    wave: Wave,
+    product: blood_core.Product,
+    todo_set: Set<blood_core.Product>,
+) -> Option<PriorOutputs> needs { std.sys.Fs } fails { CacheFault } {
+    let probe = blood_core.Probe { product, domain: wave.domains.at(product.phase) }
+    let .Some((at, si)) = read_memo_slot(mut cache, probe)? else { return .None }
+    let read_len = cache.rows[at].memos[si].reads.len()
+    let out = PriorOutputs {}
+    for k in 0..read_len {
+        let ref = cache.rows[at].memos[si].reads[k]
+        if ref != 0 && ref == cache.library { continue }
+        match cache.ordinals.observation(ref)? {
+            .Library(_) => return .None
+            .Input(_) => ()
+            .Output { task, facet, seen } => {
+                let dep = task_product(mut cache, task.to_u64())?
+                if dep == product || todo_set.contains(dep) { return .None }
+                if wave.affected.contains(dep) && !wave.computed.contains(dep) { return .None }
+                let _ = out.providers.insert(dep)
+                out.seen.insert(output_key(dep, facet), seen)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// Serve only already-settled outputs, prior providers of the unique-minimum
+/// candidate, or certified pure-library memos; return `.Bail` for anything else.
+priv fn cutoff_serve_output(
+    mut cache: Cache,
+    mut wave: Wave,
+    mut r: WaveRecorder,
+    scope: CutoffScope,
+    key: blood_core.OutputKey,
+) -> CutoffStep needs { std.sys.Fs } fails { CacheFault } {
+    let dep = key.provider
+    if dep == scope.product || scope.todo.contains(dep) { return .Bail }
+    if wave.computed.get_view(dep) is .Some(outputs) {
+        if wave.lazy_facets.contains(key) || outputs_refused(outputs.view_of()) { return .Bail }
+        for out in outputs.view_of() {
+            if out.facet == key.facet {
+                r.outputs.insert(key, .Some(out.answer.clone()))
+            }
+        }
+        if !r.outputs.contains(key) { r.outputs.insert(key, .None) }
+        return .Settled
+    }
+    if wave.affected.contains(dep) || !(dep.phase is .Contract | .Check | .Access) { return .Bail }
+    let is_prior = scope.prior.providers.contains(dep)
+    if !is_prior && cache.library == 0 { return .Bail }
+
+    let start = std.rt.monotonic_ns()
+    defer { cache.stats.replay_ns += std.rt.monotonic_ns() - start }
+    let probe = blood_core.Probe { product: dep, domain: wave.domains.at(dep.phase) }
+    let .Some((at, si)) = read_memo_slot(mut cache, probe)? else { return .Bail }
+    let read_len = cache.rows[at].memos[si].reads.len()
+    let out_len = cache.rows[at].memos[si].outputs.len()
+    let peer_len = cache.rows[at].memos[si].peers.len()
+    if read_len == 0 || out_len == 0 { return .Bail }
+    if !is_prior {
+        let pure_lib = read_len == 1 && cache.rows[at].memos[si].reads[0] == cache.library &&
+            peer_len == 0
+        if !pure_lib { return .Bail }
+    } else {
+        if scope.prior.seen.get_cloned(key) is .Some(want) &&
+            memo_presence(cache.rows[at].memos[si], key.facet) != want
+        {
+            return .Bail
+        }
+        if dep.phase is .Contract && key.facet is .Signature {
+            let fk = output_key(dep, .Fields)
+            if scope.prior.seen.get_cloned(fk) is .Some(want_f) &&
+                memo_presence(cache.rows[at].memos[si], .Fields) != want_f
+            {
+                return .Bail
+            }
+        }
+        if peer_len != 0 && !wave.verified_clean.contains(dep) {
+            wave.ring_walk_count += 1
+            let dep_word = cache.ordinals.task(dep)?
+            let .Some(ring) = converged_ring(mut cache, wave, dep_word)? else { return .Bail }
+            for (rat, rsi) in ring {
+                let rp = cache.rows[rat].memos[rsi].probe.product
+                if rp == scope.product || scope.todo.contains(rp) || wave.affected.contains(rp) {
+                    return .Bail
+                }
+            }
+            // Record every member once (matching `replay_group_in`) so callers reading
+            // many members or facets of the same clean ring do not re-walk it.
+            for (rat, rsi) in ring {
+                let _ = wave.verified_clean.insert(cache.rows[rat].memos[rsi].probe.product)
+            }
+        }
+    }
+    if peer_len == 0 {
+        certify_slot(mut cache, mut wave.obs, at, si, wave.task_facets.view_of())
+        wave_set_rank(mut wave, dep, cache.rows[at].memos[si].rank)
+    }
+    load_memo_facet(mut cache, mut wave, mut r.outputs, at, si, key)?
+    .Settled
+}
+
+priv fn settle_cutoff_task<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    mut cache: Cache,
+    mut owner: blood.store_v2.Session,
+    mut wave: Wave,
+    stage: S,
+    product: blood_core.Product,
+    mut todo: Vec<blood_core.Product>,
+    mut todo_set: Set<blood_core.Product>,
+    idx: u64,
+) -> CutoffStep needs { std.sys.Fs } fails { QueryFault } {
+    let maybe_prior = try { collect_prior_outputs(mut cache, wave, product, todo_set)? }
+        catch { fault => fail QueryFault.Cache(fault) }
+    let .Some(prior) = move maybe_prior else { return .Bail }
+
+    let probe = blood_core.Probe { product, domain: wave.domains.at(product.phase) }
+    let active = Set.new<blood_core.Product>()
+    let state = SolveState {}
+    let outcome: Option<(WaveRecorder, Vec<blood_core.Output>)> = {
+        let scope = Option.Some(CutoffScope { product, todo: todo_set, prior: move prior })
+        try {
+            .Some(attempt_task(
+                mut cache, mut owner, mut wave, stage, probe, active, mut state, scope,
+            )?)
+        } catch {
+            Descend { .. } => .None
+            RingDemand { .. } => .None
+            QueryFault.Producer { .. } => .None
+            fault => fail fault
+        }
+    }
+    // Keep `producers` and `retries` counted on bail so they match `passes`,
+    // `rerun`, and `producer_ns` recorded inside `attempt_task`.
+    let .Some((r, outputs)) = move outcome else { return .Bail }
+    if r.blocked is .Some(_) || r.gap is .Some(_) || r.peers.len() != 0 ||
+        outputs_refused(outputs.view_of())
+    {
+        return .Bail
+    }
+    let finished = try WaveRecorder.finish(move r, owner.view().fence(), probe, move outputs)
+    let .Ok(proposal) = move finished else { return .Bail }
+    let tracked_solo = match proposal.evidence {
+        .Tracked(entry) => entry.peers.len() == 0
+        .RunOnly(_) => false
+    }
+    if !tracked_solo { return .Bail }
+
+    let _ = wave.affected.insert(product)
+    let _ = wave.invalidated.insert(product)
+    let inv_before = wave.invalidated.len()
+    let span = accept_span_start(cache.stats, std.rt.monotonic_ns())
+    let accepted = try accept_task(mut cache, mut wave, product, move proposal)
+    accept_span_finish(mut cache.stats, span, std.rt.monotonic_ns())
+    if accepted is .Err(fault) { fail fault }
+    let _ = todo.swap_remove(idx) ?? fail QueryFault.Invalid
+    let _ = todo_set.remove(product)
+    let inv_after = wave.invalidated.len()
+    for k in inv_before..inv_after {
+        let woken = wave.invalidated.items_view()[k]
+        if !wave.affected.contains(woken) && todo_set.insert(woken) {
+            todo.push(woken)
+        }
+    }
+    .Settled
+}
+
+/// Settle a short unique-minimum chain of directly dirtied `Contract`/`Check`/`Access`
+/// tasks before `mark_readers` runs. Settled tasks enter `wave.affected` and
+/// `wave.computed`, and `store_ticket` pushes only readers of their changed facets
+/// into `wave.invalidated`, so `mark_readers` skips expanding unchanged facets
+/// (such as `Signature` and `ControlFlowLoan` on a body edit). Returns the
+/// collected direct input-reader words whenever `wave.changed` was scanned so
+/// `mark_readers` does not scan `wave.changed` a second time.
+priv fn settle_selection_cutoff<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    mut cache: Cache,
+    mut owner: blood.store_v2.Session,
+    mut wave: Wave,
+    stage: S,
+    request: QueryRequest,
+) -> Option<Vec<u64>> needs { std.sys.Fs } fails { QueryFault } {
+    if !can_selection_cutoff(mut cache, mut owner, wave, request)? { return .None }
+
+    let scan = ReaderScan {}
+    let direct: Vec<u64> = []
+    let todo: Vec<blood_core.Product> = []
+    let todo_set = Set.new<blood_core.Product>()
+    try {
+        for key in wave.changed.items_view() {
+            readers_into(mut cache, .Input(key), mut scan, mut direct)?
+        }
+        for word in direct {
+            let p = task_product(mut cache, word)?
+            if todo_set.insert(p) {
+                todo.push(p)
+                if todo.len() > SELECTION_CUTOFF_MAX_FRONTIER { break }
+            }
+        }
+    } catch { fault => fail QueryFault.Cache(fault) }
+    if todo.len() == 0 || todo.len() > SELECTION_CUTOFF_MAX_FRONTIER { return .Some(move direct) }
+
+    for _ in 0..SELECTION_CUTOFF_MAX_STEPS {
+        let pick = try { pick_cutoff_minimum(mut cache, wave, todo.view_of())? }
+            catch { fault => fail QueryFault.Cache(fault) }
+        let .Some(idx) = pick else { break }
+        let product = todo[idx]
+        let step = settle_cutoff_task(
+            mut cache, mut owner, mut wave, stage, product, mut todo, mut todo_set, idx,
+        )?
+        if step is .Bail { break }
+    }
+    .Some(move direct)
+}

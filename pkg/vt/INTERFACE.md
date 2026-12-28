@@ -11,7 +11,7 @@ Depends only on `std` and `ui.tokens` (for `ATTR_*`, `COLOR_TAG_*`, `MOD_*`, `KE
 - `size_of<Style>() == 16`. `Style.attrs` stores only `STYLE_ATTR_MASK`
   (`bold | dim | italic | blink | reverse | hidden | strike | overline`). Underline state lives
   solely in `Style.underline: Underline` (never mirrored into `ATTR_UNDERLINE` / `ATTR_UNDERCURL`).
-- `PackedColor.raw`, `RowId.raw`, `RowGen.raw`, and `KittyFlags.bits` are `priv`.
+- `RowId.raw`, `RowGen.raw`, and `KittyFlags.bits` are `priv` (packed colors use `ui.tokens.PackedColor`).
 - `feed.blood` keeps the `u8x32` SIMD printable-ASCII fast path (`widen_ascii_cells`) and zero-alloc
   steady-state page recycling (`vt_warm_feed_zero_alloc` budget: `max_heap_allocs: 0`).
   - `feed_active` falls back to `feed_one_byte` whenever `!(p.state is .Ground)`, `utf8_need != 0`,
@@ -109,20 +109,33 @@ pub fn screen_reflow_resize(
   trim trailing blank rows below the cursor and retain the last `new_rows` emitted rows so `scrollback_len() == 0`).
 
 ### 3.2 `marks` (`pkg/vt/protocol/marks.blood`)
-- `MAX_PROMPT_MARKS = 2000`. Entries stay sorted in ascending `(abs_row, col, seq)` order so navigation
-  stays exact after backward cursor motion, while insertion sequence `seq` tracks chronological age.
-- `PromptMarks.record(mut m, mark)`: inserts `mark` in sorted order, replacing an existing mark with the same
-  `(abs_row, col)` and phase kind in place (keeping distinct phase kinds); if `len() == MAX_PROMPT_MARKS`,
-  drops the chronologically oldest `seq` entry first.
+- `MAX_PROMPT_MARKS = 2000`. Entries live in a ring buffer sorted in ascending `(abs_row, col, seq)` order (prior to `u64`
+  rollover) so navigation stays exact after backward cursor motion, while nonzero insertion sequence `seq` (starting at `1`,
+  skipping `0` on `u64` rollover) tracks chronological age. Eviction and `remap` sorting compare unsigned `seq` values, and
+  `record` places new or replaced marks at the end of their `(abs_row, col)` group, so chronological eviction and ascending
+  `seq` order at equal coordinates are not guaranteed across `u64` rollover.
+- `PromptMarks.record(mut m, mark)`: inserts `mark` in sorted order. When an entry with the same `(abs_row, col)` and phase
+  kind already exists, replaces it at the end of its `(abs_row, col)` group (keeping distinct phase kinds and clearing its
+  associated exit code) without evicting; only a new insertion when `len() == MAX_PROMPT_MARKS` drops the entry with the
+  smallest unsigned `seq` first (chronologically oldest prior to rollover). Recording `.Output { exit_code: .Some(code) }`
+  also attaches `code` as the latest explicit exit code on the most recently recorded `.Prompt` entry if it is still
+  retained, before any insertion or eviction (matching by `seq`; guaranteed prior to `u64` rollover).
 - `PromptMarks.evict_before(mut m, evicted_rows)`: called automatically by `ops.blood` (`screen_scroll_up_ext`, `ED 3`)
   and `Terminal.clear_scrollback` whenever rows are evicted from the front of `PageList` (only when `len() > 0`).
   No-op when `evicted_rows == 0` or empty. Drops entries with `abs_row < evicted_rows`; subtracts `evicted_rows` from survivors.
 - `PromptMarks.remap(mut m, targets: [Option<MarkTarget>])`: `targets.len() == m.len()` (if shorter, treat missing as `.None`).
-  Replaces `(abs_row, col, row_id)` for `.Some(t)`, drops `.None` entries, preserves `phase`, and re-sorts
-  into ascending `(abs_row, col, seq)` order if remapping reordered any entries.
-- `PromptMarks.get(m, idx)`: returns `m.entries.get_cloned(idx)`.
+  Replaces `(abs_row, col, row_id)` for `.Some(t)`, drops `.None` entries, preserves `phase`, `seq`, and associated
+  prompt exit codes, and re-sorts into ascending `(abs_row, col, seq)` order if remapping reordered any entries.
+- `PromptMarks.get(m, idx)`: returns the `PromptMark` at sorted `(abs_row, col, seq)` index `idx`, or `.None` if out of bounds.
+- `PromptMarks.exit_code_at(m, index)`: returns the latest explicit `OSC 133 ; D ; <code>` exit code associated
+  chronologically (prior to `u64` rollover) with the `.Prompt` entry at sorted `index`, or `.None` for non-`.Prompt` entries (including `.Output`,
+  whose own code lives on `PromptPhase.Output`), unfinished prompts, and out-of-bounds `index`.
+- `PromptMarks.sequence_at(m, index)`: returns the emission sequence number `seq` of the mark at sorted `index`, or `.None`
+  if out of bounds.
 - `PromptMarks.prev_prompt(m, abs_row)`: returns the largest `e.abs_row < abs_row` where `e.phase is .Prompt`, else `.None`.
 - `PromptMarks.next_prompt(m, abs_row)`: returns the smallest `e.abs_row > abs_row` where `e.phase is .Prompt`, else `.None`.
+- `Terminal.prompt_marks(t) -> view PromptMarks from { t }`: borrows the active screen's `PromptMarks` in sorted
+  `(abs_row, col, seq)` order.
 
 ### 3.3 `snapshot` (`pkg/vt/snapshot.blood`)
 ```blood
@@ -206,6 +219,12 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
 
 ### 3.5 `select` (`pkg/vt/screen/select.blood`)
 - `Selection.ordered()` returns `(start, end)` sorted by `(abs_row, col)`.
+- `Screen.selection_line_range(s, sel) -> Option<(u64, u64)>`: orders `sel` via
+  `Selection.ordered()`, returns `.None` when `s.pages.total_rows == 0` or
+  `start.abs_row >= s.pages.total_rows`, clamps `end.abs_row` to `s.pages.total_rows - 1`, and
+  returns the inclusive `(lo, hi)` absolute row range expanded across `ROW_WRAP` regardless of
+  `sel.kind` (endpoint columns are ignored). Shares the `PageReadCache` wrap-walk helper with
+  `.Line` selection extraction (zero heap allocation when `s.pages.cold_count == 0`).
 - `selection_extract_text(s, sel)`:
   - Clamp endpoints to `0..s.pages.total_rows` and `0..s.cols` (return `""` if `total_rows == 0` or completely out of range).
   - `Char`: `start..=end` (if a `WideTail` is included at the boundary, include its `Wide` lead cell without duplicating).
@@ -214,9 +233,11 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `Block`: rectangular `[min(c0, c1)..=max(c0, c1)]` across `start.abs_row..=end.abs_row`, always `\n`-separated.
   - Join consecutive rows linked by `ROW_WRAP` with no `\n` (except `Block`), skip `WideTail`/`WideHead`, trim trailing
     unwrapped empty/space cells.
-- `selection_extract_html(s, sel, palette)`: HTML-escape `&`, `<`, `>`, `"`, `'` and wrap non-default styled runs
-  in `<span style="...">` using resolved hex `#rrggbb` colors from `palette` (resolving fg/bg against palette
-  `Foreground`/`Background` before swapping under `ATTR_REVERSE`; wrapped in `<pre>...</pre>`).
+- `selection_extract_html(s, sel, palette)`: HTML-escape `&`, `<`, `>`, `"`, `'` and emit every scalar `>= 0x80` as a
+  decimal numeric entity (`&#<n>;`, mapping surrogates and scalars `> 0x10FFFF` to `&#65533;`), wrapping non-default
+  styled runs in `<span style="...">` with inline CSS matching `pkg/vt/format/html.blood` and resolved hex `#rrggbb`
+  colors from `palette` (resolving fg/bg against palette `Foreground`/`Background` before swapping under
+  `ATTR_REVERSE`; wrapped in `<pre>...</pre>`).
 - `selection_evict_before(sel, evicted_rows)`: if `evicted_rows == 0`, return `.Some(sel)`.
   If `anchor.abs_row < evicted_rows || focus.abs_row < evicted_rows`, return `.None`;
   otherwise subtract `evicted_rows` from both.
@@ -264,8 +285,8 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `screen_put_scalar(mut s: Screen, modes: Modes, cp_in: u32)`
   - `screen_apply_sgr(mut s: Screen, csi: CsiParams)`
   - `apply_sgr_basic(mut st: Style, code: u64)`
-  - `decode_sgr_ext_semi(kind: u64, rem: u64, a: u64, b: u64, c: u64, mut target: PackedColor) -> u64` and
-    `set_sgr_ext_color(mut st: Style, code: u64, col: PackedColor)`: shared semicolon-form extended-color
+  - `decode_sgr_ext_semi(kind: u64, rem: u64, a: u64, b: u64, c: u64, mut target: ui.tokens.PackedColor) -> u64` and
+    `set_sgr_ext_color(mut st: Style, code: u64, col: ui.tokens.PackedColor)`: shared semicolon-form extended-color
     decoder used by `parse_sgr_ext_color` (`ops.blood`) and `try_fast_csi` (`feed.blood`). Truncated
     colon-indexed forms (`38:5;1m`, `48:5;1m`, `58:5;1m`) stop the colon subparameter group at `;`,
     intentionally leaving the existing color unchanged and applying the trailing `;` attribute (unlike
@@ -307,7 +328,7 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   6. `OSC 133 ; A / B / C / D[;exit]`: for `A`, when `s.cursor.col > 0 && s.cursor.col != s.effective_left(modes)`,
      first emit a fresh line (`CR` + `LF` respecting horizontal margins, matching `libghostty-vt`). Update `s.semantic`, call `s.invalidate_style_cache()`,
      record `PromptMark` in `s.marks`, and emit `Event.PromptMark(...)`.
-  7. Respect `modes.width_method()` via `ui.tokens.scalar_width` / `cluster_width_with` (and ZWJ/VS16/flag/GB9c width promotion
+  7. Respect `modes.width_method()` via `ui.tokens.scalar_width` / `str_width_with` (and ZWJ/VS16/flag/GB9c width promotion
      when `modes.grapheme_cluster` is true, scanning past zero-width extenders after an `InCB=Linker` for GB9c conjuncts).
      Under `?2027h`, nonzero-width `SpacingMark` scalars (e.g. Devanagari `U+093E`) remain in their own cell rather than
      collapsing `क + U+093E` into 1 cell under `WidthMethod.Unicode`, preserving `libghostty-vt` cursor advance (`काX` -> `col == 3`).
@@ -340,7 +361,7 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - 46-byte header: magic `BVTP`, version `1u8`, reserved `0u8`, little-endian `cols`, `rows_cap`, `start_row`, `row_count`, `epoch`.
   - Followed by live cells (`start_row..row_count`, raw `u64` LE), live `RowMeta` (`id`, `gen`,
     `flags`, `used_cols`), `StyleTable.entries` (at most `MAX_STYLE_ID + 1` entries; rejecting
-    non-canonical `PackedColor` encodings via `PackedColor.from_canonical_raw`, `attrs` bits outside
+    non-canonical `ui.tokens.PackedColor` encodings via `canonical_packed_color`, `attrs` bits outside
     `STYLE_ATTR_MASK`, invalid underline tags, a non-default entry at index `0` or any default style
     at index `>= 1`, and duplicate entries in `1..len` when rebuilding buckets via
     `StyleTable.rebuild_buckets`), `GraphemePool` (`scalars` + `spans`, at most
@@ -358,7 +379,15 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `max_pages` bounds attempted eligible pages (`pages_compressed + pages_skipped`); `max_pages == 0` performs no allocation, compression, or free-list pruning and reports `has_more` accurately, including when more than `2` resident slabs remain on `PageList.free`.
   - Excess resident pages in `PageList.free` are pruned down to `2` warm slabs (retaining slot IDs in `free`). `Page.release_buffers` preserves `epoch` and monotonically bumps `links.epoch`, and `compress_cold_scrollback` invalidates the screen's style/link cache whenever any page is compressed or pruned.
   - `Screen.materialize_viewport` (called by `Terminal.scroll`, eviction while scrolled back, and same-width height resize) materializes any cold page covering the visible viewport plus one guard page above it and the live viewport plus one guard page above it (zero allocation when all protected pages are already live). On same-width height changes where the page-count budget is unchanged, screens with `!has_scrollback` would not acquire a nonzero `head_skip`, and any newly appended bottom rows fit within `max_pages * rows_cap` without changing eviction, `screen_resize` (and `screen_reflow_resize` / `screen_reflow_resize_with_kitty` on same-width resizes) resizes `PageList` in place; only rows inspected for trimming or trailing wrap cleanup plus pages in the final protected bands (after anchoring the scrolled viewport on reflow resizes) are materialized, leaving other cold pages compressed, and height-only `PromptMark` remapping keeps each mark's recorded `row_id` on still-cold rows while refreshing resident rows from row metadata (so a corrupt page replaced by a blank fallback during resize updates its marks to the fallback `RowId`s). Width-changing resizes, page-budget changes, `!has_scrollback` top-cropping shrinks, and full-capacity vertical grows that would exceed `max_pages * rows_cap` materialize all cold pages and rebuild a fresh `PageList`. Dropping whole cold pages from either end or during `PageList.acquire_page` releases them directly without decompressing (partial head trims advance `start_row` and unbind stale links lazily on decode; partial tail trims materialize only the trimmed tail page).
-  - Range read-only paths (`build_snapshot_into`, `search_step` / `search_find_all`, `selection_extract_text` / `selection_extract_html`, `format_terminal_plain` / `format_terminal_vt`) decode cold pages transparently using a single-entry `PageReadCache` (zero allocation on the `cold_count == 0` live fast path). Single-item accessors (`Terminal.scrollback_row_text`, `Terminal.scrollback_cell`, `Screen.row_meta`, `copy_row_between`, and viewport cell accessors if ever pointed at a cold page) decode a cold page once per call; callers scanning large cold ranges should use `format_terminal_plain` / `format_terminal_vt` / `search_step` or call `decompress_all_scrollback` first.
+  - Range read-only paths (`build_snapshot_into`, `search_step` / `search_find_all`,
+    `Screen.selection_line_range`, `selection_extract_text` / `selection_extract_html`,
+    `format_terminal_plain` / `format_terminal_vt`) decode cold pages transparently using a
+    single-entry `PageReadCache` (zero allocation on the `cold_count == 0` live fast path).
+    Single-item accessors (`Terminal.scrollback_row_text`, `Terminal.scrollback_cell`,
+    `Screen.row_meta`, `copy_row_between`, and viewport cell accessors if ever pointed at a cold
+    page) decode a cold page once per call; callers scanning large cold ranges should use
+    `format_terminal_plain` / `format_terminal_vt` / `search_step` or call
+    `decompress_all_scrollback` first.
 - Runtime page release:
   - Replacing backing fields with zero-capacity buffers routes every buffer with `> 4096` B usable payload (`> 4104` B whole-block, per `BUF_CACHE_CLASS_MAX = 4104` and `BUF_GUARD_BYTES = 8` in `std/rt/mem.blood`) directly to `rt_host_free` via `std/rt/buf.blood`; 32/64 B blocks live in `std/rt/slab.blood` 16 KiB slabs released via `madvise` (`MADV_DONTNEED` / `MADV_FREE_REUSABLE`) / `VirtualAlloc(MEM_RESET)` and chunk `munmap`.
   - On single-threaded Linux glibc, `tune_glibc_mmap` (`std/rt/buf.blood`) raises `M_MMAP_THRESHOLD` to 32 MiB + 64 KiB and `M_TRIM_THRESHOLD` to 64 MiB + 128 KiB (unless overridden by `MALLOC_MMAP_THRESHOLD_` / `MALLOC_TRIM_THRESHOLD_` / `GLIBC_TUNABLES`), so freed 256 KiB slabs remain on glibc's `brk` heap for reuse until trimmed. `std.rt.trim_heap()` (`std/rt/libc.blood`) stays fenced out of `pkg/*`, while callers can invoke `std.mem.trim_heap()` (`std/mem.blood`) to return freed `brk` pages promptly.

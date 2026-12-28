@@ -105,13 +105,16 @@ priv fn me_canon_path_in(win_slashes: bool, p: str, cwd: Option<str>) -> str {
 }
 
 /// Read the local package manifests rooted at `root` without consulting `package.lock` or any
-/// cache/network. Returns `(in_workspace, members, root_name)`, where `root_name` is the root
-/// `package.blood` name when present (even if `.` is not listed in `workspace.blood` `members`).
-pub fn manifest_workspace_members(mut disk: Disk, root: str) -> (bool, Vec<PkgFound>, str) needs { std.os.Libc } fails { WorkspaceFault } {
+/// cache/network. Returns `(in_workspace, members, unlisted_root)`, keeping listed `members`
+/// separate and returning `unlisted_root` only when a root `package.blood` exists and no listed
+/// member sits at `.`.
+pub fn manifest_workspace_members(mut disk: Disk, root: str) -> (bool, Vec<PkgFound>, Option<PackageManifest>) needs { std.os.Libc } fails { WorkspaceFault } {
     let clean = pkg_clean(root)
     let shape = pkg_shape(mut disk, clean)?
-    let (found, grant) = pkg_local_packages(mut disk, clean, shape)?
-    (shape.vouched, found, grant.name)
+    let checked = pkg_local_packages_checked(mut disk, clean, shape, true, true, [])?
+    let has_root = for f in checked.found { if pkg_at_root(f.dir) { break true } } else { false }
+    let unlisted_root: Option<PackageManifest> = if has_root { .None } else { checked.root_pkg }
+    (shape.vouched, checked.found, unlisted_root)
 }
 
 /// In-memory workspace snapshot produced by `manifest_workspace_override_snapshot`.
@@ -180,13 +183,6 @@ pub struct ManifestWorkspaceSnapshot {
     files: Vec<ManifestFileSnapshot> = []
 }
 
-priv fn me_decode_package_text(path: str, text: str) -> PackageManifest fails { WorkspaceFault } {
-    try { pkg_decode(text)? } catch {
-        blood.Rejected { diags } => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_rejected_at(text, diags, "not a `Package { .. }` value") }
-        err => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_error_at(text, err) }
-    }
-}
-
 priv fn me_read_cached(
     path: str,
     cwd: Option<str>,
@@ -250,22 +246,18 @@ pub fn manifest_workspace_snapshot_with(
             }
             ws_grants = ws.grants.clone()
             let expanded_cache = Map.new<str, Vec<str>>()
+            let seen = Set.new<str>()
+            let explicit_seen = Set.new<str>()
             for member in ws.members {
                 if pkg_member_escapes(member) {
                     fail WorkspaceFault.Malformed { path: ws_file.clone(), at: "member `${member}` is not inside the checkout" }
                 }
-                let is_deep = member == "**" || member.ends_with("/**")
-                let is_wild = is_deep || member.ends_with("/*")
-                let expanded: Vec<str> = if is_wild {
+                let wild = pkg_member_wildcard(member)
+                let expanded: Vec<str> = if wild is .Some(parsed) {
                     has_wildcards = true
-                    let raw_parent: str = if member == "**" {
-                        "."
-                    } else if is_deep {
-                        member[0u64..member.len() - 3u64].clone()
-                    } else {
-                        member[0u64..member.len() - 2u64].clone()
-                    }
-                    let parent = pkg_fold_dir(raw_parent.clone())
+                    let is_deep = parsed.depth is .Recursive
+                    let raw_parent = parsed.parent.clone()
+                    let parent = pkg_fold_dir(raw_parent)
                     let wdir = if parent == "." { "" } else { parent }
                     let cache_key = if is_deep { "**:$wdir" } else { "*:$wdir" }
                     if !raw_parent.contains("//") {
@@ -283,11 +275,8 @@ pub fn manifest_workspace_snapshot_with(
                 } else {
                     ManifestWorkspaceReader.expand_member(clean, member)?
                 }
-                if is_wild {
-                    pkg_append_unique_dirs(mut dirs, move expanded)
-                } else {
-                    dirs.append_move(move expanded)
-                }
+                let kind = if wild is .Some { PkgMemberKind.Wildcard } else { PkgMemberKind.Explicit }
+                pkg_append_member_dirs(mut dirs, mut seen, mut explicit_seen, move expanded, kind)
             }
             pkg_workspace_defaults_present(ws_file, ws.default, dirs)?
             for dir in dirs {
@@ -296,14 +285,14 @@ pub fn manifest_workspace_snapshot_with(
                     Option.Some(t) => t
                     Option.None => fail WorkspaceFault.Missing { path: file.clone() }
                 }
-                let manifest = me_decode_package_text(file, text)?
+                let manifest = pkg_decode_at(file, text)?
                 found.push(PkgFound { dir: dir.clone(), manifest })
             }
             root_pkg = for f in found {
                 if pkg_at_root(f.dir) { break Option.Some(f.manifest.clone()) }
             } else {
                 match me_read_cached(root_file, cwd, pre_key, pre_text, mut cache, mut files)? {
-                    Option.Some(rt) => Option.Some(me_decode_package_text(root_file, rt)?)
+                    Option.Some(rt) => Option.Some(pkg_decode_at(root_file, rt)?)
                     Option.None => Option.None
                 }
             }
@@ -313,7 +302,7 @@ pub fn manifest_workspace_snapshot_with(
                 Option.Some(t) => t
                 Option.None => fail WorkspaceFault.Missing { path: "package.blood" }
             }
-            let manifest = me_decode_package_text(root_file, rt)?
+            let manifest = pkg_decode_at(root_file, rt)?
             dirs.push(".")
             found.push(PkgFound { dir: ".", manifest: manifest.clone() })
             root_pkg = Option.Some(manifest)
@@ -585,23 +574,41 @@ pub fn manifest_check_caps_gate(
     }
 }
 
-priv fn me_check_local_cycle(found: Vec<PkgFound>, u: u64, mut color: Vec<u8>) fails { WorkspaceFault } {
-    color[u] = 1u8
-    let f = found[u]
-    for d in f.manifest.deps {
-        if me_dep_is_external(d.source) { continue }
-        let Option.Some(v) = pkg_dep_index(found, f.dir, d) else { continue }
-        if color[v] == 1u8 {
-            fail WorkspaceFault.Malformed {
-                path: pkg_manifest_name(f.dir),
-                at: "dependency cycle involving '${f.manifest.name}' and '${found[v].manifest.name}'",
+/// Reject cycles among local ordinary `deps` edges (`.Workspace` and `.Path`). `test_deps` cycles
+/// remain allowed (for example `a` `test_deps -> b` with `b` `deps -> a`), and external sources are
+/// skipped. Uses an explicit stack so deep dependency chains cannot overflow the call stack.
+priv fn pkg_check_local_cycles(found: Vec<PkgFound>) fails { WorkspaceFault } {
+    let color: Vec<u8> = Vec.filled(found.len(), 0u8)
+    let stack: Vec<(u64, u64)> = []
+    for start in 0..found.len() {
+        if color[start] != 0u8 { continue }
+        color[start] = 1u8
+        stack.push((start, 0u64))
+        while stack.len() != 0u64 {
+            let top = stack.len() - 1u64
+            let (u, di) = stack[top]
+            let f = found[u]
+            if di >= f.manifest.deps.len() {
+                color[u] = 2u8
+                stack.truncate(top)
+                continue
+            }
+            stack[top] = (u, di + 1u64)
+            let d = f.manifest.deps[di]
+            if d.source.is_external() { continue }
+            let Option.Some(v) = pkg_dep_index(found, f.dir, d) else { continue }
+            if color[v] == 1u8 {
+                fail WorkspaceFault.Malformed {
+                    path: pkg_manifest_name(f.dir),
+                    at: "dependency cycle involving '${f.manifest.name}' and '${found[v].manifest.name}'",
+                }
+            }
+            if color[v] == 0u8 {
+                color[v] = 1u8
+                stack.push((v, 0u64))
             }
         }
-        if color[v] == 0u8 {
-            me_check_local_cycle(found, v, mut color)?
-        }
     }
-    color[u] = 2u8
 }
 
 /// Walk ordinary `deps` edges carrying `allow_ffi: true` starting at `start`, plus matching
@@ -832,12 +839,7 @@ pub fn manifest_validate_local_graph(
         me_check_local_edge_shadowing(ws.found, Option.None, ws.target_dir, ws.target_manifest.deps, local_names)?
         me_check_local_edge_shadowing(ws.found, Option.None, ws.target_dir, ws.target_manifest.test_deps, local_names)?
     }
-    let color: Vec<u8> = [0u8 for _ in ws.found]
-    for i in 0..ws.found.len() {
-        if color[i] == 0u8 {
-            me_check_local_cycle(ws.found, i, mut color)?
-        }
-    }
+    pkg_check_local_cycles(ws.found)?
     let root_own = match ws.root_pkg {
         Option.Some(rp) => pkg_caps_declared(".", rp.caps)
         Option.None => pkg_derived_caps()

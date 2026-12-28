@@ -73,11 +73,18 @@ For a seekable plain stream, after `NeedMore`, `skip_data()` returns the unread
 payload length and advances the reader by that amount. Seek the source forward by
 exactly that many bytes before feeding it again. The reader still consumes alignment.
 
-For explicit directories (type `5`), only the fixed header's `size` field can
-describe an allocation limit. The reader validates that field, then ignores it
-for payload length and `max_entry_bytes`. A nonzero per-entry (`x`) or global
-(`g`) PAX `size` fails with `UnsupportedType`. Accepted directories have zero
-payload bytes, so the next block is a header or end marker.
+For explicit directories (type `5`, where the fixed header's `size` can record an
+allocation limit) and symbolic links (type `2`, where POSIX sets `size` to zero and
+stores no data blocks), the reader validates the fixed `size` field, then ignores it
+for payload length and `max_entry_bytes`, normalizing the emitted `Header.size` to `0`
+(matching `bsdtar`, unlike Python's `tarfile` which keeps the raw fixed field). A
+nonzero per-entry (`x`) or global (`g`) PAX `size` still fails with `UnsupportedType`.
+Accepted directories and symbolic links have zero payload bytes, so the next block is
+a header or end marker. Note that GNU tar's `-t` listing skips payload blocks for a
+nonzero type-`2` `size` (even though `bsdtar`, Python `tarfile`, and GNU tar `-x` do
+not), so do not rely on GNU tar `-t` alone to pre-screen archives for `pkg/tar`.
+Hardlinks (type `1`) and directories inferred from a trailing slash on type `0` or NUL
+still reject nonzero fixed and PAX sizes.
 
 `End` means the reader has seen two complete 512-byte zero blocks. Keep reading the
 source through physical EOF. Finalize any outer decoder, drain its remaining output,

@@ -4,7 +4,9 @@
 namespace blood.dev_arm64;
 
 pub const WORKER_FLAG: str = "--internal-arm64-test-worker"
-priv const WORKER_FD: i32 = 3
+/// Sibling lock-file suffix serializing worker job submission for one arm64 provider.
+pub const PROVIDER_JOBS_LOCK_SUFFIX: str = ".jobs.lock"
+priv const WORKER_FD: i32 = blood.dev.WORKER_LISTENER_FD
 
 priv fn worker_dir() -> str needs { std.os.Libc } fails { blood.dev.BackendFault } {
     if !(std.os.target() is .MacOs) { fail blood.dev.BackendFault.Unsupported("Darwin test worker") }
@@ -145,26 +147,6 @@ priv fn retire_listener_fd(endpoint: str, own_ino: u64, listener_fd: i32, mut re
     std.sys.close_raw(listener_fd)
 }
 
-priv fn accept_worker_fd_from(raw_fd: i32, mut einval_streak: u64) -> i32 needs { std.os.Libc } fails { blood.dev.BackendFault } {
-    let listener: std.os.Fd = std.os.from_raw(raw_fd)
-    defer { let _ = std.os.into_raw(move listener) }
-    match (try std.os.unix_accept(listener)) {
-        .Ok(accepted) => {
-            einval_streak = 0u64
-            std.os.into_raw(move accepted)
-        }
-        .Err(err) => {
-            let code = err.code
-            if blood.dev.accept_error_is_transient(code, mut einval_streak) { -1i32 }
-            else { fail io_fault("accept test worker connection: errno $code") }
-        }
-    }
-}
-
-priv fn accept_worker_fd(mut einval_streak: u64) -> i32 needs { std.os.Libc } fails { blood.dev.BackendFault } {
-    accept_worker_fd_from(WORKER_FD, mut einval_streak)?
-}
-
 @derive(Eq, bind.Pack)
 priv enum PrecommitReply {
     Ready,
@@ -267,8 +249,10 @@ priv fn serve(exe: str, root: str, endpoint: str) needs { std.os.Libc, std.sys.F
         idle_deadline = next_deadline
         if wait_ms > 0 && poll_ms <= 0 { break }
         if !blood.dev.readable(WORKER_FD, poll_ms) { break }
-        let fd = accept_worker_fd(mut einval_streak)?
-        if fd < 0i32 { continue }
+        let accepted = try { blood.dev.accept_worker_fd(WORKER_FD, mut einval_streak)? } catch {
+            blood.dev.Fallback { reason } => fail io_fault(reason)
+        }
+        let .Some(fd) = accepted else { continue }
         idle_deadline = .None
         // Cancellation while connecting, handing off the image or waiting
         // for the commit is local to this peer. Preparation can only leave
@@ -302,13 +286,6 @@ pub fn worker_main(args: Vec<str>) -> u8 {
     }
 }
 
-/// Wait up to 5 s for one child process to exit, retrying `EINTR`, and return its raw wait status.
-priv fn reap_child(pid: i32) -> i32 needs { std.sys.ProcSys } fails { blood.dev.BackendFault } {
-    if std.os.target_os() > 1u8 { fail io_fault("POSIX worker") }
-    if pid <= 0i32 { fail io_fault("invalid worker pid") }
-    blood.dev.reap_pid_bounded(pid, 5_000u64) ?? fail io_fault("wait worker")
-}
-
 priv fn spawn_worker_with_ino(listener: i32, exe: str, root: str, path: str, quiet: bool, idle_ms: i32, expected_ino: Option<u64>) needs { std.sys.ProcSys } fails { blood.dev.BackendFault } {
     if !(std.os.target() is .MacOs) { fail blood.dev.BackendFault.Unsupported("Darwin test worker") }
     let argv: Vec<str> = [exe.clone(), WORKER_FLAG.clone(), root.clone(), path.clone()]
@@ -316,67 +293,15 @@ priv fn spawn_worker_with_ino(listener: i32, exe: str, root: str, path: str, qui
     // per-case environment exists. Do not mix the two modes in one worker.
     let env: Vec<str> = if quiet { ["BLOOD_BACKTRACE=0", "BLOOD_WORKER_IDLE_MS=$idle_ms"] } else { ["BLOOD_WORKER_IDLE_MS=$idle_ms"] }
     if expected_ino is .Some(ino) { env.push("BLOOD_WORKER_INO=$ino") }
-    let pid = try { blood.dev.spawn_isolated_worker(exe, argv, env, [(listener, WORKER_FD)], WORKER_FD + 1i32)? } catch {
+    try { blood.dev.spawn_detached_worker(exe, argv, env, listener)? } catch {
         blood.dev.Fallback { reason } => fail io_fault(reason)
-    }
-    // `worker_main` forks the resident supervisor into its own process group and exits
-    // immediately. Reap that intermediate child here so long-lived callers never accumulate
-    // zombies when resident workers later retire on idle expiry.
-    let status = reap_child(pid)?
-    if std.sys.wait_exit(status) != .Code(0u8) { fail io_fault("worker detach failed") }
-}
-
-@derive(Eq)
-priv enum DialAttempt {
-    Connected(i32),
-    Absent,
-    Busy,
-    Failed(str),
-}
-
-priv const DIAL_BACKOFF_MS: [i32; 8] = [2, 4, 8, 16, 25, 25, 25, 25]
-
-priv fn classify_dial_errno(code: i32) -> DialAttempt {
-    if code == std.os.ENOENT || code == std.os.ECONNREFUSED { .Absent }
-    else if code == std.os.EAGAIN { .Busy }
-    else { .Failed("connect test worker: errno $code") }
-}
-
-priv fn dial_attempt(path: str) -> DialAttempt needs { std.os.Libc } {
-    if !(std.os.target() is .MacOs) { return .Failed("Darwin test worker") }
-    match (try std.os.unix_connect(path)) {
-        .Ok(socket) => {
-            let fd: i32 = std.os.into_raw(move socket)
-            if !worker_peer(fd) { std.sys.close_raw(fd); return .Failed("worker identity") }
-            .Connected(fd)
-        }
-        .Err(err) => classify_dial_errno(err.code)
-    }
-}
-
-priv fn dial_backoff_delay_ms(attempt: u64) -> Option<i32> {
-    if attempt < DIAL_BACKOFF_MS.len() { .Some(DIAL_BACKOFF_MS[attempt]) } else { .None }
-}
-
-priv fn dial_with_backoff(path: str) -> DialAttempt needs { std.os.Libc } {
-    if !(std.os.target() is .MacOs) { return .Failed("Darwin test worker") }
-    let attempt: u64 = 0u64
-    loop {
-        let res = dial_attempt(path)
-        if !(res is .Busy) { return res }
-        let .Some(ms) = dial_backoff_delay_ms(attempt) else { return .Busy }
-        let _ = blood.dev.readable(-1i32, ms)
-        attempt += 1u64
     }
 }
 
 priv fn dial(path: str) -> i32 needs { std.os.Libc } fails { blood.dev.BackendFault } {
     if !(std.os.target() is .MacOs) { fail blood.dev.BackendFault.Unsupported("Darwin test worker") }
-    match dial_attempt(path) {
-        .Connected(fd) => fd
-        .Absent => fail io_fault("connect test worker")
-        .Busy => fail io_fault("worker socket busy")
-        .Failed(why) => fail io_fault(why)
+    try { blood.dev.dial_worker(path)? } catch {
+        blood.dev.Fallback { reason } => fail io_fault(reason)
     }
 }
 
@@ -419,7 +344,7 @@ priv fn dial_or_start_with_idle(exe: str, root: str, path: str, quiet: bool, all
     // Only unlink and respawn on ENOENT/ECONNREFUSED; a backlog-full EAGAIN belongs to a live worker.
     if allow_reuse {
         if (try std.os.lstat(path)) is .Ok(st) {
-            match dial_with_backoff(path) {
+            match blood.dev.dial_worker_with_backoff(path) {
                 .Connected(fd) => return (fd, true, std.sys.stat_ino(st))
                 .Absent => ()
                 .Busy => fail io_fault("worker socket busy")
@@ -474,7 +399,7 @@ priv enum ReserveResult {
 /// `Declined` means no commit byte left the client and no test body ran, so a
 /// caller may fall back to the standalone signed executable when JIT mode is
 /// not required. `Failed` means the commit byte may have been delivered (or
-/// the normalized image rpath was invalid, or acquiring `.jobs.lock` failed); never retry.
+/// the normalized image rpath was invalid); never retry.
 pub enum RunWorkerResult {
     Ran(blood.dev.WorkerOutputs),
     Declined(str),
@@ -537,16 +462,11 @@ priv fn reserve_worker(exe: str, path: str, batch: WorkerBatch, quiet: bool, idl
 
 priv const JOBS_LOCK_WAIT_MS: u64 = 20_000u64
 
-priv fn release_jobs_lock(move lock: std.os.Fd) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.lock(lock, .Unlock)
-    std.sys.Fs.close(move lock) ?? ()
-}
-
 /// Write the commit byte while `lock` is held exclusively, unlink `path` (if it still matches
 /// `ino`) and close `fd` if sending fails, and always release `lock` before returning so child
 /// execution and reply streaming never hold `.jobs.lock`.
 priv fn commit_fd_and_release_lock(
-    move lock: std.os.Fd,
+    move lock: blood.host.Lock,
     fd: i32,
     path: str,
     ino: u64,
@@ -560,7 +480,7 @@ priv fn commit_fd_and_release_lock(
                 .Err(e)
             }
         }
-    release_jobs_lock(move lock)
+    blood.host.Lock.release(move lock)
     res
 }
 
@@ -575,40 +495,39 @@ priv fn batch_reply_limit_ms(cases: Vec<blood.dev.WorkerCase>) -> i32 {
     limit.to_i32()
 }
 
-/// Open `lock_path` beneath its immediate verified private `0700` parent directory via
-/// `open_private_dir` and `open_runtime_lock_file`, returning the unlocked descriptor.
-priv fn open_jobs_lock_file(
-    lock_path: str,
-) -> std.os.Fd needs { std.os.Libc } fails { blood.dev.BackendFault } {
-    if !is_clean_abs_posix(lock_path) { fail io_fault("invalid worker lock path") }
-    let parent = std.path.parent_in(.Posix, lock_path)
-        ?? fail io_fault("invalid worker lock path")
-    let leaf = std.path.file_name_in(.Posix, lock_path)
-        ?? fail io_fault("invalid worker lock path")
-    let parent_dir = open_private_dir(parent)?
-    defer std.os.DirFd.close_quiet(move parent_dir)
-    open_runtime_lock_file(parent_dir, leaf, "worker lock")?
-}
-
-/// Open `lock_path` via `open_jobs_lock_file` and acquire an exclusive bounded lock, mapping
-/// open failures and timeouts to `.Declined` and non-contention lock failures to `.Failed`.
+/// Open `lock_path` beneath its verified private `0700` parent directory via `StageDir` and
+/// acquire an exclusive bounded lock. Because `.jobs.lock` is acquired strictly pre-commit, every
+/// failure (path, ownership, non-regular, symlink, timeout, or `FsError.Kind.Io`) maps to
+/// `.Declined` so callers can fall back to the standalone executable.
 priv fn acquire_jobs_lock(
     lock_path: str,
     timeout_ms: u64,
-) -> Result<std.os.Fd, RunWorkerResult> needs { std.os.Libc, std.sys.Fs } {
-    let lock = match (try open_jobs_lock_file(lock_path)) {
-        .Ok(fd) => move fd
+) -> Result<blood.host.Lock, RunWorkerResult> needs { std.os.Libc, std.sys.Fs } {
+    if !is_clean_abs_posix(lock_path) { return .Err(.Declined("invalid worker lock path")) }
+    let parent = std.path.parent_in(.Posix, lock_path)
+        ?? return .Err(.Declined("invalid worker lock path"))
+    let leaf = std.path.file_name_in(.Posix, lock_path)
+        ?? return .Err(.Declined("invalid worker lock path"))
+    let parent_dir = match (try open_private_dir(parent)) {
+        .Ok(d) => move d
         .Err(err) => return .Err(.Declined(blood.dev.fault_text(err)))
     }
-    match blood.dev.lock_exclusive_bounded(lock, timeout_ms) {
-        .Acquired => .Ok(move lock)
-        .TimedOut => {
-            std.sys.Fs.close(move lock) ?? ()
-            .Err(.Declined("worker lock busy"))
-        }
-        .Failed(kind) => {
-            std.sys.Fs.close(move lock) ?? ()
-            .Err(.Failed(io_fault("worker lock: $kind")))
+    let stage = match (try blood.host.StageDir.from_pinned(move parent_dir, "worker lock")) {
+        .Ok(s) => move s
+        .Err(_) => return .Err(.Declined("open worker lock"))
+    }
+    defer blood.host.StageDir.close(move stage)
+    let opts = blood.host.Lock.Options { ownership: .Private, mode: 0o600 }
+    let timeout = Option.Some(std.time.nanos(timeout_ms.saturating_mul(1_000_000u64)))
+    match (try stage.lock(leaf, opts, timeout)) {
+        .Ok(lock) => .Ok(move lock)
+        .Err(blood.host.FsError { kind, .. }) => match kind {
+            .TimedOut => .Err(.Declined("worker lock busy")),
+            .InvalidLeaf => .Err(.Declined("invalid worker lock name")),
+            .InsecurePermissions | .NotRegular | .HardLinked =>
+                .Err(.Declined("not a private worker lock file")),
+            .Io(io_kind) => .Err(.Declined("worker lock: $io_kind")),
+            _ => .Err(.Declined("open worker lock")),
         }
     }
 }
@@ -616,17 +535,17 @@ priv fn acquire_jobs_lock(
 /// Briefly re-acquire `lock_path` after a post-commit failure to unlink `path` only if it still
 /// matches `expected_ino` (so a stalled worker cannot remove a successor spawned after `.jobs.lock`
 /// was released).
-priv fn retire_endpoint_under_lock(lock_path: str, path: str, expected_ino: u64) needs { std.os.Libc, std.sys.Fs } {
+priv fn retire_endpoint_under_lock(
+    lock_path: str,
+    path: str,
+    expected_ino: u64,
+) needs { std.os.Libc, std.sys.Fs } {
     if !(std.os.target() is .Linux | .MacOs) { return }
-    let lock = open_jobs_lock_file(lock_path) ?? return
     // Non-blocking: if another submitter already holds `.jobs.lock`, it is actively probing or
     // replacing the endpoint, so skip rather than stalling error reporting.
-    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() {
-        std.sys.Fs.close(move lock) ?? ()
-        return
-    }
+    let .Ok(lock) = acquire_jobs_lock(lock_path, 0u64) else { return }
     let _ = blood.dev.unlink_if_inode(path, expected_ino)
-    release_jobs_lock(move lock)
+    blood.host.Lock.release(move lock)
 }
 
 priv fn await_committed_reply(
@@ -677,7 +596,7 @@ pub fn run_worker_checked(image: JitImage, cmds: Vec<std.sys.Command>, width: u6
             .Ok(p) => p
             .Err(e) => return .Declined(blood.dev.fault_text(e))
         }
-        let lock_path = "$rpath.jobs.lock"
+        let lock_path = "$rpath$PROVIDER_JOBS_LOCK_SUFFIX"
         let lock = match acquire_jobs_lock(lock_path, JOBS_LOCK_WAIT_MS) {
             .Ok(fd) => move fd
             .Err(outcome) => return outcome
@@ -685,7 +604,7 @@ pub fn run_worker_checked(image: JitImage, cmds: Vec<std.sys.Command>, width: u6
         let reserved = match reserve_worker(exe, path, batch, quiet, idle_ms) {
             .Reserved(w) => w
             .Declined(reason) => {
-                release_jobs_lock(move lock)
+                blood.host.Lock.release(move lock)
                 return .Declined(reason)
             }
         }

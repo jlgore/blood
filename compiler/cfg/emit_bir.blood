@@ -68,6 +68,29 @@ pub struct BlockEmit {
     switch_tag: Option<SwitchTag> = Option.None
 }
 
+priv struct LowerIndex {
+    priv types: compiler.TableIndex = compiler.TableIndex.new()
+    priv mod_types: compiler.TableIndex = compiler.TableIndex.new()
+    priv unit_refs: Map<LowerUnitRefKey, u32> = Map.new()
+    priv unit_refs_len: u64 = 0
+    priv cb_results: Vec<u32> = []
+    priv cb_results_len: u64 = 0
+    priv enum_by_def: Map<u32, u32> = Map.new()
+    priv enums_len: u64 = 0
+}
+
+/// Lazy, cursor-synced lookup tables backing `lower_bir` interners on `WriteEnv`.
+/// Stays an unallocated handle while every queried table is at or below `LOWER_LINEAR_LIMIT`.
+/// Appends backfill and shrinks rebuild on the next lookup; truncating and appending back
+/// to or past the prior length (or editing rows in place) is not detected by length alone,
+/// matching `compiler.TableIndex`.
+pub struct WriteEnv.Index {
+    priv inner: Option<std.Box<LowerIndex>> = Option.None
+}
+
+/// Creates an empty, unallocated `WriteEnv.Index`.
+pub fn WriteEnv.Index.new() -> WriteEnv.Index { WriteEnv.Index {} }
+
 /// Resolved declarations. TempId is the register id; the producer fixes owner slots,
 /// arena watermark registers and call references before emission.
 pub struct WriteEnv {
@@ -90,6 +113,8 @@ pub struct WriteEnv {
     /// Cached `TyId` entries in `types` for `lower_word` (`u64`) / `lower_bool` (`bool`), verified on read.
     word_ty: Option<blood.TyId> = Option.None
     bool_ty: Option<blood.TyId> = Option.None
+    /// Lazy interning indexes over `types`, `unit_refs`, and `module` tables.
+    pub index: WriteEnv.Index = WriteEnv.Index.new()
 }
 
 pub fn WriteEnv.op_at(env: WriteEnv, id: OpId) -> OpEmit {
@@ -296,7 +321,9 @@ priv fn write_arg(arg: Arg) -> u32 fails { WriteGap } {
     match arg { Arg.Temp { temp } => write_id(temp), Arg.Site => fail WriteGap.Shape }
 }
 
-priv fn write_binary(op: std.meta.BinOp, ty: compiler.BirTypeNode, overflow: Option<compiler.Overflow>) -> compiler.BirBinOp fails { WriteGap } {
+/// Map a source binary operator on `ty` under `overflow` to its BIR opcode (integer division
+/// and remainder stay checked even under `Overflow.Wrap`).
+pub fn write_binary(op: std.meta.BinOp, ty: compiler.BirTypeNode, overflow: Option<compiler.Overflow>) -> compiler.BirBinOp {
     let fp = ty is compiler.BirTypeNode.Scalar { scalar } && compiler.is_float(scalar)
     let wrap = overflow is Option.Some(compiler.Overflow.Wrap)
     match op {
@@ -319,7 +346,8 @@ priv fn write_binary(op: std.meta.BinOp, ty: compiler.BirTypeNode, overflow: Opt
     }
 }
 
-priv fn write_unary(op: std.meta.UnOp, ty: compiler.BirTypeNode, overflow: Option<compiler.Overflow>) -> compiler.BirUnaryOp {
+/// Map a source unary operator on `ty` under `overflow` to its BIR opcode.
+pub fn write_unary(op: std.meta.UnOp, ty: compiler.BirTypeNode, overflow: Option<compiler.Overflow>) -> compiler.BirUnaryOp {
     match op {
         std.meta.UnOp.Not => compiler.BirUnaryOp.BoolNot
         std.meta.UnOp.BitNot => compiler.BirUnaryOp.BitNot
@@ -356,6 +384,9 @@ priv fn place_load_own_op(dst: u32, move access: compiler.BirMem, kind: TempKind
     }
 }
 
+@derive(Copy)
+priv enum WriteOpMode { Full, Operands }
+
 /// Read-only per-op inputs shared across `write_op` and its variant helpers.
 @derive(Copy)
 priv struct OpCtx {
@@ -365,6 +396,7 @@ priv struct OpCtx {
     priv oi: OpId
     priv regs: view Vec<u32>
     priv origin: Option<u32>
+    priv mode: WriteOpMode
 }
 
 /// Lower `Op.Pure` literals, text, arithmetic, quote lineage, and const-def loads.
@@ -447,7 +479,7 @@ priv fn write_fill_op(ctx: OpCtx, dst: PlaceId, src: TempId, mut out: Vec<compil
     let r = write_id(src)
     if r.to_u64() >= ctx.plan.temps.flags.len() { fail WriteGap.Expansion }
     let own: Option<compiler.OwnershipOp> = Option.None
-    if ctx.plan.temps.flags[r.to_u64()].kind.storage is TempStorage.Counted {
+    if ctx.mode is .Full && ctx.plan.temps.flags[r.to_u64()].kind.storage is TempStorage.Counted {
         if !(ctx.plan.boundary.slot_own[place.root.to_u64()] is compiler.BirSlotOwn.LendingTemp) {
             let action = ctx.plan.stores.lookup(ctx.oi) ?? fail WriteGap.SlotRows
             if !op_maybe_store(ctx.env, ctx.oi) {
@@ -501,32 +533,32 @@ priv fn write_bind_op(ctx: OpCtx, local: blood.LocalId, site: UseId, mut out: Ve
     let ri = r.to_u64()
     if ri >= ctx.plan.temps.flags.len() || ri >= ctx.regs.len() { fail WriteGap.Expansion }
     let local_idx = blood.Ordinal.index(local)
-    if local_idx >= ctx.plan.boundary.slot_own.len() || local_idx >= ctx.env.header.slots.len() { fail WriteGap.SlotRows }
+    if (ctx.mode is .Full && local_idx >= ctx.plan.boundary.slot_own.len()) || local_idx >= ctx.env.header.slots.len() { fail WriteGap.SlotRows }
     let local_slot = local_idx.to_u32()
     let pid = write_site_place(ctx.g, site)?
     let r_kind = ctx.plan.temps.flags[ri].kind
     if !write_computed_read(ctx, blood.Ordinal.index(pid), r, mut out)? {
         let place = write_place(ctx.env, ctx.g, pid)?
         let access = compiler.BirMem.Root { at: place.clone() }
-        // `Op.Bind` reads `plan.release` only for `Counted` `Owned` targets (where
+        // `Op.Bind` reads `plan.release` only when `r_kind.bind_uses_release()` holds (where
         // `DropAfter` fails `Shape` rather than `Expansion`); `Bits` always copies and
         // other `Counted` targets use `Read` semantics so borrows keep their loan.
-        let release = match (r_kind.storage, r_kind.own) {
-            (TempStorage.Bits, _) => blood.Release.Copy
-            (TempStorage.Counted, TempOwn.Borrowed | TempOwn.Plain | TempOwn.Static) => blood.Release.Read
-            (TempStorage.Counted, TempOwn.Owned) => {
-                let si = blood.Ordinal.index(site)
-                if si >= ctx.plan.release.rows.len() { fail WriteGap.Place }
-                let rel: blood.Release = ctx.plan.release.rows[si]
-                if rel is blood.Release.DropAfter { fail WriteGap.Shape }
-                rel
-            }
+        let release: blood.Release = if r_kind.bind_uses_release() {
+            let si = blood.Ordinal.index(site)
+            if si >= ctx.plan.release.rows.len() { fail WriteGap.Place }
+            let rel: blood.Release = ctx.plan.release.rows[si]
+            if rel is .DropAfter { fail WriteGap.Shape }
+            rel
+        } else if r_kind.storage is .Bits {
+            .Copy
+        } else {
+            .Read
         }
         let load_own = Option.Some(place_load_own_op(r, move access, r_kind, release)?)
         out.push(write_inst(compiler.BirOp.LoadPlace { dst: r, place }, move load_own, ctx.origin))
     }
     let dst_place = compiler.BirPlace { root: local_slot, projections: [] }
-    let store_own: Option<compiler.OwnershipOp> = if !op_maybe_store(ctx.env, ctx.oi) && r_kind.storage is TempStorage.Counted && !(ctx.plan.boundary.slot_own[local_idx] is compiler.BirSlotOwn.LendingTemp) {
+    let store_own: Option<compiler.OwnershipOp> = if ctx.mode is .Full && !op_maybe_store(ctx.env, ctx.oi) && r_kind.storage is .Counted && !(ctx.plan.boundary.slot_own[local_idx] is .LendingTemp { .. }) {
         let input = if ctx.plan.bind_consumes.contains(ctx.oi) { compiler.BirValueUse.Consume { reg: r } } else { compiler.BirValueUse.Acquire { reg: r } }
         let action = op_bind_action(ctx.env, ctx.oi) ?? StoreAction.IntoEmpty
         write_store_own(action, compiler.BirMem.Root { at: compiler.BirPlace { root: local_slot, projections: [] } }, input)
@@ -568,10 +600,13 @@ priv fn write_closure_op(ctx: OpCtx, dst: TempId, captures: Vec<UseId>, mut out:
 }
 
 /// Type/opcode lowering only: every access mode and transfer comes from the plan.
-priv fn write_op(env: WriteEnv, g: Cfg, plan: Plan, oi: OpId, regs: Vec<u32>, mut memo: LayoutMemos, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
+priv fn write_op(
+    env: WriteEnv, g: Cfg, plan: Plan, oi: OpId, regs: Vec<u32>, mut memo: LayoutMemos,
+    mut out: Vec<compiler.BirInst>, mode: WriteOpMode = .Full,
+) fails { WriteGap } {
     let at = blood.Ordinal.index(oi)
     let origin = if at < g.spans.rows.len() { g.spans.rows[at] } else { Option<u32>.None }
-    let ctx = OpCtx { env, g, plan, oi, regs, origin }
+    let ctx = OpCtx { env, g, plan, oi, regs, origin, mode }
     match g.ops.rows[at] {
         Op.Pure { dst, scalar, args, traps } => {
             let overflow = if traps { Option.Some(compiler.Overflow.Trap) } else { env.header.overflow }

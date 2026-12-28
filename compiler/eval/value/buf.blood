@@ -4,104 +4,170 @@ namespace blood.eval
 @derive(Copy)
 priv enum ByteFill { Zero, Slice }
 
+@derive(Copy)
+priv enum ByteFillPlan {
+    Empty,
+    Record(u64),
+    MutView { bank: BufBank, start: u64 },
+    InPlace(Spend),
+    CopyOut { spend: Spend, extra_str: u64, cap: Option<u64>, len: u64 },
+}
+
+@derive(Copy)
+priv enum ByteCopyKind {
+    Fill(ByteFillPlan),
+    GrowInPlace { bank: u32, len: u64, spend: Spend },
+    GrowCopy { len: u64, new_cap: u64, kept_cap: u64, retire_cap: bool, spend: Spend },
+}
+
+priv struct ByteCopyPlan { priv id: CellId, priv kind: ByteCopyKind }
+
+/// Combined leaf spend (including non-inline string host bytes) and bank-copy count, or `.None`
+/// for a mutable-view in-place write that needs no parent replace.
+priv fn byte_copy_leaf_cost(plan: ByteCopyPlan) -> Option<(Spend, u64)> {
+    match plan.kind {
+        .Fill(.MutView { .. }) => .None
+        .Fill(.Empty) => .Some((Spend { host_bytes: 0, native_allocs: 0 }, 0))
+        .Fill(.Record(host_bytes)) => .Some((Spend { host_bytes, native_allocs: 0 }, 0))
+        .Fill(.InPlace(spend)) | .GrowInPlace { spend, .. } | .GrowCopy { spend, .. } => .Some((spend, 0))
+        .Fill(.CopyOut { spend, extra_str, .. }) => .Some((Spend { host_bytes: seq_cap_add(spend.host_bytes, extra_str), native_allocs: spend.native_allocs }, 1))
+    }
+}
+
 /// Reserves `EMPTY_BUF_BYTES + DIFF_CELL_BYTES` (0 native allocs) before pushing an empty slice view.
 pub fn heap_empty_slice(mut h: Heap, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(EMPTY_BUF_BYTES, DIFF_CELL_BYTES), native_allocs: 0 })?
-    let e = heap_alloc_empty_buf(mut h)
-    heap_view(mut h, e, 0, 0)?
+    let e = heap_alloc_empty_buf_billed(mut h, EMPTY_BUF_BYTES)
+    let view = heap_view_entry(h, e, 0, 0)?
+    heap_put_view(mut h, move view, DIFF_CELL_BYTES)
+}
+
+/// Validates that `fields[at..at + count]` hold byte-sized scalars and returns the record
+/// copy-out host-byte charge, including untouched non-inline `Val.Str` siblings.
+/// Callers must ensure `at <= fields.len() && count <= fields.len() - at`.
+priv fn heap_record_fill_bytes_cost(fields: Vec<Val>, at: u64, count: u64) -> u64 fails { Gap } {
+    for j in 0..count {
+        let ok = fields[at + j] is .Bool || (fields[at + j] is .Bits(bits) && bits <= 255)
+        if !ok { fail Gap { what: "buf_set expects a buffer" } }
+    }
+    seq_cap_add(heap_cell_bytes(fields.len()), vals_host_str_bytes(fields))
+}
+
+/// Plans a byte fill against an unchanged heap. Callers must validate `id`, `at <= len && count <= len - at`;
+/// omits `heap_copy_readable` so callers preserve their exact check order.
+priv fn heap_fill_bytes_plan(h: Heap, v: Val, id: CellId, len: u64, at: u64, count: u64, mode: WriteMode) -> ByteFillPlan fails { Gap } {
+    let k = id.raw.to_u64()
+    if h.cells[k] is .View { base, start, .. } && heap_view_mut_bank(h, id, base) is .Some(bank) {
+        return .MutView { bank, start }
+    }
+    if count == 0 { return .Empty }
+    if h.cells[k] is .Plain(.Record(fields)) {
+        return .Record(heap_record_fill_bytes_cost(fields, at, count)?)
+    }
+    heap_check_dst_tables(h, id)?
+    let in_place = match h.cells[k] {
+        .Bytes => heap_bytes_can_write_in_place(h, v, at)?
+        .Prefix { bank, kind: .Fixed(plen) } => heap_prefix_can_write_in_place(h, k, bank, plen, at),
+        .Prefix { kind: .Arena, .. } | .Prefix { kind: .Writable, .. } | .Plain { .. } | .View { .. } | .Diff { .. } => false,
+    }
+    let cap = heap_cap(h, v)?
+    let alloc: u64 = if mode is .Native && !(cap is .Some(c) && c > 0) { 1 } else { 0 }
+    if in_place {
+        return .InPlace(Spend { host_bytes: seq_cap_mul(DIFF_CELL_BYTES, count), native_allocs: alloc })
+    }
+    let base = seq_cap_mul(8, len)
+    let kept = if h.cells[k] is .Bytes { cap ?? 0 } else { 0 }
+    let host_bytes = if kept > base { kept } else { base }
+    let extra_str = if h.cells[k] is .Bytes | .Plain(.Bytes) { 0 } else { heap_plan_span_str_bytes(h, v, 0, len) }
+    .CopyOut { spend: Spend { host_bytes, native_allocs: alloc }, extra_str, cap, len }
+}
+
+/// Executes a `ByteFillPlan` computed against the unchanged `h`, `v`, `at`, `count`, and `mode`.
+priv fn heap_fill_bytes_apply(mut h: Heap, v: Val, id: CellId, plan: ByteFillPlan, at: u64, count: u64, fill: ByteFill, bs: Vec<u8>, mode: WriteMode, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let k = id.raw.to_u64()
+    match plan {
+        .Empty => v.clone()
+        .Record(host_bytes) => {
+            let .Plain(.Record(fields)) = h.cells[k] else { fail Gap { what: "buf_set expects a buffer" } }
+            heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 0 })?
+            let next = fields.clone()
+            for j in 0..count { next[at + j] = .Bits(match fill { .Zero => 0, .Slice => bs[j].to_u64() }) }
+            heap_entry(mut h, .Plain(.Record(next)), host_bytes)
+        }
+        .MutView { bank, start } => {
+            let b = bank.raw.to_u64()
+            if start >= h.banks[b].len() || at + count > h.banks[b].len() - start { fail Gap { what: "slice view outside its bank" } }
+            clk.wrote = true
+            for j in 0..count { h.banks[b][start + at + j] = .Bits(match fill { .Zero => 0, .Slice => bs[j].to_u64() }) }
+            .Cell(id)
+        }
+        .InPlace(spend) => {
+            heap_reserve(mut clk, f, spend)?
+            if h.cells[k] is .Prefix { bank, kind } {
+                let _ = heap_floor(mut h, bank.raw.to_u64())
+                let cur = Val.Cell(id)
+                let cur_k = k
+                for j in 0..count {
+                    let (nv, nk) = heap_prefix_set_in_place(mut h, cur_k, bank, kind, at + j, .Bits(match fill { .Zero => 0, .Slice => bs[j].to_u64() }), mode, DIFF_CELL_BYTES)
+                    cur = nv
+                    cur_k = nk
+                }
+                return cur
+            }
+            let cur = Val.Cell(id)
+            for j in 0..count { cur = heap_buf_set_apply(mut h, cur, at + j, move .Bits(match fill { .Zero => 0, .Slice => bs[j].to_u64() }), mode, .Check, DIFF_CELL_BYTES)? }
+            return cur
+        }
+        .CopyOut { spend, extra_str, cap, len } => {
+            bank_check_copy(h, 1)?
+            let total_host = heap_charge_with_host(mut clk, f, spend, extra_str)?
+            let cow = spend.native_allocs > 0
+            match heap_try_get(h, id)? {
+                .Buf(items) => {
+                    bank_copied(mut h)
+                    let next = items
+                    for j in 0..count { next[at + j] = .Bits(match fill { .Zero => 0, .Slice => bs[j].to_u64() }) }
+                    if cap is .Some(c) && c > 0 { heap_retire_cap(mut h, id) }
+                    let (out, bank) = heap_push_bank(mut h, move next, total_host)
+                    heap_stamp_cow(mut h, bank, cap, len, mode)
+                    out
+                }
+                .Bytes(bytes) => {
+                    bank_copied(mut h)
+                    let (next, native_cap) = if cap is .Some(c) && c > 0 {
+                        let buf = heap_bytes_with_cap(move bytes, len, len)
+                        heap_retire_cap(mut h, id)
+                        (buf, c)
+                    } else {
+                        let (backing, nc) = if cow { buf_u8_clone_caps(len) } else { (len, len) }
+                        (heap_bytes_with_cap(move bytes, len, backing), nc)
+                    }
+                    for j in 0..count { next[at + j] = match fill { .Zero => 0, .Slice => bs[j] } }
+                    heap_put_bytes_cap(mut h, move next, len, native_cap, total_host)
+                }
+                .Record { .. } | .Enum { .. } | .Closure { .. } | .StackClosure { .. } => fail Gap { what: "buf_set expects a buffer" }
+            }
+        }
+    }
 }
 
 priv fn heap_fill_bytes_in(mut h: Heap, v: Val, at: u64, count: u64, fill: ByteFill, bs: Vec<u8>, mode: WriteMode, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     if count == 0 { return v.clone() }
-    let id = heap_id(v)?; let k = id.raw.to_u64(); let len = heap_buf_len(h, v)?
+    let id = heap_id(v)?
+    let len = heap_buf_len(h, v)?
     if at > len || count > len - at { fail Gap { what: "buffer store outside its backing buffer" } }
-    if h.cells[k] is HeapEntry.Plain { cell: Cell.Record { fields } } {
-        for j in 0..count {
-            match fields[at + j] {
-                Val.Bits { bits } => if bits > 255u64 { fail Gap { what: "buf_set expects a buffer" } },
-                Val.Bool { .. } => (),
-                _ => fail Gap { what: "buf_set expects a buffer" },
-            }
-        }
-        let extra_str: u64 = 0u64
-        for j in 0..fields.len() {
-            if j < at || j >= at + count { extra_str = seq_cap_add(extra_str, val_host_str_bytes(fields[j])) }
-        }
-        heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(heap_cell_bytes(len), extra_str), native_allocs: 0 })?
-        let next = fields.clone()
-        for j in 0..count { next[at + j] = Val.Bits { bits: match fill { ByteFill.Zero => 0, ByteFill.Slice => bs[j].to_u64() } } }
-        return heap_entry(mut h, HeapEntry.Plain { cell: Cell.Record { fields: next } })
-    }
-    heap_copy_readable(h, id)?
-    if h.cells[k] is .View { base, start, .. } && heap_view_mut_bank(h, id, base) is .Some(bank) {
-        let b = bank.raw.to_u64()
-        if start >= h.banks[b].len() || at + count > h.banks[b].len() - start { fail Gap { what: "slice view outside its bank" } }
-        clk.wrote = true
-        for j in 0..count { h.banks[b][start + at + j] = .Bits { bits: match fill { .Zero => 0, .Slice => bs[j].to_u64() } } }
-        return .Cell { id }
-    }
-    heap_check_dst_tables(h, id)?
-    let in_place = match h.cells[k] {
-        .Bytes { .. } => heap_bytes_can_write_in_place(h, v, at)?,
-        .Prefix { bank, kind: .Fixed { len: plen } } => heap_prefix_can_write_in_place(h, k, bank, plen, at),
-        _ => false,
-    }
-    let cap = heap_cap(h, v)?; let cow = mode is WriteMode.Native && !(cap is Option.Some(c) && c > 0)
-    let alloc: u64 = if cow { 1 } else { 0 }
-    if in_place {
-        heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_mul(DIFF_CELL_BYTES, count), native_allocs: alloc })?
-        if h.cells[k] is .Prefix { bank, kind } {
-            let _ = heap_floor(mut h, bank.raw.to_u64())
-            let cur = Val.Cell { id }
-            let cur_k = k
-            for j in 0..count {
-                let (nv, nk) = heap_prefix_set_in_place(mut h, cur_k, bank, kind, at + j, .Bits { bits: match fill { .Zero => 0, .Slice => bs[j].to_u64() } }, mode)
-                cur = nv; cur_k = nk
-            }
-            return cur
-        }
-        let cur = Val.Cell { id }
-        for j in 0..count { cur = heap_buf_set_apply(mut h, cur, at + j, move .Bits(match fill { .Zero => 0, .Slice => bs[j].to_u64() }), mode, .Check)? }
-        return cur
-    }
-    let is_bytes_known = h.cells[k] is HeapEntry.Bytes { .. } | HeapEntry.Plain { cell: Cell.Bytes { .. } }
-    let copy_str = if is_bytes_known { 0u64 } else { heap_plan_span_str_bytes(h, v, 0u64, len) }
-    let base_host = seq_cap_mul(8, len)
-    let kept_host = match cap { Option.Some(c) if c > 0u64 && h.cells[k] is HeapEntry.Bytes { .. } => c, _ => 0u64 }
-    let host_bytes = if kept_host > base_host { kept_host } else { base_host }
-    bank_check_copy(h, 1)?; heap_reserve_with_host(mut clk, f, Spend { host_bytes, native_allocs: alloc }, copy_str)?
-    bank_copied(mut h)
-    match heap_try_get(h, id)? {
-        Cell.Buf { items } => {
-            let next = items
-            for j in 0..count { next[at + j] = Val.Bits { bits: match fill { ByteFill.Zero => 0, ByteFill.Slice => bs[j].to_u64() } } }
-            if cap is Option.Some(c) && c > 0u64 { heap_retire_cap(mut h, id) }
-            let (out, bank) = heap_push_bank(mut h, move next); heap_stamp_cow(mut h, bank, cap, len, cow); out
-        }
-        Cell.Bytes { bytes } => {
-            if cap is Option.Some(c) && c > 0u64 {
-                let kept = c
-                let next: Vec<u8> = Vec.with_capacity(kept)
-                next.push_bytes(bytes.view_of()[0..len])
-                for j in 0..count { next[at + j] = match fill { ByteFill.Zero => 0u8, ByteFill.Slice => bs[j] } }
-                heap_retire_cap(mut h, id)
-                heap_put_bytes_cap(mut h, move next, len, kept)
-            } else {
-                let (backing, native_cap) = if cow { buf_u8_clone_caps(len) } else { (len, len) }
-                let next = heap_bytes_with_cap(move bytes, len, backing)
-                for j in 0..count { next[at + j] = match fill { ByteFill.Zero => 0u8, ByteFill.Slice => bs[j] } }
-                heap_put_bytes_cap(mut h, move next, len, native_cap)
-            }
-        }
-        _ => fail Gap { what: "buf_set expects a buffer" }
-    }
+    if !(h.cells[id.raw.to_u64()] is .Plain(.Record)) { heap_copy_readable(h, id)? }
+    let plan = heap_fill_bytes_plan(h, v, id, len, at, count, mode)?
+    heap_fill_bytes_apply(mut h, v, id, plan, at, count, fill, bs, mode, mut clk, f)?
 }
 
 pub fn heap_buf_set_bytes(mut h: Heap, v: Val, at: u64, bs: Vec<u8>, mode: WriteMode, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
-    let n = bs.len(); heap_fill_bytes_in(mut h, v, at, n, ByteFill.Slice, bs, mode, mut clk, f)?
+    let n = bs.len()
+    heap_fill_bytes_in(mut h, v, at, n, .Slice, bs, mode, mut clk, f)?
 }
 pub fn heap_buf_zero(mut h: Heap, v: Val, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
-    let n = heap_live_len(h, v)?; heap_fill_bytes_in(mut h, v, 0, n, ByteFill.Zero, [], WriteMode.NoAlloc, mut clk, f)?
+    let n = heap_live_len(h, v)?
+    heap_fill_bytes_in(mut h, v, 0, n, .Zero, [], .NoAlloc, mut clk, f)?
 }
 
 /// Overwrites every live element of `v` with `fill` using `WriteMode.NoAlloc`, preserving
@@ -109,87 +175,79 @@ pub fn heap_buf_zero(mut h: Heap, v: Val, mut clk: EvalClock, f: EvalFrame) -> V
 /// `byte_olders` and `olders`). Validates writability/byte bounds and reserves before mutating.
 priv fn heap_buf_fill_val(mut h: Heap, v: Val, fill: Val, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     let len = heap_live_len(h, v)?
-    if len == 0u64 { return v.clone() }
+    if len == 0 { return v.clone() }
     let id = heap_check_id(h, heap_id(v)?)?
     let k = id.raw.to_u64()
-    let raw_extra = seq_cap_mul(val_host_str_bytes(fill), len)
-    let is_diff = h.cells[k] is HeapEntry.Diff { .. }
-    let is_bytes_known = if is_diff { false } else { h.cells[k] is HeapEntry.Bytes { .. } | HeapEntry.Plain { cell: Cell.Bytes { .. } } }
+    let is_diff = h.cells[k] is .Diff
+    let is_bytes_known = if is_diff { false } else { h.cells[k] is .Bytes | .Plain(.Bytes) }
     if is_bytes_known { let _ = seq_byte(fill)? }
-    let pre_extra = if is_diff || is_bytes_known { 0u64 } else { raw_extra }
     if h.cells[k] is .View { base, start, .. } && heap_view_mut_bank(h, id, base) is .Some(bank) {
         let b = bank.raw.to_u64()
         if start >= h.banks[b].len() || len > h.banks[b].len() - start { fail Gap { what: "slice view outside its bank" } }
-        if pre_extra > 0 { heap_reserve(mut clk, f, Spend { host_bytes: pre_extra, native_allocs: 0 })? }
-        heap_note_val(mut h, fill)
+        let (pf, rem) = heap_charge_promote_str(mut h, fill, len, Spend { host_bytes: 0, native_allocs: 0 }, mut clk, f)?
+        heap_bill_add(mut h, .Bank, b, rem, .Logged)
+        heap_note_val(mut h, pf)
         clk.wrote = true
-        for j in 0..len { h.banks[b][start + j] = fill.clone() }
-        return .Cell { id }
+        let end = start + len
+        for idx in start..end { h.banks[b][idx] = pf.clone() }
+        return .Cell(id)
     }
     heap_check_dst_tables(h, id)?
     let in_place = match h.cells[k] {
-        .Bytes { .. } => heap_bytes_can_write_in_place(h, v, 0u64)?,
-        .Prefix { bank, kind: .Fixed { len: plen } } => heap_prefix_can_write_in_place(h, k, bank, plen, 0u64),
+        .Bytes => heap_bytes_can_write_in_place(h, v, 0)?,
+        .Prefix { bank, kind: .Fixed(plen) } => heap_prefix_can_write_in_place(h, k, bank, plen, 0),
         _ => false,
     }
     if in_place {
-        heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_add(seq_cap_mul(DIFF_CELL_BYTES, len), pre_extra), native_allocs: 0 })?
+        let diff_bytes = seq_cap_mul(DIFF_CELL_BYTES, len)
+        let (pf, rem) = heap_charge_promote_str(mut h, fill, len, Spend { host_bytes: diff_bytes, native_allocs: 0 }, mut clk, f)?
         if h.cells[k] is .Prefix { bank, kind } {
-            let _ = heap_floor(mut h, bank.raw.to_u64())
-            heap_note_val(mut h, fill)
-            let cur = Val.Cell { id }
+            let b = bank.raw.to_u64()
+            heap_bill_add(mut h, .Bank, b, std.u64.saturating_sub(rem, diff_bytes), .Logged)
+            let _ = heap_floor(mut h, b)
+            heap_note_val(mut h, pf)
+            let cur = Val.Cell(id)
             let cur_k = k
             for j in 0..len {
-                let (nv, nk) = heap_prefix_set_in_place(mut h, cur_k, bank, kind, j, fill.clone(), .NoAlloc)
-                cur = nv; cur_k = nk
+                let (nv, nk) = heap_prefix_set_in_place(mut h, cur_k, bank, kind, j, pf.clone(), .NoAlloc, DIFF_CELL_BYTES)
+                cur = nv
+                cur_k = nk
             }
             return cur
         }
-        let cur = Val.Cell { id }
-        for j in 0..len { cur = heap_buf_set_apply(mut h, cur, j, fill.clone(), .NoAlloc, .Check)? }
+        let cur = Val.Cell(id)
+        for j in 0..len { cur = heap_buf_set_apply(mut h, cur, j, pf.clone(), .NoAlloc, .Check, DIFF_CELL_BYTES)? }
         return cur
     }
     let cap = heap_cap(h, v)?
-    let kept_host = match cap { Option.Some(c) if c > 0u64 && h.cells[k] is HeapEntry.Bytes { .. } => c, _ => 0u64 }
-    let existing_pre = if is_bytes_known { 0u64 } else { heap_plan_span_str_bytes(h, v, 0u64, len) }
+    let kept_host = if h.cells[k] is .Bytes { cap ?? 0 } else { 0 }
+    let existing_pre = if is_bytes_known { 0 } else { heap_plan_span_str_bytes(h, v, 0, len) }
+    let pre_extra = if is_diff || is_bytes_known { 0 } else { seq_cap_mul(val_host_str_bytes(fill), len) }
     bank_check_copy(h, 1)?
-    let pre_host = seq_cap_add(seq_cap_add(seq_cap_mul(8, len), existing_pre), pre_extra)
+    let base_host = seq_cap_mul(8, len)
+    let pre_host = seq_cap_add(seq_cap_add(base_host, existing_pre), pre_extra)
     heap_check_reserve(clk, f, Spend { host_bytes: if kept_host > pre_host { kept_host } else { pre_host }, native_allocs: 0 })?
     heap_copy_readable(h, id)?
     let is_bytes = if is_diff { heap_is_bytes_checked(h, id)? } else { is_bytes_known }
-    if is_diff && is_bytes { let _ = seq_byte(fill)? }
-    let extra_str = if is_bytes { 0u64 } else { raw_extra }
-    let existing_str = if is_bytes { 0u64 } else { heap_plan_span_str_bytes(h, v, 0u64, len) }
-    let base_host = seq_cap_mul(8, len)
     let host_bytes = if kept_host > base_host { kept_host } else { base_host }
-    let host_only = if is_bytes { 0u64 } else { seq_cap_add(existing_str, extra_str) }
-    heap_reserve_with_host(mut clk, f, Spend { host_bytes, native_allocs: 0 }, host_only)?
-    bank_copied(mut h)
-    heap_note_val(mut h, fill)
-    match heap_try_get(h, id)? {
-        Cell.Buf { items } => {
-            let next = items
-            for j in 0..len { next[j] = fill.clone() }
-            if cap is Option.Some(c) && c > 0u64 { heap_retire_cap(mut h, id) }
-            let (out, bank) = heap_push_bank(mut h, move next); heap_stamp_cow(mut h, bank, cap, len, false); out
-        }
-        Cell.Bytes { bytes } => {
-            let b = seq_byte(fill)?
-            if cap is Option.Some(c) && c > 0u64 {
-                let kept = c
-                let next: Vec<u8> = Vec.with_capacity(kept)
-                next.push_bytes(bytes.view_of()[0..len])
-                for j in 0..len { next[j] = b }
-                heap_retire_cap(mut h, id)
-                heap_put_bytes_cap(mut h, move next, len, kept)
-            } else {
-                let next = heap_bytes_with_cap(move bytes, len, len)
-                for j in 0..len { next[j] = b }
-                heap_put_bytes_cap(mut h, move next, len, len)
-            }
-        }
-        _ => fail Gap { what: "buf_set expects a buffer" }
+    if is_bytes {
+        let b = seq_byte(fill)?
+        heap_reserve(mut clk, f, Spend { host_bytes, native_allocs: 0 })?
+        bank_copied(mut h)
+        let native_cap = if cap is .Some(c) && c > 0 {
+            heap_retire_cap(mut h, id)
+            c
+        } else { len }
+        return heap_put_bytes_cap(mut h, Vec.filled(len, b), len, native_cap, host_bytes)
     }
+    let (pf, billed) = heap_charge_promote_str(mut h, fill, len, Spend { host_bytes, native_allocs: 0 }, mut clk, f, existing_pre)?
+    bank_copied(mut h)
+    heap_note_val(mut h, pf)
+    let next: Vec<Val> = Vec.filled(len, pf)
+    if cap is .Some(c) && c > 0 { heap_retire_cap(mut h, id) }
+    let (out, bank) = heap_push_bank(mut h, move next, billed)
+    heap_stamp_cow(mut h, bank, cap, len, .NoAlloc)
+    out
 }
 
 priv fn heap_read_byte_span(h: Heap, v: Val, from: u64, count: u64) -> Vec<u8> fails { Gap } {
@@ -198,116 +256,115 @@ priv fn heap_read_byte_span(h: Heap, v: Val, from: u64, count: u64) -> Vec<u8> f
 }
 
 pub fn heap_buf_copy_bytes(mut h: Heap, dst: Val, source: Val, at: u64, from: u64, count: u64, mode: WriteMode, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
-    let dst_id = heap_check_id(h, heap_id(dst)?)?; let k = dst_id.raw.to_u64(); let n = heap_buf_len(h, dst)?
-    if at <= n && count <= n - at {
-        if h.cells[k] is HeapEntry.View { base, start, .. } && heap_view_mut_bank(h, dst_id, base) is Option.Some(bank) {
+    let plan = seq_buf_copy_bytes_plan(h, dst, at, count, mode)?
+    heap_buf_copy_bytes_planned(mut h, dst, plan, source, at, from, count, mode, mut clk, f)?
+}
+
+/// Executes a `ByteCopyPlan` computed against the unchanged `h`, `dst`, `at`, `count`, and `mode`.
+priv fn heap_buf_copy_bytes_planned(mut h: Heap, dst: Val, plan: ByteCopyPlan, source: Val, at: u64, from: u64, count: u64, mode: WriteMode, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
+    match plan.kind {
+        .Fill(.MutView { bank, start }) => {
             let b = bank.raw.to_u64()
-            if count > 0u64 && (start >= h.banks[b].len() || at + count > h.banks[b].len() - start) { fail Gap { what: "slice view outside its bank" } }
+            if count > 0 && (start >= h.banks[b].len() || at + count > h.banks[b].len() - start) { fail Gap { what: "slice view outside its bank" } }
             let spend = Spend { host_bytes: count, native_allocs: 0 }
             heap_check_reserve(clk, f, spend)?
             let chunk = heap_read_byte_span(h, source, from, count)?
             heap_reserve(mut clk, f, spend)?
+            heap_bill_add_transient(mut h, count, .Logged)
             clk.wrote = true
-            for i in 0..count { h.banks[b][start + at + i] = .Bits { bits: chunk[i].to_u64() } }
-            return Option.None
+            for i in 0..count { h.banks[b][start + at + i] = .Bits(chunk[i].to_u64()) }
+            .None
         }
-        let est = match h.cells[k] {
-            .Bytes { .. } => if heap_bytes_can_write_in_place(h, dst, at)? { seq_cap_mul(DIFF_CELL_BYTES, count) } else { seq_cap_mul(8, n) }
-            .Prefix { bank, kind: .Fixed { len: pl } } => {
-                let bk = bank.raw.to_u64()
-                if !heap_bank_tables_ok(h, bk) { fail Gap { what: "missing buffer bank" } }
-                if heap_prefix_can_write_in_place(h, k, bank, pl, at) { seq_cap_mul(DIFF_CELL_BYTES, count) } else { seq_cap_mul(8, n) }
-            }
-            _ => seq_cap_mul(8, n)
+        .Fill(fill) => {
+            if byte_copy_leaf_cost(plan) is .Some((sp, _)) { heap_check_bytes(clk, f.lent_bytes, sp.host_bytes)? }
+            let chunk = heap_read_byte_span(h, source, from, count)?
+            if fill is .InPlace | .CopyOut { heap_copy_readable(h, plan.id)? }
+            .Some(heap_fill_bytes_apply(mut h, dst, plan.id, fill, at, count, .Slice, chunk, mode, mut clk, f)?)
         }
-        heap_check_bytes(clk, f.lent_bytes, est)?
-        let chunk = heap_read_byte_span(h, source, from, count)?
-        return Option.Some(heap_buf_set_bytes(mut h, dst, at, chunk, mode, mut clk, f)?)
-    }
-    if at > SEQ_MAX_BYTES || count > SEQ_MAX_BYTES - at { fail Gap { what: "byte copy materialization limit" } }
-    let new_len = at + count
-    if at <= n && h.cells[k] is .Bytes { bank, len } && len == n {
-        let bk = bank.to_u64()
-        if !heap_byte_tables_ok(h, bk) { fail Gap { what: "missing byte bank" } }
-        if new_len <= h.bytes[bk].len() && new_len <= h.byte_caps[bk] && heap_bytes_can_write_in_place(h, dst, at)? {
-            let ov = n - at
-            let spend = Spend { host_bytes: seq_cap_add(count, seq_cap_mul(DIFF_CELL_BYTES, seq_cap_add(ov, 1))), native_allocs: 0 }
+        .GrowInPlace { bank, len, spend } => {
             heap_check_reserve(clk, f, spend)?
             let chunk = heap_read_byte_span(h, source, from, count)?
+            let new_len = at + count
+            let bk = bank.to_u64()
+            let ov = len - at
             heap_reserve(mut clk, f, spend)?
-            let cur = Val.Cell { id: dst_id }
-            for i in 0..ov { cur = heap_buf_set_apply(mut h, cur, at + i, .Bits(chunk[i].to_u64()), mode, .Check)? }
+            let cur = Val.Cell(plan.id)
+            for i in 0..ov { cur = heap_buf_set_apply(mut h, cur, at + i, .Bits(chunk[i].to_u64()), mode, .Check, DIFF_CELL_BYTES)? }
             for i in ov..count { h.bytes[bk][at + i] = chunk[i] }
-            return .Some(heap_byte_advance(mut h, bank, heap_id(cur)?, n, new_len))
+            let out = heap_byte_advance(mut h, bank, heap_id(cur)?, len, new_len, DIFF_CELL_BYTES)
+            heap_bill_add_transient(mut h, count, .Logged)
+            .Some(out)
+        }
+        .GrowCopy { len, new_cap, kept_cap, retire_cap, spend } => {
+            heap_check_reserve(clk, f, spend)?
+            let chunk = heap_read_byte_span(h, source, from, count)?
+            let new_len = at + count
+            let head: Vec<u8> = if len > 0 { heap_read_bytes(h, dst, 0, len)? } else { [] }
+            heap_reserve(mut clk, f, spend)?
+            let pre = if at < len { at } else { len }
+            let bytes: Vec<u8> = Vec.with_capacity(new_cap)
+            bytes.push_bytes(head.view_of()[0..pre])
+            bytes.resize_u8(at, 0)
+            bytes.push_bytes(chunk.view_of()[0..count])
+            bytes.resize_u8(new_cap, 0)
+            if retire_cap { heap_retire_cap(mut h, plan.id) }
+            .Some(heap_put_bytes_cap(mut h, move bytes, new_len, kept_cap, spend.host_bytes))
         }
     }
-    if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
-    let old_cap = heap_cap(h, dst)?
-    let new_cap = std.rt.buf_cap(new_len)
-    let in_cap = old_cap is .Some(c) && c >= new_len
-    let kept_cap = match old_cap { .Some(c) if c >= new_len => c, _ => new_cap }
-    let needs_alloc = mode is WriteMode.Native && !in_cap
-    let spend = Spend { host_bytes: seq_cap_add(new_cap, DIFF_CELL_BYTES), native_allocs: if needs_alloc { 1 } else { 0 } }
-    heap_check_reserve(clk, f, spend)?
-    let chunk = heap_read_byte_span(h, source, from, count)?
-    let head: Vec<u8> = if n > 0u64 { heap_read_bytes(h, dst, 0u64, n)? } else { [] }
-    heap_reserve(mut clk, f, spend)?
-    let bytes: Vec<u8> = Vec.filled(new_cap, 0u8)
-    for i in 0..n { bytes[i] = head[i] }
-    for i in 0..count { bytes[at + i] = chunk[i] }
-    if in_cap { heap_retire_cap(mut h, dst_id) }
-    .Some(heap_put_bytes_cap(mut h, move bytes, new_len, kept_cap))
 }
 
 // ── Banking, views, writable slices, growth, push & truncate ────────────────────────────────────
 
 priv fn heap_bank_array_bytes(h: Heap, v: Val, min_items: u64) -> Option<u64> {
-    if v is Val.Cell { id } && id.raw.to_u64() < h.cells.len() && h.cells[id.raw.to_u64()] is HeapEntry.Plain { cell: Cell.Record { fields } } && fields.len() > min_items {
-        Option<u64>.Some(seq_cap_add(seq_cap_mul(8, fields.len()), vals_host_str_bytes(fields)))
-    } else { Option<u64>.None }
+    if v is .Cell(id) && id.raw.to_u64() < h.cells.len() && h.cells[id.raw.to_u64()] is .Plain(.Record(fields)) && fields.len() > min_items {
+        .Some(seq_cap_add(seq_cap_mul(8, fields.len()), vals_host_str_bytes(fields)))
+    } else { .None }
 }
 
 pub fn heap_bank_array(mut h: Heap, v: Val, min_items: u64, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
-    let Option.Some(hb) = heap_bank_array_bytes(h, v, min_items) else { return Option.None }
-    let Val.Cell { id } = v else { return Option.None }
-    let HeapEntry.Plain { cell: Cell.Record { fields } } = h.cells[id.raw.to_u64()] else { return Option.None }
+    let .Some(hb) = heap_bank_array_bytes(h, v, min_items) else { return .None }
+    let .Cell(id) = v else { return .None }
+    let .Plain(.Record(fields)) = h.cells[id.raw.to_u64()] else { return .None }
     let n = fields.len()
     if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
     heap_reserve(mut clk, f, Spend { host_bytes: hb, native_allocs: 0 })?
-    let (out, bank) = heap_push_bank(mut h, move fields.clone())
-    h.caps[bank.raw.to_u64()] = Option<u64>.Some(n); Option.Some(out)
+    let (out, bank) = heap_push_bank(mut h, move fields.clone(), hb)
+    h.caps[bank.raw.to_u64()] = .Some(n)
+    .Some(out)
 }
 
 priv fn heap_bank_field_bytes(h: Heap, root: Val, field_idx: u64, min_items: u64) -> Option<u64> {
-    let Val.Cell { id: rid } = root else { return Option.None }
-    if rid.raw.to_u64() >= h.cells.len() { return Option.None }
-    let HeapEntry.Plain { cell: Cell.Record { fields: rf } } = h.cells[rid.raw.to_u64()] else { return Option.None }
-    if field_idx >= rf.len() { return Option.None }
-    let Val.Cell { id: cid } = rf[field_idx] else { return Option.None }
-    if cid.raw.to_u64() >= h.cells.len() { return Option.None }
-    let HeapEntry.Plain { cell: Cell.Record { fields: cf } } = h.cells[cid.raw.to_u64()] else { return Option.None }
+    let .Cell(rid) = root else { return .None }
+    if rid.raw.to_u64() >= h.cells.len() { return .None }
+    let .Plain(.Record(rf)) = h.cells[rid.raw.to_u64()] else { return .None }
+    if field_idx >= rf.len() { return .None }
+    let .Cell(cid) = rf[field_idx] else { return .None }
+    if cid.raw.to_u64() >= h.cells.len() { return .None }
+    let .Plain(.Record(cf)) = h.cells[cid.raw.to_u64()] else { return .None }
     let clen = cf.len()
-    if clen <= min_items { return Option.None }
+    if clen <= min_items { return .None }
     let base = seq_cap_add(seq_cap_mul(8, clen), heap_cell_bytes(rf.len()))
     let extra_str = seq_cap_add(vals_host_str_bytes(cf), vals_host_str_bytes(rf))
-    Option.Some(seq_cap_add(base, extra_str))
+    .Some(seq_cap_add(base, extra_str))
 }
 
 pub fn heap_bank_field(mut h: Heap, root: Val, field_idx: u64, min_items: u64, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
-    let Option.Some(hb) = heap_bank_field_bytes(h, root, field_idx, min_items) else { return Option.None }
-    let Val.Cell { id: rid } = root else { return Option.None }
-    let HeapEntry.Plain { cell: Cell.Record { fields: rf } } = h.cells[rid.raw.to_u64()] else { return Option.None }
-    let Val.Cell { id: cid } = rf[field_idx] else { return Option.None }
-    let HeapEntry.Plain { cell: Cell.Record { fields: cf } } = h.cells[cid.raw.to_u64()] else { return Option.None }
+    let .Some(hb) = heap_bank_field_bytes(h, root, field_idx, min_items) else { return .None }
+    let .Cell(rid) = root else { return .None }
+    let .Plain(.Record(rf)) = h.cells[rid.raw.to_u64()] else { return .None }
+    let .Cell(cid) = rf[field_idx] else { return .None }
+    let .Plain(.Record(cf)) = h.cells[cid.raw.to_u64()] else { return .None }
     let clen = cf.len()
     if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
     heap_reserve(mut clk, f, Spend { host_bytes: hb, native_allocs: 0 })?
     let items = cf.clone()
+    let bank_want = seq_cap_add(seq_cap_mul(8, clen), vals_host_str_bytes(items))
+    let bank_hb = if bank_want < hb { bank_want } else { hb }
     let out = rf.clone()
-    let (banked, bank) = heap_push_bank(mut h, move items)
-    h.caps[bank.raw.to_u64()] = Option<u64>.Some(clen)
+    let (banked, bank) = heap_push_bank(mut h, move items, bank_hb)
+    h.caps[bank.raw.to_u64()] = .Some(clen)
     out[field_idx] = banked
-    Option.Some(heap_entry(mut h, HeapEntry.Plain { cell: Cell.Record { fields: out } }))
+    .Some(heap_entry(mut h, .Plain(.Record(out)), hb - bank_hb))
 }
 
 priv struct PreparedView {
@@ -329,10 +386,10 @@ priv fn heap_view_entry(h: Heap, buffer: Val, start: u64, len: u64) -> PreparedV
     PreparedView { entry: .View { base: id, start, len }, seal: false }
 }
 
-priv fn heap_put_view(mut h: Heap, move view: PreparedView) -> Val {
+priv fn heap_put_view(mut h: Heap, move view: PreparedView, billed: u64) -> Val {
     let k = h.cells.len()
     let PreparedView { entry, seal } = view
-    let out = heap_entry(mut h, move entry)
+    let out = heap_entry(mut h, move entry, billed)
     if seal { heap_seal_cell(mut h, k) }
     out
 }
@@ -340,14 +397,14 @@ priv fn heap_put_view(mut h: Heap, move view: PreparedView) -> Val {
 /// Unbilled view constructor for pre-run setup and tests; VM ops call `heap_reserve_view`.
 pub fn heap_view(mut h: Heap, buffer: Val, start: u64, len: u64) -> Val fails { Gap } {
     let view = heap_view_entry(h, buffer, start, len)?
-    heap_put_view(mut h, move view)
+    heap_put_view(mut h, move view, 0)
 }
 
 /// Reserves `DIFF_CELL_BYTES` (0 native allocs) before appending a `HeapEntry.View` cell.
 priv fn heap_reserve_view(mut h: Heap, buffer: Val, start: u64, len: u64, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     let view = heap_view_entry(h, buffer, start, len)?
     heap_reserve(mut clk, f, Spend { host_bytes: DIFF_CELL_BYTES, native_allocs: 0 })?
-    heap_put_view(mut h, move view)
+    heap_put_view(mut h, move view, DIFF_CELL_BYTES)
 }
 
 /// Unshares `buf` into a dedicated writable-slice bank, stamping `Some(n)` for stack arrays
@@ -375,36 +432,46 @@ pub fn heap_writable_slice(mut h: Heap, buf: Val, lo: u64, hi: u64, charge: Bank
     heap_check_tip_bank(h, tip)?
     let n = heap_buf_len(h, buf)?
     if lo > hi || hi > n { fail Gap { what: "slice outside buffer" } }
-    let is_rec = h.cells[id.raw.to_u64()] is HeapEntry.Plain { cell: Cell.Record { .. } }
-    let copies: u64 = if charge is BankCharge.Charge && !is_rec { 1 } else { 0 }
+    let is_rec = h.cells[id.raw.to_u64()] is .Plain(.Record)
+    let copies = if charge is .Charge && !is_rec { 1 } else { 0 }
     let cap = heap_cap(h, buf)?
-    let alloc: u64 = if n > 0 && charge is BankCharge.Charge && !(cap is Option.Some(c) && c > 0) { 1 } else { 0 }
-    let extra_str = heap_plan_span_str_bytes(h, buf, 0u64, n)
+    let alloc = if n > 0 && charge is .Charge && !(cap is .Some(c) && c > 0) { 1 } else { 0 }
+    let extra_str = heap_plan_span_str_bytes(h, buf, 0, n)
     let base_host = seq_cap_add(buf_host_bytes(n, seq_cap_mul(8, n)), 2 * DIFF_CELL_BYTES)
     if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
-    bank_check_copy(h, copies)?; heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(base_host, extra_str), native_allocs: alloc })?
+    bank_check_copy(h, copies)?
+    heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(base_host, extra_str), native_allocs: alloc })?
     if !is_rec { heap_copy_readable(h, id)? }
-    heap_reserve_with_host(mut clk, f, Spend { host_bytes: base_host, native_allocs: alloc }, extra_str)?
+    let total_host = heap_charge_with_host(mut clk, f, Spend { host_bytes: base_host, native_allocs: alloc }, extra_str)?
     let (items, is_bytes): (Vec<Val>, bool) = match heap_try_get(h, id)? {
-        Cell.Record { fields } => (fields, false)
-        Cell.Buf { items } => { if copies > 0 { bank_copied(mut h) }; (items, false) }
-        Cell.Bytes { bytes } => { if copies > 0 { bank_copied(mut h) }; ([Val.Bits { bits: b.to_u64() } for b in bytes], true) }
+        .Record(fields) => (fields, false)
+        .Buf(items) => {
+            if copies > 0 { bank_copied(mut h) }
+            (items, false)
+        }
+        .Bytes(bytes) => {
+            if copies > 0 { bank_copied(mut h) }
+            ([.Bits(b.to_u64()) for b in bytes], true)
+        }
         _ => fail Gap { what: "writable buf_slice expects a buffer" }
     }
-    if cap is Option.Some(c) && c > 0u64 { heap_retire_cap(mut h, id) }
-    let (fresh, bank) = heap_push_bank(mut h, move items)
-    if cap is Option.Some(c) && c > 0 { h.caps[bank.raw.to_u64()] = Option<u64>.Some(c) }
-    else if n > 0 { h.caps[bank.raw.to_u64()] = Option<u64>.Some(if charge is BankCharge.Free { n } else if is_bytes { buf_u8_native_cap(n) } else { std.rt.buf_cap(n) }) }
-    let base = heap_id(heap_entry(mut h, HeapEntry.Prefix { bank, kind: BankKind.Writable }))?
-    (fresh, heap_entry(mut h, HeapEntry.View { base, start: lo, len: hi - lo }))
+    if cap is .Some(c) && c > 0 { heap_retire_cap(mut h, id) }
+    let bank_hb = std.u64.saturating_sub(total_host, 2 * DIFF_CELL_BYTES)
+    let (fresh, bank) = heap_push_bank(mut h, move items, bank_hb)
+    if cap is .Some(c) && c > 0 { h.caps[bank.raw.to_u64()] = .Some(c) }
+    else if n > 0 { h.caps[bank.raw.to_u64()] = .Some(if charge is .Free { n } else if is_bytes { buf_u8_native_cap(n) } else { std.rt.buf_cap(n) }) }
+    let base = heap_id(heap_entry(mut h, .Prefix { bank, kind: .Writable }, DIFF_CELL_BYTES))?
+    let view = heap_entry(mut h, .View { base, start: lo, len: hi - lo }, DIFF_CELL_BYTES)
+    (fresh, view)
 }
 
-/// Reserves `std.rt.buf_cap(target)` host bytes and 1 native allocation and returns a zero-filled
-/// byte bank for `target` live bytes; callers enforce `SEQ_MAX_BYTES` first.
-priv fn heap_alloc_bytes_bank(target: u64, mut clk: EvalClock, f: EvalFrame) -> Vec<u8> fails { Trap, Gap } {
-    let alloc_cap = std.rt.buf_cap(target)
-    heap_reserve(mut clk, f, Spend { host_bytes: alloc_cap, native_allocs: 1 })?
-    Vec.filled(alloc_cap, 0u8)
+/// Returns `prefix` followed by `byte` in a zero-padded byte bank of length `alloc_cap` (callers keep `prefix.len() < alloc_cap`).
+priv fn heap_bytes_append_bank(prefix: [u8], byte: u8, alloc_cap: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(alloc_cap)
+    bytes.push_bytes(prefix)
+    bytes.push(byte)
+    bytes.resize_u8(alloc_cap, 0)
+    bytes
 }
 
 /// Ensures `buf` holds a `Bytes` cell of length `target`, preserving `0..used` and zeroing
@@ -418,61 +485,55 @@ priv fn heap_alloc_bytes_bank(target: u64, mut clk: EvalClock, f: EvalFrame) -> 
 /// allocs) and retires the old snapshot's capacity after all reads succeed, preserving snapshots
 /// while matching LLVM and native asm's zero-alloc in-capacity branch.
 pub fn heap_grow_bytes(mut h: Heap, buf: Val, used: u64, target: u64, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
-    if target > SEQ_MAX_BYTES { fail Gap { what: "buf_grow_u8 byte materialization limit" } }
-    let id = heap_check_id(h, heap_id(buf)?)?
+    let .Some(spend) = seq_grow_bytes_plan(h, buf, used, target)? else { return .None }
+    let id = heap_id(buf)?
     let k = id.raw.to_u64()
-    heap_check_tip_bank(h, id)?
-    if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
-    let old_cap = match heap_cap(h, buf)? { .Some(c) if c > 0 => c, _ => 0 }
-    let next_cap = buf_u8_grow_cap(old_cap, target)
-    let in_cap = old_cap > 0 && target <= old_cap
-    if !heap_locked(h, k) && h.cells[k] is .Bytes { bank, len } {
+    let in_cap = spend.native_allocs == 0
+    if in_cap && !heap_locked(h, k) && h.cells[k] is .Bytes { bank, len } {
         let bk = bank.to_u64()
-        if h.byte_newest[bk].raw == id.raw && target <= old_cap {
-            if used == len && target <= len { return .None }
-            if in_cap && used == len && target <= h.bytes[bk].len() {
-                heap_reserve(mut clk, f, Spend { host_bytes: DIFF_CELL_BYTES, native_allocs: 0 })?
-                for i in len..target { h.bytes[bk][i] = 0 }
-                return .Some(heap_byte_advance(mut h, bank, id, len, target))
-            }
+        if h.byte_newest[bk].raw == id.raw && used == len && target <= h.bytes[bk].len() {
+            heap_reserve(mut clk, f, spend)?
+            for i in len..target { h.bytes[bk][i] = 0 }
+            return .Some(heap_byte_advance(mut h, bank, id, len, target, spend.host_bytes))
         }
     }
-    let alloc_cap = std.rt.buf_cap(target)
-    let spend = Spend { host_bytes: alloc_cap, native_allocs: if in_cap { 0 } else { 1 } }
+    let old_cap = heap_cap(h, buf)? ?? 0
+    let next_cap = buf_u8_grow_cap(old_cap, target)
+    let alloc_cap = spend.host_bytes
     heap_check_reserve(clk, f, spend)?
     let head: Vec<u8> = if used > 0 { heap_read_bytes(h, buf, 0, used)? } else { [] }
     heap_reserve(mut clk, f, spend)?
-    let bytes: Vec<u8> = Vec.filled(alloc_cap, 0u8)
-    for i in 0..used { bytes[i] = head[i] }
-    if in_cap { heap_retire_cap(mut h, id); .Some(heap_put_bytes_cap(mut h, move bytes, target, next_cap)) }
-    else { .Some(heap_replace_empty_bytes(mut h, id, move bytes, target, next_cap)) }
+    let bytes = heap_bytes_with_cap(move head, used, alloc_cap)
+    if in_cap {
+        heap_retire_cap(mut h, id)
+        .Some(heap_put_bytes_cap(mut h, move bytes, target, next_cap, alloc_cap))
+    } else {
+        .Some(heap_replace_empty_bytes(mut h, id, move bytes, target, next_cap, alloc_cap))
+    }
 }
 
 pub fn heap_reserve_items(mut h: Heap, buf: Val, target: u64, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
-    let id = heap_check_id(h, heap_id(buf)?)?; let k = id.raw.to_u64()
-    heap_check_tip_bank(h, id)?
-    if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
-    if !heap_locked(h, k) && h.cells[k] is .Prefix { bank, kind: .Fixed { len } } {
-        let bk = bank.raw.to_u64()
-        if h.banks[bk].len() == len && h.caps[bk] is .Some(value) && value >= target { return .None }
-    }
-    let n = heap_buf_len(h, buf)?; let is_rec = h.cells[k] is .Plain { cell: .Record { .. } }
-    let copies: u64 = if is_rec { 0 } else { 1 }
-    let cb = std.rt.buf_cap(target); let nb = seq_cap_mul(8, n)
-    let host = if cb > nb { cb } else { nb }
-    let extra_str = heap_plan_span_str_bytes(h, buf, 0u64, n)
-    bank_check_copy(h, copies)?; heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(host, extra_str), native_allocs: 1 })?
-    if !is_rec { heap_copy_readable(h, id)? }
-    heap_reserve_with_host(mut clk, f, Spend { host_bytes: host, native_allocs: 1 }, extra_str)?
+    let .Some((spend, extra_str, copies)) = seq_reserve_items_plan(h, buf, target, f)? else { return .None }
+    let id = heap_id(buf)?
+    bank_check_copy(h, copies)?
+    heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(spend.host_bytes, extra_str), native_allocs: spend.native_allocs })?
+    if !(h.cells[id.raw.to_u64()] is .Plain(.Record)) { heap_copy_readable(h, id)? }
+    let total_host = heap_charge_with_host(mut clk, f, spend, extra_str)?
     let items: Vec<Val> = match heap_try_get(h, id)? {
-        Cell.Record { fields } => fields
-        Cell.Buf { items } => { bank_copied(mut h); items }
-        Cell.Bytes { bytes } => { bank_copied(mut h); [Val.Bits { bits: b.to_u64() } for b in bytes] }
+        .Record(fields) => fields
+        .Buf(items) => {
+            bank_copied_n(mut h, copies)
+            items
+        }
+        .Bytes(bytes) => {
+            bank_copied_n(mut h, copies)
+            [.Bits(b.to_u64()) for b in bytes]
+        }
         _ => fail Gap { what: "reserve expects a buffer" }
     }
-    let (next, _) = heap_push_bank(mut h, move items)
+    let (next, _) = heap_push_bank(mut h, move items, total_host)
     heap_set_cap(mut h, next, target)?
-    Option.Some(next)
+    .Some(next)
 }
 
 @inline
@@ -480,7 +541,7 @@ pub fn heap_buf_push_fast(mut h: Heap, id: CellId, move x: Val, is_u8: bool, mut
     let k = id.raw.to_u64()
     if k >= h.cells.len() { return .None }
     if !heap_locked(h, k) {
-        if h.cells[k] is .Prefix { bank, kind: .Fixed { len } } {
+        if h.cells[k] is .Prefix { bank, kind: .Fixed(len) } {
             let bk = bank.raw.to_u64()
             if !heap_bank_tables_ok(h, bk) { return .None }
             if h.banks[bk].len() == len {
@@ -488,20 +549,26 @@ pub fn heap_buf_push_fast(mut h: Heap, id: CellId, move x: Val, is_u8: bool, mut
                 let was_static_empty = len == 0 && h.caps[bk] is .Some(0)
                 let has_spare = !was_static_empty && h.caps[bk] is .Some(cap) && len < cap
                 let spend = if has_spare { Spend { host_bytes: 8, native_allocs: 0 } } else { Spend { host_bytes: seq_cap_mul(8, seq_cap_add(len, 1)), native_allocs: 1 } }
-                if !heap_try_reserve_with_host(mut clk, 0, spend, val_host_str_bytes(x)) { return .None }
-                if !has_spare { h.caps[bk] = .Some(buf_push_cap(len + 1, is_u8)) }
-                heap_note_val(mut h, x); h.banks[bk].push(x)
+                let extra = val_host_str_bytes(x)
+                if extra > 0 && !heap_byte_tables_aligned(h) { return .None }
+                if !heap_try_reserve_with_host(mut clk, 0, spend, extra) { return .None }
+                let (px, promoted): (Val, u64) = if extra > 0 { heap_promote_str(mut h, x) } else { (x, 0) }
+                let log = heap_gc_fast_log_mode(h)
+                heap_bill_add(mut h, .Bank, bk, std.u64.saturating_sub(seq_cap_add(spend.host_bytes, extra), promoted), log)
+                if !has_spare { h.caps[bk] = .Some(buf_push_cap(len + 1, if is_u8 { .Byte } else { .Value })) }
+                heap_note_val(mut h, px)
+                h.banks[bk].push(px)
                 if was_static_empty { heap_seal_cell(mut h, k) } else { h.olders[bk].push(id) }
-                return .Some(heap_entry(mut h, .Prefix { bank, kind: .Fixed { len: len + 1 } }))
+                return .Some(heap_entry(mut h, .Prefix { bank, kind: .Fixed(len + 1) }, 0))
             }
         }
-        if h.cells[k] is .Bytes { bank, len } && len < SEQ_MAX_BYTES && x is .Bits { bits } && bits <= 255 {
+        if h.cells[k] is .Bytes { bank, len } && len < SEQ_MAX_BYTES && x is .Bits(bits) && bits <= 255 {
             let b = bank.to_u64()
             if !heap_byte_tables_ok(h, b) { return .None }
             if len < h.byte_caps[b] && len < h.bytes[b].len() && h.byte_newest[b].raw == id.raw {
                 if !heap_try_reserve(mut clk, Spend { host_bytes: DIFF_CELL_BYTES, native_allocs: 0 }) { return .None }
                 h.bytes[b][len] = bits.to_u8()
-                return .Some(heap_byte_advance(mut h, bank, id, len, len + 1))
+                return .Some(heap_byte_advance(mut h, bank, id, len, len + 1, DIFF_CELL_BYTES))
             }
         }
     }
@@ -509,26 +576,48 @@ pub fn heap_buf_push_fast(mut h: Heap, id: CellId, move x: Val, is_u8: bool, mut
 }
 
 pub fn heap_buf_push(mut h: Heap, v: Val, x: Val, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
-    heap_buf_push_typed(mut h, v, x, false, mut clk, f)?
+    heap_buf_push_typed(mut h, v, x, .Value, mut clk, f)?
+}
+
+/// Appends `byte` to an unlocked, newest `.Bytes` cell with spare guest capacity (`len < cur_cap`,
+/// `len + 1 <= SEQ_MAX_BYTES`), writing in place when backing space remains or rebacking to
+/// `std.rt.buf_cap(len + 1)` while preserving `cur_cap` (0 native allocs). Callers must check
+/// `heap_byte_newest`, `heap_bytes_checked_len` (`len <= h.bytes[bank].len()`), and `heap_byte_tables_aligned`.
+priv fn heap_byte_push_within_cap(mut h: Heap, bank: u32, id: CellId, len: u64, cur_cap: u64, byte: u8, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let b = bank.to_u64()
+    let target = len + 1
+    if len < h.bytes[b].len() {
+        heap_reserve(mut clk, f, Spend { host_bytes: DIFF_CELL_BYTES, native_allocs: 0 })?
+        h.bytes[b][len] = byte
+        return heap_byte_advance(mut h, bank, id, len, target, DIFF_CELL_BYTES)
+    }
+    let alloc_cap = std.rt.buf_cap(target)
+    heap_reserve(mut clk, f, Spend { host_bytes: alloc_cap, native_allocs: 0 })?
+    let bytes = heap_bytes_append_bank(h.bytes[b].view_of()[0..len], byte, alloc_cap)
+    heap_retire_cap(mut h, id)
+    heap_put_bytes_cap(mut h, move bytes, target, cur_cap, alloc_cap)
 }
 
 /// Checks `heap_cap` directly; non-byte buffers use the VM's `std.rt.buf_cap` and shared `Prefix`
 /// model, matching `heap_buf_push_typed` (exact capacity slack above requested reserve is allocator-defined).
 pub fn heap_buf_try_push(mut h: Heap, v: Val, x: Val, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
-    let id = heap_check_id(h, heap_id(v)?)?; let k = id.raw.to_u64()
+    let id = heap_check_id(h, heap_id(v)?)?
+    let k = id.raw.to_u64()
     match h.cells[k] {
-        HeapEntry.View { .. } => fail Gap { what: "expected pushable buffer" }
-        .Plain { cell } if !(cell is .Buf { .. } || cell is .Bytes { .. }) => fail Gap { what: "expected pushable buffer" }
+        .View => fail Gap { what: "expected pushable buffer" }
+        .Plain(cell) if !(cell is .Buf | .Bytes) => fail Gap { what: "expected pushable buffer" }
         _ => ()
     }
     if h.cells[k] is .Prefix { bank, kind } {
         let (bk, _) = heap_prefix_checked_len(h, bank, kind)?
         if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
-        if !heap_locked(h, k) && kind is .Fixed { len } && h.banks[bk].len() == len && h.caps[bk] is .Some(cap) && len < cap {
-            heap_reserve_with_host(mut clk, f, Spend { host_bytes: 8, native_allocs: 0 }, val_host_str_bytes(x))?
-            heap_note_val(mut h, x); h.banks[bk].push(x.clone())
+        if !heap_locked(h, k) && kind is .Fixed(len) && h.banks[bk].len() == len && h.caps[bk] is .Some(cap) && len < cap {
+            let (px, billed) = heap_charge_promote_str(mut h, x, 1, Spend { host_bytes: 8, native_allocs: 0 }, mut clk, f)?
+            heap_bill_add(mut h, .Bank, bk, billed, .Logged)
+            heap_note_val(mut h, px)
+            h.banks[bk].push(px)
             h.olders[bk].push(id)
-            return Option.Some(heap_entry(mut h, HeapEntry.Prefix { bank, kind: BankKind.Fixed { len: len + 1 } }))
+            return .Some(heap_entry(mut h, .Prefix { bank, kind: .Fixed(len + 1) }, 0))
         }
     }
     if h.cells[k] is .Bytes { bank, len } {
@@ -539,41 +628,33 @@ pub fn heap_buf_try_push(mut h: Heap, v: Val, x: Val, mut clk: EvalClock, f: Eva
             let target = seq_cap_add(len, 1)
             if target > SEQ_MAX_BYTES { fail Gap { what: "buf_push byte materialization limit" } }
             let cur_cap = h.byte_caps[b]
-            if len < h.bytes[b].len() {
-                heap_reserve(mut clk, f, Spend { host_bytes: DIFF_CELL_BYTES, native_allocs: 0 })?
-                h.bytes[b][len] = byte
-                return Option.Some(heap_byte_advance(mut h, bank, id, len, target))
-            }
-            let alloc_cap = std.rt.buf_cap(target)
-            heap_reserve(mut clk, f, Spend { host_bytes: alloc_cap, native_allocs: 0 })?
-            let bytes: Vec<u8> = Vec.filled(alloc_cap, 0u8)
-            for i in 0..len { bytes[i] = h.bytes[b][i] }
-            bytes[len] = byte
-            heap_retire_cap(mut h, id)
-            return Option.Some(heap_put_bytes_cap(mut h, move bytes, target, cur_cap))
+            return .Some(heap_byte_push_within_cap(mut h, bank, id, len, cur_cap, byte, mut clk, f)?)
         }
     }
-    Option.None
+    .None
 }
 
-priv fn heap_buf_push_typed(mut h: Heap, v: Val, x: Val, is_u8: bool, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
-    let id = heap_check_id(h, heap_id(v)?)?; let k = id.raw.to_u64()
+priv fn heap_buf_push_typed(mut h: Heap, v: Val, x: Val, elem: BufElemKind, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let id = heap_check_id(h, heap_id(v)?)?
+    let k = id.raw.to_u64()
     if h.cells[k] is .Prefix { bank, kind } {
         let (bk, _) = heap_prefix_checked_len(h, bank, kind)?
         if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
-        if !heap_locked(h, k) && kind is .Fixed { len } && h.banks[bk].len() == len && !(len > 0 && h.caps[bk] is .Some(0)) {
+        if !heap_locked(h, k) && kind is .Fixed(len) && h.banks[bk].len() == len && !(len > 0 && h.caps[bk] is .Some(0)) {
             let was_static_empty = len == 0 && h.caps[bk] is .Some(0)
             let has_spare = !was_static_empty && h.caps[bk] is .Some(cap) && len < cap
             let spend = if has_spare { Spend { host_bytes: 8, native_allocs: 0 } } else { Spend { host_bytes: seq_cap_mul(8, seq_cap_add(len, 1)), native_allocs: 1 } }
-            heap_reserve_with_host(mut clk, f, spend, val_host_str_bytes(x))?
-            heap_note_val(mut h, x); h.banks[bk].push(x.clone())
-            if !has_spare { h.caps[bk] = .Some(buf_push_cap(len + 1, is_u8)) }
+            let (px, billed) = heap_charge_promote_str(mut h, x, 1, spend, mut clk, f)?
+            heap_bill_add(mut h, .Bank, bk, billed, .Logged)
+            heap_note_val(mut h, px)
+            h.banks[bk].push(px)
+            if !has_spare { h.caps[bk] = .Some(buf_push_cap(len + 1, elem)) }
             if was_static_empty { heap_seal_cell(mut h, k) } else { h.olders[bk].push(id) }
-            return heap_entry(mut h, .Prefix { bank, kind: .Fixed { len: len + 1 } })
+            return heap_entry(mut h, .Prefix { bank, kind: .Fixed(len + 1) }, 0)
         }
     }
-    if h.cells[k] is .View { .. } { fail Gap { what: "expected pushable buffer" } }
-    if h.cells[k] is .Plain { cell } && !(cell is .Buf { .. } || cell is .Bytes { .. }) { fail Gap { what: "expected pushable buffer" } }
+    if h.cells[k] is .View { fail Gap { what: "expected pushable buffer" } }
+    if h.cells[k] is .Plain(cell) && !(cell is .Buf | .Bytes) { fail Gap { what: "expected pushable buffer" } }
     if h.cells[k] is .Bytes { bank, len } {
         let (b, _) = heap_bytes_checked_len(h, bank, len)?
         if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
@@ -581,57 +662,54 @@ priv fn heap_buf_push_typed(mut h: Heap, v: Val, x: Val, is_u8: bool, mut clk: E
         let target = seq_cap_add(len, 1)
         if target > SEQ_MAX_BYTES { fail Gap { what: "buf_push byte materialization limit" } }
         let cur_cap = if heap_byte_newest(h, v)? { h.byte_caps[b] } else { 0 }
-        if len < cur_cap && len < h.bytes[b].len() {
-            heap_reserve(mut clk, f, Spend { host_bytes: DIFF_CELL_BYTES, native_allocs: 0 })?
-            h.bytes[b][len] = byte
-            return heap_byte_advance(mut h, bank, id, len, target)
-        }
-        if len < cur_cap {
-            let alloc_cap = std.rt.buf_cap(target)
-            heap_reserve(mut clk, f, Spend { host_bytes: alloc_cap, native_allocs: 0 })?
-            let bytes: Vec<u8> = Vec.filled(alloc_cap, 0)
-            for i in 0..len { bytes[i] = h.bytes[b][i] }; bytes[len] = byte
-            heap_retire_cap(mut h, id)
-            return heap_put_bytes_cap(mut h, move bytes, target, cur_cap)
-        }
-        let bytes = heap_alloc_bytes_bank(target, mut clk, f)?
-        for i in 0..len { bytes[i] = h.bytes[b][i] }; bytes[len] = byte
-        return heap_replace_empty_bytes(mut h, id, move bytes, target, buf_push_cap(target, true))
+        if len < cur_cap { return heap_byte_push_within_cap(mut h, bank, id, len, cur_cap, byte, mut clk, f)? }
+        let alloc_cap = std.rt.buf_cap(target)
+        heap_reserve(mut clk, f, Spend { host_bytes: alloc_cap, native_allocs: 1 })?
+        let bytes = heap_bytes_append_bank(h.bytes[b].view_of()[0..len], byte, alloc_cap)
+        return heap_replace_empty_bytes(mut h, id, move bytes, target, buf_push_cap(target, .Byte), alloc_cap)
     }
     let len = heap_buf_len(h, v)?
     let (newest_id, _) = heap_newest_checked(h, id)?
-    if !(h.cells[k] is .Prefix { .. }) { heap_check_tip_bank(h, newest_id)? }
+    if !(h.cells[k] is .Prefix) { heap_check_tip_bank(h, newest_id)? }
     let nk = newest_id.raw.to_u64()
-    if h.cells[nk] is HeapEntry.Bytes { .. } || h.cells[nk] is HeapEntry.Plain { cell: Cell.Bytes { .. } } {
+    if h.cells[nk] is .Bytes | .Plain(.Bytes) {
         let byte = seq_byte(x)?
         let target = seq_cap_add(len, 1)
         if target > SEQ_MAX_BYTES { fail Gap { what: "buf_push byte materialization limit" } }
         if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
-        if h.cells[k] is .Diff { .. } {
-            heap_check_reserve(clk, f, Spend { host_bytes: std.rt.buf_cap(target), native_allocs: 1 })?
+        let alloc_cap = std.rt.buf_cap(target)
+        let spend = Spend { host_bytes: alloc_cap, native_allocs: 1 }
+        if h.cells[k] is .Diff {
+            heap_check_reserve(clk, f, spend)?
             let _ = heap_diff_replay_check(h, id)?
         }
-        let bytes = heap_alloc_bytes_bank(target, mut clk, f)?
-        if len > 0 {
-            let Cell.Bytes { bytes: old } = heap_get(h, id)? else { fail Gap { what: "expected pushable buffer" } }
-            for i in 0..old.len() { bytes[i] = old[i] }
-        }
-        bytes[len] = byte
-        return heap_put_bytes_cap(mut h, move bytes, target, buf_push_cap(target, true))
+        heap_reserve(mut clk, f, spend)?
+        let old: Vec<u8> = if len > 0 {
+            let .Bytes(old) = heap_get(h, id)? else { fail Gap { what: "expected pushable buffer" } }
+            old
+        } else { [] }
+        let bytes = heap_bytes_append_bank(old.view_of()[0..len], byte, alloc_cap)
+        return heap_put_bytes_cap(mut h, move bytes, target, buf_push_cap(target, .Byte), alloc_cap)
     }
-    let copy_str = heap_plan_span_str_bytes(h, v, 0u64, len)
-    if !(h.cells[k] is .Prefix { .. }) && !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
+    let copy_str = heap_plan_span_str_bytes(h, v, 0, len)
+    if !(h.cells[k] is .Prefix) && !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
     let host = seq_cap_mul(8, seq_cap_add(len, 1))
-    let extra = seq_cap_add(val_host_str_bytes(x), copy_str)
-    if h.cells[k] is .Diff { .. } {
+    let x_str = val_host_str_bytes(x)
+    heap_check_str_tables(h, x_str)?
+    let extra = seq_cap_add(x_str, copy_str)
+    if h.cells[k] is .Diff {
         heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(host, extra), native_allocs: 1 })?
         let _ = heap_diff_replay_check(h, id)?
     }
-    heap_reserve_with_host(mut clk, f, Spend { host_bytes: host, native_allocs: 1 }, extra)?
-    let items: Vec<Val> = match heap_get(h, id)? { Cell.Buf { items } => items, _ => fail Gap { what: "expected pushable buffer" } }
-    heap_note_val(mut h, x); items.push(x.clone()); let n = items.len()
-    let (out, _) = heap_push_bank(mut h, move items)
-    heap_set_cap(mut h, out, buf_push_cap(n, is_u8))?; out
+    let total_host = heap_charge_with_host(mut clk, f, Spend { host_bytes: host, native_allocs: 1 }, extra)?
+    let items = match heap_get(h, id)? { .Buf(items) => items, _ => fail Gap { what: "expected pushable buffer" } }
+    let (px, promoted) = heap_promote_str(mut h, x)
+    heap_note_val(mut h, px)
+    items.push(px)
+    let n = items.len()
+    let (out, _) = heap_push_bank(mut h, move items, std.u64.saturating_sub(total_host, promoted))
+    heap_set_cap(mut h, out, buf_push_cap(n, elem))?
+    out
 }
 
 @derive(Copy)
@@ -643,19 +721,20 @@ priv enum OlderTable { Items, Bytes }
 /// instead of mutating the bank when this holds, so a locked cell is never dropped or rewritten.
 /// Callers must first verify `b` is in bounds of the selected `olders` / `byte_olders` table.
 priv fn heap_has_locked_older(h: Heap, b: u64, n: u64, table: OlderTable) -> bool {
+    if heap_gc_pruned_locked_older(h, b, table) is .Some(mx) && mx >= n { return true }
     let olders = match table { .Items => h.olders[b], .Bytes => h.byte_olders[b] }
     let count = olders.len()
-    loop (r: u64 = 0u64) {
+    loop (r: u64 = 0) {
         if r >= count { break false }
-        let o = olders[count - 1u64 - r]
+        let o = olders[count - 1 - r]
         let olen = match table { .Items => heap_older_len(h, b, o), .Bytes => heap_byte_older_len(h, b, o) }
         match olen {
             .Some(value) => {
                 if value < n { break false }
                 if heap_locked(h, o.raw.to_u64()) { break true }
-                continue(r + 1u64)
+                continue(r + 1)
             }
-            .None => continue(r + 1u64)
+            .None => continue(r + 1)
         }
     }
 }
@@ -666,9 +745,9 @@ priv fn heap_has_locked_older(h: Heap, b: u64, n: u64, table: OlderTable) -> boo
 /// or misaligned (via `heap_byte_newest`).
 priv fn heap_bytes_can_write_in_place(h: Heap, v: Val, at: u64) -> bool fails { Gap } {
     if !heap_byte_newest(h, v)? { return false }
-    let .Cell { id } = v else { return false }
+    let .Cell(id) = v else { return false }
     let .Bytes { bank, .. } = h.cells[id.raw.to_u64()] else { return false }
-    at == std.u64.MAX || !heap_has_locked_older(h, bank.to_u64(), at + 1u64, .Bytes)
+    at == std.u64.MAX || !heap_has_locked_older(h, bank.to_u64(), at + 1, .Bytes)
 }
 
 /// Whether unlocked `Fixed` tip cell `k` on `bank` may shrink in place from `len` to `n`
@@ -685,17 +764,32 @@ priv fn heap_prefix_can_shrink_in_place(h: Heap, k: u64, bank: BufBank, len: u64
 /// Pops the last item of `id` in place and records a `Diff`. Callers must first ensure
 /// `heap_prefix_can_shrink_in_place(h, id.raw.to_u64(), bank, len, len - 1u64)`, so no locked
 /// tracked prefix or independent locked snapshot is clobbered.
-priv fn heap_pop_prefix_in_place(mut h: Heap, id: CellId, bank: BufBank, len: u64) -> CellId {
-    let b = bank.raw.to_u64(); let n = len - 1; let at0: Option<CellId> = Option<CellId>.None
+priv fn heap_pop_prefix_in_place(mut h: Heap, id: CellId, bank: BufBank, len: u64, log: GcLogMode) -> CellId {
+    let b = bank.raw.to_u64()
+    let n = len - 1
+    let at0: Option<CellId> = .None
     let keep: u64 = loop (k: u64 = h.olders[b].len()) {
         if k == 0 { break 0 }
         let o = h.olders[b][k - 1]
-        match heap_older_len(h, b, o) { Option.Some(value) if value < n => break k, Option.Some(value) if value == n => { at0 = Option<CellId>.Some(o); continue(k - 1) }, _ => continue(k - 1) }
+        match heap_older_len(h, b, o) {
+            .Some(value) if value < n => break k,
+            .Some(value) if value == n => {
+                at0 = .Some(o)
+                continue(k - 1)
+            }
+            _ => continue(k - 1),
+        }
     }
-    h.olders[b].truncate(keep); let old = h.banks[b].pop() ?? Val.Unit
+    h.olders[b].truncate(keep)
+    let old = h.banks[b].pop() ?? .Unit
+    let old_want = seq_cap_add(8, val_host_str_bytes(old))
     let reused = at0 is .Some
-    let top = heap_put_at(mut h, at0, move HeapEntry.Prefix { bank, kind: BankKind.Fixed { len: n } })
-    h.cells[id.raw.to_u64()] = HeapEntry.Diff { next: top, index: n, old, len }
+    let top = heap_put_at(mut h, at0, move .Prefix { bank, kind: .Fixed(n) }, if reused { 0 } else { DIFF_CELL_BYTES }, log)
+    let ik = id.raw.to_u64()
+    h.cells[ik] = .Diff { next: top, index: n, old, len }
+    heap_gc_trim_pruned_olders(mut h, b, n, top, log)
+    if reused { heap_bill_add(mut h, .Cell, ik, DIFF_CELL_BYTES, log) }
+    heap_bill_transfer_bank_to_cell(mut h, b, ik, old_want, log)
     if reused { heap_widen_bank_lock_hint(mut h, bank) } else { heap_advance_bank_lock_tip(mut h, bank, id, top, n) }
     top
 }
@@ -704,25 +798,35 @@ priv fn heap_pop_prefix_in_place(mut h: Heap, id: CellId, bank: BufBank, len: u6
 pub fn heap_buf_pop_fast(mut h: Heap, id: CellId, mut clk: EvalClock) -> Option<(Val, Val)> {
     let k = id.raw.to_u64()
     if k >= h.cells.len() { return .None }
-    if !heap_locked(h, k) && h.cells[k] is .Prefix { bank, kind: .Fixed { len } } && len > 0 {
+    if !heap_locked(h, k) && h.cells[k] is .Prefix { bank, kind: .Fixed(len) } && len > 0 {
         let bk = bank.raw.to_u64()
         if !heap_bank_tables_ok(h, bk) { return .None }
-        if h.caps[bk] is .Some(cap) && cap > 0 && heap_prefix_can_shrink_in_place(h, k, bank, len, len - 1u64) {
+        if h.caps[bk] is .Some(cap) && cap > 0 && heap_prefix_can_shrink_in_place(h, k, bank, len, len - 1) {
             if heap_try_reserve(mut clk, Spend { host_bytes: DIFF_CELL_BYTES, native_allocs: 0 }) {
                 let last = h.banks[bk][len - 1].clone()
-                return .Some((.Cell { id: heap_pop_prefix_in_place(mut h, id, bank, len) }, last))
+                let log = heap_gc_fast_log_mode(h)
+                let top = heap_pop_prefix_in_place(mut h, id, bank, len, log)
+                return .Some((.Cell(top), last))
             }
         }
     }
     .None
 }
 
-priv fn heap_buf_is_static_entry(h: Heap, id: CellId, locked: bool, has_cap: bool) -> bool {
-    locked || (!has_cap && match h.cells[id.raw.to_u64()] {
-        HeapEntry.Prefix { bank, kind: BankKind.Fixed { len: l } } => h.banks[bank.raw.to_u64()].len() == l
-        HeapEntry.Bytes { bank, .. } => h.byte_newest[bank.to_u64()].raw == id.raw
+/// Whether checked buffer cell `id` (with `cap` returned by [[heap_cap]] for `id`) is eligible
+/// for `allow_static_shrink`: locked, or a capless newest `Fixed` `Prefix` / `Bytes` handle.
+/// Short-circuits on [[heap_locked]] before indexing `h.banks` or `h.byte_newest`, because
+/// [[heap_cap]] returns `.None` early on locked cells and validates those tables only when
+/// unlocked.
+priv fn heap_buf_is_static_entry(h: Heap, id: CellId, cap: Option<u64>) -> bool {
+    let k = id.raw.to_u64()
+    if heap_locked(h, k) { return true }
+    if (cap ?? 0) > 0 { return false }
+    match h.cells[k] {
+        .Prefix { bank, kind: .Fixed(len) } => h.banks[bank.raw.to_u64()].len() == len
+        .Bytes { bank, .. } => h.byte_newest[bank.to_u64()].raw == id.raw
         _ => false
-    })
+    }
 }
 
 /// Whether `v` is eligible for `allow_static_shrink` in [[heap_buf_truncate]]: locked
@@ -731,9 +835,7 @@ priv fn heap_buf_is_static_entry(h: Heap, id: CellId, locked: bool, has_cap: boo
 /// [[heap_is_static_buf]], this includes [[heap_freeze]] and treats `cap == Some(0)` as capless.
 priv fn heap_buf_is_static(h: Heap, v: Val) -> bool fails { Gap } {
     let id = heap_check_id(h, heap_id(v)?)?
-    let locked = heap_locked(h, id.raw.to_u64())
-    let cap = heap_cap(h, v)?; let has_cap = cap is Option.Some(c) && c > 0
-    heap_buf_is_static_entry(h, id, locked, has_cap)
+    heap_buf_is_static_entry(h, id, heap_cap(h, v)?)
 }
 
 /// Truncates `v` to `n` items. When `allow_static_shrink` is true (non-owning elements, or
@@ -749,28 +851,31 @@ priv fn heap_buf_is_static(h: Heap, v: Val) -> bool fails { Gap } {
 /// bank so the locked snapshot stays live and untouched. Older unlocked snapshots and `Diff`
 /// chains keep charging `1`.
 pub fn heap_buf_truncate(mut h: Heap, v: Val, n: u64, mut clk: EvalClock, f: EvalFrame, allow_static_shrink: bool = false) -> Val fails { Trap, Gap } {
-    let id = heap_check_id(h, heap_id(v)?)?; let k = id.raw.to_u64(); let len = heap_buf_len(h, v)?
-    if n >= len { return Val.Cell { id } }
+    let id = heap_check_id(h, heap_id(v)?)?
+    let k = id.raw.to_u64()
+    let len = heap_buf_len(h, v)?
+    if n >= len { return .Cell(id) }
     heap_check_dst_tables(h, id)?
     let locked = heap_locked(h, k)
-    let cap = heap_cap(h, v)?; let has_cap = cap is Option.Some(c) && c > 0
-    let is_static = heap_buf_is_static_entry(h, id, locked, has_cap)
+    let cap = heap_cap(h, v)?
+    let has_cap = cap is .Some(c) && c > 0
+    let is_static = heap_buf_is_static_entry(h, id, cap)
     let static_in_place = allow_static_shrink && is_static
-    let kept_cap = match cap { Option.Some(c) if c > 0 => c, _ => len }
+    let kept_cap = match cap { .Some(c) if c > 0 => c, _ => len }
     let alloc: u64 = if has_cap || static_in_place { 0 } else { 1 }
     if locked && static_in_place {
         match h.cells[k] {
-            HeapEntry.Prefix { bank, kind: BankKind.Fixed { .. } } if n <= h.banks[bank.raw.to_u64()].len() => {
+            .Prefix { bank, kind: .Fixed } if n <= h.banks[bank.raw.to_u64()].len() => {
                 heap_reserve(mut clk, f, Spend { host_bytes: DIFF_CELL_BYTES, native_allocs: 0 })?
                 let mark = heap_cell_count(h)
-                let out = heap_entry(mut h, HeapEntry.Prefix { bank, kind: BankKind.Fixed { len: n } })
+                let out = heap_entry(mut h, .Prefix { bank, kind: .Fixed(n) }, DIFF_CELL_BYTES)
                 heap_seal_from(mut h, mark)
                 return out
             }
-            HeapEntry.Bytes { bank, .. } if n <= h.bytes[bank.to_u64()].len() => {
+            .Bytes { bank, .. } if !heap_is_str_bank(h, bank.to_u64()) && n <= h.bytes[bank.to_u64()].len() => {
                 heap_reserve(mut clk, f, Spend { host_bytes: DIFF_CELL_BYTES, native_allocs: 0 })?
                 let mark = heap_cell_count(h)
-                let out = heap_entry(mut h, HeapEntry.Bytes { bank, len: n })
+                let out = heap_entry(mut h, .Bytes { bank, len: n }, DIFF_CELL_BYTES)
                 heap_seal_from(mut h, mark)
                 return out
             }
@@ -779,107 +884,121 @@ pub fn heap_buf_truncate(mut h: Heap, v: Val, n: u64, mut clk: EvalClock, f: Eva
     }
     if !locked && !static_in_place {
         match h.cells[k] {
-            .Prefix { bank, kind: .Fixed { len: l } } if heap_prefix_can_shrink_in_place(h, k, bank, l, n) => {
-                heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_mul(DIFF_CELL_BYTES, len - n), native_allocs: alloc })?
+            .Prefix { bank, kind: .Fixed(l) } if heap_prefix_can_shrink_in_place(h, k, bank, l, n) => {
+                let billed = seq_cap_mul(DIFF_CELL_BYTES, len - n)
+                heap_reserve(mut clk, f, Spend { host_bytes: billed, native_allocs: alloc })?
                 let b = bank.raw.to_u64()
-                let was_static = cap is Option.Some(0u64)
-                let out = if len - n == 1 { Val.Cell { id: heap_pop_prefix_in_place(mut h, id, bank, len) } } else {
-                    let at: Vec<Option<CellId>> = Vec.filled(len - n + 1, Option<CellId>.None); at[len - n] = Option<CellId>.Some(id)
+                let was_static = cap is .Some(0)
+                let out = if len - n == 1 { Val.Cell(heap_pop_prefix_in_place(mut h, id, bank, len, .Logged)) } else {
+                    let at: Vec<Option<CellId>> = Vec.filled(len - n + 1, .None)
+                    at[len - n] = .Some(id)
                     let keep: u64 = loop (j: u64 = h.olders[b].len()) {
                         if j == 0 { break 0 }
                         let o = h.olders[b][j - 1]
-                        match heap_older_len(h, b, o) { Option.Some(value) if value < n => break j, Option.Some(value) if value < len => { at[value - n] = Option<CellId>.Some(o); continue(j - 1) }, _ => continue(j - 1) }
+                        match heap_older_len(h, b, o) {
+                            .Some(value) if value < n => break j,
+                            .Some(value) if value < len => {
+                                at[value - n] = .Some(o)
+                                continue(j - 1)
+                            }
+                            _ => continue(j - 1),
+                        }
                     }
                     h.olders[b].truncate(keep)
                     let olds: Vec<Val> = Vec.with_capacity(len - n)
-                    for i in n..len { olds.push(std.mem.replace<Val>(mut h.banks[b][i], Val.Unit)) }
+                    for i in n..len { olds.push(std.mem.replace(mut h.banks[b][i], .Unit)) }
                     h.banks[b].truncate(n)
-                    let res = heap_unwind(mut h, at, move .Prefix { bank, kind: .Fixed(n) }, n, move olds)
+                    let res = heap_unwind(mut h, at, move .Prefix { bank, kind: .Fixed(n) }, n, move olds, DIFF_CELL_BYTES, .Some(b))
                     let top_id = heap_id(res)?
+                    heap_gc_trim_pruned_olders(mut h, b, n, top_id, .Logged)
                     if at[0] is .Some { heap_widen_bank_lock_hint(mut h, bank) } else { heap_advance_bank_lock_tip(mut h, bank, id, top_id, n) }
                     res
                 }
-                h.caps[b] = Option<u64>.Some(kept_cap)
+                h.caps[b] = .Some(kept_cap)
                 if was_static { heap_seal_cell(mut h, k) }
                 return out
             }
             .Bytes { bank, .. } if h.byte_newest[bank.to_u64()].raw == id.raw && !heap_has_locked_older(h, bank.to_u64(), n, .Bytes) => {
-                heap_reserve(mut clk, f, Spend { host_bytes: seq_cap_mul(DIFF_CELL_BYTES, len - n), native_allocs: alloc })?
+                let billed = seq_cap_mul(DIFF_CELL_BYTES, len - n)
+                heap_reserve(mut clk, f, Spend { host_bytes: billed, native_allocs: alloc })?
                 let b = bank.to_u64()
                 if len - n == 1 {
-                    let old: Val = .Bits { bits: h.bytes[b][n].to_u64() }
-                    let out = heap_entry(mut h, .Bytes { bank, len: n })
+                    let old: Val = .Bits(h.bytes[b][n].to_u64())
+                    let out = heap_entry(mut h, .Bytes { bank, len: n }, DIFF_CELL_BYTES)
                     let top = heap_id(out)?
                     h.cells[k] = .Diff { next: top, index: n, old, len }
                     h.byte_newest[b] = top
-                    if n > 0u64 { heap_byte_demote_above(mut h, b, n - 1u64, top) }
+                    if n > 0 { heap_byte_demote_above(mut h, b, n - 1, top) }
                     return out
                 }
-                let at: Vec<Option<CellId>> = Vec.filled(len - n + 1, Option<CellId>.None); at[len - n] = Option<CellId>.Some(id)
-                let eq_older: Option<CellId> = Option<CellId>.None
+                let at: Vec<Option<CellId>> = Vec.filled(len - n + 1, .None)
+                at[len - n] = .Some(id)
+                let eq_older: Option<CellId> = .None
                 let keep: u64 = loop (j: u64 = h.byte_olders[b].len()) {
-                    if j == 0u64 { break 0u64 }
-                    let o = h.byte_olders[b][j - 1u64]
+                    if j == 0 { break 0 }
+                    let o = h.byte_olders[b][j - 1]
                     match heap_byte_older_len(h, b, o) {
-                        Option.Some(value) if value < n => break j
-                        Option.Some(value) if value == n => { eq_older = Option<CellId>.Some(o); continue(j - 1u64) }
-                        Option.Some(value) if value < len => { at[value - n] = Option<CellId>.Some(o); continue(j - 1u64) }
-                        _ => continue(j - 1u64)
+                        .Some(value) if value < n => break j
+                        .Some(value) if value == n => {
+                            eq_older = .Some(o)
+                            continue(j - 1)
+                        }
+                        .Some(value) if value < len => {
+                            at[value - n] = .Some(o)
+                            continue(j - 1)
+                        }
+                        _ => continue(j - 1)
                     }
                 }
                 h.byte_olders[b].truncate(keep)
-                let olds: Vec<Val> = [Val.Bits { bits: h.bytes[b][i].to_u64() } for i in n..len]
-                let out = heap_unwind(mut h, at, move HeapEntry.Bytes { bank, len: n }, n, move olds)
+                let olds: Vec<Val> = [.Bits(h.bytes[b][i].to_u64()) for i in n..len]
+                let out = heap_unwind(mut h, at, move .Bytes { bank, len: n }, n, move olds, DIFF_CELL_BYTES, .None)
                 let top = heap_id(out)?
-                if eq_older is Option.Some(o) { h.cells[o.raw.to_u64()] = HeapEntry.Diff { next: top, index: std.u64.MAX, old: Val.Unit, len: n } }
-                h.byte_newest[b] = top; return out
+                if eq_older is .Some(o) { h.cells[o.raw.to_u64()] = .Diff { next: top, index: std.u64.MAX, old: .Unit, len: n } }
+                h.byte_newest[b] = top
+                return out
             }
             _ => ()
         }
     }
     let base_reserve = seq_cap_mul(8, len)
-    let raw_reserve: u64 = if !static_in_place && has_cap && h.cells[k] is HeapEntry.Bytes { .. } && kept_cap > base_reserve { kept_cap } else { base_reserve }
-    let reserve_extra = heap_plan_span_str_bytes(h, v, 0u64, len)
+    let raw_reserve = if !static_in_place && has_cap && h.cells[k] is .Bytes && kept_cap > base_reserve { kept_cap } else { base_reserve }
+    let reserve_extra = heap_plan_span_str_bytes(h, v, 0, len)
     let spend = Spend { host_bytes: raw_reserve, native_allocs: alloc }
     heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(raw_reserve, reserve_extra), native_allocs: alloc })?
     let mark = heap_cell_count(h)
     let direct_bytes = !static_in_place && has_cap && !locked && match h.cells[k] {
-        HeapEntry.Bytes { bank, .. } => bank.to_u64() < h.byte_newest.len() && h.byte_newest[bank.to_u64()].raw == id.raw,
+        .Bytes { bank, .. } => bank.to_u64() < h.byte_newest.len() && h.byte_newest[bank.to_u64()].raw == id.raw,
         _ => false,
     }
     if !direct_bytes {
         match h.cells[k] {
-            .Plain { cell } if !(cell is .Buf { .. } || cell is .Bytes { .. }) => fail Gap { what: "buf_truncate expects a buffer" }
+            .Plain(cell) if !(cell is .Buf | .Bytes) => fail Gap { what: "buf_truncate expects a buffer" }
             _ => ()
         }
         heap_copy_readable(h, id)?
     }
-    heap_reserve_with_host(mut clk, f, spend, reserve_extra)?
+    let total_host = heap_charge_with_host(mut clk, f, spend, reserve_extra)?
     let out: Val = if direct_bytes {
         let .Bytes { bank, .. } = h.cells[k] else { fail Gap { what: "buf_truncate expects a buffer" } }
         let (bk, _) = heap_bytes_checked_len(h, bank, len)?
-        let next: Vec<u8> = Vec.with_capacity(kept_cap)
+        let next: Vec<u8> = Vec.with_capacity(n)
         next.push_bytes(h.bytes[bk].view_of()[0..n])
         heap_retire_cap(mut h, id)
-        heap_put_bytes_cap(mut h, move next, n, kept_cap)
+        heap_put_bytes_cap(mut h, move next, n, kept_cap, total_host)
     } else {
         match heap_try_get(h, id)? {
-            Cell.Buf { items } => {
-                let next = items; next.truncate(n)
+            .Buf(items) => {
+                let next = items
+                next.truncate(n)
                 if !static_in_place && has_cap { heap_retire_cap(mut h, id) }
-                let (cell, bank) = heap_push_bank(mut h, move next)
-                if !static_in_place { h.caps[bank.raw.to_u64()] = Option<u64>.Some(kept_cap) }
+                let (cell, bank) = heap_push_bank(mut h, move next, total_host)
+                if !static_in_place { h.caps[bank.raw.to_u64()] = .Some(kept_cap) }
                 cell
             }
-            Cell.Bytes { bytes } => {
-                if static_in_place {
-                    let next: Vec<u8> = Vec.filled(n, 0u8); for i in 0..n { next[i] = bytes[i] }
-                    heap_put_bytes_cap(mut h, move next, n, 0u64)
-                } else {
-                    let next: Vec<u8> = Vec.filled(kept_cap, 0u8); for i in 0..n { next[i] = bytes[i] }
-                    if has_cap { heap_retire_cap(mut h, id) }
-                    heap_put_bytes(mut h, move next, n)
-                }
+            .Bytes(bytes) => {
+                let next = heap_bytes_with_cap(move bytes, n, if static_in_place { n } else { kept_cap })
+                heap_put_bytes_cap(mut h, move next, n, if static_in_place { 0 } else { kept_cap }, total_host)
             }
             _ => fail Gap { what: "buf_truncate expects a buffer" }
         }
@@ -888,18 +1007,36 @@ pub fn heap_buf_truncate(mut h: Heap, v: Val, n: u64, mut clk: EvalClock, f: Eva
     out
 }
 
-priv fn heap_unwind(mut h: Heap, at: Vec<Option<CellId>>, move tip: HeapEntry, n: u64, move olds: Vec<Val>) -> Val {
-    let top = heap_put_at(mut h, at[0], move tip); let below = top; let r: u64 = 0
-    for old in move olds { below = heap_put_at(mut h, at[r + 1], move HeapEntry.Diff { next: below, index: n + r, old, len: n + r + 1 }); r += 1 }
-    Val.Cell { id: top }
+/// Unwinds `olds.len()` popped items into `Diff` links ending at `tip`, crediting `cell_billed`
+/// to `olds.len()` cells in total: when `at[0]` is fresh (`.None`), bills `tip` and the first
+/// `olds.len() - 1` `Diff`s (leaving the reused old tip `at[olds.len()]` at `0`); when `at[0]` is
+/// reused (`.Some`), leaves `tip` at `0` and bills all `olds.len()` `Diff`s so a reused live tip
+/// does not accumulate repeated truncate charges. When `src_bank` is `.Some(b)`, transfers each
+/// popped item's `8 + val_host_str_bytes(old)` from `b` onto its `Diff` cell.
+priv fn heap_unwind(mut h: Heap, at: Vec<Option<CellId>>, move tip: HeapEntry, n: u64, move olds: Vec<Val>, cell_billed: u64, src_bank: Option<u64>) -> Val {
+    let count = olds.len()
+    let reused_tip = at[0] is .Some
+    let top = heap_put_at(mut h, at[0], move tip, if reused_tip { 0 } else { cell_billed }, .Logged)
+    let below = top
+    let r: u64 = 0
+    for old in move olds {
+        let old_want = if src_bank is .Some { seq_cap_add(8, val_host_str_bytes(old)) } else { 0 }
+        let step_billed = if reused_tip || r + 1 < count { cell_billed } else { 0 }
+        below = heap_put_at(mut h, at[r + 1], move .Diff { next: below, index: n + r, old, len: n + r + 1 }, step_billed, .Logged)
+        if src_bank is .Some(sb) { heap_bill_transfer_bank_to_cell(mut h, sb, below.raw.to_u64(), old_want, .Logged) }
+        r += 1
+    }
+    .Cell(top)
 }
-priv fn heap_put_at(mut h: Heap, at: Option<CellId>, move e: HeapEntry) -> CellId {
+priv fn heap_put_at(mut h: Heap, at: Option<CellId>, move e: HeapEntry, billed: u64 = 0, log: GcLogMode = .Logged) -> CellId {
     if at is .Some(value) {
-        if !h.has_enum_cell && e is .Plain { cell: .Enum { .. } } { h.has_enum_cell = true }
-        h.cells[value.raw.to_u64()] = e
+        if !h.has_enum_cell && e is .Plain(.Enum) { h.has_enum_cell = true }
+        let k = value.raw.to_u64()
+        h.cells[k] = e
+        heap_bill_add(mut h, .Cell, k, billed, log)
         return value
     }
     let id = CellId { raw: h.cells.len().to_u32() }
-    let _ = heap_entry(mut h, move e)
+    let _ = heap_entry(mut h, move e, billed)
     id
 }

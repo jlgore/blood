@@ -7,9 +7,10 @@ priv fn PipeChildGuard.open() -> PipeChildGuard { PipeChildGuard {} }
 priv fn PipeChildGuard.close(move g: PipeChildGuard) { let PipeChildGuard {} = g; }
 
 /// A running child process with a writable `stdin` pipe (`std.sys.spawn_stdin`).
-/// Structurally linear via `guard`: every handle must be consumed by `PipeChild.close(move c)`,
-/// `PipeChild.close_exit(move c)`, or `PipeChild.abort(move c)`, leaving zero leaked descriptors
-/// or zombie processes.
+/// Structurally linear via `guard` and `sigpipe` (which holds a scoped, reference-counted
+/// `SIG_IGN` while a POSIX `stdin` pipe is open): every handle must be consumed by
+/// `PipeChild.close(move c)`, `PipeChild.close_exit(move c)`, or `PipeChild.abort(move c)`,
+/// leaving zero leaked descriptors, lingering `SIGPIPE` overrides, or zombie processes.
 pub struct std.sys.PipeChild {
     priv guard: PipeChildGuard,
     priv child: std.sys.Child,
@@ -22,11 +23,15 @@ pub struct std.sys.PipeChild {
     priv out_bytes: std.Vec<u8>,
     priv err_bytes: std.Vec<u8>,
     priv win: WinPipeChild,
+    priv sigpipe: std.Option<std.sys.SigpipeGuard>,
 }
 
 /// Spawns `cmd` in its own process group with a writable `stdin` pipe (`fd 0`) and returns a
 /// structurally linear `PipeChild`. Callers stream input via `PipeChild.write_all` and consume
-/// the handle via `PipeChild.close(move c)` or `PipeChild.abort(move c)`.
+/// the handle via `PipeChild.close(move c)` or `PipeChild.abort(move c)`. On POSIX, the handle
+/// holds a scoped [[std.sys.SigpipeGuard]] acquired after spawn so broken writes fail with
+/// `IoKind.BrokenPipe` instead of ending the caller with `SIGPIPE`, without leaking `SIG_IGN`
+/// into the spawned child.
 pub fn std.sys.spawn_stdin(cmd: std.sys.Command) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
     if !std.sys.allows_native_spawn() {
         fail std.sys.io(std.sys.IoKind.Denied, cmd.program)
@@ -57,6 +62,7 @@ pub fn std.sys.spawn_stdin(cmd: std.sys.Command) -> std.sys.PipeChild needs { st
             out_bytes: std.Vec.new(),
             err_bytes: std.Vec.new(),
             win,
+            sigpipe: .None,
         }
     };
     provide { std.os.Libc, std.sys.ProcSys } {
@@ -133,6 +139,8 @@ pub fn std.sys.spawn_stdin(cmd: std.sys.Command) -> std.sys.PipeChild needs { st
                 fail std.sys.io(kind, path)
             },
         };
+        let sigpipe: std.Option<std.sys.SigpipeGuard> =
+            io_acquire_sigpipe(mut poller, mut stdin, mut child, cmd.program)?
         std.sys.PipeChild {
             guard: PipeChildGuard.open(),
             child,
@@ -145,14 +153,19 @@ pub fn std.sys.spawn_stdin(cmd: std.sys.Command) -> std.sys.PipeChild needs { st
             out_bytes: std.Vec.new(),
             err_bytes: std.Vec.new(),
             win: win_pipe_child_empty(),
+            sigpipe,
         }
     }
 }
 
 /// Closes `c`'s `stdin` pipe, drains remaining captured `stdout`/`stderr`, and reaps the child.
 pub fn std.sys.PipeChild.close(move c: std.sys.PipeChild) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    let std.sys.PipeChild { guard, child, stdin, nonblock_in: _, poller, events: _, scratch: _, program, out_bytes, err_bytes, win } = move c;
-    PipeChildGuard.close(move guard);
+    let std.sys.PipeChild {
+        guard, child, stdin, nonblock_in: _, poller, events: _, scratch: _,
+        program, out_bytes, err_bytes, win, sigpipe,
+    } = move c
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
         fail std.sys.io_of(std.os.ENOSYS, program)
     };
@@ -176,8 +189,12 @@ pub fn std.sys.PipeChild.close(move c: std.sys.PipeChild) -> std.sys.Output need
 /// Closes `c`'s `stdin` pipe, drains any captured streams, reaps the child, and returns its raw
 /// [[std.sys.Exit]] without decoding output to UTF-8.
 pub fn std.sys.PipeChild.close_exit(move c: std.sys.PipeChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
-    let std.sys.PipeChild { guard, child, stdin, nonblock_in: _, poller, events: _, scratch: _, program, out_bytes, err_bytes, win } = move c;
-    PipeChildGuard.close(move guard);
+    let std.sys.PipeChild {
+        guard, child, stdin, nonblock_in: _, poller, events: _, scratch: _,
+        program, out_bytes, err_bytes, win, sigpipe,
+    } = move c
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
         fail std.sys.io_of(std.os.ENOSYS, program)
     };
@@ -191,8 +208,9 @@ pub fn std.sys.PipeChild.close_exit(move c: std.sys.PipeChild) -> std.sys.Exit n
 
 /// Immediately closes `c`'s pipes, kills its process group via `kill_tree`, and reaps it cleanly.
 pub fn std.sys.PipeChild.abort(move c: std.sys.PipeChild) needs { std.sys.Process } {
-    let std.sys.PipeChild { guard, child, stdin, poller, win, .. } = move c;
-    PipeChildGuard.close(move guard);
+    let std.sys.PipeChild { guard, child, stdin, poller, win, sigpipe, .. } = move c
+    PipeChildGuard.close(move guard)
+    defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
         return ()
     };
@@ -244,41 +262,12 @@ priv fn spawn_stdin_mode_nonpipe(mode: std.sys.StdinMode, label: str) -> SpawnSt
     }
 }
 
-/// Opens a `Stream.File` destination once with `O_WRONLY | O_CREAT | (O_APPEND or O_TRUNC) |
-/// O_CLOEXEC`, relocates it above stdio (`>= 3`, preserving `FD_CLOEXEC`), and stores it in
-/// `ends.write` so `spawn_child` duplicates it via `dup2` instead of probing (open+close) and
-/// reopening inside `posix_spawn` under the signal-table lock.
-priv fn open_raw_stream_file(mut ends: std.sys.PipeEnds, s: std.sys.Stream) needs { std.os.Libc } fails { std.sys.IoError } {
-    if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, "") };
-    if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, "") };
-    match s {
-        std.sys.Stream.File { path, append } => {
-            let mode_flag: i32 = if append { std.os.O_APPEND } else { std.os.O_TRUNC };
-            let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | mode_flag | std.os.O_CLOEXEC;
-            let raw: i32 = try {
-                let opened: std.os.Fd = std.os.open(path, flags, std.sys.MODE_FILE.to_u32())?;
-                std.os.into_raw(move opened)
-            } catch {
-                std.os.Errno { code } => fail std.sys.io_of(code, path),
-            };
-            let lifted: i32 = try {
-                lift_above_stdio(raw)?
-            } catch {
-                std.os.Errno { code } => {
-                    std.sys.close_raw(raw);
-                    fail std.sys.io_of(code, path)
-                },
-            };
-            ends.write = end_of(lifted)
-        },
-        _ => (),
-    }
-}
-
 /// Spawns raw-byte command `cmd` with a writable `stdin` pipe according to `opts`.
 /// Requires `opts.stdin is StdinMode.Pipe` and forbids `Stream.Capture` on `stdout` and `stderr`
-/// as well as `opts.detached` (failing `IoKind.Invalid`). Fails `IoKind.Denied` when the active `Process` layer disallows
-/// native spawning.
+/// as well as `opts.detached` (failing `IoKind.Invalid`). On POSIX, holds a scoped
+/// [[std.sys.SigpipeGuard]] acquired after spawn so broken writes fail with `IoKind.BrokenPipe`
+/// instead of ending the caller with `SIGPIPE`. Fails `IoKind.Denied` when the active `Process`
+/// layer disallows native spawning.
 pub fn std.sys.spawn_stdin_raw(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptions) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
     let label: str = raw_program_label(cmd);
     if !std.sys.allows_native_spawn() {
@@ -317,6 +306,7 @@ pub fn std.sys.spawn_stdin_raw(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptio
             out_bytes: std.Vec.new(),
             err_bytes: std.Vec.new(),
             win,
+            sigpipe: .None,
         }
     };
     provide { std.os.Libc, std.sys.ProcSys } {
@@ -325,10 +315,6 @@ pub fn std.sys.spawn_stdin_raw(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptio
         let group: SpawnGroup = SpawnGroup.Raw { own_group: opts.own_group, reset_sigpipe: opts.reset_sigpipe };
         try {
             validate_command(c)?;
-            open_raw_stream_file(mut child.out, c.stdout)?;
-            if !(is_file(c.stdout) && c.stdout.eq(c.stderr)) {
-                open_raw_stream_file(mut child.err, c.stderr)?
-            };
             pipe_into(mut stdin, c.program)?;
             spawn_child(mut child, c, SpawnStdin.Pipe { raw: raw_of(stdin.read) }, group)?;
             close_read(mut stdin);
@@ -342,18 +328,22 @@ pub fn std.sys.spawn_stdin_raw(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptio
                 fail std.sys.slot_spawn_error(e)
             },
         };
+        let poller: std.Vec<std.sys.Poller> = std.Vec.new()
+        let sigpipe: std.Option<std.sys.SigpipeGuard> =
+            io_acquire_sigpipe(mut poller, mut stdin, mut child, label)?
         std.sys.PipeChild {
             guard: PipeChildGuard.open(),
             child,
             stdin,
             nonblock_in: false,
-            poller: std.Vec.new(),
+            poller,
             events: std.Vec.new(),
             scratch: std.buf.new<u8>(),
             program: label,
             out_bytes: std.Vec.new(),
             err_bytes: std.Vec.new(),
             win: win_pipe_child_empty(),
+            sigpipe,
         }
     }
 }
@@ -387,6 +377,7 @@ pub struct std.sys.IoChild {
     priv err_bytes: std.Vec<u8>,
     priv win: WinPipeChild,
     priv sigpipe: std.Option<std.sys.SigpipeGuard>,
+    priv exit_waiter: ProcExitWaitState,
 }
 
 /// Default full-duplex options for [[std.sys.spawn_io]]: piped `stdin`, separately captured
@@ -452,6 +443,7 @@ pub fn std.sys.spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> 
             err_bytes: std.Vec.new(),
             win,
             sigpipe: std.Option.None,
+            exit_waiter: .Unopened,
         }
     }
     let child: std.sys.Child = empty_child(cmd.timeout_ns, std.rt.monotonic_ns())
@@ -459,26 +451,11 @@ pub fn std.sys.spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> 
     let poller: std.Vec<std.sys.Poller> = std.Vec.new()
     let events: std.Vec<std.sys.PollEvent> = std.Vec.new()
     let scratch: buf<u8> = std.buf.new<u8>()
-    provide { std.os.Libc, std.sys.ProcSys } {
-        io_spawn_posix_setup(launched, options, mut child, mut stdin, mut poller, mut events, mut scratch)?
-    }
-    let sigpipe: std.Option<std.sys.SigpipeGuard> = if raw_of(stdin.write) >= 0 {
-        let attempt: std.Result<std.sys.SigpipeGuard, std.os.Errno> = try {
-            std.Result.Ok(std.sys.ignore_sigpipe_scoped()?)
-        } catch {
-            e => std.Result.Err(e),
-        }
-        match move attempt {
-            std.Result.Ok { value } => std.Option.Some { value },
-            std.Result.Err { error } => {
-                provide { std.os.Libc, std.sys.ProcSys } {
-                    io_abort_posix(mut poller, mut stdin, mut child)
-                }
-                fail std.sys.io_of(error.code, cmd.program)
-            },
-        }
-    } else {
-        std.Option.None
+    let sigpipe: std.Option<std.sys.SigpipeGuard> = provide { std.os.Libc, std.sys.ProcSys } {
+        io_spawn_posix_setup(
+            launched, options, mut child, mut stdin, mut poller, mut events, mut scratch,
+        )?
+        io_acquire_sigpipe(mut poller, mut stdin, mut child, cmd.program)?
     }
     std.sys.IoChild {
         guard: PipeChildGuard.open(),
@@ -492,6 +469,7 @@ pub fn std.sys.spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> 
         err_bytes: std.Vec.new(),
         win: win_pipe_child_empty(),
         sigpipe,
+        exit_waiter: .Unopened,
     }
 }
 
@@ -574,17 +552,7 @@ pub fn std.sys.IoChild.write_some(mut c: std.sys.IoChild, bytes: [u8]) -> u64 fa
 /// releases `c`'s scoped `SIGPIPE` guard. Safe to call more than once; subsequent non-empty writes
 /// fail with `IoKind.BrokenPipe`.
 pub fn std.sys.IoChild.close_stdin(mut c: std.sys.IoChild) needs { std.sys.Process } {
-    if std.os.target() is .Windows {
-        winp_finalize_write_pipe(mut c.win.stdin_pipe)
-    } else if !(std.os.target() is .Wasm) {
-        provide { std.os.Libc } {
-            pipe_close_poller_quiet(mut c.poller)
-            close_write(mut c.stdin)
-            close_read(mut c.stdin)
-        }
-    }
-    let prev: std.Option<std.sys.SigpipeGuard> = std.mem.replace<std.Option<std.sys.SigpipeGuard>>(mut c.sigpipe, std.Option.None)
-    io_restore_sigpipe(move prev)
+    io_close_stdin(mut c.win, mut c.poller, mut c.stdin, mut c.sigpipe)
 }
 
 /// Reads once from `c`'s `stdout` pipe, appending raw bytes onto `into` (flushing any bytes
@@ -653,6 +621,7 @@ pub fn std.sys.IoChild.wait_within(mut c: std.sys.IoChild, timeout_ns: u64) -> s
             mut c.out_bytes,
             mut c.err_bytes,
             mut c.scratch,
+            mut c.exit_waiter,
             c.program,
             call_dl,
             false,
@@ -663,7 +632,7 @@ pub fn std.sys.IoChild.wait_within(mut c: std.sys.IoChild, timeout_ns: u64) -> s
 /// Closes `c`'s `stdin` pipe, drains remaining captured `stdout`/`stderr`, reaps `c`, restores the
 /// scoped `SIGPIPE` guard, and returns [[std.sys.Output]].
 pub fn std.sys.IoChild.close(move c: std.sys.IoChild) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe } = move c
+    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
@@ -673,6 +642,7 @@ pub fn std.sys.IoChild.close(move c: std.sys.IoChild) -> std.sys.Output needs { 
         return win_pipe_close(mut win, program, mut out_bytes, mut err_bytes)?
     }
     provide { std.os.Libc, std.sys.ProcSys } {
+        proc_exit_waiter_close(mut exit_waiter)
         let started: u64 = child.budget.started
         let status: std.sys.Exit = pipe_close_posix_status(mut child, mut stdin, mut poller, program, mut out_bytes, mut err_bytes)?
         let now: u64 = std.rt.monotonic_ns()
@@ -689,7 +659,7 @@ pub fn std.sys.IoChild.close(move c: std.sys.IoChild) -> std.sys.Output needs { 
 /// Closes `c`'s `stdin` pipe, drains remaining captured `stdout`/`stderr`, reaps `c`, restores the
 /// scoped `SIGPIPE` guard, and returns its raw [[std.sys.Exit]] without UTF-8 decoding.
 pub fn std.sys.IoChild.close_exit(move c: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
-    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe } = move c
+    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
@@ -699,6 +669,7 @@ pub fn std.sys.IoChild.close_exit(move c: std.sys.IoChild) -> std.sys.Exit needs
         return win_pipe_close_exit(mut win, program, mut out_bytes, mut err_bytes)?
     }
     provide { std.os.Libc, std.sys.ProcSys } {
+        proc_exit_waiter_close(mut exit_waiter)
         pipe_close_posix_status(mut child, mut stdin, mut poller, program, mut out_bytes, mut err_bytes)?
     }
 }
@@ -708,7 +679,7 @@ pub fn std.sys.IoChild.close_exit(move c: std.sys.IoChild) -> std.sys.Exit needs
 /// guard, and returns its [[std.sys.Exit]]. If `cmd.timeout_ns` expires or the calling task scope
 /// is cancelled, kills and reaps `c` before failing (`IoKind.TimedOut` or `EINTR`).
 pub fn std.sys.IoChild.wait(move c: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
-    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch, program, out_bytes, err_bytes, win, sigpipe } = move c
+    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
@@ -726,6 +697,7 @@ pub fn std.sys.IoChild.wait(move c: std.sys.IoChild) -> std.sys.Exit needs { std
                 mut out_bytes,
                 mut err_bytes,
                 mut scratch,
+                mut exit_waiter,
                 program,
                 budget_dl,
                 true,
@@ -733,6 +705,7 @@ pub fn std.sys.IoChild.wait(move c: std.sys.IoChild) -> std.sys.Exit needs { std
         } catch {
             e => std.Result.Err(e),
         }
+        proc_exit_waiter_close(mut exit_waiter)
         pipe_close_poller_quiet(mut poller)
         close_write(mut stdin)
         close_read(mut stdin)
@@ -770,7 +743,7 @@ pub fn std.sys.IoChild.wait(move c: std.sys.IoChild) -> std.sys.Exit needs { std
 /// with `SpawnOptions.detached = true` has no Job Object created for this handle, so `abort`
 /// terminates only the direct child process (not grandchildren, unlike POSIX `kill(-pid)`).
 pub fn std.sys.IoChild.abort(move c: std.sys.IoChild) needs { std.sys.Process } {
-    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe } = move c
+    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe, exit_waiter } = move c
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
@@ -781,6 +754,7 @@ pub fn std.sys.IoChild.abort(move c: std.sys.IoChild) needs { std.sys.Process } 
         return
     }
     provide { std.os.Libc, std.sys.ProcSys } {
+        proc_exit_waiter_close(mut exit_waiter)
         io_abort_posix(mut poller, mut stdin, mut child)
     }
 }
@@ -814,7 +788,7 @@ pub fn std.sys.IoChild.detach(move c: std.sys.IoChild) -> std.Result<u32, std.sy
             return std.Result.Err { error: std.sys.IoDetachError { child: move owned, error } }
         }
     }
-    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe } = move owned
+    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe, exit_waiter } = move owned
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
@@ -828,6 +802,7 @@ pub fn std.sys.IoChild.detach(move c: std.sys.IoChild) -> std.Result<u32, std.sy
         _ => 0u32,
     }
     provide { std.os.Libc, std.sys.ProcSys } {
+        proc_exit_waiter_close(mut exit_waiter)
         pipe_close_poller_quiet(mut poller)
         close_write(mut stdin)
         close_read(mut stdin)

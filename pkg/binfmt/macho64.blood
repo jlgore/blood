@@ -49,6 +49,8 @@ pub const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018
 pub const LC_REEXPORT_DYLIB: u32 = 0x8000_001F
 /// `LC_LOAD_UPWARD_DYLIB` (`LC_REQ_DYLD | 0x23`).
 pub const LC_LOAD_UPWARD_DYLIB: u32 = 0x8000_0023
+/// `LC_LAZY_LOAD_DYLIB` (`0x20`, `dylib_command`).
+priv const LC_LAZY_LOAD_DYLIB: u32 = 0x20
 /// `LC_UUID`.
 pub const LC_UUID: u32 = 0x1B
 /// `LC_CODE_SIGNATURE`.
@@ -140,12 +142,17 @@ priv const EXPORT_SYMBOL_FLAGS_KNOWN_MASK: u64 = EXPORT_SYMBOL_FLAGS_KIND_MASK
     | EXPORT_SYMBOL_FLAGS_REEXPORT
     | EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER
     | EXPORT_SYMBOL_FLAGS_STATIC_RESOLVER
-/// Depth, visited-node, and cumulative output-byte limits for [[dyld_exported_symbols]] so
-/// malformed tries fail closed.
-priv const EXPORT_TRIE_MAX_DEPTH: u64 = 128
-priv const EXPORT_TRIE_MAX_NODES: u64 = 65536
-priv const EXPORT_TRIE_MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024
-priv const SYMTAB_MAX_NAME_BYTES: u64 = 4_096
+/// Floor and per-table multipliers for cumulative exported symbol bytes in
+/// [[defined_external_symbols]] and [[dyld_exported_symbols]]. Small tables keep the 4 MiB ceiling
+/// against aliasing and prefix-amplification bombs, while large valid libraries scale linearly with
+/// their string table or export trie size.
+priv const SYMBOL_OUTPUT_FLOOR_BYTES: u64 = 4 * 1024 * 1024
+priv const SYMTAB_OUTPUT_FACTOR: u64 = 4
+priv const EXPORT_TRIE_OUTPUT_FACTOR: u64 = 16
+
+priv fn symbol_output_budget(table_len: u64, factor: u64) -> u64 {
+    std.num.max<u64>(SYMBOL_OUTPUT_FLOOR_BYTES, std.u64.saturating_mul(table_len, factor))
+}
 
 /// The 32-byte `mach_header_64`.
 @derive(Copy)
@@ -620,7 +627,7 @@ priv fn parse_macho64_bounded(bytes: [u8], off: u64, size: u64, image_size: u64)
                 locreloff: u32_le(bytes, at + 72)?
                 nlocrel: u32_le(bytes, at + 76)?
             })
-        } else if cmd == LC_LOAD_DYLIB || cmd == LC_ID_DYLIB || cmd == LC_LOAD_WEAK_DYLIB || cmd == LC_REEXPORT_DYLIB || cmd == LC_LOAD_UPWARD_DYLIB {
+        } else if cmd == LC_LOAD_DYLIB || cmd == LC_ID_DYLIB || cmd == LC_LOAD_WEAK_DYLIB || cmd == LC_REEXPORT_DYLIB || cmd == LC_LOAD_UPWARD_DYLIB || cmd == LC_LAZY_LOAD_DYLIB {
             if cmdsize < 24 { return .None }
             let name_off: u64 = u32_le(bytes, at + 8)?.to_u64()
             if name_off < 24 || name_off >= cmdsize.to_u64() { return .None }
@@ -800,18 +807,21 @@ pub fn install_name(file: Mach64File) -> Option<str> {
 /// undefined (`N_UNDF`, including `MH_OBJECT` common symbols with non-zero `n_value`),
 /// prebound-undefined (`N_PBUD`), and reserved `N_TYPE` tags (`0x04`, `0x06`, `0x08`). Per
 /// `<mach-o/nlist.h>`, `n_strx == 0` yields `""` without reading `strtab[0]`. Answers `.None` when
-/// `LC_SYMTAB` is absent, either table overflows or leaves the parsed slice, or a kept entry's
-/// non-zero string offset is out of range or lacks a NUL terminator inside the string table.
+/// `LC_SYMTAB` is absent, either table overflows or leaves the parsed slice, a kept entry's
+/// non-zero string offset is out of range or lacks a NUL terminator inside the string table, or
+/// cumulative decoded symbol bytes exceed the bounded string-table output budget (at least 4 MiB,
+/// scaling linearly with `strsize`).
 pub fn defined_external_symbols(bytes: [u8], file: Mach64File) -> Option<Vec<str>> {
     let slice: [u8] = span(bytes, file.slice_offset, file.slice_size)?
     let symtab: Symtab = file.symtab?
     let symoff: u64 = symtab.symoff.to_u64()
     let nsyms: u64 = symtab.nsyms.to_u64()
-    if nsyms > slice.len / NLIST64_LEN { return .None }
+    if nsyms > slice.len() / NLIST64_LEN { return .None }
     let syms: [u8] = span(slice, symoff, nsyms * NLIST64_LEN)?
     let strtab: [u8] = span(slice, symtab.stroff.to_u64(), symtab.strsize.to_u64())?
     let out: Vec<str> = []
-    let cur: SpanCursor = SpanCursor.new(strtab)
+    let cur: std.bytes.Reader = std.bytes.Reader.new(strtab)
+    let out_budget = symbol_output_budget(strtab.len(), SYMTAB_OUTPUT_FACTOR)
     let total_bytes: u64 = 0
     let i: u64 = 0
     while i < nsyms {
@@ -824,11 +834,13 @@ pub fn defined_external_symbols(bytes: [u8], file: Mach64File) -> Option<Vec<str
             if strx == 0 {
                 out.push("")
             } else {
-                if strx >= strtab.len || !cur.seek(strx) { return .None }
-                let cap: u64 = std.num.min(strtab.len - strx, SYMTAB_MAX_NAME_BYTES + 1u64)
-                let sym: str = cur.read_cstr(cap)?
-                if sym.len > SYMTAB_MAX_NAME_BYTES || sym.len > EXPORT_TRIE_MAX_OUTPUT_BYTES - total_bytes { return .None }
-                total_bytes += sym.len
+                if strx >= strtab.len() || (cur.seek(strx) is .None) { return .None }
+                let avail = strtab.len() - strx
+                let rem = out_budget - total_bytes
+                let cap = if rem < avail { rem + 1 } else { avail }
+                let sym = read_cstr(mut cur, cap)?
+                if sym.len() > rem { return .None }
+                total_bytes += sym.len()
                 out.push(move sym)
             }
         }
@@ -841,27 +853,28 @@ pub fn defined_external_symbols(bytes: [u8], file: Mach64File) -> Option<Vec<str
 /// order), or an empty list when neither command carries a non-zero export trie. Reads the range
 /// recorded during [[parse_macho64_at]] without re-walking load commands, and answers `.None` on
 /// out-of-range offsets, malformed or truncated entries, unknown/conflicting terminal flags,
-/// cycles, shared DAG nodes, or tries exceeding the depth, node, or cumulative output-byte caps.
+/// cycles, shared DAG nodes, tries whose cumulative scanned terminal and edge bytes exceed the
+/// trie size, or tries exceeding the cumulative decoded output-byte budget (at least 4 MiB, scaling
+/// linearly with the trie size).
 pub fn dyld_exported_symbols(bytes: [u8], file: Mach64File) -> Option<Vec<str>> {
     let slice: [u8] = span(bytes, file.slice_offset, file.slice_size)?
     let trie: [u8] = match file.export_trie {
         .Some(range) => span(slice, range.0.to_u64(), range.1.to_u64())?,
         .None => slice[0..0],
     }
-    if trie.len == 0 { return .Some([]) }
-    let out: Vec<str> = if trie.len >= 256u64 { Vec.with_capacity<str>(std.num.min<u64>(trie.len / 16u64, 4096u64)) } else { [] }
-    let prefix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    let use_bits: bool = trie.len <= 1_048_576u64
-    let seen_bits: Vec<u8> = if use_bits { std.Vec.zeroed_u8((trie.len + 7u64) >> 3u64) } else { [] }
-    let seen_set: Set<u64> = Set.new<u64>()
-    let visited: u64 = 0u64
-    let out_bytes: u64 = 0u64
-    if !walk_export_trie(trie, 0u64, mut prefix, 0u64, use_bits, mut seen_bits, mut seen_set, mut visited, mut out_bytes, mut out) { return .None }
+    if trie.len() == 0 { return .Some([]) }
+    let out: Vec<str> = if trie.len() >= 256 {
+        Vec.with_capacity<str>(std.num.min<u64>(trie.len() / 16, 4096))
+    } else {
+        []
+    }
+    let out_budget = symbol_output_budget(trie.len(), EXPORT_TRIE_OUTPUT_FACTOR)
+    if !walk_export_trie(trie, out_budget, mut out) { return .None }
     .Some(out)
 }
 
 @inline(always) priv fn valid_export_terminal(term: [u8]) -> bool {
-    let cur: SpanCursor = SpanCursor.new(term)
+    let cur: std.bytes.Reader = std.bytes.Reader.new(term)
     let flags: u64 = read_uleb128(mut cur) ?? (return false)
     if (flags & (0xFFFF_FFFF_FFFF_FFFFu64 - EXPORT_SYMBOL_FLAGS_KNOWN_MASK)) != 0 { return false }
     if (flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_RESERVED { return false }
@@ -872,75 +885,93 @@ pub fn dyld_exported_symbols(bytes: [u8], file: Mach64File) -> Option<Vec<str>> 
     if is_reexport && (flags & EXPORT_SYMBOL_FLAGS_STATIC_RESOLVER) != 0 { return false }
     if is_reexport {
         let _: u64 = read_uleb128(mut cur) ?? (return false)
-        let rem_at: u64 = cur.offset()
+        let rem_at: u64 = cur.pos()
         return rem_at < term.len && std.bytes.find_byte(term, rem_at, term.len, 0u8) == term.len - 1u64
     }
     let _: u64 = read_uleb128(mut cur) ?? (return false)
     if is_stub_and_resolver {
         let _: u64 = read_uleb128(mut cur) ?? (return false)
     }
-    cur.at_end()
+    cur.is_empty()
 }
 
-priv fn walk_export_trie(
-    trie: [u8],
-    node_off: u64,
-    mut prefix: std.bytes.Bytes,
-    depth: u64,
-    use_bits: bool,
-    mut seen_bits: Vec<u8>,
-    mut seen_set: Set<u64>,
-    mut visited: u64,
-    mut out_bytes: u64,
-    mut out: Vec<str>,
-) -> bool {
-    if depth > EXPORT_TRIE_MAX_DEPTH || node_off >= trie.len || visited >= EXPORT_TRIE_MAX_NODES {
-        return false
-    }
-    // A Mach-O export trie is a strict prefix tree: rejecting any previously visited node offset
-    // catches both cycles and shared DAG nodes so a tiny trie cannot be re-walked exponentially.
-    if use_bits {
-        let bi: u64 = node_off >> 3u64
-        let mask: u8 = 1u8 << (node_off & 7u64).to_u8()
-        let cur_b: u8 = seen_bits[bi]
-        if (cur_b & mask) != 0u8 { return false }
+@derive(Copy)
+priv struct ExportTrieFrame {
+    priv cursor: u64
+    priv remaining: u8
+    priv saved_prefix: u64
+}
+
+priv fn walk_export_trie(trie: [u8], out_budget: u64, mut out: Vec<str>) -> bool {
+    // A Mach-O export trie is a strict prefix tree: marking each visited node offset in a bitset
+    // rejects cycles and shared DAG nodes in O(1) and bounds total visits to `trie.len()`. Walking
+    // iteratively avoids call-stack limits on deep valid tries.
+    let seen_bits = std.Vec.zeroed_u8(((trie.len() - 1) >> 3) + 1)
+    let prefix = Vec.with_capacity<u8>(256)
+    let stack: Vec<ExportTrieFrame> = []
+    let out_bytes: u64 = 0
+    let scanned: u64 = 0
+    let next_off: u64 = 0
+    loop {
+        if next_off >= trie.len() { return false }
+        let bi = next_off >> 3
+        let mask = 1u8 << (next_off & 7).to_u8()
+        let cur_b = seen_bits[bi]
+        if (cur_b & mask) != 0 { return false }
         seen_bits[bi] = cur_b | mask
-    } else if !seen_set.insert(node_off) {
-        return false
+        let cur = std.bytes.Reader.new(trie)
+        let _ = cur.seek(next_off)
+        let terminal_size = read_uleb128(mut cur) ?? return false
+        if terminal_size > 0 {
+            if terminal_size > trie.len() - scanned { return false }
+            scanned += terminal_size
+            let term_bytes = span(trie, cur.pos(), terminal_size) ?? return false
+            if !valid_export_terminal(term_bytes) { return false }
+            let _ = cur.skip(terminal_size)
+            let rem_out = out_budget - out_bytes
+            if prefix.len() > rem_out { return false }
+            let sym = std.text.from_utf8_lossy(prefix.view_of())
+            if sym.len() > rem_out { return false }
+            out_bytes += sym.len()
+            out.push(move sym)
+        }
+        let child_count = cur.u8() ?? return false
+        if child_count > 0 {
+            stack.push(ExportTrieFrame {
+                cursor: cur.pos()
+                remaining: child_count
+                saved_prefix: prefix.len()
+            })
+        }
+        if stack.is_empty() { return true }
+        let last = stack.len() - 1
+        let frame = stack[last]
+        prefix.truncate(frame.saved_prefix)
+        let avail = trie.len() - frame.cursor
+        let rem_scan = trie.len() - scanned
+        let stop = if rem_scan < avail { frame.cursor + rem_scan } else { trie.len() }
+        let edge_end = std.bytes.find_byte(trie, frame.cursor, stop, 0)
+        if edge_end >= stop { return false }
+        let edge_len = edge_end - frame.cursor
+        scanned += edge_len + 1
+        // Apple ld can emit empty-label edges; seen_bits and scanned still bound cycles and work.
+        if cur.seek(edge_end + 1) is .None { return false }
+        let child_off = read_uleb128(mut cur) ?? return false
+        if child_off >= trie.len() || edge_len > trie.len() - frame.saved_prefix {
+            return false
+        }
+        if frame.remaining == 1 {
+            stack.truncate(last)
+        } else {
+            stack[last] = ExportTrieFrame {
+                cursor: cur.pos()
+                remaining: frame.remaining - 1
+                saved_prefix: frame.saved_prefix
+            }
+        }
+        prefix.push_bytes(trie[frame.cursor..edge_end])
+        next_off = child_off
     }
-    visited += 1u64
-    let cur: SpanCursor = SpanCursor.new(trie)
-    let _ = cur.seek(node_off)
-    let terminal_size: u64 = read_uleb128(mut cur) ?? (return false)
-    if terminal_size > 0u64 {
-        let term_bytes: [u8] = span(trie, cur.offset(), terminal_size) ?? (return false)
-        if !valid_export_terminal(term_bytes) { return false }
-        let _ = cur.skip(terminal_size)
-        let next_out: u64 = checked_add(out_bytes, prefix.len()) ?? (return false)
-        if next_out > EXPORT_TRIE_MAX_OUTPUT_BYTES { return false }
-        out_bytes = next_out
-        out.push(std.text.from_utf8_lossy(prefix.view_of()))
-    }
-    let child_count: u64 = (cur.read_u8() ?? (return false)).to_u64()
-    let i: u64 = 0u64
-    while i < child_count {
-        let edge_start: u64 = cur.offset()
-        let edge_end: u64 = std.bytes.find_byte(trie, edge_start, trie.len, 0u8)
-        if edge_end >= trie.len { return false }
-        let edge_len: u64 = edge_end - edge_start
-        if edge_len == 0u64 || !cur.skip(edge_len + 1u64) { return false }
-        let child_off: u64 = read_uleb128(mut cur) ?? (return false)
-        if child_off >= trie.len { return false }
-        let saved: u64 = prefix.len()
-        let next_len: u64 = checked_add(saved, edge_len) ?? (return false)
-        if next_len > trie.len { return false }
-        prefix.push_bytes(trie[edge_start..edge_end])
-        let ok: bool = walk_export_trie(trie, child_off, mut prefix, depth + 1u64, use_bits, mut seen_bits, mut seen_set, mut visited, mut out_bytes, mut out)
-        prefix.truncate(saved)
-        if !ok { return false }
-        i += 1u64
-    }
-    true
 }
 
 /// The name of one dylib command, read from the name slab.

@@ -1,7 +1,9 @@
 /// Shared-glue hoisting: at shard close each typed `linkonce_odr` glue body that is not pinned
 /// inline is emitted once, `weak_odr`, into `glue_shard_0..15`, keeping its `declare` in the
-/// originating shard only when the remaining shard still references it. Its writer stated the
-/// globals it names (`used_syms`) and the named types it spells by value (`used_types`), so
+/// originating shard only when the remaining shard still references it. Soft-pinned bodies stay
+/// inline as `linkonce_odr` and, when transitively reached by a hoisted body, are also mirrored
+/// once as `weak_odr` into `glue_shard_0..15` (so one symbol can appear in both). Its writer stated
+/// the globals it names (`used_syms`) and the named types it spells by value (`used_types`), so
 /// `ParGlueSupport` is captured by key first; a single linear scan then drops unreferenced
 /// hoisted-glue declarations and unreferenced nominal/hoisted-glue typedefs from the shard.
 namespace blood.emit;
@@ -36,103 +38,149 @@ priv struct GluePool { priv defs: Map<str, compiler.IrGlueDef> = Map.new(), priv
 
 priv fn emit_glue_empty_support() -> ParGlueSupport { ParGlueSupport { types: [], attrs: [], decls: [] } }
 
-/// Extra shard-defined function linkages that pin a glue body in [[emit_glue_sym_local]].
-@derive(Copy)
-priv enum GlueLocalPin { InternalOnly, InlineGlue }
-
-/// Extraction policy shared by [[emit_glue_inline_keys]] and [[emit_extract_shard_glue_with]].
+/// Extraction policy shared by [[emit_glue_pin_plan]] and [[emit_extract_shard_glue_with]].
 @derive(Copy)
 priv enum GlueExtractMode {
     /// Keep `alwaysinline` `qfnthunk_*` closure thunks (including external-callee thunks) and
-    /// [[GlueLocalPin.InlineGlue]] bodies inline; prune unreferenced typedefs and reinsert
-    /// `declare` rows still referenced by the surviving LLVM IR shard.
+    /// `_drain` or `alwaysinline` bodies naming a shard-defined `AvailableExternally` callee inline
+    /// (mirroring any reached by hoisted glue into `glue_shard_*`); prune unreferenced typedefs and
+    /// reinsert `declare` rows still referenced by the surviving LLVM IR shard.
     KeepInline,
-    /// Pin only unit-local references ([[GlueLocalPin.InternalOnly]]) and skip pruning or
-    /// `declare` reinsertion because no LLVM IR shard survives (native dev lowering).
+    /// Pin only unit-local references and skip pruning or `declare` reinsertion because no LLVM IR
+    /// shard survives (native dev lowering).
     HoistAll,
 }
 
-/// Whether a single symbol named by a glue body pins that body to its function shard: a unit-private
-/// symbol (`@.u_<scope>_...`), an internal function, a shard-defined `AvailableExternally` function
-/// (under `GlueLocalPin.InlineGlue`, for `_drain` and non-thunk `alwaysinline` glue), or a text or
-/// storage row the shard defines rather than declares.
-priv fn emit_glue_sym_local(assembly: compiler.ShardAssembly, pin: GlueLocalPin, s: str) -> bool {
+/// Partition of one shard's glue bodies for [[emit_extract_shard_glue_with]]. `inline` stays in the
+/// shard as `linkonce_odr` (hard-pinned unit-local bodies, their transitive callers, and
+/// soft-pinned `KeepInline` bodies). `mirror` is the subset of soft-pinned `inline` bodies
+/// transitively reached by a hoisted body; each is also cloned into `glue_shard_*` as `weak_odr` so
+/// hoisted callers never depend on a shard-local `linkonce_odr` copy, without pinning those callers
+/// inline.
+priv struct GluePinPlan {
+    priv inline: Set<str> = Set.new()
+    priv mirror: Set<str> = Set.new()
+}
+
+/// Per-body disposition computed by [[emit_glue_pin_plan]].
+@derive(Copy, Eq)
+priv enum GluePinPlan.Kind { Hoist, Soft, Mirror, Hard }
+
+/// Whether `s` hard-pins a glue body to its function shard: a unit-private symbol
+/// (`@.u_<scope>_...`), an internal function, or a text or storage row the shard defines rather
+/// than declares.
+priv fn emit_glue_sym_local(assembly: compiler.ShardAssembly, s: str) -> bool {
     if s.starts_with("@.u_") || s.starts_with("@\".u_") { return true }
-    if assembly.fns.get_view_str(s) is .Some(f) && (f.linkage is .Internal || (pin is .InlineGlue && f.linkage is .AvailableExternally)) { return true }
+    if assembly.fns.get_view_str(s) is .Some(f) && f.linkage is .Internal { return true }
     assembly.rows.contains_str(s) && !assembly.declares.contains_str(s)
 }
 
-/// The glue keys that stay inline, closed over glue that reaches them: a hoisted body never names
-/// a `linkonce_odr` copy its own shard may drop. Under [[GlueExtractMode.KeepInline]], every
-/// `alwaysinline` `qfnthunk_*` closure thunk stays inline in its caller shard even when its callee
-/// lives in another shard (callers only take the thunk's address, so hoisting it prevents ThinLTO
-/// from importing the thunk or its callee and keeps a thunk hop without LTO), and
-/// `GlueLocalPin.InlineGlue` pins `_drain` and other `alwaysinline` glue targeting shard-defined
-/// `AvailableExternally` callees; [[GlueExtractMode.HoistAll]] pins only unit-local references
-/// (`InternalOnly`). Computes the transitive closure in `O(G + E)` via a reverse-edge worklist,
-/// skipping reverse-graph allocation when zero or all glue bodies are directly pinned.
-priv fn emit_glue_inline_keys(assembly: compiler.ShardAssembly, mode: GlueExtractMode) -> Set<str> {
-    let g: u64 = assembly.glue.len()
-    if g == 0u64 { return Set.new<str>() }
+/// Whether a non-hard-pinned body stays inline under [[GlueExtractMode.KeepInline]]: every
+/// `alwaysinline` `qfnthunk_*` closure thunk (even when its callee lives in another shard, so
+/// callers left in the function shard keep an inline copy for ThinLTO import and avoid a thunk hop
+/// without LTO; hoisted glue callers get a mirrored copy), or a `_drain` or `alwaysinline` body
+/// naming a shard-defined `AvailableExternally` callee.
+priv fn emit_glue_is_soft_inline(assembly: compiler.ShardAssembly, d: compiler.IrGlueDef) -> bool {
+    let is_always_inline = d.attrs.starts_with("alwaysinline")
+    if is_always_inline && d.sym.starts_with("qfnthunk_") { return true }
+    if !is_always_inline && !d.sym.ends_with("_drain") { return false }
+    for s in d.used_syms {
+        if assembly.fns.get_view_str(s) is .Some(f) && f.linkage is .AvailableExternally {
+            return true
+        }
+    }
+    false
+}
+
+/// Partition `assembly.glue` into hoisted, inline, and mirrored bodies in `O(G + E)`. Hard pins
+/// (unit-local references) close backward over callers so no hoisted or mirrored body ever names a
+/// shard-private symbol; soft pins ([[GlueExtractMode.KeepInline]] only) do not close backward, so
+/// an `alwaysinline` leaf referencing an `AvailableExternally` runtime helper cannot trap its
+/// `noinline` callers in the function shard. Instead, soft-pinned bodies reachable forward from any
+/// hoisted body enter `mirror` and are also emitted `weak_odr` into `glue_shard_*`.
+priv fn emit_glue_pin_plan(assembly: compiler.ShardAssembly, mode: GlueExtractMode) -> GluePinPlan {
+    let g = assembly.glue.len()
+    if g == 0 { return GluePinPlan {} }
     let keep_inline = mode is .KeepInline
     let vals = assembly.glue.values_view()
-    let work: Vec<u64> = []
+    let kind = Vec.filled<GluePinPlan.Kind>(g, .Hoist)
+    let hard_work: Vec<u64> = []
+    let soft_count: u64 = 0
     for i in 0..g {
-        if keep_inline && vals[i].sym.starts_with("qfnthunk_") && vals[i].attrs.starts_with("alwaysinline") {
-            work.push(i)
-            continue
-        }
-        let pin: GlueLocalPin = if keep_inline && (vals[i].sym.ends_with("_drain") || vals[i].attrs.starts_with("alwaysinline")) {
-            .InlineGlue
-        } else {
-            .InternalOnly
-        }
-        for s in vals[i].used_syms {
-            if emit_glue_sym_local(assembly, pin, s) {
-                work.push(i)
-                break
-            }
+        let hard = for s in vals[i].used_syms {
+            if emit_glue_sym_local(assembly, s) { break true }
+        } else { false }
+        if hard {
+            kind[i] = .Hard
+            hard_work.push(i)
+        } else if keep_inline && emit_glue_is_soft_inline(assembly, vals[i]) {
+            kind[i] = .Soft
+            soft_count += 1
         }
     }
-    if work.len() == 0u64 { return Set.new<str>() }
+    if hard_work.len() == 0 && soft_count == 0 { return GluePinPlan {} }
     let keys = assembly.glue.keys_view()
-    if work.len() == g {
+    if hard_work.len() + soft_count == g {
         let all = Set.with_capacity<str>(g)
-        for key in keys { all.insert_str_view(key); () }
-        return all
+        for key in keys { let _ = all.insert_str_view(key) }
+        return GluePinPlan { inline: all }
     }
-    let is_inline: Vec<bool> = Vec.filled(g, false)
-    for i in work { is_inline[i] = true }
-    let rev: Vec<Vec<u64>> = [Vec.new<u64>() for _: u64 in 0..g]
-    for i in 0..g {
-        if is_inline[i] { continue }
-        for s in vals[i].used_syms {
-            if assembly.glue.index_of_str_opt(s) is Option.Some(j) && j != i {
-                if is_inline[j] {
-                    is_inline[i] = true
-                    work.push(i)
-                    break
+    if hard_work.len() > 0 {
+        let rev = [Vec.new<u64>() for _ in 0..g]
+        for i in 0..g {
+            if kind[i] is .Hard { continue }
+            for s in vals[i].used_syms {
+                if assembly.glue.index_of_str_opt(s) is .Some(j) && j != i {
+                    rev[j].push(i)
                 }
-                rev[j].push(i)
+            }
+        }
+        let head: u64 = 0
+        while head < hard_work.len() {
+            let j = hard_work[head]
+            head += 1
+            for caller in rev[j] {
+                if !(kind[caller] is .Hard) {
+                    if kind[caller] is .Soft { soft_count -= 1 }
+                    kind[caller] = .Hard
+                    hard_work.push(caller)
+                }
             }
         }
     }
-    let head: u64 = 0u64
-    while head < work.len() {
-        let j = work[head]
-        head += 1u64
-        for caller in rev[j] {
-            if !is_inline[caller] {
-                is_inline[caller] = true
-                work.push(caller)
+    let inline_count = hard_work.len() + soft_count
+    let mirror_count: u64 = 0
+    if soft_count > 0 && inline_count < g {
+        let work = Vec.with_capacity<u64>(g - inline_count)
+        for i in 0..g {
+            if kind[i] is .Hoist { work.push(i) }
+        }
+        let head: u64 = 0
+        while head < work.len() {
+            let j = work[head]
+            head += 1
+            for s in vals[j].used_syms {
+                if assembly.glue.index_of_str_opt(s) is .Some(k) && kind[k] is .Soft {
+                    kind[k] = .Mirror
+                    mirror_count += 1
+                    work.push(k)
+                }
             }
         }
     }
-    let inline = Set.with_capacity<str>(work.len())
+    let inline = Set.with_capacity<str>(inline_count)
+    let mirror = Set.with_capacity<str>(mirror_count)
     for i in 0..g {
-        if is_inline[i] { inline.insert_str_view(keys[i]); () }
+        match kind[i] {
+            .Hoist => ()
+            .Hard | .Soft => { let _ = inline.insert_str_view(keys[i]) }
+            .Mirror => {
+                let _ = inline.insert_str_view(keys[i])
+                let _ = mirror.insert_str_view(keys[i])
+            }
+        }
     }
-    inline
+    GluePinPlan { inline, mirror }
 }
 
 /// `keys`' records in `rows`, in key order; a key `rows` lacks (a type no body here spells) is skipped.
@@ -298,6 +346,7 @@ priv fn emit_glue_scan_text(mut st: GluePruneState, text: str, scan_syms: bool) 
 /// signatures of kept hoisted-glue declarations, and transitive typedef dependencies.
 priv fn emit_glue_plan_prune(assembly: compiler.ShardAssembly, defs: Vec<compiler.IrGlueDef>, move hoisted_idx: Map<str, u64>, hoisted_types: Set<str>) -> (Vec<str>, Vec<(str, u64)>) {
     let n_defs = defs.len()
+    let candidate_count = hoisted_idx.len()
     let sym_m0: u64 = 0u64
     let sym_m1: u64 = 0u64
     let sym_hi: bool = false
@@ -336,7 +385,7 @@ priv fn emit_glue_plan_prune(assembly: compiler.ShardAssembly, defs: Vec<compile
         cand_types: move cand_types,
         keep_sym: Vec.filled(n_defs, false),
         keep_type: Vec.filled(n_types, false),
-        rem_syms: n_defs,
+        rem_syms: candidate_count,
         rem_types: n_types,
         sym_m0, sym_m1, sym_hi, all_nominal, has_quoted_type,
     }
@@ -401,8 +450,8 @@ priv fn emit_glue_plan_prune(assembly: compiler.ShardAssembly, defs: Vec<compile
     }
     let out_keys = st.cand_syms.keys_view()
     let out_vals = st.cand_syms.values_view()
-    let keep_syms: Vec<(str, u64)> = Vec.with_capacity(n_defs - st.rem_syms)
-    if st.rem_syms < n_defs {
+    let keep_syms: Vec<(str, u64)> = Vec.with_capacity(candidate_count - st.rem_syms)
+    if st.rem_syms < candidate_count {
         for hi in 0..out_keys.len {
             let di = out_vals[hi]
             if st.keep_sym[di] { keep_syms.push((out_keys[hi].clone(), di)) }
@@ -414,41 +463,49 @@ priv fn emit_glue_plan_prune(assembly: compiler.ShardAssembly, defs: Vec<compile
 /// Hoist every glue body `assembly` holds that is not pinned inline, dropping its comdat
 /// record and leaving its `declare` only when the remaining shard still references it; unreferenced
 /// nominal and hoisted-glue typedefs are pruned from `assembly` after `ParGlueSupport` is captured.
-/// `glue_shard_*` holds the one real `weak_odr` body, whatever its inline attribute
-/// (`alwaysinline`, `inlinehint` or `noinline`), except pinned glue kept inline (including all
-/// `alwaysinline` `qfnthunk_*` closure thunks and `_drain` or other `alwaysinline` glue referencing
-/// a shard-defined `AvailableExternally` callee). Defs come back sorted by symbol, with the
+/// `glue_shard_*` holds `weak_odr` copies of hoisted bodies and reachable soft-pinned mirrors,
+/// whatever their inline attribute (`alwaysinline`, `inlinehint` or `noinline`); hard-pinned
+/// bodies and unreached soft-pinned bodies remain exclusively inline. Soft-pinned glue
+/// (`alwaysinline` `qfnthunk_*` closure thunks, and `_drain` or `alwaysinline` glue naming a
+/// shard-defined `AvailableExternally` callee) stays inline in `assembly` as `linkonce_odr` and is
+/// also cloned into the returned `defs` (without inserting a duplicate `declare` into `assembly`)
+/// when transitively reached by a hoisted body. Defs come back sorted by symbol, with the
 /// declarations, typedefs and attribute groups they reach.
 priv fn emit_extract_shard_glue(mut assembly: compiler.ShardAssembly) -> (Vec<compiler.IrGlueDef>, ParGlueSupport) {
     emit_extract_shard_glue_with(mut assembly, .KeepInline)
 }
 
 /// Like [[emit_extract_shard_glue]], but uses [[GlueExtractMode.HoistAll]] (also hoisting
-/// `alwaysinline` `qfnthunk_*` closure thunks and `InlineGlue` bodies pinned only by shard-defined
-/// `AvailableExternally` callees) and skips pruning `assembly` or reinserting removed `declare`
-/// rows (used when no LLVM IR shard survives, as in native dev lowering).
+/// `alwaysinline` `qfnthunk_*` closure thunks and `_drain` or `alwaysinline` bodies pinned only by
+/// shard-defined `AvailableExternally` callees) and skips pruning `assembly` or reinserting removed
+/// `declare` rows (used when no LLVM IR shard survives, as in native dev lowering).
 priv fn emit_extract_shard_glue_all(mut assembly: compiler.ShardAssembly) -> (Vec<compiler.IrGlueDef>, ParGlueSupport) {
     emit_extract_shard_glue_with(mut assembly, .HoistAll)
 }
 
 priv fn emit_extract_shard_glue_with(mut assembly: compiler.ShardAssembly, mode: GlueExtractMode) -> (Vec<compiler.IrGlueDef>, ParGlueSupport) {
     if assembly.glue.len() == 0u64 { return ([], emit_glue_empty_support()) }
-    let inline = emit_glue_inline_keys(assembly, mode)
-    if inline.len() >= assembly.glue.len() { return ([], emit_glue_empty_support()) }
-    let cap = assembly.glue.len() - inline.len()
-    let defs: Vec<compiler.IrGlueDef> = Vec.with_capacity(cap)
-    let hoisted_idx = Map.with_capacity<str, u64>(cap)
+    let plan = emit_glue_pin_plan(assembly, mode)
+    if plan.inline.len() >= assembly.glue.len() { return ([], emit_glue_empty_support()) }
+    let removed_count = assembly.glue.len() - plan.inline.len()
+    let defs: Vec<compiler.IrGlueDef> = Vec.with_capacity(removed_count + plan.mirror.len())
+    let hoisted_idx = Map.with_capacity<str, u64>(removed_count)
     let syms = Set.new<str>(); let types = Set.new<str>()
     let sorted_keys = compiler.sorted_text(assembly.glue.keys_view())
     for key in move sorted_keys {
-        if inline.contains(key) { continue }
-        let Option.Some(d) = assembly.glue.remove(key) else { continue }
-        assembly.rows.remove(compiler.ir_glue_comdat_key(d)); ()
-        assembly.definitions.remove(key); ()
-        let di = defs.len()
-        hoisted_idx.insert(move key, di)
-        for s in d.used_syms { syms.insert_str_view(s); () }
-        for t in d.used_types { types.insert_str_view(t); () }
+        let d = if plan.inline.contains(key) {
+            if !plan.mirror.contains(key) { continue }
+            let .Some(copy) = assembly.glue.get_cloned(key) else { continue }
+            copy
+        } else {
+            let .Some(removed) = assembly.glue.remove(key) else { continue }
+            let _ = assembly.rows.remove(compiler.ir_glue_comdat_key(removed))
+            let _ = assembly.definitions.remove(key)
+            hoisted_idx.insert(move key, defs.len())
+            removed
+        }
+        for s in d.used_syms { let _ = syms.insert_str_view(s) }
+        for t in d.used_types { let _ = types.insert_str_view(t) }
         defs.push(move d)
     }
     if defs.len() == 0u64 { return ([], emit_glue_empty_support()) }

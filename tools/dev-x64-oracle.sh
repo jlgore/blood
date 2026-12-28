@@ -6,12 +6,90 @@
 # BLOOD_ORACLE_PROFILE=1 adds `--self-profile-json` and echoes each leg's on-mode profile line, so
 # `tools/ci-receipt run` keeps one step-perf row per leg; unset, every command is unchanged.
 set -eu -o pipefail
-: "${BLOOD_COMPILER:?stage-1 compiler}" "${BLOOD_DB:?private store}" "${BLOOD_ORACLE_DIR:?new output directory}"
+: "${BLOOD_COMPILER:?stage-1 compiler}" "${BLOOD_CACHE_DIR:?private cache directory}" "${BLOOD_ORACLE_DIR:?new output directory}"
+unset BLOOD_DB CDPATH
 test "$#" -gt 0 || { echo "usage: $0 TEST_PATH..." >&2; exit 2; }
 export LC_ALL=C.UTF-8 BLOOD_TEST_VM=0 BLOOD_NO_VERDICT_CACHE=1 BLOOD_BACKTRACE=${BLOOD_BACKTRACE:-0}
 umask 077
-mkdir "$BLOOD_ORACLE_DIR"
-out=$(cd "$BLOOD_ORACLE_DIR" && pwd)
+strip_trailing_slashes() {
+    local out_var=$1 p=$2
+    while test "$p" != "/" && test "${p%/}" != "$p"; do
+        p=${p%/}
+    done
+    printf -v "$out_var" '%s' "$p"
+}
+reject_path_hazards() {
+    local name=$1 val=$2
+    case $val in
+        *$'\n'*)
+            echo "$name must not contain newlines" >&2
+            exit 2
+            ;;
+        //*)
+            echo "$name must not start with //: $val" >&2
+            exit 2
+            ;;
+    esac
+}
+resolve_dir_phys() {
+    local out_var=$1 dir=$2 target='' phys=''
+    case $dir in
+        /*) target=$dir ;;
+        *) target=./$dir ;;
+    esac
+    phys=$(cd -P -- "$target" && pwd -P)
+    printf -v "$out_var" '%s' "$phys"
+}
+dir_is_same_or_under() {
+    local cur=$1 ancestor=$2 parent=''
+    while true; do
+        if test "$cur" -ef "$ancestor"; then return 0; fi
+        if test "$cur" = "/"; then return 1; fi
+        parent=${cur%/*}
+        if test -z "$parent"; then parent=/; fi
+        if test "$parent" = "$cur"; then return 1; fi
+        cur=$parent
+    done
+}
+tmp_raw=${TMPDIR:-/tmp}
+reject_path_hazards BLOOD_CACHE_DIR "$BLOOD_CACHE_DIR"
+reject_path_hazards BLOOD_ORACLE_DIR "$BLOOD_ORACLE_DIR"
+reject_path_hazards TMPDIR "$tmp_raw"
+# Normalize BLOOD_CACHE_DIR without dereferencing a leaf symlink: strip trailing slashes
+# (preserving bare `/`), require a non-root absolute path without `.`/`..` segments, and reject
+# non-directory or symlink targets.
+strip_trailing_slashes oracle_cache_dir "$BLOOD_CACHE_DIR"
+case $oracle_cache_dir in
+    ""|/)
+        echo "BLOOD_CACHE_DIR must be a non-root absolute path: $BLOOD_CACHE_DIR" >&2
+        exit 2
+        ;;
+    /*) ;;
+    *)
+        echo "BLOOD_CACHE_DIR must be an absolute path: $BLOOD_CACHE_DIR" >&2
+        exit 2
+        ;;
+esac
+case $oracle_cache_dir in
+    */.|*/..|*/./*|*/../*)
+        echo "BLOOD_CACHE_DIR must not contain . or .. segments: $BLOOD_CACHE_DIR" >&2
+        exit 2
+        ;;
+esac
+if test -e "$oracle_cache_dir" || test -L "$oracle_cache_dir"; then
+    if test ! -d "$oracle_cache_dir" || test -L "$oracle_cache_dir"; then
+        echo "BLOOD_CACHE_DIR is not a real directory: $BLOOD_CACHE_DIR" >&2
+        exit 2
+    fi
+fi
+strip_trailing_slashes tmp_base "$tmp_raw"
+case $tmp_base in
+    /) tmp_template=/blood-oracle-llvm.XXXXXX ;;
+    /*) tmp_template=$tmp_base/blood-oracle-llvm.XXXXXX ;;
+    *) tmp_template=./$tmp_base/blood-oracle-llvm.XXXXXX ;;
+esac
+mkdir -- "$BLOOD_ORACLE_DIR"
+resolve_dir_phys out "$BLOOD_ORACLE_DIR"
 printf '%s\n' "$@" >"$out/selection"
 # Milliseconds since the epoch: GNU date has %N; BSD date prints it literally, so fall back to
 # whole seconds there.
@@ -26,7 +104,7 @@ now_ms() {
 prof=
 if test "${BLOOD_ORACLE_PROFILE:-0}" = 1; then prof=--self-profile-json; fi
 run_leg() {
-    local tag=$1 lane=$2 fresh=$3 db=$4 rc=0
+    local tag=$1 lane=$2 fresh=$3 cache_dir=$4 rc=0
     shift 4
     local file=$out/$tag
     # Strict requests a direct backend. The LLVM reference must run as a child;
@@ -48,8 +126,8 @@ run_leg() {
     }
     trap 'child_sig=TERM' TERM
     trap 'child_sig=INT' INT
-    BLOOD_DEV_STRICT=$strict BLOOD_DEV_BACKEND=$lane BLOOD_DEV_FRESH=$fresh BLOOD_DEV_CAPTURE="$file.raw" BLOOD_DEV_STATS="$file.stats" \
-        bash -c 'export BLOOD_DEV_CAPTURE_PID=$$; exec "$@"' _ "$BLOOD_COMPILER" --db "$db" ${prof:+"$prof"} test --show-output "$@" >"$file.log" 2>&1 &
+    BLOOD_CACHE_DIR="$cache_dir" BLOOD_DEV_STRICT=$strict BLOOD_DEV_BACKEND=$lane BLOOD_DEV_FRESH=$fresh BLOOD_DEV_CAPTURE="$file.raw" BLOOD_DEV_STATS="$file.stats" \
+        bash -c 'export BLOOD_DEV_CAPTURE_PID=$$; exec "$@"' _ "$BLOOD_COMPILER" ${prof:+"$prof"} test --show-output "$@" >"$file.log" 2>&1 &
     child_pid=$!
     trap 'reap_child TERM' TERM
     trap 'reap_child INT' INT
@@ -93,11 +171,10 @@ run_leg() {
 }
 # Run the independent LLVM reference leg concurrently with the sequential x64 cold -> warm
 # pair in two separate unguarded subshells (so `set -e` stays active inside every command of
-# `run_leg`, unlike `run_leg ... || rc=$?`). LLVM uses an isolated clone of the resolved
-# `BLOOD_DB` directory so cold -> warm share `BLOOD_DB` without concurrent writes. Outputs
-# print in strict llvm, cold, warm order and comparisons run after both sides join.
-llvm_stage=$(mktemp -d "$out/.db-llvm.XXXXXX")
-llvm_db=$llvm_stage/db
+# `run_leg`, unlike `run_leg ... || rc=$?`). LLVM uses an isolated clone of the normalized
+# `BLOOD_CACHE_DIR` directory so cold -> warm share `BLOOD_CACHE_DIR` without concurrent writes.
+# Outputs print in strict llvm, cold, warm order and comparisons run after both sides join.
+llvm_stage=''
 llvm_pid=''
 x64_pid=''
 cleanup_oracle() {
@@ -118,15 +195,27 @@ cleanup_oracle() {
 trap cleanup_oracle EXIT
 trap 'cleanup_oracle; trap - TERM EXIT; kill -TERM $$' TERM
 trap 'cleanup_oracle; trap - INT EXIT; kill -INT $$' INT
-if test -e "$BLOOD_DB" || test -L "$BLOOD_DB"; then
-    test -d "$BLOOD_DB" || { echo "BLOOD_DB is not a directory: $BLOOD_DB" >&2; exit 2; }
-    db_src=$(cd -- "$BLOOD_DB" && pwd -P)
-    if cp --version 2>/dev/null | grep -q 'GNU'; then
-        cp -a --reflink=auto -- "$db_src" "$llvm_db"
-    else
-        cp -a -- "$db_src" "$llvm_db"
+# Stage the LLVM-leg cache clone under TMPDIR (outside caller-chosen BLOOD_ORACLE_DIR, which may
+# live inside a git worktree that BLOOD_CACHE_DIR refuses) and resolve it with cd -P && pwd -P.
+llvm_stage=$(mktemp -d "$tmp_template")
+resolve_dir_phys llvm_stage_phys "$llvm_stage"
+llvm_stage=$llvm_stage_phys
+if dir_is_same_or_under "$llvm_stage" "$out"; then
+    echo "TMPDIR must not overlap BLOOD_ORACLE_DIR: $llvm_stage" >&2
+    exit 2
+fi
+llvm_cache=$llvm_stage/cache
+if test -e "$oracle_cache_dir" || test -L "$oracle_cache_dir"; then
+    if dir_is_same_or_under "$llvm_stage" "$oracle_cache_dir"; then
+        echo "TMPDIR must not overlap BLOOD_CACHE_DIR: $llvm_stage" >&2
+        exit 2
     fi
-    test -d "$llvm_db" && test ! -L "$llvm_db"
+    if cp --version 2>/dev/null | grep -q 'GNU'; then
+        cp -a --reflink=auto -- "$oracle_cache_dir" "$llvm_cache"
+    else
+        cp -a -- "$oracle_cache_dir" "$llvm_cache"
+    fi
+    test -d "$llvm_cache" && test ! -L "$llvm_cache"
 fi
 # Defer TERM/INT while recording each background PID so neither child can escape cleanup.
 pending_sig=''
@@ -138,7 +227,7 @@ trap 'pending_sig=TERM' TERM
 trap 'pending_sig=INT' INT
 (
     set -eu -o pipefail
-    run_leg llvm llvm 0 "$llvm_db" "$@" >"$out/llvm.out" 2>"$out/llvm.err"
+    run_leg llvm llvm 0 "$llvm_cache" "$@" >"$out/llvm.out" 2>"$out/llvm.err"
 ) &
 llvm_pid=$!
 arm_parent_traps
@@ -147,8 +236,8 @@ trap 'pending_sig=TERM' TERM
 trap 'pending_sig=INT' INT
 (
     set -eu -o pipefail
-    run_leg cold x64 1 "$BLOOD_DB" "$@" >"$out/cold.out" 2>"$out/cold.err"
-    run_leg warm x64 0 "$BLOOD_DB" "$@" >"$out/warm.out" 2>"$out/warm.err"
+    run_leg cold x64 1 "$oracle_cache_dir" "$@" >"$out/cold.out" 2>"$out/cold.err"
+    run_leg warm x64 0 "$oracle_cache_dir" "$@" >"$out/warm.out" 2>"$out/warm.err"
 ) &
 x64_pid=$!
 arm_parent_traps

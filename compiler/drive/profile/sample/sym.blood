@@ -95,8 +95,33 @@ pub fn prof_sample_format_folded(counts: Map<str, u64>) -> str {
     buf
 }
 
+/// Demangled symbol of the `@inline(never)` idle-park frame in `std/rt/sync.blood` shared by
+/// `pool_rescue_loop` and `pool_rescue_minimal_loop` (excluding `pool_rescue_backoff_sleep`).
+priv const POOL_RESCUE_IDLE_PARK_SYM: str = "std.rt.pool_rescue_idle_park"
+
+/// Whether a root-to-leaf demangled stack from macOS `/usr/bin/sample` ends in a Darwin
+/// `os_sync_wait_on_address{,_with_timeout}` -> `__ulock_wait2` wait with at least one caller
+/// frame above it.
+priv fn ends_with_darwin_sync_wait(names: Vec<str>) -> bool {
+    let n = names.len()
+    if n < 3 || names[n - 1] != "__ulock_wait2" { return false }
+    let waiter = names[n - 2]
+    waiter == "os_sync_wait_on_address" || waiter == "os_sync_wait_on_address_with_timeout"
+}
+
+/// Report note emitted when the macOS `sample` backend excludes parked `PoolTasks` rescue-thread
+/// samples during aggregation.
+priv fn idle_pool_rescue_note(excluded: u64) -> Option<str> {
+    if excluded == 0 { return .None }
+    let noun = if excluded == 1 { "sample" } else { "samples" }
+    .Some("excluded $excluded idle PoolTasks rescue-thread $noun")
+}
+
 /// Aggregates parsed stacks, optional external symbolizer frames, and `ProfK2Labels` into a
-/// deterministically sorted `ProfileSamples` plus folded-stack text.
+/// deterministically sorted `ProfileSamples` plus folded-stack text. For the macOS `sample`
+/// backend, excludes idle-parked `PoolTasks` rescue-thread stacks (`std.rt.pool_rescue_idle_park`
+/// waiting in `os_sync_wait_on_address{,_with_timeout}` -> `__ulock_wait2`) from the totals,
+/// tables, and folded output.
 pub fn prof_sample_aggregate(
     parsed: ProfSampleParsed,
     event: str,
@@ -110,7 +135,28 @@ pub fn prof_sample_aggregate(
     limit: u64,
     folded_path: Option<str>,
 ) -> (ProfileSamples, str) {
+    let (sp, folded_text, _) = aggregate_samples(parsed, event, backend, symbolizer, sym_map, labels, bin_base, filter, want_lines, limit, folded_path)
+    (sp, folded_text)
+}
+
+/// Shared implementation of [[prof_sample_aggregate]] that also returns the saturating count of
+/// excluded idle-parked `PoolTasks` rescue-thread samples (`0` on non-`sample` backends).
+priv fn aggregate_samples(
+    parsed: ProfSampleParsed,
+    event: str,
+    backend: str,
+    symbolizer: str,
+    sym_map: Map<u64, Vec<ProfSymLoc>>,
+    labels: Map<str, (str, str)>,
+    bin_base: str,
+    filter: str,
+    want_lines: bool,
+    limit: u64,
+    folded_path: Option<str>,
+) -> (ProfileSamples, str, u64) {
     let total = parsed.total_samples
+    let kept: u64 = 0
+    let excluded: u64 = 0
     let mapped = 0u64
     let want_folded = folded_path is Option.Some
     let fn_acc: Vec<PsampFnAcc> = []
@@ -120,10 +166,12 @@ pub fn prof_sample_aggregate(
     let line_idx = Map.new<str, u64>()
     let folded = Map.new<str, u64>()
     let inline_expanded = psamp_backend_expands_inlines(backend)
+    let drop_idle_rescue = backend == "sample"
 
     for st in parsed.stacks {
         if st.count == 0u64 || st.frames.len() == 0u64 { continue }
         let names: Vec<str> = []
+        let saw_idle_park = false
         let keys: Vec<str> = []
         let raws: Vec<str> = []
         let files: Vec<str> = []
@@ -158,12 +206,12 @@ pub fn prof_sample_aggregate(
                     while li > 0u64 {
                         li -= 1u64
                         let l = locs[li]
-                        let (sn, sf) = prof_sample_demangle(l.fn_name.clone(), labels)
+                        let (sn, sf) = prof_sample_demangle(l.fn_name, labels)
                         let nm = if !psamp_is_unresolved(sn) { sn } else { dem_name.clone() }
                         let raw_id = if !psamp_is_unresolved(l.fn_name) { l.fn_name.clone() } else { fr.raw_sym.clone() }
                         let fl = if l.file != "" { l.file.clone() } else if sf != "" { sf } else { base_file.clone() }
                         names.push(nm)
-                        keys.push(psamp_sym_key(raw_id.clone()))
+                        keys.push(psamp_sym_key(raw_id))
                         raws.push(raw_id)
                         files.push(fl)
                         lnos.push(l.line)
@@ -173,7 +221,7 @@ pub fn prof_sample_aggregate(
                     }
                 } else {
                     let l0 = locs[0u64]
-                    let (sn, sf) = prof_sample_demangle(l0.fn_name.clone(), labels)
+                    let (sn, sf) = prof_sample_demangle(l0.fn_name, labels)
                     let has_l0_loc = l0.file != "" && l0.line > 0u32
                     let take_l0_sym = has_l0_loc || psamp_is_unresolved(dem_name)
                     let nm = if take_l0_sym && !psamp_is_unresolved(sn) { sn } else { dem_name.clone() }
@@ -181,8 +229,19 @@ pub fn prof_sample_aggregate(
                     let fl = if has_l0_loc { l0.file.clone() } else if fr.file != "" && fr.line > 0u32 { fr.file.clone() } else if l0.file != "" { l0.file.clone() } else if sf != "" { sf } else { base_file }
                     let ln = if has_l0_loc { l0.line } else if fr.file != "" && fr.line > 0u32 { fr.line } else { l0.line }
                     let cl = if has_l0_loc { l0.col } else if fr.file != "" && fr.line > 0u32 { fr.col } else { l0.col }
+                    if drop_idle_rescue && !saw_idle_park && locs.len() > 1 {
+                        // `atos -i` returns inline chains for unresolved frames even without
+                        // `--lines`; scan outer frames so an inlined park wrapper does not hide
+                        // `std.rt.pool_rescue_idle_park` without expanding displayed stacks.
+                        for li in 1..locs.len() {
+                            if prof_sample_demangle(locs[li].fn_name, labels).0 == POOL_RESCUE_IDLE_PARK_SYM {
+                                saw_idle_park = true
+                                break
+                            }
+                        }
+                    }
                     names.push(nm)
-                    keys.push(psamp_sym_key(raw_id.clone()))
+                    keys.push(psamp_sym_key(raw_id))
                     raws.push(raw_id)
                     files.push(fl)
                     lnos.push(ln)
@@ -191,7 +250,7 @@ pub fn prof_sample_aggregate(
                 }
             } else {
                 names.push(dem_name)
-                keys.push(psamp_sym_key(fr.raw_sym.clone()))
+                keys.push(psamp_sym_key(fr.raw_sym))
                 raws.push(fr.raw_sym.clone())
                 files.push(base_file)
                 lnos.push(fr.line)
@@ -200,6 +259,11 @@ pub fn prof_sample_aggregate(
             }
         }
         if names.len() == 0u64 { continue }
+        if drop_idle_rescue && ends_with_darwin_sync_wait(names) && (saw_idle_park || names.contains(POOL_RESCUE_IDLE_PARK_SYM)) {
+            excluded = profile_sat_add_u64(excluded, st.count)
+            continue
+        }
+        kept = profile_sat_add_u64(kept, st.count)
         let leaf_i = names.len() - 1u64
         let leaf_nm = names[leaf_i].clone()
         let leaf_key = keys[leaf_i].clone()
@@ -263,6 +327,10 @@ pub fn prof_sample_aggregate(
             let prev = folded.get_cloned_str(fkey) ?? 0u64
             folded.insert(fkey, profile_sat_add_u64(prev, st.count))
         }
+    }
+
+    if excluded > 0 {
+        total = std.num.max(psamp_sat_sub(parsed.total_samples, excluded), kept)
     }
 
     let kept_fns: Vec<u64> = []
@@ -337,7 +405,7 @@ pub fn prof_sample_aggregate(
         backend: Option.Some(backend.clone()),
         folded: folded_path.clone(),
     }
-    (sp, folded_text)
+    (sp, folded_text, excluded)
 }
 
 // ---- subprocess & filesystem helpers ------------------------------------------------------------

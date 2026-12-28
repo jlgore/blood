@@ -8,18 +8,20 @@ priv const OWNER_LABEL_MAX: u64 = 32u64
 priv const OWNER_INFO_MAX: u64 = 128u64
 
 /// One cut after every underlying mutation or sync request on the publication
-/// path. A real abrupt exit leaves the descriptor lock to the operating system.
-/// `mode` rides every file flush: `Ordered` for a local edit and `Stable` for
-/// strict/export work or to finish an uncertain acknowledgment. A directory flush
-/// is always `sync_dir_os`, which is the stable flush on every host.
+/// path. `mode` rides every file flush: `Ordered` for a local edit and `Stable`
+/// for strict/export work or to finish an uncertain acknowledgment. A directory
+/// flush is always `sync_dir_os`, which is the stable flush on every host.
 @derive(Copy)
-pub struct Cuts { steps: u64 = 0, stop: u64 = 0, abrupt: bool = false, mode: std.os.SyncMode = .Ordered }
+pub struct Cuts {
+    pub steps: u64 = 0
+    pub stop: u64 = 0
+    pub mode: std.os.SyncMode = .Ordered
+}
 
-fn Cuts.edge(mut cuts: Cuts) needs { std.sys.Process } fails { DiskFault } {
+pub fn Cuts.edge(mut cuts: Cuts) fails { DiskFault } {
     cuts.steps += 1
     if cuts.steps == cuts.stop {
-        if cuts.abrupt { std.sys.Process.exit(91) }
-        fail DiskFault.Interrupted
+        fail .Interrupted
     }
 }
 
@@ -77,8 +79,21 @@ priv fn open_regular(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.s
     move fd
 }
 
+/// Open `path` read-only with `.ReadNonBlockNoFollow` and return both the
+/// descriptor and the `stat_fd` snapshot proving it is a regular file, mapping
+/// non-regular entries to `DiskFault.Corrupt` and propagating `NotFound` and
+/// other `IoError`s unchanged.
+priv fn open_regular_read_stat(
+    path: str,
+) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(pair) = open_regular_stat(path, .ReadNonBlockNoFollow, .None, .Normalize)?
+        else { fail DiskFault.Corrupt }
+    move pair
+}
+
 fn open_regular_read(path: str) -> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    open_regular(path, .ReadNonBlockNoFollow)?
+    let (fd, _) = open_regular_read_stat(path)?
+    move fd
 }
 
 fn open_regular_rw_create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
@@ -86,28 +101,58 @@ fn open_regular_rw_create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { D
 }
 
 pub fn disk_anchor(dir: str) -> Anchor needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let fd = open_regular_read("$dir/HEAD")?
+    let path = "$dir/HEAD"
+    let fd = open_regular_read(path)?
     defer std.sys.close_quiet(move fd)
-    let size = std.sys.Fs.size(fd)?
-    if size > 1024 { fail DiskFault.Corrupt }
-    read_head(read_range(fd, 0, size)?)?
+    try {
+        let size = std.sys.Fs.size(fd)?
+        if size > 1024 { fail DiskFault.Corrupt }
+        read_head(read_range(fd, 0, size)?)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail std.sys.io(kind, ep).with_path(path)
+        _ => ?
+    }
 }
 
-fn sync_directory(dir: str, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+priv fn sync_directory(dir: str, mut cuts: Cuts)
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
     cuts.edge()?
 }
 
-fn write_segment(path: str, start: u64, raw: [u8], mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
-    let fd = open_regular_rw_create(path)?
+/// Open `path` as a verified single-link regular segment and trim any uncommitted tail past
+/// `start`. Every `IoError` after opening is attributed to `path`.
+priv fn open_segment(path: str, start: u64, mut cuts: Cuts)
+-> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if shared_linked_pack_stat(path)? is .Some(expected) {
+        detach_shared_pack_at(path, expected, cuts.mode)?
+    }
+    let .Some((fd, fd_stat)) =
+        open_regular_stat(path, .ReadWriteCreateNoFollow, .None, .Normalize)?
+        else { fail DiskFault.Corrupt }
+    {
+        errdefer std.sys.close_quiet(move fd)
+        verify_single_link_pack(path, fd_stat)?
+        try {
+            let size = std.sys.Fs.size(fd)?
+            if size < start { fail DiskFault.Corrupt }
+            if size != start {
+                std.sys.Fs.truncate(fd, start)?
+                cuts.edge()?
+            }
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail std.sys.io(kind, ep).with_path(path)
+            _ => ?
+        }
+    }
+    move fd
+}
+
+priv fn write_segment(path: str, start: u64, raw: [u8], mut cuts: Cuts)
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let fd = open_segment(path, start, mut cuts)?
     defer std.sys.close_quiet(move fd)
     try {
-        let size = std.sys.Fs.size(fd)?
-        if size < start { fail DiskFault.Corrupt }
-        if size != start {
-            std.sys.Fs.truncate(fd, start)?
-            cuts.edge()?
-        }
         // `ReadWriteCreateNoFollow` has no `O_APPEND`: write at `start` explicitly.
         let _ = std.sys.Fs.write_at(fd, start, raw)?
         cuts.edge()?
@@ -122,19 +167,16 @@ fn write_segment(path: str, start: u64, raw: [u8], mut cuts: Cuts) needs { std.s
 /// HEAD is the only commit point. It moves by [[replace_durable]]: an exclusive
 /// sibling temp (never a fixed name a stale or concurrent writer could share),
 /// closed before the rename, removed on any failure before it.
-fn replace_anchor(dir: str, a: Anchor, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+priv fn replace_anchor(dir: str, a: Anchor, mut cuts: Cuts)
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let raw = head_bytes(a)
     replace_durable("$dir/HEAD", raw.view_of(), mut cuts)?
 }
 
-pub struct Publication { next: Anchor, frame: Frame, raw: Vec<u8>, data: Vec<u8> }
+priv struct Publication { next: Anchor, frame: Frame, raw: Vec<u8> }
 
-pub fn publication(store: Store, prior: Option<Anchor>, history_len: u64, extent: u64, journal: u64) -> Publication fails { DiskFault } {
-    finish_publication(store, prior, history_len, journal, pack_objects(store.pages, extent)?)?
-}
-
-fn finish_publication(store: Store, prior: Option<Anchor>, history_len: u64, journal: u64, move staged: Staging) -> Publication fails { DiskFault } {
-    let frame = make_frame(store, prior, history_len, move staged.directory, staged.data.len())?
+priv fn finish_publication(store: Store, prior: Option<Anchor>, history_len: u64, journal: u64, move directory: Vec<Block>, size: u64) -> Publication fails { DiskFault } {
+    let frame = make_frame(store, prior, history_len, move directory, size)?
     validate_frame(frame, prior, store)?
     let raw = wal_frame(frame)
     if raw.len() > MAX_FRAME + 40 { fail DiskFault.Limit }
@@ -142,7 +184,47 @@ fn finish_publication(store: Store, prior: Option<Anchor>, history_len: u64, jou
         format: layout(prior), fence: frame.fence, serial: frame.serial,
         journal: journal + raw.len(), extent: frame.end, checksum: wal_address(raw)
     }
-    Publication { next, frame, raw, data: move staged.data }
+    Publication { next, frame, raw }
+}
+
+priv fn stream_objects_into(
+    fd: std.os.Fd, store: Store, prior: Option<Anchor>, history_len: u64,
+    extent: u64, journal: u64, addresses: Vec<blood_core.ContentDigest>,
+) -> Publication needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let sink = pack_sink_new(extent)
+    errdefer {
+        // Drop uncommitted bytes when packing or frame validation fails before `cuts.edge()`,
+        // while leaving post-write crash cuts intact for recovery tests.
+        if sink.touched { let _ = try std.sys.Fs.truncate(fd, extent) }
+    }
+    let directory = stream_pack_sorted(mut sink, fd, store.pages, addresses)?
+    pack_sink_flush(mut sink, fd)?
+    finish_publication(store, prior, history_len, journal, move directory, sink.written - extent)?
+}
+
+/// Stream `addresses` straight into `path` at `extent` through `PackSink` and validate the
+/// resulting WAL frame without buffering the whole object segment in memory.
+priv fn stream_publication(
+    path: str, store: Store, prior: Option<Anchor>, history_len: u64,
+    extent: u64, journal: u64, addresses: Vec<blood_core.ContentDigest>, mut cuts: Cuts,
+) -> Publication needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if addresses.len() == 0 {
+        let batch = finish_publication(store, prior, history_len, journal, [], 0)?
+        write_segment(path, extent, [], mut cuts)?
+        return batch
+    }
+    let fd = open_segment(path, extent, mut cuts)?
+    defer std.sys.close_quiet(move fd)
+    try {
+        let batch = stream_objects_into(fd, store, prior, history_len, extent, journal, addresses)?
+        cuts.edge()?
+        std.sys.Fs.sync(fd, cuts.mode)?
+        cuts.edge()?
+        batch
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail std.sys.io(kind, ep).with_path(path)
+        _ => ?
+    }
 }
 
 /// Optional uncertainty protocol. Keep this ticket independently of the
@@ -324,7 +406,53 @@ priv struct PinnedBacking {
 
 /// The permanent lock inode is never renamed. Re-check the *whole* fence,
 /// checksum chain and both extents under it, not just the current snapshot.
-priv fn install(dir: str, store: Store, prior: Option<Anchor>, history_len: u64, prefix: u64, seal: Option<blood_core.ContentDigest>, share: Option<str>, outer: Option<std.sys.FileId>, mut cuts: Cuts, label: str = "") -> (Anchor, Frame, Option<PinnedBacking>) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+priv fn install(
+    dir: str,
+    store: Store,
+    prior: Option<Anchor>,
+    history_len: u64,
+    prefix: u64,
+    seal: Option<blood_core.ContentDigest>,
+    share: Option<str>,
+    outer: Option<std.sys.FileId>,
+    mut cuts: Cuts,
+    label: str = "",
+) -> (Anchor, Frame, Option<PinnedBacking>) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    let detached = false
+    let (anchor, frame, pinned, _) = install_with(
+        dir, store, prior, history_len, prefix, seal, share, .None,
+        outer, mut cuts, label, mut detached,
+    )?
+    (anchor, frame, pinned)
+}
+
+/// Drop any leftover `$dir/backing` (with best-effort removal of its index
+/// sidecar) and sync `dir` so the pack's absence is durable before
+/// `replace_anchor` advances `HEAD` past generation zero, including when an
+/// earlier declined pin or interrupted attempt already unlinked `$dir/backing`
+/// without syncing `dir`.
+priv fn discard_backing_synced(dir: str, mut cuts: Cuts)
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    discard_backing(dir)?
+    sync_directory(dir, mut cuts)?
+}
+
+priv fn install_with(
+    dir: str,
+    store: Store,
+    prior: Option<Anchor>,
+    history_len: u64,
+    prefix: u64,
+    seal: Option<blood_core.ContentDigest>,
+    share: Option<str>,
+    std_backing_dir: Option<str>,
+    outer: Option<std.sys.FileId>,
+    mut cuts: Cuts,
+    label: str,
+    mut detached: bool,
+) -> (Anchor, Frame, Option<PinnedBacking>, GenesisPin)
+needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    detached = false
     let lock = lock_owner(dir, .Exclusive, outer)?
     defer std.sys.close_quiet(move lock)
     let extent = 0u64
@@ -338,20 +466,22 @@ priv fn install(dir: str, store: Store, prior: Option<Anchor>, history_len: u64,
     }
     let skip = 0u64
     let mounted = false
+    let pin_kind = GenesisPin.Unchanged
     let pinned_raw: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = .None
     if prior is .Some(old) && old.fence.generation.value == 0 {
+        pin_kind = .Private
         // Settle any prior unsynced HEAD rename (e.g. a crashed or interrupted
         // `Session.reset_stale_backing` before its trailing directory sync)
-        // before unlinking or replacing a leftover `$dir/backing`.
-        if std.sys.Fs.exists("$dir/backing")? {
+        // before unlinking or replacing a leftover `$dir/backing` or `$dir/backing.seal`.
+        if has_backing_entry(dir)? {
             sync_directory(dir, mut cuts)?
         }
-        // A declining host (no cache dir, cross-device pack root, no hard
-        // links, or a page over the shared page limit) answers `.None` and
+        // A declining host (no cache dir, read-only cache, concurrent cache
+        // swap, or a page over the shared page limit) answers `.None` and
         // keeps the full local WAL. A pack this store cannot verify is damage:
         // it fails the publish closed.
         if store.pages.std_prefix is .Some(g) {
-            pin_genesis(dir, g, store.pages.std_raw.view_of(), cuts.mode)?
+            pin_kind = pin_genesis(dir, g, store.pages.std_raw, cuts.mode, std_backing_dir)?
             mounted = true
         } else if seal is .Some(key) && prefix != 0 {
             if move (pin_backing_bytes(share, dir, store.pages, prefix, key)?) is .Some(bytes) {
@@ -362,12 +492,14 @@ priv fn install(dir: str, store: Store, prior: Option<Anchor>, history_len: u64,
         }
         // Nothing at genesis owns a pack: a failed or crashed pin must not
         // leave one for a later audit to mount.
-        if !mounted && skip == 0 { discard_backing(dir)? }
+        if !mounted && skip == 0 { discard_backing_synced(dir, mut cuts)? }
+    } else if prior is .Some(old) && old.fence.generation.value > 0 {
+        detach_shared_backing(dir, mut detached)?
     }
     let excluded: Vec<blood_core.ContentDigest> = []
-    let batch = if !mounted && skip == 0 { publication(store, prior, history_len, extent, journal)? }
-        else { finish_publication(store, prior, history_len, journal, pack_overlay(store, skip, extent, mut excluded)?)? }
-    write_segment(part_path(dir, batch.next.format, "objects"), extent, batch.data, mut cuts)?
+    let addresses = if !mounted && skip == 0 { ordered_addresses(store.pages.staged()) }
+        else { overlay_addresses(store, skip, mut excluded)? }
+    let batch = stream_publication(part_path(dir, layout(prior), "objects"), store, prior, history_len, extent, journal, addresses, mut cuts)?
     write_segment(part_path(dir, batch.next.format, "journal"), journal, batch.raw, mut cuts)?
     if prior is .None { sync_directory(dir, mut cuts)? }
     replace_anchor(dir, batch.next, mut cuts)?
@@ -378,10 +510,32 @@ priv fn install(dir: str, store: Store, prior: Option<Anchor>, history_len: u64,
         .Some((bytes, ranges)) => Option<PinnedBacking>.Some(PinnedBacking { bytes: move bytes, ranges: move ranges, excluded: move excluded })
         .None => Option<PinnedBacking>.None
     }
-    (anchor, frame, pinned)
+    (anchor, frame, pinned, pin_kind)
 }
 
-priv fn retire(dir: str, format: u64, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, DiskFault } {
+/// Enforce the single-link workspace isolation invariant on `$dir/backing`
+/// under the exclusive owner lock using `SyncMode.Stable` durability. Sets
+/// `detached = true` as soon as the detached inode replaces `$dir/backing` so
+/// the active session drops its cached in-memory `backing_index` stamp even if
+/// the trailing directory sync or a later install step fails (on-disk
+/// `backing.idx` remains valid because it is bound to `(seal, pack_digest,
+/// backing_len, count)`). Detachment failures propagate rather than silently
+/// publishing with a shared hard-linked pack.
+priv fn detach_shared_backing(
+    dir: str,
+    mut detached: bool,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if lstat_if_present(backing_seal_path(dir))? is .Some(seal_st) {
+        if !(seal_st.kind is .File) || lstat_if_present("$dir/backing")? is .Some(_) {
+            fail DiskFault.Corrupt
+        }
+        return
+    }
+    detach_shared_pack_if_linked("$dir/backing", .Stable, mut detached)?
+}
+
+priv fn retire(dir: str, format: u64, mut cuts: Cuts)
+needs { std.sys.Fs } fails { std.sys.IoError, DiskFault } {
     for name in ["objects", "journal"] {
         let path = part_path(dir, format, name)
         if std.sys.Fs.exists(path)? {
@@ -391,7 +545,16 @@ priv fn retire(dir: str, format: u64, mut cuts: Cuts) needs { std.sys.Fs, std.sy
     }
 }
 
-priv fn commit_checkpoint_parts(dir: str, old: u64, at_genesis: bool, anchor: Anchor, header: [u8], obj_path: str, wal_path: str, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+priv fn commit_checkpoint_parts(
+    dir: str,
+    old: u64,
+    at_genesis: bool,
+    anchor: Anchor,
+    header: [u8],
+    obj_path: str,
+    wal_path: str,
+    mut cuts: Cuts,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     errdefer {
         // Never unlink the new incarnation if HEAD already moved to it
         // (for example on a trailing `sync_directory` cut after rename).
@@ -407,18 +570,16 @@ priv fn commit_checkpoint_parts(dir: str, old: u64, at_genesis: bool, anchor: An
     stage_durable_part(wal_path, header, mut cuts)?
     // Keep `$dir/backing` pinned across `gen > 0` checkpoints (D8):
     // `live.audit` mounts it into `Forest.backing` so pinned `std-store`
-    // bytes stay out of `objects.<inc>` and are never duplicated per
-    // worktree. Only a checkpoint out of generation zero owns no pin:
-    // any `$dir/backing` at genesis is a crashed first publish's
-    // leftover, dropped here before HEAD moves past generation zero and
-    // it would look owned to the next mount.
+    // bytes stay out of `objects.<inc>` across checkpoints. Only a
+    // checkpoint out of generation zero owns no pin: any `$dir/backing`
+    // at genesis is a crashed first publish's leftover, dropped here
+    // before HEAD moves past generation zero and it would look owned to
+    // the next mount.
     // Persist the new names AND settle any preceding lost-ack rename before
     // dropping a leftover genesis pin or collecting retired parts.
     sync_directory(dir, mut cuts)?
     if at_genesis {
-        let had_backing = std.sys.Fs.exists("$dir/backing")?
-        discard_backing(dir)?
-        if had_backing { sync_directory(dir, mut cuts)? }
+        discard_backing_synced(dir, mut cuts)?
     }
     // `incarnation_may_have_rotated(dir, orphan, old)` relies on retiring
     // `orphan` (`old - 1`, or `WAL_FORMAT` when `old == BASE_FORMAT + 1`)
@@ -431,7 +592,9 @@ priv fn commit_checkpoint_parts(dir: str, old: u64, at_genesis: bool, anchor: An
     replace_anchor(dir, anchor, mut cuts)?
 }
 
-pub fn swap_checkpoint(mut s: Session, publish: bool, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+priv fn swap_checkpoint(
+    mut s: Session, publish: bool, mut cuts: Cuts,
+) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     swap_checkpoint_with(mut s, publish, .None, mut cuts)?
 }
 
@@ -448,6 +611,14 @@ priv fn swap_checkpoint_with(mut s: Session, publish: bool, outer: Option<std.sy
         {
             errdefer std.sys.close_quiet(move l)
             if !s.anchor_current_on_disk()? { fail DiskFault.Superseded }
+            if s.anchor.fence.generation.value > 0 {
+                let detached = false
+                {
+                    errdefer if detached { s.backing_index = .None }
+                    detach_shared_backing(s.dir, mut detached)?
+                }
+                if detached { s.backing_index = .None }
+            }
             std.sys.Fs.rename(tmp_obj, obj_path)?
         }
         move l
@@ -462,16 +633,19 @@ priv fn swap_checkpoint_with(mut s: Session, publish: bool, outer: Option<std.sy
     // committed checkpoint as failed nor leaves `s` pinned to the retired
     // incarnation; the next checkpoint deletes leftovers in `commit_checkpoint_parts`.
     s.anchor = next.anchor
-    s.base = .Some(next.base)
+    s.durable_count = next.base.count
+    s.latest = next.base.last == next.base.tip
+    s.base = .Some(move next.base)
     s.frames.clear()
     s.blocks.clear()
     s.directory.pages.clear()
     s.history_len = s.store.history().len()
-    s.durable_count = next.base.count
-    s.latest = next.base.last == next.base.tip
     s.prefix = 0
     s.seal = .None
-    s.store.clear_pending()
+    s.store.pages.saved()
+    // A compacting publish writes all genesis objects into the new `objects` incarnation,
+    // so drop any lazy external prefix rather than leaving later reads pinned to `g.path`.
+    if publish { let _ = drop_lazy_std_prefix(mut s.store.pages) }
     retire(s.dir, old, mut cuts) ?? ()
     sync_directory(s.dir, mut cuts) ?? ()
 }
@@ -487,6 +661,9 @@ priv fn is_pure_compaction_shape(
     let .Some(b) = base else { return false }
     b.serial == anchor.serial
 }
+
+/// Return the durable [[Anchor]] that `s` is pinned to.
+pub fn Session.anchor(s: Session) -> Anchor { s.anchor }
 
 /// Whether `s` holds the immediately following pure compacted checkpoint of
 /// `prior` (same logical fence and serial, `format == next_incarnation(prior)`,
@@ -533,21 +710,17 @@ priv fn reanchor_if_same_fence_with(mut s: Session, outer: Option<std.sys.FileId
     // Check pure-compaction shape before `inv.count` so a reset followed by a
     // same-fence republish (with tail frames) returns `false` (`Superseded`)
     // rather than `DiskFault.Corrupt`. Evicting mounted/lazily admitted backing
-    // pages below preserves failed-`audit` and `load_staged` invariants.
+    // pages below preserves failed-`audit` invariants.
     if !is_pure_compaction_shape(latest, inv.base, inv.frames.view_of()) { return false }
     if inv.count != s.durable_count || (s.sparse && inv.latest != s.latest) { fail DiskFault.Corrupt }
     s.anchor = latest
-    s.base = inv.base
+    s.base = move inv.base
     s.frames = move inv.frames
     s.latest = inv.latest
     s.blocks.clear()
     s.directory.pages.clear()
-    s.clear_backing_genesis_table()
-    s.backing_index = .None
+    reset_backing_state(mut s)
     s.backing_index_disabled = false
-    if s.store.pages.mounted() || s.backing_admitted.len() != 0 {
-        clear_backing_mount(mut s)
-    }
     s.reads.pages += reads.pages
     s.reads.bytes += reads.bytes
     s.reads.index += reads.index
@@ -571,7 +744,15 @@ priv fn publish_once(mut s: Session, outer: Option<std.sys.FileId>, mut cuts: Cu
         swap_checkpoint_with(mut s, true, outer, mut cuts)?
         return
     }
-    let (anchor, frame, pinned) = install(s.dir, s.store, .Some(s.anchor), s.history_len, s.prefix, s.seal, s.share, outer, mut cuts, s.owner_label)?
+    let detached = false
+    let (anchor, frame, pinned, pin_kind) = {
+        errdefer if detached { s.backing_index = .None }
+        install_with(
+            s.dir, s.store, .Some(s.anchor), s.history_len, s.prefix, s.seal, s.share,
+            s.std_backing_dir, outer, mut cuts, s.owner_label, mut detached,
+        )?
+    }
+    if detached { s.backing_index = .None }
     s.frames.push(Segment { start: frame.start, directory: move frame.directory })
     s.anchor = anchor
     s.durable_count += frame.added.len()
@@ -589,9 +770,21 @@ priv fn publish_once(mut s: Session, outer: Option<std.sys.FileId>, mut cuts: Cu
         }
         .None => ()
     }
+    // Once `gen 0 -> 1` commits, keep the verified `StdIndex` for a shared `backing.seal` so
+    // later misses skip re-reading `genesis.k2`; private pins serve from `$dir/backing`.
+    let taken_prefix = drop_lazy_std_prefix(mut s.store.pages)
+    match pin_kind {
+        .SharedSeal => {
+            s.backing_index = .None
+            s.backing_index_disabled = false
+            s.std_backing_index = move taken_prefix
+        }
+        .Private => { s.std_backing_index = .None }
+        .Unchanged => ()
+    }
     s.prefix = 0
     s.seal = .None
-    s.store.clear_pending()
+    s.store.pages.saved()
 }
 
 pub fn Session.publish(mut s: Session, mut cuts: Cuts) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
@@ -646,52 +839,110 @@ pub fn Session.compact(mut s: Session, mut cuts: Cuts) needs { std.sys.Fs, std.s
     retry_on_superseded(mut s, .None, mut cuts, true)?
 }
 
-/// Outcome of [[Session.reset_stale_backing]].
+/// Outcome of [[Session.reset_stale_backing]]. `Kept` guarantees the session is detached, at
+/// generation 0, or had its backing pin probed as ready without an incarnation rotation.
+/// `Skipped` means a precondition stopped before probing the pin, so callers must still check
+/// [[Session.backing_status]].
 @derive(Copy, Eq)
 pub enum Session.BackingReset {
     Kept,
+    Skipped,
     Reset,
     Superseded,
 }
 
-/// Read the seal from `$dir/backing`'s header and footer without following
-/// symlinks, blocking on FIFOs, or hashing the frame region (fast path for
-/// matching seals). Returns `.None` when no pin exists.
-priv fn read_backing_seal(
-    dir: str,
-) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let .Some((fd, st)) = open_backing_if_present("$dir/backing")? else { return .None }
-    defer std.sys.close_quiet(move fd)
-    let meta = read_backing_meta(fd, st.len)?
-    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
-    .Some(meta.seal)
+@derive(Copy, Eq)
+priv enum BackingSealSeen {
+    Absent
+    Local(blood_core.ContentDigest)
+    Sealed { seal: blood_core.ContentDigest, status: BackingStatus }
 }
 
-/// Re-read `$dir/backing` through a single pinned descriptor under the owner
-/// lock and verify its full pack digest and framing whenever the header seal
-/// differs from `want_seal`, so a bit-flipped or truncated pin fails closed
-/// instead of triggering a reset of a damaged store.
+/// Classify a decoded `$dir/backing.seal` against `want_seal` and `std_backing_dir`,
+/// sharing [[sealed_backing_status]] when the seal matches so a missing `backing.pack`
+/// or `genesis.k2` counts as stale while matching-seal corruption still fails closed.
+priv fn seen_sealed_backing(
+    rec: BackingSeal,
+    want_seal: blood_core.ContentDigest,
+    std_backing_dir: Option<str>,
+) -> BackingSealSeen needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let status = if want_seal.is_zero() || rec.seal != want_seal {
+        BackingStatus.Unavailable
+    } else {
+        sealed_backing_status(rec, std_backing_dir)?
+    }
+    .Sealed { seal: rec.seal, status }
+}
+
+/// A private `$dir/backing` stays readable without an upstream sysroot (`want_seal` zero);
+/// a digest-only `$dir/backing.seal` is stale whenever `want_seal` is zero, differs from
+/// `seal`, or [[sealed_backing_status]] reports `.Unavailable`.
+priv fn backing_pin_is_stale(
+    pin: BackingSealSeen,
+    want_seal: blood_core.ContentDigest,
+) -> bool {
+    match pin {
+        .Absent => false
+        .Local(seen) => !want_seal.is_zero() && seen != want_seal
+        .Sealed { seal, status } => {
+            want_seal.is_zero() || seal != want_seal || status is .Unavailable
+        }
+    }
+}
+
+/// Read the workspace's backing pin (`$dir/backing` header/footer or `$dir/backing.seal`)
+/// without following symlinks, blocking on FIFOs, or hashing the frame region (fast path
+/// for matching seals). Returns `.Absent` when no pin exists.
+priv fn read_backing_seal(
+    dir: str,
+    want_seal: blood_core.ContentDigest,
+    std_backing_dir: Option<str>,
+) -> BackingSealSeen needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    match open_backing_pin(dir)? {
+        .Absent => .Absent
+        .Sealed(rec) => seen_sealed_backing(rec, want_seal, std_backing_dir)?
+        .Local(fd, st) => {
+            defer std.sys.close_quiet(move fd)
+            let meta = read_backing_meta(fd, st.len)?
+            if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
+            .Local(meta.seal)
+        }
+    }
+}
+
+/// Re-read the workspace's backing pin under the owner lock and authenticate it
+/// whenever a private pack's seal differs from a non-zero `want_seal`, so a
+/// bit-flipped or truncated `$dir/backing` or `$dir/backing.seal` fails closed
+/// instead of resetting a damaged store. A valid `$dir/backing.seal` is verified
+/// by its own envelope so an uninstalled prior toolchain can still be reset cleanly;
+/// a matching seal is re-probed via [[sealed_backing_status]].
 priv fn verify_backing_seal_for_reset(
     dir: str,
     want_seal: blood_core.ContentDigest,
-) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let .Some((fd, st)) = open_backing_if_present("$dir/backing")? else { return .None }
-    let meta = {
-        errdefer std.sys.close_quiet(move fd)
-        let m = read_backing_meta(fd, st.len)?
-        if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
-        m
+    std_backing_dir: Option<str>,
+) -> BackingSealSeen needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    match open_backing_pin(dir)? {
+        .Absent => .Absent
+        .Sealed(rec) => seen_sealed_backing(rec, want_seal, std_backing_dir)?
+        .Local(fd, st) => {
+            let meta = {
+                errdefer std.sys.close_quiet(move fd)
+                let m = read_backing_meta(fd, st.len)?
+                if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
+                m
+            }
+            if want_seal.is_zero() || meta.seal == want_seal {
+                std.sys.close_quiet(move fd)
+                return .Local(meta.seal)
+            }
+            let (bytes, _) = read_backing_pack_fd(move fd, .Some(st))?
+            let verified = pack_meta(bytes.view_of()) ?? fail DiskFault.Corrupt
+            if verified.seal != meta.seal || verified.pack_digest != meta.pack_digest {
+                fail DiskFault.Corrupt
+            }
+            .Local(verified.seal)
+        }
     }
-    if meta.seal == want_seal {
-        std.sys.close_quiet(move fd)
-        return .Some(meta.seal)
-    }
-    let (bytes, _) = read_backing_pack_fd(move fd, .Some(st))?
-    let verified = pack_meta(bytes.view_of()) ?? fail DiskFault.Corrupt
-    if verified.seal != meta.seal || verified.pack_digest != meta.pack_digest {
-        fail DiskFault.Corrupt
-    }
-    .Some(verified.seal)
 }
 
 /// Whether `$dir` shows evidence that `HEAD` may have rotated past `format` (or
@@ -724,7 +975,7 @@ priv fn write_genesis_checkpoint(
     fresh: Store,
     seed: Anchor,
     mut cuts: Cuts,
-) -> Replacement needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+) -> Replacement needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let ledger = std.bytes.Bytes.new()
     let staged = write_staged_replacement(dir, fresh, seed, ledger, next_format, mut cuts)?
     let obj_path = part_path(dir, next_format, "objects")
@@ -741,15 +992,17 @@ priv fn write_genesis_checkpoint(
 }
 
 /// Atomically reset a published store (`generation >= 1`) back to an empty
-/// genesis checkpoint in a fresh incarnation when `$dir/backing` is a valid
-/// regular pack whose seal differs from `want_seal` (supporting upgrades,
-/// intentional downgrades, and alternate `BLOOD_STD_STORE` sysroots, since the
-/// seal is a content digest rather than an ordered version). Keeps `$dir/owner`
-/// and leaves absent, matching, uncommitted, wrong-scope, or maxed-format
-/// stores untouched; fails closed without modifying `HEAD` on corrupt or
-/// non-regular pins. On the matching-seal or absent-pin fast path, returns
-/// `.Superseded` only when `HEAD.format` rotated (same-format advances stay
-/// `.Kept`); on a header mismatch, checks the full anchor under `$dir/owner`.
+/// genesis checkpoint in a fresh incarnation when `$dir/backing` or
+/// `$dir/backing.seal` is a valid pin that is stale for `want_seal` (supporting
+/// upgrades, intentional downgrades, alternate `BLOOD_STD_STORE` sysroots, and
+/// switching off a sealed sysroot: a zero `want_seal` keeps a self-contained
+/// `$dir/backing` and resets a valid `$dir/backing.seal`, as does an absent or
+/// unavailable `std_backing_dir`). Keeps `$dir/owner`, removes only workspace pins, and
+/// leaves absent, matching, uncommitted, wrong-scope, or maxed-format stores
+/// untouched; fails closed without modifying `HEAD` on corrupt, non-regular, or
+/// co-existing pins. On the non-stale fast path, returns `.Superseded` only when
+/// `HEAD.format` rotated (same-format advances stay `.Kept`); on a mismatch,
+/// checks the full anchor under `$dir/owner`.
 pub fn Session.reset_stale_backing(
     mut s: Session,
     want_seal: blood_core.ContentDigest,
@@ -758,21 +1011,18 @@ pub fn Session.reset_stale_backing(
     mut cuts: Cuts,
 ) -> Session.BackingReset
 needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
-    if want_seal.is_zero() || s.dir == "" || s.anchor.fence.generation.value == 0 {
+    if s.dir == "" || s.anchor.fence.generation.value == 0 {
         return .Kept
     }
     if s.anchor.fence.scope != branch_scope(writer, branch) || s.store.writer != writer {
-        return .Kept
+        return .Skipped
     }
     if s.store.fence() != s.anchor.fence || s.store.pages.staged().len() != 0 {
-        return .Kept
+        return .Skipped
     }
-    let .Some(next_format) = next_incarnation(s.anchor.format) else { return .Kept }
+    let .Some(next_format) = next_incarnation(s.anchor.format) else { return .Skipped }
     let fast_mismatch = try {
-        match read_backing_seal(s.dir)? {
-            .Some(seen) => seen != want_seal
-            .None => false
-        }
+        backing_pin_is_stale(read_backing_seal(s.dir, want_seal, s.std_backing_dir)?, want_seal)
     } catch {
         DiskFault.Corrupt => {
             if disk_anchor(s.dir)?.format != s.anchor.format { return .Superseded }
@@ -792,10 +1042,8 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     defer std.sys.close_quiet(move lock)
     let prior = disk_anchor(s.dir)?
     if prior != s.anchor { return .Superseded }
-    let .Some(live_seal) = verify_backing_seal_for_reset(s.dir, want_seal)? else {
-        return .Kept
-    }
-    if live_seal == want_seal { return .Kept }
+    let live_pin = verify_backing_seal_for_reset(s.dir, want_seal, s.std_backing_dir)?
+    if !backing_pin_is_stale(live_pin, want_seal) { return .Kept }
     let old = prior.format
     let fresh = Store.new(writer, branch)
     let seed = Anchor {
@@ -814,7 +1062,7 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     s.store = move fresh
     s.anchor = next.anchor
     s.history_len = 1
-    s.base = .Some(next.base)
+    s.base = .Some(move next.base)
     s.directory.pages.clear()
     s.frames.clear()
     s.durable_count = 1
@@ -825,8 +1073,8 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     s.latest = true
     s.blocks.clear()
     s.backing_index = .None
+    s.std_backing_index = .None
     s.backing_index_disabled = false
-    s.backing_admitted.clear()
     s.verified_backing_at = .None
     discard_backing(s.dir) ?? ()
     retire(s.dir, old, mut cuts) ?? ()

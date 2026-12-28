@@ -149,15 +149,29 @@ priv fn write_session_trusted(path: str, scratch: str) -> Session needs { std.sy
     write_session_trusted_with_key(path, scratch, default_hash_key())?
 }
 
+@derive(Copy)
+priv enum WriterAdmit { Full, Trusted }
+
+/// Admit a non-empty, non-virtual writer snapshot and return its catalog,
+/// reusing the catalog already built by full admission instead of reloading.
+priv fn admit_writer_catalog(
+    mut p: Pager, mut facts: Evidence, mode: WriterAdmit, hash_key: std.crypto.SipKey,
+) -> Catalog needs { std.sys.Fs } fails { Error } {
+    if page_count(p) != 0 && !is_virtual(p) {
+        match mode {
+            .Full => return admit_writer_with_key(mut p, mut facts, hash_key)?,
+            .Trusted => admit_writer_trusted(mut p, mut facts)?,
+        }
+    }
+    ss_writer_catalog_with_key(mut p, hash_key)?
+}
+
 /// Prove (or trusted-admit) an acquired writer's snapshot and load its writer catalog.
 priv fn writer_session_in(move p: Pager, trusted: bool, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
     let facts = empty_evidence()
+    let mode: WriterAdmit = if trusted { .Trusted } else { .Full }
     let cat = try {
-        if page_count(p) != 0 && !is_virtual(p) {
-            if trusted { admit_writer_trusted(mut p, mut facts)? }
-            else { let _ = admit_writer_with_key(mut p, mut facts, hash_key)? }
-        }
-        ss_writer_catalog_with_key(mut p, hash_key)?
+        admit_writer_catalog(mut p, mut facts, mode, hash_key)?
     } catch { e => { Pager.close(move p); fail e } }
     enable_rollback_dynamic(mut p)
     release_tx_locks(mut p)
@@ -183,9 +197,15 @@ priv fn writer_session(move p: Pager) -> Session needs { std.sys.Fs } fails { Er
 priv fn ss_writer_catalog_with_key(mut p: Pager, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
     let rows: Vec<Vec<OwnedVal>> = []
     let ids: Vec<i64> = []
-    if page_count(p) != 0 { collect_physical(mut p, 1, true, mut ids, mut rows)? }
+    let schema_bytes = if page_count(p) != 0 {
+        collect_physical(mut p, 1, true, mut ids, mut rows)?
+    } else {
+        0
+    }
     p.observed.catalogs += 1
-    physical_catalog_with_key(p, rows.view_of(), ids.view_of(), hash_key)?
+    let cat = physical_catalog_with_key(p, rows.view_of(), ids.view_of(), hash_key)?
+    set_catalog_schema_bytes(mut cat, schema_bytes)?
+    cat
 }
 
 @inline
@@ -214,16 +234,17 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
     s.rules.cache = trigger_cache_with_key(s.hash_key)
     cache_clear(mut s.programs)
     if is_writer {
-        if access is .SharedWriter || s.pager.proof is .Needed {
+        let cat = if access is .SharedWriter || s.pager.proof is .Needed {
             let facts = empty_evidence()
-            if page_count(s.pager) != 0 && !is_virtual(s.pager) {
-                if s.trusted { admit_writer_trusted(mut s.pager, mut facts)? }
-                else { let _ = admit_writer_with_key(mut s.pager, mut facts, s.hash_key)? }
-            }
+            let mode: WriterAdmit = if s.trusted { .Trusted } else { .Full }
+            let admitted = admit_writer_catalog(mut s.pager, mut facts, mode, s.hash_key)?
             facts.trusted = s.trusted
             s.facts = move facts
+            admitted
+        } else {
+            ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
         }
-        s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
+        s.catalog = .Some(move cat)
     } else {
         s.facts = empty_evidence()
         s.catalog = .Some(read_catalog_with_key(mut s.pager, .Current, s.hash_key)?)
@@ -375,6 +396,8 @@ priv fn ensure_rollback_write_in(mut s: Session, maps: [ShmMap]) needs { std.sys
     }
     refresh_session_state(mut s, s.pager.lease.access, changed)?
     if s.pager.lease.access is .SharedWriter {
+        release_read_lock(mut s.pager)
+        if s.pager.phase is .Poisoned { fail Error.Io }
         acquire_wal_write_lock(mut s.pager)?
         let wal_changed = refresh_writer_locked_in(mut s.pager, maps)?
         refresh_session_state(mut s, .SharedWriter, wal_changed)?
@@ -468,6 +491,38 @@ priv fn check_session(mut s: Session, when: CheckTime) needs { std.sys.Fs } fail
 @derive(Copy)
 priv struct RestampMark { priv epoch: Epoch, priv cookie: u32, priv current: bool }
 
+priv struct SnapMark {
+    priv lease: Epoch,
+    priv snap: Epoch,
+    priv main: Epoch,
+    priv head: Head,
+    priv wal: Option<Published>,
+    priv successors: u64,
+}
+
+@inline
+priv fn mark_snap(p: Pager) -> SnapMark {
+    SnapMark {
+        lease: p.lease.id,
+        snap: p.snap.id,
+        main: p.snap.main_epoch,
+        head: p.snap.head,
+        wal: p.wal_token,
+        successors: p.observed.successors,
+    }
+}
+
+@inline
+priv fn same_snap(p: Pager, before: SnapMark) -> bool {
+    p.phase is .Snapshot &&
+        p.lease.id == before.lease &&
+        p.snap.id == before.snap &&
+        p.snap.main_epoch == before.main &&
+        p.snap.head == before.head &&
+        p.wal_token == before.wal &&
+        p.observed.successors == before.successors
+}
+
 @inline
 priv fn schema_cookie_of(p: Pager) -> u32 {
     if p.edits.live is .Some(lv) { return lv.header.schema_cookie }
@@ -496,11 +551,20 @@ priv fn abort_session(mut s: Session) needs { std.sys.Fs } fails { Error } {
     if in_transaction(s.pager) {
         s.insert.mark = .None
         let mark = mark_restamp(s)
+        let before = mark_snap(s.pager)
         advance_layout(mut s)?
         abort_pager_keep_read(mut s)?
         s.work.fts = FtsPending {}
         finish_rules_with_key(mut s.rules, s.hash_key)
         finish_restamp(mut s, mark)
+        let same_cookie = mark.current && schema_cookie_of(s.pager) == mark.cookie
+        if same_snap(s.pager, before) && same_cookie {
+            if s.facts.coverage.len() != 0 {
+                rollback_coverage(mut s.facts, mark.epoch, s.pager.schema_epoch, s.pager.mutation)
+            }
+        } else {
+            s.facts.coverage.clear()
+        }
     } else {
         release_session_locks(mut s)
     }
@@ -535,13 +599,8 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
     }
     let mark = mark_restamp(s)
     let before_mutation = s.pager.mutation
-    let before_lease = s.pager.lease.id
-    let before_snap = s.pager.snap.id
-    let before_main = s.pager.snap.main_epoch
+    let before = mark_snap(s.pager)
     let before_main_base = s.pager.snap.base is .Main
-    let before_head = s.pager.snap.head
-    let before_wal = s.pager.wal_token
-    let before_successors = s.pager.observed.successors
     // This includes an automatic checkpoint failing after the successor
     // was installed but before the SQL evidence was adopted.
     errdefer {
@@ -551,7 +610,7 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
     let committed_ok = false
     match seal(mut s.pager)? {
         .Some(batch) => {
-            let same_from = batch.from == before_head
+            let same_from = batch.from == before.head
             let expected_to = batch.to
             let cfg = s.settings
             // Defer auto-checkpoint while a sibling reader is active so its WAL read-mark stays pinned.
@@ -570,45 +629,32 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
                 fail e
             } }
             let closed = match s.pager.proof {
-                .Closed(lease, snap) => lease == before_lease && snap == s.pager.snap.id,
+                .Closed(lease, snap) => lease == before.lease && snap == s.pager.snap.id,
                 _ => false,
             }
             let keep_private_main = s.pager.lease.scope is .PrivateVolume && before_main_base &&
-                extent_pages(expected_to) >= extent_pages(before_head)
+                extent_pages(expected_to) >= extent_pages(before.head)
             let base_ok = match s.pager.snap.base {
-                .Main => (s.pager.snap.main_epoch != before_main || keep_private_main) && s.pager.wal_token == before_wal,
-                .Wal => !(s.pager.lease.access is .SharedWriter) || (s.pager.wal_token is .Some && s.pager.wal_token != before_wal),
+                .Main => (s.pager.snap.main_epoch != before.main || keep_private_main) && s.pager.wal_token == before.wal,
+                .Wal => !(s.pager.lease.access is .SharedWriter) || (s.pager.wal_token is .Some && s.pager.wal_token != before.wal),
                 _ => false,
             }
             committed_ok = same_from && closed && base_ok &&
                 s.pager.phase is .Snapshot &&
-                s.pager.lease.id == before_lease &&
-                s.pager.snap.id != before_snap &&
+                s.pager.lease.id == before.lease &&
+                s.pager.snap.id != before.snap &&
                 s.pager.snap.head == expected_to &&
-                s.pager.observed.successors == before_successors + 1
+                s.pager.observed.successors == before.successors + 1
         }
         .None => {
-            committed_ok = s.pager.phase is .Snapshot &&
-                s.pager.lease.id == before_lease &&
-                s.pager.snap.id == before_snap &&
-                s.pager.snap.main_epoch == before_main &&
-                s.pager.snap.head == before_head &&
-                s.pager.wal_token == before_wal &&
-                s.pager.observed.successors == before_successors
+            committed_ok = same_snap(s.pager, before)
         }
     }
     finish_rules_with_key(mut s.rules, s.hash_key)
     // Committed counts follow the published state: adopt proved working
     // counts, drop everything when the working evidence was unproved
     // (ROLLBACK TO, DDL, an unaccounted change). Same keeps them.
-    let held = move s.facts.current
-    s.facts.current = .Same
-    match move held {
-        .Active(classes) => s.facts.committed = move classes,
-        .Unavailable => s.facts.committed = [],
-        .Same => (),
-        .Delta(d) => apply_class_deltas(mut s.facts.committed, d),
-    }
+    commit_class_work(mut s.facts)
     // Publication ticks the epoch even when no schema changed. The live
     // catalog is the committed one then: keep it and its programs.
     let same_cookie = mark.current && schema_cookie_of(s.pager) == mark.cookie
@@ -616,13 +662,13 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
         ss_restamp(mut s, mark.epoch, s.pager.schema_epoch)
     }
     if committed_ok && same_cookie {
-        if s.pager.schema_epoch.raw != mark.epoch.raw || s.pager.mutation.raw != before_mutation.raw {
-            rekey_coverage(mut s.facts, mark.epoch, before_mutation, s.pager.schema_epoch, s.pager.mutation)
+        if s.facts.coverage.len() != 0 {
+            commit_coverage(mut s.facts, mark.epoch, before_mutation, s.pager.schema_epoch, s.pager.mutation)
         }
         // seal/publish_after only emit sealed pages and never rewrite the B-tree
         // layout without ticking mutation; keep the mark valid for the next commit's snapshot.
-        if s.pager.snap.id.raw != before_snap.raw && s.pager.edits.levels.len() == 0 && s.insert.mark is .Some(m) {
-            if m.epoch.raw == mark.epoch.raw && m.snapshot.raw == before_snap.raw &&
+        if s.pager.snap.id.raw != before.snap.raw && s.pager.edits.levels.len() == 0 && s.insert.mark is .Some(m) {
+            if m.epoch.raw == mark.epoch.raw && m.snapshot.raw == before.snap.raw &&
                 m.levels == 1 && m.edge.initial == m.edge.count &&
                 m.edge.revision.raw == before_mutation.raw {
                 let next_edge = RightEdge {
@@ -648,10 +694,10 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
         // while untouched frames stay live under the unchanged main_epoch.
         if s.pager.lease.scope is .PrivateVolume && s.pager.fast_paths &&
             before_main_base && s.pager.snap.base is .Main &&
-            s.pager.snap.main_epoch.raw == before_main.raw &&
+            s.pager.snap.main_epoch.raw == before.main.raw &&
             s.pager.edits.levels.len() == 0 &&
-            s.tree.lc_gen != 0 && s.tree.lc_snap.raw == before_snap.raw &&
-            s.tree.lc_lease.raw == before_lease.raw &&
+            s.tree.lc_gen != 0 && s.tree.lc_snap.raw == before.snap.raw &&
+            s.tree.lc_lease.raw == before.lease.raw &&
             s.tree.lc_schema.raw == mark.epoch.raw &&
             s.tree.lc_mutation.raw == before_mutation.raw &&
             s.tree.lc_levels == 1 && s.tree.lc_entries.len() == LC_SLOTS {
@@ -659,6 +705,8 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
             s.tree.lc_mutation = s.pager.mutation
             s.tree.lc_schema = s.pager.schema_epoch
         }
+    } else {
+        s.facts.coverage.clear()
     }
 }
 
@@ -867,12 +915,14 @@ priv fn parse_control(sql: [u8]) -> Control fails { Error } {
         return .RollbackTo(name)
     }
     if p.consume("REINDEX") {
-        let name: Option<str> = .None
-        if p.peek().kind != TK_END {
-            name = .Some(main_name(mut p)?)
+        let target: ReindexTarget = if p.peek().kind == TK_END {
+            .All
+        } else {
+            let (name, qualified) = main_name_qualified(mut p)?
+            if qualified { .Qualified(name) } else { .Named(name) }
         }
         end_statement(p)?
-        return .Reindex(name)
+        return .Reindex(target)
     }
     if p.word("PRAGMA") { return .Pragma(parse_pragma(sql)?) }
     if p.consume("VACUUM") {

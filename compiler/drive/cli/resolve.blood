@@ -33,7 +33,7 @@ priv fn cli_find_manifest_root_in(mut disk: blood.drive_core.Disk, flavor: std.p
     let allow_backslash = flavor is std.path.PathFlavor.Windows
     for p in files {
         let has_sep = p.contains("/") || (allow_backslash && p.contains("\\"))
-        if !p.ends_with(".blood") && !has_sep { continue }
+        if !blood.host.has_blood_source_ext(p) && !has_sep { continue }
         if blood.drive_core.pkg_root_above(mut disk, cli_dir_of_in(flavor, p)) is Option.Some(value) {
             return Option<str>.Some(value)
         }
@@ -84,7 +84,7 @@ priv fn cli_split_root_in(flavor: std.path.PathFlavor, path: str) -> blood.drive
         return blood.drive_core.PathRoot { root: "", rest: path.clone(), is_abs: false }
     }
     let pp = std.path.parse_win_prefix(path)
-    if pp.kind is .Unc && k2_win_unc_complete(path, pp) {
+    if pp.kind is .Unc && std.path.win_prefix_is_complete(path, pp) {
         return blood.drive_core.PathRoot {
             root: path[0u64..pp.prefix_end].clone(),
             rest: path[pp.root_end..path.len()].clone(),
@@ -277,10 +277,27 @@ priv fn render_no_project(root: str, fmt: blood.diag.RenderFormat) -> blood.diag
     }
 }
 
-/// Refuse a store path under a lexical `.blood/` directory when `.blood` itself is a symlink,
-/// when the resolved store escapes that lexical parent, or when an uncreated path under `.blood/`
-/// crosses a symlink. Parent-directory symlinks above `.blood` (such as `alias_a -> a`) still match
-/// because both sides canonicalize that parent identically.
+/// Verifies an already-resolved store directory and its optional `k2-cache` child via pinned
+/// `O_DIRECTORY | O_NOFOLLOW` handles without listing contents. Driver consumers wired through
+/// [[open_store_subdir]] or [[open_store_child_path]] check their own subdirectories no-follow
+/// (emitter-owned subdirectories beneath `k2-objects` are outside this check).
+priv fn store_root_and_cache_ok(real_db: str) -> bool needs { std.sys.Fs } {
+    let opts = blood.host.StageDir.OpenOptions {}
+    let .Ok(root) = move (try blood.host.StageDir.open(real_db, opts)) else { return false }
+    defer blood.host.StageDir.close(move root)
+    match move (try root.open_child(K2_CACHE_LEAF, opts)) {
+        .Ok(cache) => { blood.host.StageDir.close(move cache); true }
+        .Err(err) => err.kind is .NotFound,
+    }
+}
+
+/// Refuse a store path under a lexical `.blood/` directory when `.blood` itself is a symlink or
+/// non-directory, when the resolved store escapes that lexical parent, when an uncreated path under
+/// `.blood/` crosses a symlink or non-directory, or when the resolved store or its `k2-cache` child
+/// is a symlink, non-directory, or unreadable. Fails closed on non-`NotFound` `lstat` and
+/// directory-open errors without enumerating cache contents. Parent-directory symlinks above
+/// `.blood` (such as `alias_a -> a`) still match because both sides canonicalize that parent
+/// identically.
 priv fn cli_symlinked_store_refusal(disk: blood.drive_core.Disk, db: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
     if !disk.is_system() { return Option<blood.diag.Rendered>.None }
     let flavor = std.path.host_flavor()
@@ -288,7 +305,8 @@ priv fn cli_symlinked_store_refusal(disk: blood.drive_core.Disk, db: str, fmt: b
     let dot_blood_seg = if tail_segs.len() > 0 { tail_segs[0].clone() } else { ".blood" }
     let dot_blood = cli_join_rel_in(flavor, lex_raw, dot_blood_seg)
     let escaped = false
-    if ws_kind_at(dot_blood) is .Some(std.sys.FileKind.Symlink) {
+    let dot_state = provide { std.sys.SystemFs } { k2_run_dir_state(dot_blood) }
+    if dot_state is .Invalid {
         escaped = true
     } else if checkout_resolve(db) is .Some(real_db) {
         let lex_owner = checkout_dir_key(disk, lex_raw)
@@ -297,12 +315,19 @@ priv fn cli_symlinked_store_refusal(disk: blood.drive_core.Disk, db: str, fmt: b
             Option.Some(lo) => cli_same_owner_in(flavor, lo, real_owner)
             Option.None => false
         }
-        if !same { escaped = true }
+        // Pin resolved `real_db` so an internal `.blood/store -> store-main` link still validates
+        // the target store's `k2-cache` without tripping on the link itself.
+        if !same || !provide { std.sys.SystemFs } { store_root_and_cache_ok(real_db) } {
+            escaped = true
+        }
     } else {
         let dot_key = cli_collapse_path_key_for(flavor, dot_blood)
-        let cur = cli_collapse_path_key_for(flavor, db)
+        let db_key = cli_collapse_path_key_for(flavor, db)
+        let cur = db_key.clone()
         loop {
-            if ws_kind_at(cur) is .Some(std.sys.FileKind.Symlink) { escaped = true; break }
+            let state = provide { std.sys.SystemFs } { k2_run_dir_state(cur) }
+            // An existing directory whose `checkout_resolve` returned `None` cannot be verified.
+            if state is .Invalid || (cur == db_key && state is .Dir) { escaped = true; break }
             let next = cli_dir_of_in(flavor, cur)
             if cur == dot_key || next == cur { break }
             cur = next
@@ -315,6 +340,641 @@ priv fn cli_symlinked_store_refusal(disk: blood.drive_core.Disk, db: str, fmt: b
         blood.diag.RenderFormat.Json => blood.diag.Rendered.json(NoProjectJson { ok: false, error: "symlinked_store", message }, 2)
     }
     Option<blood.diag.Rendered>.Some(rendered)
+}
+
+priv const SLOT_DB_CONFLICT_MSG: str = "--slot cannot be used with --db or BLOOD_DB"
+
+priv fn cli_slot_db_conflict_refusal(fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    cli_usage_refusal(SLOT_DB_CONFLICT_MSG, fmt)
+}
+
+/// Validates a `--slot NAME` value against [[blood.host.is_valid_slot_name]].
+priv fn parse_slot_value(verb: str, raw: str) -> str fails { CliError } {
+    if blood.host.is_valid_slot_name(raw) { return raw.clone() }
+    fail .BadOperand {
+        verb: verb.clone(),
+        arg: raw.clone(),
+        want: "a --slot name (${blood.host.INVALID_SLOT_NAME_REASON})",
+    }
+}
+
+/// How [[cli_resolve_invocation_db]] handles a missing project root or an `.Absent` read-only slot.
+@derive(Copy)
+priv enum CliStoreMissing {
+    /// Refuse outside a project and refuse when `.ReadOnly` observes `.Absent`.
+    Require
+    /// Return `""` outside a project or when `.ReadOnly` observes `.Absent`.
+    OptionalEmpty
+    /// Refuse outside a project, and return `""` when `.ReadOnly` observes `.Absent` so callers
+    /// never resolve an endpoint for a missing or mismatched slot.
+    AbsentEmpty
+}
+
+/// How [[cli_resolve_invocation_db]] reports an existing `<root>/.blood` entry.
+@derive(Copy)
+priv enum DotBloodWarn {
+    EmitStderr
+    Collect
+    Suppress
+}
+
+/// Resolved store directory, any deferred `.blood` notice line (without trailing newline), and the
+/// cache access permitted for `v1/bin-id` compiler-identity lookups.
+priv struct CliResolvedDb {
+    priv db: str
+    priv warning: Option<str> = .None
+    priv identity_access: blood.host.CacheAccess = .ReadOnly
+}
+
+priv fn workspace_store_error_code(err: blood.drive_core.WorkspaceStore.Error) -> str {
+    match err {
+        .CacheInsideCheckout => "cache_inside_checkout"
+        .InvalidSlot => "invalid_slot"
+        .InvalidLockName => "invalid_lock_name"
+        .NotADir => "not_a_dir"
+        .Unusable => "unusable_cache"
+        .Io => "cache_io"
+    }
+}
+
+priv fn render_workspace_store_error(
+    err: blood.drive_core.WorkspaceStore.Error,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
+    let error = workspace_store_error_code(err)
+    let message = err.message()
+    match fmt {
+        .Tty | .Compact => blood.diag.Rendered { text: "error: $message\n", code: 2 }
+        .Json => blood.diag.Rendered.json(NoProjectJson { ok: false, error, message }, 2)
+    }
+}
+
+/// Whether `dot_blood` is a non-directory entry (such as a symlink) or holds an old default
+/// workspace store (`store` or `store-main`) according to `lstat`, without opening or following it.
+/// Saved baselines under `.blood/bench/` and `.blood/profile/` do not trigger the store warning.
+priv fn has_ignored_dot_blood_store(dot_blood: str) -> bool needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(dot_blood, mut st) != 0 { return false }
+    if !(std.sys.stat_meta(st).kind is .Dir) { return true }
+    let flavor = std.path.host_flavor()
+    for leaf in ["store", "store-main"] {
+        let sub = std.sys.zero_stat()
+        if std.os.lstat_code(std.path.join_in(flavor, dot_blood, leaf), mut sub) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dot_blood_warning_text(root: str, fmt: blood.diag.RenderFormat) -> Option<str> needs { std.os.Libc } {
+    if fmt is .Json || !blood.drive_core.has_dot_blood_entry(root) { return .None }
+    let dot_blood = std.path.join_in(std.path.host_flavor(), root, ".blood")
+    if !has_ignored_dot_blood_store(dot_blood) { return .None }
+    .Some("warning: ignoring ${std.text.fmt_quoted(dot_blood)} for the workspace store; default stores live in the user cache")
+}
+
+priv fn cli_invocation_checkout_root(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    root_override: Option<str>,
+    launch_dir: str,
+) -> Option<str> needs { std.os.Libc } {
+    if root_override is .Some(r) { return .Some(r.clone()) }
+    if inv.cmd is .Load { dir, .. } {
+        return .Some(query_v2_load_target_dir(disk, dir, launch_dir))
+    }
+    query_v2_cwd_root_from(mut disk, launch_dir)
+}
+
+/// Resolves a `call_cwd()` result to a starting directory for upward checkout discovery.
+/// On POSIX, `getcwd` already returns an absolute, symlink-free path, so when
+/// `std.os.physical_path` fails (for example `EACCES` on a search-only `0111` directory on macOS,
+/// where `F_GETPATH` opens with `O_RDONLY`), fall back to `cwd` itself. Returns `.None` when `cwd`
+/// is absent, empty, or cannot be trusted as symlink-free (such as a failed `physical_path` on
+/// Windows, where `GetCurrentDirectoryW` may retain a junction component).
+priv fn cli_physical_cwd_start(cwd: Option<str>) -> Option<str> needs { std.os.Libc } {
+    let .Some(dir) = cwd else { return .None }
+    if dir == "" { return .None }
+    if (try std.os.physical_path(dir)) is .Ok(phys) { return .Some(phys) }
+    let flavor = std.path.host_flavor()
+    if !(flavor is .Windows) && std.path.is_abs_in(flavor, dir) { .Some(dir.clone()) } else { .None }
+}
+
+priv fn cli_unknown_cwd_refusal(
+    raw_cwd: Option<str>,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
+    let path = if raw_cwd is .Some(c) && c != "" { c.clone() } else { "." }
+    render_workspace_store_error(
+        .Unusable { path, reason: "cannot determine current working directory" },
+        fmt,
+    )
+}
+
+priv fn cli_invocation_boundary_root(
+    mut disk: blood.drive_core.Disk,
+    project_root: Option<str>,
+    launch_dir: str,
+) -> Option<str> needs { std.os.Libc } {
+    if project_root is .Some(root) {
+        return match (try std.os.physical_path(root)) {
+            .Ok(phys) => .Some(
+                query_v2_cwd_root_from(mut disk, phys)
+                    ?? blood.drive_core.pkg_nearest_git_root(mut disk, phys)
+                    ?? phys
+            )
+            .Err(_) => .Some(root.clone())
+        }
+    }
+    if cli_physical_cwd_start(.Some(launch_dir.clone())) is .Some(cwd_start) {
+        return blood.drive_core.pkg_nearest_git_root(mut disk, cwd_start)
+    }
+    .None
+}
+
+priv fn cli_check_cache_path_outside(
+    dir: str,
+    root: Option<str>,
+    scope: blood.drive_core.CheckoutScope,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    if root is .Some(boundary) {
+        if (try blood.drive_core.check_cache_outside_checkout(dir, boundary, scope)) is .Err(err) {
+            return .Some(render_workspace_store_error(err, fmt))
+        }
+    }
+    .None
+}
+
+priv fn cli_invalid_cache_path_refusal(raw: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    render_workspace_store_error(.Unusable { path: raw.clone(), reason: blood.host.INVALID_CACHE_PATH_REASON }, fmt)
+}
+
+priv fn cli_check_one_cache_override(
+    flavor: std.path.PathFlavor,
+    raw: str,
+    root: Option<str>,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    let .Some(clean) = blood.host.cache_override_dir(flavor, raw) else {
+        return .Some(cli_invalid_cache_path_refusal(raw, fmt))
+    }
+    cli_check_cache_path_outside(clean, root, .GitWorktree, fmt)
+}
+
+/// Whether `BLOOD_OBJ_CACHE` holds a non-blank value, including `0`/`off`/`none` opt-outs.
+priv fn obj_cache_explicit() -> bool needs { std.os.Libc } {
+    blood.drive_core.env_text("BLOOD_OBJ_CACHE").trim() != ""
+}
+
+priv fn obj_cache_outside_boundary(
+    dir: str,
+    boundary: str,
+    scope: blood.drive_core.CheckoutScope,
+    label: str,
+) -> bool needs { std.os.Libc } {
+    try {
+        blood.drive_core.check_cache_outside_checkout(dir, boundary, scope)?
+        true
+    } catch {
+        err => {
+            std.os.write_stderr("blood: ignoring $label (${err.message()}); object cache disabled\n")
+            false
+        }
+    }
+}
+
+/// Enclosing project root for `dir`, falling back to the nearest git work tree only under
+/// `.GitWorktree` so a git-tracked home directory keeps its default user cache.
+priv fn cli_checkout_boundary_for(
+    mut disk: blood.drive_core.Disk,
+    dir: str,
+    scope: blood.drive_core.CheckoutScope,
+) -> Option<str> needs { std.os.Libc } {
+    match blood.drive_core.pkg_root_above(mut disk, dir) {
+        .Some(root) => .Some(root)
+        .None => if scope is .GitWorktree { blood.drive_core.pkg_nearest_git_root(mut disk, dir) } else { .None }
+    }
+}
+
+/// Resolves `blood.emit.emit_host_obj_cache_dir()`, returning `None` when the selected directory
+/// lies inside `checkout_root` or the current working directory's enclosing checkout (or enclosing
+/// git work tree for explicit `BLOOD_OBJ_CACHE` and `BLOOD_CACHE_DIR` overrides).
+priv fn guarded_host_obj_cache_dir(checkout_root: Option<str>) -> Option<str> {
+    let .Some(dir) = blood.emit.emit_host_obj_cache_dir() else { return .None }
+    provide { std.os.Libc } {
+        let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+        let is_obj_override = blood.emit.emit_host_obj_cache_select(blood.drive_core.env_text("BLOOD_OBJ_CACHE"), env) is .Override
+        let scope: blood.drive_core.CheckoutScope = if is_obj_override || env.cache_dir != "" { .GitWorktree } else { .Project }
+        let label = if is_obj_override { "BLOOD_OBJ_CACHE" } else { "object cache" }
+        if checkout_root is .Some(root) && !obj_cache_outside_boundary(dir, root, scope, label) { return .None }
+        let .Some(cwd_start) = cli_physical_cwd_start(blood.drive_core.call_cwd()) else {
+            return .None
+        }
+        let disk = blood.drive_core.system_disk()
+        let boundary = cli_checkout_boundary_for(mut disk, cwd_start, scope)
+        if boundary is .Some(root) && !(checkout_root is .Some(cr) && cr == root) && !obj_cache_outside_boundary(dir, root, scope, label) { return .None }
+        .Some(dir)
+    }
+}
+
+priv fn cli_check_cache_dir_override(
+    root: Option<str>,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    cli_check_cache_dir_override_in(root, root, fmt)
+}
+
+priv fn cli_check_cache_dir_override_in(
+    override_root: Option<str>,
+    default_root: Option<str>,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    if env.cache_dir != "" {
+        let .Some(clean) = blood.host.cache_override_dir(env.flavor, env.cache_dir) else {
+            return .Some(cli_invalid_cache_path_refusal(env.cache_dir, fmt))
+        }
+        if cli_check_cache_path_outside(clean, override_root, .GitWorktree, fmt) is .Some(refusal) {
+            return .Some(refusal)
+        }
+        let bin_id = join_cache_subdirs(env.flavor, clean, blood.emit.IDENTITY_CACHE_SUBDIRS)
+        if cli_check_cache_path_outside(bin_id, override_root, .GitWorktree, fmt) is .Some(refusal) {
+            return .Some(refusal)
+        }
+    }
+    let pkg_raw = blood.drive_core.env_text("BLOOD_PKG_CACHE")
+    if pkg_raw != "" {
+        if cli_check_one_cache_override(env.flavor, pkg_raw, override_root, fmt) is .Some(refusal) {
+            return .Some(refusal)
+        }
+    }
+    let obj_raw = blood.drive_core.env_text("BLOOD_OBJ_CACHE")
+    match blood.emit.emit_host_obj_cache_select(obj_raw, env) {
+        .Invalid => .Some(cli_invalid_cache_path_refusal(obj_raw, fmt))
+        .Override(dir) => cli_check_cache_path_outside(dir, override_root, .GitWorktree, fmt)
+        .Default { dir, .. } => if env.cache_dir != "" {
+            cli_check_cache_path_outside(dir, override_root, .GitWorktree, fmt)
+        } else {
+            cli_check_cache_path_outside(dir, default_root, .Project, fmt)
+        }
+        .Disabled => .None
+    }
+}
+
+priv fn cli_cache_candidates_outside(
+    cands: [str],
+    boundaries: [str],
+    scope: blood.drive_core.CheckoutScope,
+) -> bool needs { std.os.Libc } {
+    for boundary in boundaries {
+        for cand in cands {
+            let chk = try blood.drive_core.check_cache_outside_checkout(cand, boundary, scope)
+            if chk is .Err(_) { return false }
+        }
+    }
+    true
+}
+
+/// Resolves the `toolchain` directory holding `k2-tables/` without warning, creating a fallback
+/// directory, or exiting when the cache root or `toolchain` child is absent or unusable. Returns
+/// `""` when the physical `cwd` cannot be determined or when the cache root or
+/// `toolchain/k2-tables` lies inside `checkout_root` (or its enclosing checkout) or the current
+/// working directory's enclosing checkout (`.GitWorktree` for explicit `BLOOD_CACHE_DIR`,
+/// `.Project` for default roots, matching [[guarded_host_obj_cache_dir]]).
+priv fn guarded_std_tables_memo_dir(
+    checkout_root: Option<str>,
+    access: blood.host.CacheAccess,
+) -> str needs { std.os.Libc } {
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    let .Some(base) = env.root() else { return "" }
+    let leaf = blood.drive_core.TOOLCHAIN_CACHE_LEAF
+    if !blood.drive_core.is_cache_dir_usable(base, [leaf.clone()], access) { return "" }
+    let .Some(cwd_start) = cli_physical_cwd_start(blood.drive_core.call_cwd()) else { return "" }
+    let tc_dir = std.path.join_in(env.flavor, base, leaf)
+    let tables_dir = std.path.join_in(env.flavor, tc_dir, K2_TABLES_CACHE_SUBDIR)
+    let scope: blood.drive_core.CheckoutScope =
+        if env.cache_dir != "" { .GitWorktree } else { .Project }
+    let disk = blood.drive_core.system_disk()
+    let boundaries: Vec<str> = []
+    if checkout_root is .Some(root) && root != "" {
+        boundaries.push(root.clone())
+        if (try std.os.physical_path(root)) is .Ok(phys)
+            && cli_checkout_boundary_for(mut disk, phys, scope) is .Some(br)
+            && !boundaries.contains(br)
+        {
+            boundaries.push(br)
+        }
+    }
+    if cli_checkout_boundary_for(mut disk, cwd_start, scope) is .Some(cb)
+        && !boundaries.contains(cb)
+    {
+        boundaries.push(cb)
+    }
+    if !cli_cache_candidates_outside([base, tables_dir], boundaries.view_of(), scope) { return "" }
+    tc_dir
+}
+
+/// Permitted `v1/bin-id` cache access after store preflight succeeds. Explicit `BLOOD_CACHE_DIR`
+/// (including `v1/bin-id`) was already rejected when inside any checked boundary; for a default
+/// `CacheEnv` root (which remains allowed with `--db` when `BLOOD_OBJ_CACHE` is disabled or
+/// overridden), downgrade to `.ReadOnly` when `root` or `<root>/v1/bin-id` fails
+/// `check_cache_outside_checkout(..., .Project)` against any checked boundary, or when the launch
+/// directory could not be established.
+priv fn cli_resolved_identity_access(
+    inv: CliInvocation,
+    cwd_start: Option<str>,
+    boundaries: [str],
+) -> blood.host.CacheAccess needs { std.os.Libc } {
+    if inv.read_only_store || cwd_start is .None { return .ReadOnly }
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    if env.cache_dir != "" { return .ReadWrite }
+    let .Some(root) = env.root() else { return .ReadOnly }
+    let bin_id = join_cache_subdirs(env.flavor, root, blood.emit.IDENTITY_CACHE_SUBDIRS)
+    if cli_cache_candidates_outside([root, bin_id], boundaries, .Project) {
+        .ReadWrite
+    } else {
+        .ReadOnly
+    }
+}
+
+priv fn cli_check_env_db_boundary(
+    db: str,
+    db_from_env: bool,
+    boundary: str,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    if db_from_env {
+        if (try blood.drive_core.check_cache_outside_checkout(db, boundary, .GitWorktree)) is .Err(err) {
+            return .Some(render_workspace_store_error(err, fmt))
+        }
+    }
+    .None
+}
+
+priv fn cli_check_explicit_db_boundary(
+    db: str,
+    db_from_env: bool,
+    boundary: str,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    if cli_check_env_db_boundary(db, db_from_env, boundary, fmt) is .Some(refusal) {
+        return .Some(refusal)
+    }
+    cli_check_cache_dir_override(.Some(boundary.clone()), fmt)
+}
+
+/// Resolves and validates the store path for `inv`, distinguishing explicit `--db`, `BLOOD_DB`,
+/// the implicit user-cache workspace store (`inv.db == ""`), and in-process test callers that pass
+/// a non-empty `default_db` with `db_explicit: false`.
+priv fn cli_resolve_invocation_db(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    access: blood.host.CacheAccess,
+    missing: CliStoreMissing,
+    warn: DotBloodWarn,
+    root_override: Option<str> = .None,
+) -> Result<CliResolvedDb, blood.diag.Rendered> needs { std.os.Libc } {
+    let opened = cli_resolve_invocation_db_with(mut disk, inv, access, missing, warn, root_override, .Unleased)
+    match move opened {
+        .Ok((resolved, lease)) => {
+            release_cli_store_lease(move lease)
+            .Ok(resolved)
+        }
+        .Err(refusal) => .Err(refusal)
+    }
+}
+
+@derive(Copy)
+priv enum CliStoreLease {
+    Unleased
+    Shared
+}
+
+priv fn release_cli_store_lease(
+    move lease: Option<blood.drive_core.WorkspaceStore.Lease>,
+) needs { std.os.Libc } {
+    if move lease is .Some(held) {
+        blood.drive_core.WorkspaceStore.Lease.release(move held)
+    }
+}
+
+/// Like [[cli_resolve_invocation_db]], and also holds a shared lease on an implicit user-cache
+/// workspace store's `.prune.lock` until the caller passes it to [[release_cli_store_lease]].
+priv fn cli_resolve_invocation_db_leased(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    access: blood.host.CacheAccess,
+    missing: CliStoreMissing,
+    warn: DotBloodWarn,
+    root_override: Option<str> = .None,
+) -> Result<(CliResolvedDb, Option<blood.drive_core.WorkspaceStore.Lease>), blood.diag.Rendered> needs { std.os.Libc } {
+    cli_resolve_invocation_db_with(mut disk, inv, access, missing, warn, root_override, .Shared)
+}
+
+priv fn cli_resolve_invocation_db_with(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    access: blood.host.CacheAccess,
+    missing: CliStoreMissing,
+    warn: DotBloodWarn,
+    root_override: Option<str>,
+    lease_mode: CliStoreLease,
+) -> Result<(CliResolvedDb, Option<blood.drive_core.WorkspaceStore.Lease>), blood.diag.Rendered> needs { std.os.Libc } {
+    if inv.slot is .Some && (inv.db_explicit || inv.db != "") {
+        return .Err(cli_slot_db_conflict_refusal(inv.format))
+    }
+    let raw_cwd = blood.drive_core.call_cwd()
+    let launch_dir = if raw_cwd is .Some(c) && c != "" { c.clone() } else { "." }
+    let project_root = cli_invocation_checkout_root(mut disk, inv, root_override, launch_dir)
+    let cwd_start: Option<str> = if disk.is_system() { cli_physical_cwd_start(raw_cwd) } else { .None }
+    let id_boundaries: Vec<str> = []
+    let cwd_default_root: Option<str> = .None
+    let (boundary_root, extra_project_root, cwd_boundary_root): (Option<str>, Option<str>, Option<str>) = if disk.is_system() {
+        let br = cli_invocation_boundary_root(mut disk, project_root, launch_dir)
+        if cli_check_cache_dir_override(br, inv.format) is .Some(refusal) {
+            return .Err(refusal)
+        }
+        if br is .Some(b) { id_boundaries.push(b.clone()) }
+        let extra: Option<str> = if project_root is .Some(pr)
+            && (try std.os.physical_path(pr)) is .Ok(phys_pr)
+            && br != .Some(phys_pr.clone()) {
+            .Some(phys_pr)
+        } else {
+            .None
+        }
+        if extra is .Some(ep) {
+            if cli_check_cache_dir_override(.Some(ep.clone()), inv.format) is .Some(refusal) {
+                return .Err(refusal)
+            }
+            id_boundaries.push(ep.clone())
+        }
+        // When targeting another checkout (`load DIR` or `root_override`), also guard the launch
+        // checkout; restrict default `.Project` checks to a real Blood project so a git-tracked
+        // home directory keeps its default user cache.
+        let cwd_br: Option<str> = if root_override is .Some(_) || inv.cmd is .Load {
+            let .Some(cs) = cwd_start else {
+                return .Err(cli_unknown_cwd_refusal(raw_cwd, inv.format))
+            }
+            let cwd_project = query_v2_cwd_root_from(mut disk, cs)
+            let cb_opt: Option<str> = match cwd_project {
+                .Some(_) => cli_invocation_boundary_root(mut disk, cwd_project, cs)
+                .None => blood.drive_core.pkg_nearest_git_root(mut disk, cs)
+            }
+            if cb_opt is .Some(cb)
+                && br != .Some(cb.clone())
+                && extra != .Some(cb.clone()) {
+                let default_root: Option<str> = if cwd_project is .Some(_) { .Some(cb.clone()) } else { .None }
+                if cli_check_cache_dir_override_in(.Some(cb.clone()), default_root, inv.format) is .Some(refusal) {
+                    return .Err(refusal)
+                }
+                if default_root is .Some(dr) {
+                    id_boundaries.push(dr.clone())
+                    cwd_default_root = .Some(dr.clone())
+                }
+                .Some(cb)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        (br, extra, cwd_br)
+    } else {
+        (.None, .None, .None)
+    }
+    if inv.db_explicit {
+        if disk.is_system() {
+            let db_from_env = !inv.db_from_flag
+            if boundary_root is .Some(root)
+                && cli_check_env_db_boundary(inv.db, db_from_env, root, inv.format) is .Some(refusal) {
+                return .Err(refusal)
+            }
+            if extra_project_root is .Some(pr)
+                && cli_check_env_db_boundary(inv.db, db_from_env, pr, inv.format) is .Some(refusal) {
+                return .Err(refusal)
+            }
+            if cwd_boundary_root is .Some(cb)
+                && cli_check_env_db_boundary(inv.db, db_from_env, cb, inv.format) is .Some(refusal) {
+                return .Err(refusal)
+            }
+            if cli_symlinked_store_refusal(disk, inv.db, inv.format) is .Some(refusal) {
+                return .Err(refusal)
+            }
+            if query_v2_marker_root(mut disk, inv.db, inv.branch, project_root) is .Some(recorded)
+                && !(boundary_root is .Some(br) && br == recorded)
+                && !(extra_project_root is .Some(ep) && ep == recorded) {
+                if cli_check_explicit_db_boundary(inv.db, db_from_env, recorded, inv.format) is .Some(refusal) {
+                    return .Err(refusal)
+                }
+                if !id_boundaries.contains(recorded) { id_boundaries.push(recorded) }
+            }
+            let identity_access = cli_resolved_identity_access(inv, cwd_start, id_boundaries.view_of())
+            return .Ok((CliResolvedDb { db: inv.db.clone(), identity_access }, .None))
+        }
+        if cli_symlinked_store_refusal(disk, inv.db, inv.format) is .Some(refusal) {
+            return .Err(refusal)
+        }
+        return .Ok((CliResolvedDb { db: inv.db.clone() }, .None))
+    }
+    if inv.db == "" {
+        let .Some(root) = project_root else {
+            return match missing {
+                .OptionalEmpty => .Ok((CliResolvedDb { db: "" }, .None))
+                .Require | .AbsentEmpty => .Err(render_no_project(launch_dir, inv.format))
+            }
+        }
+        // Pass the launch checkout as `extra_boundary` so `WorkspaceStore` guards the selected or
+        // fallback root, `v1/{ws,locks,tmp}`, the target slot, and its format directory (including
+        // the post-lock re-check). Default roots use `cwd_default_root` so a manifest-less
+        // git-tracked home directory keeps its default cache.
+        let extra_ws_boundary: Option<str> = if cwd_boundary_root is .Some(cb) {
+            let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+            if env.cache_dir != "" { .Some(cb.clone()) } else { cwd_default_root.clone() }
+        } else {
+            .None
+        }
+        let resolved_ws: Result<(blood.drive_core.WorkspaceStore, Option<blood.drive_core.WorkspaceStore.Lease>), blood.drive_core.WorkspaceStore.Error> = match lease_mode {
+            .Unleased => match (try blood.drive_core.WorkspaceStore.resolve(root, inv.slot, access, .None, boundary_root, extra_ws_boundary)) {
+                .Ok(ws) => .Ok((ws, Option<blood.drive_core.WorkspaceStore.Lease>.None))
+                .Err(err) => .Err(err)
+            }
+            .Shared => try blood.drive_core.WorkspaceStore.resolve_leased(root, inv.slot, access, .None, boundary_root, extra_ws_boundary)
+        }
+        let (store, lease) = match move resolved_ws {
+            .Ok(pair) => move pair
+            .Err(err) => return .Err(render_workspace_store_error(err, inv.format))
+        }
+        if access is .ReadOnly && store.state is .Absent {
+            release_cli_store_lease(move lease)
+            return match missing {
+                .OptionalEmpty | .AbsentEmpty => {
+                    let identity_access = cli_resolved_identity_access(inv, cwd_start, id_boundaries.view_of())
+                    .Ok((CliResolvedDb { db: "", identity_access }, .None))
+                }
+                .Require => {
+                    let message = "no workspace store found for ${std.text.fmt_quoted(root)} (run without --read-only-store to initialize)"
+                    let rendered = match inv.format {
+                        .Tty | .Compact => blood.diag.Rendered { text: "error: $message\n", code: 2 }
+                        .Json => blood.diag.Rendered.json(NoProjectJson { ok: false, error: "no_store", message }, 2)
+                    }
+                    .Err(rendered)
+                }
+            }
+        }
+        let warning: Option<str> = match warn {
+            .Suppress => .None
+            .EmitStderr => {
+                if dot_blood_warning_text(root, inv.format) is .Some(msg) {
+                    std.os.write_stderr("$msg\n")
+                }
+                .None
+            }
+            .Collect => dot_blood_warning_text(root, inv.format)
+        }
+        let identity_access = cli_resolved_identity_access(inv, cwd_start, id_boundaries.view_of())
+        return .Ok((CliResolvedDb { db: store.store_dir, warning, identity_access }, move lease))
+    }
+    if !(missing is .OptionalEmpty) {
+        if cli_no_project_refusal(mut disk, inv.db.clone(), inv.argv.clone(), inv.format, inv.cmd is .Load) is .Some(refusal) {
+            return .Err(refusal)
+        }
+    }
+    if cli_symlinked_store_refusal(disk, inv.db, inv.format) is .Some(refusal) {
+        return .Err(refusal)
+    }
+    let identity_access = cli_resolved_identity_access(inv, cwd_start, id_boundaries.view_of())
+    .Ok((CliResolvedDb { db: inv.db.clone(), identity_access }, .None))
+}
+
+priv fn lsp_resolve_default_db(
+    root: str,
+    slot: Option<str>,
+    cache_root: Option<str>,
+) -> (str, Option<blood.drive_core.WorkspaceStore.Lease>) needs { std.os.Libc } {
+    let opened = try blood.drive_core.WorkspaceStore.resolve_leased(root, slot, .ReadOnly, cache_root)
+    match move opened {
+        .Ok((ws, lease)) => if ws.state is .Existing {
+            (ws.store_dir, move lease)
+        } else {
+            release_cli_store_lease(move lease)
+            ("", .None)
+        }
+        .Err(err) => {
+            std.os.write_stderr("blood lsp: ${err.message()}; using scratch store\n")
+            ("", .None)
+        }
+    }
+}
+
+priv fn lsp_check_env_db(root: str, db: str) -> str needs { std.os.Libc } {
+    match (try blood.drive_core.check_cache_outside_checkout(db, root, .GitWorktree)) {
+        .Ok(_) => db.clone()
+        .Err(err) => {
+            std.os.write_stderr("blood lsp: ${err.message()}; using scratch store\n")
+            ""
+        }
+    }
 }
 
 /// Extract the `<suffix>` from a versioned compiler binary (`<dir>/blood-<suffix>` or
@@ -352,26 +1012,6 @@ priv fn std_store_prefixes(exe_path: str) -> StdStorePrefixes {
     StdStorePrefixes { bin_prefix, share_prefix }
 }
 
-/// Validate a versioned `std-store` directory leaf read from `std-store.current`:
-/// fail-closed on anything outside `std-store-[A-Za-z0-9._-]+` (len `11..=128`),
-/// forbidding `..` and all path separators / drive prefixes.
-pub fn valid_std_store_leaf(leaf: str) -> bool {
-    if leaf.len() < 11u64 || leaf.len() > 128u64 { return false }
-    if !leaf.starts_with("std-store-") { return false }
-    if leaf.contains("..") { return false }
-    for i in 0..leaf.len() {
-        let b = leaf.byte(i)
-        let ok = (b >= 'A' && b <= 'Z')
-            || (b >= 'a' && b <= 'z')
-            || (b >= '0' && b <= '9')
-            || b == '.'
-            || b == '_'
-            || b == '-'
-        if !ok { return false }
-    }
-    true
-}
-
 /// Ordered sealed `std-store` probe candidates for `exe_path`: versioned `std-store-<suffix>`
 /// (beside the binary and under `../share/blood/`) take precedence over generic `std-store`.
 priv fn std_store_candidates(exe_path: str) -> Vec<str> {
@@ -398,121 +1038,10 @@ priv fn std_store_missing_hint(exe_path: Option<str>) -> str {
     "hint: no standard-library store (`std-store`) was found$where_looked. Reinstall Blood from a release archive (which bundles `std-store`), or set `BLOOD_STD_STORE=/path/to/std-store` (or build one from a Blood source checkout with `blood build --std-store DIR`)."
 }
 
-/// Outcome of probing a `std-store` slot or `std-store.current` pointer: separates genuine
-/// absence (`ENOENT`/`ENOTDIR`) from permission/I/O failures (`EACCES`/`EPERM`/etc.) so callers
-/// fail closed instead of silently falling back or reporting "no standard-library store was found".
-priv enum StdStoreProbe {
-    Found { path: str }
-    SameAsLocal
-    Absent
-    Failed { path: str, code: i32 }
-}
-
-@derive(Eq)
-priv enum CurrentPtrRead {
-    Text { value: str }
-    Absent
-    Failed { path: str, code: i32 }
-}
-
-priv const STD_STORE_CURRENT_RETRY_MS: [u64; 5] = [5u64, 15u64, 30u64, 60u64, 120u64]
-
-priv fn std_store_is_absent_errno(code: i32) -> bool {
-    code == std.os.ENOENT || code == std.os.ENOTDIR
-}
-
-/// Windows sharing-violation / access-denied codes that can occur transiently while `install.ps1`
-/// atomically replaces `std-store.current` via `File.Replace`.
-priv fn std_store_is_transient_sharing(target_os: u8, code: i32) -> bool {
-    target_os == 2u8 && (code == std.os.EACCES || code == std.os.EBUSY || code == std.os.EPERM)
-}
-
-priv fn probe_std_store_dir(mut disk: blood.drive_core.Disk, local: str, path: str) -> StdStoreProbe needs { std.os.Libc } {
-    // A K2 sysroot is identified solely by its manifest.
-    let _: () = try {
-        let _ = blood.drive_core.disk_size(mut disk, "$path/$K2_MANIFEST_NAME")?
-    } catch {
-        NotFound {} => return StdStoreProbe.Absent
-        blood.drive_core.IoFailed { path: err_path, code } => {
-            if std_store_is_absent_errno(code) { return StdStoreProbe.Absent }
-            return StdStoreProbe.Failed { path: err_path, code }
-        }
-    }
-    // `sysroot.k2` is reachable; keep `path` if `Fs.resolve` fails (e.g. `EACCES` on a
-    // traverse-only ancestor directory) rather than discarding a working store.
-    let canon = provide { std.sys.SystemFs } { std.sys.Fs.resolve(path) ?? path.clone() }
-    if canon != local { StdStoreProbe.Found { path: canon } } else { StdStoreProbe.SameAsLocal }
-}
-
-priv fn read_std_store_current_once(mut disk: blood.drive_core.Disk, ptr_path: str) -> CurrentPtrRead {
-    let size: u64 = try {
-        blood.drive_core.disk_size(mut disk, ptr_path)?
-    } catch {
-        NotFound {} => return CurrentPtrRead.Absent
-        blood.drive_core.IoFailed { path: err_path, code } => {
-            if std_store_is_absent_errno(code) { return CurrentPtrRead.Absent }
-            return CurrentPtrRead.Failed { path: err_path, code }
-        }
-    }
-    if size == 0u64 || size > 512u64 { return CurrentPtrRead.Absent }
-    let raw: Vec<u8> = try {
-        blood.drive_core.disk_read(mut disk, ptr_path)?
-    } catch {
-        NotFound {} => return CurrentPtrRead.Absent
-        blood.drive_core.IoFailed { path: err_path, code } => {
-            if std_store_is_absent_errno(code) { return CurrentPtrRead.Absent }
-            return CurrentPtrRead.Failed { path: err_path, code }
-        }
-    }
-    let decoded = try { bytes_to_utf8(raw)? } catch { blood.drive_core.Corrupt { .. } => return CurrentPtrRead.Absent }
-    CurrentPtrRead.Text { value: decoded }
-}
-
-priv fn read_std_store_current_with(
-    target_os: u8,
-    read_once: |u64| -> CurrentPtrRead,
-    sleep_ms: |u64| -> (),
-) -> CurrentPtrRead {
-    let max_attempts: u64 = STD_STORE_CURRENT_RETRY_MS.len() + 1u64
-    for attempt in 0u64..max_attempts {
-        match read_once(attempt) {
-            CurrentPtrRead.Text { value } => return CurrentPtrRead.Text { value }
-            CurrentPtrRead.Absent => return CurrentPtrRead.Absent
-            CurrentPtrRead.Failed { path, code } => {
-                if attempt < STD_STORE_CURRENT_RETRY_MS.len() && std_store_is_transient_sharing(target_os, code) {
-                    sleep_ms(STD_STORE_CURRENT_RETRY_MS[attempt])
-                    continue
-                }
-                return CurrentPtrRead.Failed { path, code }
-            }
-        }
-    }
-    CurrentPtrRead.Absent
-}
-
-priv fn read_std_store_current_text(mut disk: blood.drive_core.Disk, ptr_path: str) -> CurrentPtrRead needs { std.os.Libc } {
-    read_std_store_current_with(
-        std.os.target_os(),
-        |_attempt: u64| -> CurrentPtrRead { read_std_store_current_once(mut disk, ptr_path) },
-        |ms: u64| { provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.nanos(ms * 1_000_000u64)) } },
-    )
-}
-
-priv fn probe_std_store_current(mut disk: blood.drive_core.Disk, local: str, base_prefix: str) -> StdStoreProbe needs { std.os.Libc } {
-    let ptr_path = "${base_prefix}std-store.current"
-    let raw = match read_std_store_current_text(mut disk, ptr_path) {
-        CurrentPtrRead.Text { value } => value
-        CurrentPtrRead.Absent => return StdStoreProbe.Absent
-        CurrentPtrRead.Failed { path, code } => return StdStoreProbe.Failed { path, code }
-    }
-    let leaf = raw.trim()
-    if !valid_std_store_leaf(leaf) { return StdStoreProbe.Absent }
-    probe_std_store_dir(mut disk, local, "${base_prefix}$leaf")
-}
-
 /// Resolve the sealed `std-store` for `exe_path` in strict precedence order:
 /// 1. `blood-<suffix>[.exe]` -> `{<bin>,<share>}/std-store-<suffix>`
-/// 2. `{<bin>,<share>}/std-store.current` -> `{<bin>,<share>}/<leaf>` (fail-closed via `valid_std_store_leaf`, target must contain `sysroot.k2`)
+/// 2. `{<bin>,<share>}/std-store.current` -> `{<bin>,<share>}/<leaf>` (validated via
+///    `blood.drive_core.valid_std_store_leaf`, target must contain `sysroot.k2`)
 /// 3. `{<bin>,<share>}/std-store`
 /// Fails closed with `IoFailed` when any probed pointer or store exists with permission/I/O errors
 /// instead of silently falling back. (`BLOOD_STD_STORE` is checked ahead of this in `resolve_std_store`.)
@@ -521,54 +1050,38 @@ pub fn resolve_std_store_for(mut disk: blood.drive_core.Disk, local_db: str, exe
     let exes: Vec<str> = [resolved.clone()]
     if resolved != exe_path { exes.push(exe_path.clone()) }
     let local = provide { std.sys.SystemFs } { std.sys.Fs.resolve(local_db) ?? local_db.clone() }
+    let style = blood.drive_core.host_path_style()
+    let local_opt = Option<str>.Some(local)
+    let roots: Vec<blood.drive_core.StdStoreRoots> = []
 
     // 1. Versioned binary suffix: blood-<suffix>[.exe] -> {<bin>,<share>}/std-store-<suffix>
     for ep in exes {
-        if std_store_exe_suffix(ep) is Option.Some(suffix) {
-            let pref = std_store_prefixes(ep)
-            match probe_std_store_dir(mut disk, local, "${pref.bin_prefix}std-store-$suffix") {
-                StdStoreProbe.Found { path } => return Option.Some(path)
-                StdStoreProbe.Failed { path, code } => fail blood.drive_core.IoFailed { path, code }
-                StdStoreProbe.Absent | StdStoreProbe.SameAsLocal => ()
-            }
-            match probe_std_store_dir(mut disk, local, "${pref.share_prefix}std-store-$suffix") {
-                StdStoreProbe.Found { path } => return Option.Some(path)
-                StdStoreProbe.Failed { path, code } => fail blood.drive_core.IoFailed { path, code }
-                StdStoreProbe.Absent | StdStoreProbe.SameAsLocal => ()
+        let pref = std_store_prefixes(ep)
+        if std_store_exe_suffix(ep) is .Some(suffix) {
+            for base in [pref.bin_prefix.clone(), pref.share_prefix.clone()] {
+                let cand = "${base}std-store-$suffix"
+                let probed = blood.drive_core.probe_std_store_dir(
+                    mut disk, cand, .Follow, style, local_opt,
+                )
+                match probed {
+                    .Found { path } => return .Some(path)
+                    .Failed { path, code } => fail blood.drive_core.IoFailed { path, code }
+                    .Absent | .SameAsLocal => ()
+                }
             }
         }
+        roots.push(blood.drive_core.StdStoreRoots {
+            bin_dir: pref.bin_prefix,
+            share_dir: pref.share_prefix,
+        })
     }
 
-    // 2. Zero-downtime active slot pointer: {<bin>,<share>}/std-store.current -> {<bin>,<share>}/<leaf>
-    for ep in exes {
-        let pref = std_store_prefixes(ep)
-        match probe_std_store_current(mut disk, local, pref.bin_prefix) {
-            StdStoreProbe.Found { path } => return Option.Some(path)
-            StdStoreProbe.Failed { path, code } => fail blood.drive_core.IoFailed { path, code }
-            StdStoreProbe.Absent | StdStoreProbe.SameAsLocal => ()
-        }
-        match probe_std_store_current(mut disk, local, pref.share_prefix) {
-            StdStoreProbe.Found { path } => return Option.Some(path)
-            StdStoreProbe.Failed { path, code } => fail blood.drive_core.IoFailed { path, code }
-            StdStoreProbe.Absent | StdStoreProbe.SameAsLocal => ()
-        }
+    // 2. Active slot pointer (`std-store.current`), then 3. generic `std-store`.
+    match blood.drive_core.probe_std_store_layout(mut disk, roots, .Follow, style, local_opt) {
+        .Found { path } => .Some(path)
+        .Failed { path, code } => fail blood.drive_core.IoFailed { path, code }
+        .Absent | .SameAsLocal => .None
     }
-
-    // 3. Generic fallback: {<bin>,<share>}/std-store
-    for ep in exes {
-        let pref = std_store_prefixes(ep)
-        match probe_std_store_dir(mut disk, local, "${pref.bin_prefix}std-store") {
-            StdStoreProbe.Found { path } => return Option.Some(path)
-            StdStoreProbe.Failed { path, code } => fail blood.drive_core.IoFailed { path, code }
-            StdStoreProbe.Absent | StdStoreProbe.SameAsLocal => ()
-        }
-        match probe_std_store_dir(mut disk, local, "${pref.share_prefix}std-store") {
-            StdStoreProbe.Found { path } => return Option.Some(path)
-            StdStoreProbe.Failed { path, code } => fail blood.drive_core.IoFailed { path, code }
-            StdStoreProbe.Absent | StdStoreProbe.SameAsLocal => ()
-        }
-    }
-    Option.None
 }
 
 /// Resolve `std-store` given an explicit `BLOOD_STD_STORE` env value and executable path.
@@ -582,11 +1095,21 @@ pub fn resolve_std_store_with(mut disk: blood.drive_core.Disk, local_db: str, en
             let trimmed = value.trim()
             if trimmed == "" || blood.drive_core.env_value_disabled(trimmed) { return Option.None }
             let local = provide { std.sys.SystemFs } { std.sys.Fs.resolve(local_db) ?? local_db.clone() }
-            match probe_std_store_dir(mut disk, local, trimmed) {
-                StdStoreProbe.Found { path } => Option.Some(path)
-                StdStoreProbe.SameAsLocal => Option.None
-                StdStoreProbe.Absent => fail blood.drive_core.IoFailed { path: "BLOOD_STD_STORE='$trimmed' (missing K2 manifest $K2_MANIFEST_NAME)", code: std.os.ENOENT }
-                StdStoreProbe.Failed { path, code } => fail blood.drive_core.IoFailed { path: "BLOOD_STD_STORE ($path)", code }
+            let style = blood.drive_core.host_path_style()
+            let probed = blood.drive_core.probe_std_store_dir(
+                mut disk, trimmed, .Follow, style, .Some(local),
+            )
+            match probed {
+                .Found { path } => .Some(path)
+                .SameAsLocal => .None
+                .Absent => fail blood.drive_core.IoFailed {
+                    path: "BLOOD_STD_STORE='$trimmed' (missing K2 manifest $K2_MANIFEST_NAME)",
+                    code: std.os.ENOENT,
+                }
+                .Failed { path, code } => fail blood.drive_core.IoFailed {
+                    path: "BLOOD_STD_STORE ($path)",
+                    code,
+                }
             }
         }
         Option.None => {
@@ -596,10 +1119,51 @@ pub fn resolve_std_store_with(mut disk: blood.drive_core.Disk, local_db: str, en
     }
 }
 
-pub fn resolve_std_store(mut disk: blood.drive_core.Disk, local_db: str) -> Option<str> needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
-    if !disk.is_system() { return Option.None }
-    if blood.drive_core.pkg_root_above(mut disk, ".") is Option.Some(root)
-        && cli_read_text_opt(mut disk, "$root/std/package.blood") is Option.Some { return Option.None }
+priv fn has_std_manifest_at(mut disk: blood.drive_core.Disk, dir: str) -> bool {
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, std.path.join_in(flavor, dir, "std"), "package.blood")
+    cli_read_text_opt(mut disk, path) is .Some
+}
+
+/// Return `checkout_root` (or the enclosing workspace or package root returned by
+/// [[blood.drive_core.pkg_root_above]]) when it carries its own `std/package.blood`. An empty
+/// `checkout_root` probes `"."`, matching `ing_read_checkout`.
+priv fn checkout_local_std_root(
+    mut disk: blood.drive_core.Disk,
+    checkout_root: str,
+    boundary: blood.drive_core.PkgRootBoundary = .Unbounded,
+) -> Option<str> needs { std.os.Libc } {
+    let start = if checkout_root == "" { "." } else { checkout_root }
+    if has_std_manifest_at(mut disk, start) { return .Some(start.clone()) }
+    if blood.drive_core.pkg_root_above(mut disk, start, boundary) is .Some(root)
+        && has_std_manifest_at(mut disk, root)
+    {
+        return .Some(move root)
+    }
+    .None
+}
+
+/// True when `checkout_root` (or the enclosing workspace or package root returned by
+/// [[blood.drive_core.pkg_root_above]]) carries its own `std/package.blood`. An empty
+/// `checkout_root` probes `"."`, matching `ing_read_checkout`.
+priv fn checkout_has_local_std(
+    mut disk: blood.drive_core.Disk,
+    checkout_root: str,
+    boundary: blood.drive_core.PkgRootBoundary = .Unbounded,
+) -> bool needs { std.os.Libc } {
+    checkout_local_std_root(mut disk, checkout_root, boundary) is .Some
+}
+
+/// Resolve the backing `std-store` for `checkout_root`, returning `.None` on non-system disks or
+/// when [[checkout_has_local_std]] finds a local `std/package.blood` (never probing process CWD
+/// unless `checkout_root` itself is empty or relative).
+priv fn resolve_std_store(
+    mut disk: blood.drive_core.Disk,
+    local_db: str,
+    checkout_root: str,
+    boundary: blood.drive_core.PkgRootBoundary = .Unbounded,
+) -> Option<str> needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    if !disk.is_system() || checkout_has_local_std(mut disk, checkout_root, boundary) { return Option.None }
     let env_override = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_STD_STORE") }
     let exe = if env_override is Option.Some { Option<str>.None } else { blood.drive_core.self_image_path() }
     resolve_std_store_with(mut disk, local_db, env_override, exe)?
@@ -620,15 +1184,16 @@ priv enum OutStemMode { Plain, StripRaw, BloodFile }
 /// path-separator strings so a malformed entry can never direct output outside the working directory.
 priv fn cli_build_default_out_stem(entry: str, mode: OutStemMode = .StripRaw) -> Option<str> {
     let trimmed = entry.trim()
-    if trimmed == "" || trimmed == ".blood" || trimmed.contains("/") || trimmed.contains("\\")
+    for ext in blood.host.BLOOD_SOURCE_EXTS { if trimmed == ext { return .None } }
+    if trimmed == "" || trimmed.contains("/") || trimmed.contains("\\")
         || blood.drive_core.path_is_drive_prefix(trimmed)
     {
         return .None
     }
     if mode is .BloodFile {
-        if !trimmed.ends_with(".blood") || trimmed.len() <= 6 { return .None }
-        let stem = trimmed[0..trimmed.len() - 6].trim()
-        return if stem != "" && !stem.contains(".") && new_reserved_win_device(stem) is .None { .Some(stem) } else { .None }
+        let .Some(raw_stem) = blood.host.strip_blood_source_ext(trimmed) else { return .None }
+        let stem = raw_stem.trim()
+        return if stem != "" && !stem.contains(".") && blood.drive_core.win_reserved_device(stem) is .None { .Some(stem) } else { .None }
     }
     let stem_src = if mode is .Plain { trimmed } else { normalize_raw_ident_path(trimmed) }
     let base: str = if stem_src.ends_with(".main") && stem_src.len() > 5 {
@@ -642,7 +1207,7 @@ priv fn cli_build_default_out_stem(entry: str, mode: OutStemMode = .StripRaw) ->
         i = i - 1
         let seg = parts[i].trim()
         if seg != "" && seg != "." && seg != ".." {
-            return if new_reserved_win_device(seg) is .None { .Some(seg) } else { .None }
+            return if blood.drive_core.win_reserved_device(seg) is .None { .Some(seg) } else { .None }
         }
     }
     .None
@@ -735,13 +1300,14 @@ priv fn cli_build_explicit_out(out: str, kind: blood.drive_core.LinkKind, target
 }
 
 /// Fill omitted `entry` (from the nearest enclosing `package.blood`, stopping at `workspace.blood`
-/// or a `.git` boundary) and omitted `out` (derived from the resolved `entry`, `kind`, and
+/// or a `.git` boundary; for `CDylib` and `StaticLib`, defaulting to `Package.name` when `entry` is
+/// absent or blank) and omitted `out` (derived from the resolved `entry`, `kind`, and
 /// `target`) on a `Command.Build`. Refuses `--emit-ir` when `out` is omitted so an IR directory
 /// export never writes to or cleans an implicit path. Trims explicit entries. For Windows COFF
 /// executable builds (not `--emit-ir`), appends `.exe` to an explicit `-o` filename that has no
 /// extension; leaves paths with an extension, other targets/kinds, and non-build commands
 /// untouched.
-priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, launch_dir: str, root: str = "") -> Result<Command, str> needs { std.os.Libc } {
+priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, launch_dir: str, root: str = "", verb: str = "build") -> Result<Command, str> needs { std.os.Libc } {
     let owned = cmd.clone()
     let Command.Build { entry, out, target, bpf_section, bpf_license, dev, symbols, strip_blame, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt } = owned else {
         return Result<Command, str>.Ok { value: cmd.clone() }
@@ -758,7 +1324,7 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
                 let mf_res: Result<blood.drive_core.PackageManifest, str> = try {
                     Result<blood.drive_core.PackageManifest, str>.Ok { value: blood.drive_core.pkg_read_package(mut disk, mf_path)? }
                 } catch {
-                    blood.drive_core.WorkspaceFault.Missing { path } => Result<blood.drive_core.PackageManifest, str>.Err { error: "no package.blood found at $path; pass an entry (`blood build <entry>`) or add `entry: \"<name>.main\"` to package.blood" }
+                    blood.drive_core.WorkspaceFault.Missing { path } => Result<blood.drive_core.PackageManifest, str>.Err { error: "no package.blood found at $path; pass an entry (`blood $verb <entry>`) or add `entry: \"<name>.main\"` to package.blood" }
                     blood.drive_core.WorkspaceFault.Unreadable { path } => Result<blood.drive_core.PackageManifest, str>.Err { error: "cannot read $path" }
                     blood.drive_core.WorkspaceFault.Malformed { path, at } => Result<blood.drive_core.PackageManifest, str>.Err { error: "$path: $at" }
                 }
@@ -767,18 +1333,24 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
                     Result.Err { error } => return Result<Command, str>.Err { error }
                 }
                 let trimmed = mf.entry.trim()
-                if trimmed == "" {
-                    let pkg_name = if mf.name.trim() != "" { mf.name.trim() } else { "app" }
-                    return Result<Command, str>.Err { error: "$mf_path has no `entry:` field; pass an entry (`blood build <entry>`) or add `entry: \"$pkg_name.main\"` to $mf_path" }
+                if trimmed != "" {
+                    trimmed
+                } else {
+                    let name = mf.name.trim()
+                    if blood.drive_core.link_is_library(kind) && name != "" {
+                        name
+                    } else {
+                        let pkg_name = if name != "" { name } else { "app" }
+                        return Result<Command, str>.Err { error: "$mf_path has no `entry:` field; pass an entry (`blood $verb <entry>`) or add `entry: \"$pkg_name.main\"` to $mf_path" }
+                    }
                 }
-                trimmed
             }
             blood.drive_core.EnclosingPkg.WorkspaceOnly { dir } => {
                 let ws_path = cli_manifest_display_path(dir, "workspace.blood")
-                return Result<Command, str>.Err { error: "$ws_path is a workspace root without a package.blood; run `blood build` inside a member package or pass an entry (`blood build <entry>`)" }
+                return Result<Command, str>.Err { error: "$ws_path is a workspace root without a package.blood; run `blood $verb` inside a member package or pass an entry (`blood $verb <entry>`)" }
             }
             blood.drive_core.EnclosingPkg.None => {
-                return Result<Command, str>.Err { error: "no package.blood found; pass an entry (`blood build <entry>`) or add `entry: \"<name>.main\"` to package.blood" }
+                return Result<Command, str>.Err { error: "no package.blood found; pass an entry (`blood $verb <entry>`) or add `entry: \"<name>.main\"` to package.blood" }
             }
         }
     }
@@ -791,8 +1363,7 @@ priv fn cli_resolve_build_cmd(mut disk: blood.drive_core.Disk, cmd: Command, lau
         let base_dir = if root != "" { root } else { launch_dir }
         let is_blood_file = single_seg
             && !blood.drive_core.link_is_library(kind)
-            && resolved_entry != ".blood"
-            && resolved_entry.ends_with(".blood")
+            && blood.host.has_blood_source_ext(resolved_entry)
             && cli_disk_is_regular_file(disk, cli_disk_for_rel(base_dir, resolved_entry))
         let is_member_dir = single_seg
             && blood.drive_core.link_is_library(kind)

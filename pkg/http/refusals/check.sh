@@ -275,6 +275,7 @@ fixture_expect_anchor() {
 ws="$tmp/ws"
 mkdir -p -- "$ws/pkg/http" || exit 1
 copy_tree "$repo/std" "$ws/std" || exit 1
+copy_tree "$repo/pkg/html" "$ws/pkg/html" || exit 1
 copy_tree "$repo/pkg/schedule" "$ws/pkg/schedule" || exit 1
 copy_tree "$repo/pkg/tls" "$ws/pkg/tls" || exit 1
 copy_tree "$repo/pkg/verify" "$ws/pkg/verify" || exit 1
@@ -299,7 +300,7 @@ for entry in "$repo"/pkg/http/*; do
 done
 chmod -- u+w "$ws/pkg/http" 2>/dev/null || true
 
-members='"std", "pkg/schedule", "pkg/tls"'
+members='"std", "pkg/html", "pkg/schedule", "pkg/tls"'
 if [ -f "$repo/pkg/tls/io/package.blood" ]; then
     members="$members, \"pkg/tls/io\""
 fi

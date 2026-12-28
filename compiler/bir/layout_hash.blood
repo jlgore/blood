@@ -26,6 +26,59 @@ pub fn layout_hash_str(key: str) -> LayoutHash {
     layout_hash_bytes(key)
 }
 
+/// Maximum C-ABI nesting depth (records, fixed arrays, or `@repr(transparent)` wrapper layers
+/// around a direct private-`u64` C handle) shared across `bir`, `codegen`, `check`, and `emit`.
+pub const FOREIGN_DEPTH: u32 = 16
+
+/// Whether `s` is a direct `@repr(transparent)` struct whose single field is a private `u64`,
+/// matching `blood.check.foreign_transparent_handle` and `classify_transparent_handle`.
+priv fn is_transparent_u64_row(s: BirStructDef, types: Vec<BirTypeNode>) -> bool {
+    if !(s.repr is .Transparent) || s.fields.len() != 1 { return false }
+    let f = s.fields[0]
+    let fty = f.ty.to_u64()
+    f.private && fty < types.len() && node_has_scalar(types[fty], .U64)
+}
+
+@derive(Copy)
+priv enum HandleFilter { Any, Plain }
+
+@derive(Copy)
+priv enum TransparentHandleStep { Direct, Inner { def: u32 }, Stop }
+
+/// One step of a `@repr(transparent)` C-handle walk, reusing [[is_transparent_u64_row]].
+/// `Plain` rejects `linear` or `interior_mut` structs at every layer for 32-bit C compaction.
+priv fn transparent_handle_step(
+    s: BirStructDef, types: Vec<BirTypeNode>, filter: HandleFilter,
+) -> TransparentHandleStep {
+    if filter is .Plain && (s.linear || s.interior_mut) { return .Stop }
+    if is_transparent_u64_row(s, types) { return .Direct }
+    if !(s.repr is .Transparent) || s.fields.len() != 1 { return .Stop }
+    let fty = s.fields[0].ty.to_u64()
+    if fty >= types.len() { return .Stop }
+    match types[fty] {
+        .Struct { def } => .Inner { def }
+        _ => .Stop
+    }
+}
+
+/// Whether struct `start_def` in `env` compacts to a 4-byte C pointer word inside a `@repr(C)`,
+/// union, or `@repr(C, uN)` enum payload on 32-bit targets ([[compact_c_words]]).
+priv fn is_compact_c_handle_row(env: LayoutEnv, start_def: u32) -> bool {
+    let def = start_def
+    for step in 0..(FOREIGN_DEPTH + 1) {
+        let .Some(s) = env.structs.get_view(def) else { return false }
+        match transparent_handle_step(s, env.types, .Plain) {
+            .Direct => return true
+            .Inner { def: next } => {
+                if step == FOREIGN_DEPTH { return false }
+                def = next
+            }
+            .Stop => return false
+        }
+    }
+    false
+}
+
 /// Structural nominal context for computing canonical `LayoutHash` values (independent of
 /// content `DefHash` and module `def` indices).
 pub struct LayoutEnv {
@@ -47,7 +100,7 @@ priv enum TyMode { Acyclic, SccDfs, SccWl }
 /// shared `Tuple`/`Fn`/`Closure` DAGs stay strictly linear while small wrappers stay inline.
 priv const TY_DIGEST_THRESHOLD: u64 = 128
 
-/// Maximum unique nominal keys flattened directly into a `TyNomsKind.Summary` entry; larger
+/// Maximum unique nominal keys flattened directly into a `CachedTyNoms.Summary` entry; larger
 /// compound types stay as a reduced child list (`NodesCold`/`NodesWarm`) so deep nested chains
 /// avoid quadratic pool blowup, then promote to `Summary` only on repeated full root emits.
 priv const TY_NOM_SUMMARY_CAP: u64 = 128
@@ -59,29 +112,22 @@ priv const TY_NOM_LINEAR_CAP: u64 = 16
 priv const TY_NOM_CHILD_TAG: u64 = 2u64 << 32
 
 @derive(Copy)
-priv enum TyNomsKind {
+priv enum CachedTyNoms {
     /// Reaches an out-of-range type id or a non-nominal `BirTypeNode` cycle.
     Bad,
     /// Deduplicated nominal keys in `ty_nom_pool[off .. off + len]` in left-to-right first-use
     /// order. `len == 0` marks a clean compound type containing no nominals.
-    Summary,
+    Summary { off: u64, len: u64 },
     /// Clean non-empty compound type stored as deduplicated non-empty direct tokens (tags 0/1 for
     /// nominal keys, tag 2 for canonical cached compound child type ids) in left-to-right order.
-    NodesCold,
+    NodesCold { off: u64, len: u64 },
     /// Same representation as `NodesCold`, already emitted once as a full root; the next full root
     /// emit promotes it to `Summary` in amortized linear space relative to the emitted edge list.
-    NodesWarm,
-    /// Single-child alias pointing to the canonical compound type id stored in `off`.
+    NodesWarm { off: u64, len: u64 },
+    /// Single-child alias pointing to the canonical compound type id.
     /// Always path-compressed (one hop to a non-empty `Summary`, `NodesCold`, or `NodesWarm`) so
     /// `seen_ty` deduplication and root promotion share the canonical child's identity.
-    Alias,
-}
-
-@derive(Copy)
-priv struct CachedTyNoms {
-    priv kind: TyNomsKind,
-    priv off: u64,
-    priv len: u64,
+    Alias(u32),
 }
 
 @derive(Copy)
@@ -91,11 +137,9 @@ priv struct ResolvedTyNoms {
 }
 
 @derive(Copy)
-priv struct CachedTy {
-    priv is_digest: bool,
-    priv digest: blood.Hash,
-    priv off: u64,
-    priv len: u64,
+priv enum CachedTy {
+    Digest(blood.Hash),
+    Slice { off: u64, len: u64 },
 }
 
 priv struct NominalEdges {
@@ -222,30 +266,19 @@ priv fn empty_encode_ctx() -> EncodeCtx {
     EncodeCtx { mode: TyMode.Acyclic, cur_key: 0, wl_round: 0, dfs_id: Map.new() }
 }
 
-@inline
-priv fn empty_ty_noms() -> CachedTyNoms { CachedTyNoms { kind: TyNomsKind.Summary, off: 0, len: 0 } }
-
-@inline
-priv fn bad_ty_noms() -> CachedTyNoms { CachedTyNoms { kind: TyNomsKind.Bad, off: 0, len: 0 } }
-
-@inline
-priv fn alias_ty_noms(target: u32) -> CachedTyNoms { CachedTyNoms { kind: TyNomsKind.Alias, off: target.to_u64(), len: 0 } }
-
 /// Follow at most one `Alias` hop and enforce that its target is a non-empty canonical entry.
 /// Returns `None` if an alias is dangling, chained/cyclic, `Bad`, or empty.
 @inline
-@overflow(wrap)
 priv fn unwrap_ty_noms_alias(walk: LayoutWalk, ty: u32, entry: CachedTyNoms) -> Option<ResolvedTyNoms> {
-    if !(entry.kind is TyNomsKind.Alias) {
+    let .Alias(target) = entry else {
         return .Some(ResolvedTyNoms { ty, entry })
     }
-    let target = entry.off.to_u32()
     let .Some(te) = walk.ty_noms.get_view(target) else { return .None }
     let t_entry = te.to_owned()
-    match t_entry.kind {
-        TyNomsKind.Bad | TyNomsKind.Alias => .None
-        TyNomsKind.Summary => if t_entry.len == 0 { .None } else { .Some(ResolvedTyNoms { ty: target, entry: t_entry }) }
-        TyNomsKind.NodesCold | TyNomsKind.NodesWarm => .Some(ResolvedTyNoms { ty: target, entry: t_entry })
+    match t_entry {
+        .Bad | .Alias(_) => .None
+        .Summary { len, .. } => if len == 0 { .None } else { .Some(ResolvedTyNoms { ty: target, entry: t_entry }) }
+        .NodesCold { .. } | .NodesWarm { .. } => .Some(ResolvedTyNoms { ty: target, entry: t_entry })
     }
 }
 
@@ -290,7 +323,8 @@ priv fn clear_frame_tys(mut walk: LayoutWalk) {
 
 priv fn layout_digest_bytes(bytes: [u8], identity: LayoutIdentity) -> blood.Hash {
     let domain = match identity {
-        LayoutIdentity.Structural => "blood.layout.v2"
+        // v3: encode nominal `linear` (`L`) and the 32-bit compact C-handle bit (`H`).
+        .Structural => "blood.layout.v3"
         // v2: export frame went from 13 words to 12 (`EXPORT_FRAME_WORDS`).
         // v3: `BirRepr.Default` tagged enums pack variants at per-variant alignment when total size
         // shrinks (`EnumLayout.packed_variants`).
@@ -300,7 +334,21 @@ priv fn layout_digest_bytes(bytes: [u8], identity: LayoutIdentity) -> blood.Hash
         // Bump with any retained-state layout/frame change.
         // v6: recursive-enum cells are headerless and uniquely owned (no 8 B RC header).
         // v7: `BirRepr.Default` struct fields auto-sort by (effective_align desc, size desc, has_niche desc, source_index asc).
-        LayoutIdentity.StateAbi => "blood.hot_state_abi.v7"
+        // v8: encode nominal `linear` (`L`) and the 32-bit compact C-handle bit (`H`).
+        // v9: compact nested `@repr(transparent)` C-handle wrappers on 32-bit targets (shifts
+        // `@repr(C)` field offsets even when total size and align stay unchanged).
+        // v10: export-frame slots 7 and 9 save RtTls words 44 (TLS_STEPS_RESERVE) and 45
+        // (TLS_CONTRACT_STEPS) for monotonic unwind; heap_allocs and buffer_copies stay monotonic.
+        // v11: 64-bit slices and pair views gain a length-word niche at offset 8
+        // (`SLICE_NICHE_FIRST`), shrinking enums over them (24 -> 16 B) and shifting
+        // `BirRepr.Default` struct field order via `has_niche`.
+        // v12: thin `view T` and `mut T` gain a null-pointer niche at offset 0, shrinking enums
+        // over them (16 -> 8 B on 64-bit, 8 -> 4 B on 32-bit) and shifting `BirRepr.Default`
+        // struct field order via `has_niche`.
+        // v13: non-wrapping high `u64` niches (`str`/`buf` capacity, slice/pair-view length, and
+        // high refined `u64` ranges) allocate unit sentinels downward from the top of the run
+        // (`u64.MAX`, `u64.MAX - 1`, ...) instead of upward from `first`.
+        .StateAbi => "blood.hot_state_abi.v13"
     }
     blood.digest(domain, bytes)
 }

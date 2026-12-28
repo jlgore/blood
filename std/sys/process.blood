@@ -480,8 +480,18 @@ pub fn std.sys.Process.run(cmd: std.sys.Command) -> std.sys.Output from {} needs
     output
 }
 
-/// The machine's process layer. A failure is an `IoError` naming the program or the
-/// `Stream.File` that can't be opened.
+/// The machine's process layer. A failure is an `IoError` naming the program, working directory,
+/// or `Stream.File` that could not be used.
+///
+/// On Windows, `program` resolves under [[std.sys.WhichMode.BinaryOnly]] (only `.exe` and `.com`,
+/// appending `.exe`/`.com` entries from `PATHEXT` or defaulting to both when none are listed, and
+/// searching only fully-qualified `PATH` directories for bare names without implicitly searching
+/// the current directory) so `CreateProcessW` cannot implicitly route batch files through
+/// `cmd.exe`. Naming a `.bat` or `.cmd` file (even if missing) fails with `IoKind.Invalid`, as
+/// does an existing non-binary file named with an explicit path or a dotted bare name when no
+/// permitted candidate matches. Other lookup misses (for example bare `npm` when only `npm.cmd` is
+/// on `PATH`) fail with `IoKind.NotFound`. Run batch files through [[std.sys.shell_command]] or
+/// [[std.sys.Command.win_shell]] instead.
 pub layer std.sys.SystemProcess: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         if cmd.program.len == 0 {
@@ -606,11 +616,28 @@ priv enum StepResult {
     Failed { err: std.sys.IoError },
 }
 
+/// Descriptors reserved beside 2 read-pipe ends per active child: 3 stdio, 1 poller, 1 Linux
+/// cancel-scope eventfd, 2 spawn write ends, 1 /dev/null stdin, and 2 fork-cwd error-pipe ends.
+priv const BATCH_FD_RESERVE: u64 = 10
+
+/// Clamps `width` (at least 1) to the active children that fit inside soft `RLIMIT_NOFILE`.
+priv fn batch_limit_for(width: u64, nofile: u64) -> u64 {
+    let want = if width < 1 { 1 } else { width }
+    let cap = if nofile > BATCH_FD_RESERVE + 1 { (nofile - BATCH_FD_RESERVE) / 2 } else { 1 }
+    if want < cap { want } else { cap }
+}
+
+/// Whether `err` reports per-process or system-wide descriptor exhaustion (`EMFILE`/`ENFILE`).
+priv fn is_fd_exhausted(err: std.sys.IoError) -> bool {
+    err.kind is .Other { code } && (code == std.os.EMFILE || code == std.os.ENFILE)
+}
+
 /// One turn of the bounded-width child window shared by `run_batch` and `run_batch_each`:
-/// refills up to `limit` children (unless `stop_launching`), each leading its own process group
+/// refills up to `limit` children (unless `stop_launching` or `fd_wait`), each in its own group
 /// with signal mask `mask`, polls and drains their pipes, reaps finished children into `results`,
 /// and appends newly reaped indices to `finished` — a command that could not start belongs there
 /// too, with an `Exit.Unknown` slot carrying its `spawn` error, so no window slot goes unreported.
+/// `EMFILE`/`ENFILE` while a child is active defers that slot until a pipe closes or child exits.
 /// A step that answered nothing sleeps, so a window whose children closed both pipes never spins
 /// `waitpid` at 100%: a millisecond while a stream is open or a budget is spent (the kill lands
 /// next step), and once every child closed both, a nap of `idle_us` that doubles up to
@@ -622,6 +649,7 @@ priv fn batch_step(
     launch: |std.sys.Command, std.sys.SigSet| -> Result<std.sys.Child, std.sys.IoError>,
     mask: std.sys.SigSet,
     stop_launching: bool,
+    mut fd_wait: bool,
     mut next: u64,
     mut idle_us: i32,
     mut active: Vec<std.sys.BatchSlot>,
@@ -638,9 +666,10 @@ priv fn batch_step(
     // next queued command launches: a fail-fast callback therefore never pays for a command it
     // asked not to start, which is the one launch order a caller can rely on. A window fault (a
     // poller registration, a descriptor) is the window's, and still abandons it.
+    if active.len() == 0 { fd_wait = false }
     let window_err: Option<std.sys.IoError> = provide { std.os.Libc, std.sys.ProcSys } {
         try {
-            while !stop_launching && active.len() < limit && next < cmds.len() {
+            while !stop_launching && !fd_wait && active.len() < limit && next < cmds.len() {
                 let attempt = launch(cmds[next], mask).clone();
                 match attempt {
                     Result.Ok(child) => {
@@ -655,6 +684,11 @@ priv fn batch_step(
                         ()
                     },
                     Result.Err(error) => {
+                        if is_fd_exhausted(error) && active.len() > 0 {
+                            // Defer until an active child closes a pipe or exits.
+                            fd_wait = true
+                            break
+                        }
                         // Nothing to reap, so the slot is finished here: the window reports it to
                         // `progress` and `on_done` like a reaped child (an `Exit.Unknown` that
                         // did not exit zero). The refill breaks at once, so `batch_window` consults
@@ -695,6 +729,7 @@ priv fn batch_step(
         Option.Some(ns) => ns == 0,
         Option.None => false,
     };
+    let open_before: u64 = open_streams(active)
     let moved: u64 = 0;
     let drain_err: Option<std.sys.IoError> = provide { std.os.Libc } {
         try {
@@ -720,6 +755,9 @@ priv fn batch_step(
         return StepResult.Failed { err: value }
     };
     let open: u64 = open_streams(active)
+    if reaped > 0 || open < open_before || active.len() == 0 {
+        fd_wait = false
+    }
     if moved == 0 && reaped == 0 && (spin || open == 0) {
         let nap_us: i32 = if spin || open > 0 { BATCH_NAP_MIN_US } else { idle_us }
         if !(std.os.target() is .Windows) {
@@ -800,7 +838,13 @@ priv fn batch_window(
     on_done: |std.sys.BatchProgress, std.sys.Output| -> bool,
     launch: |std.sys.Command, std.sys.SigSet| -> Result<std.sys.Child, std.sys.IoError>,
 ) -> Result<Vec<std.sys.BytesOutput>, std.sys.IoError> needs { std.sys.Process } {
-    let limit: u64 = if width < 1 { 1 } else { width };
+    let nofile: u64 = if std.os.target() is .Windows | .Wasm {
+        std.u64.MAX
+    } else {
+        provide { std.os.Libc } { std.os.nofile_soft_limit() }
+    }
+    let limit: u64 = batch_limit_for(width, nofile)
+    let fd_wait: bool = false
     progress.total = cmds.len();
     let blank: std.sys.BytesOutput = std.sys.BytesOutput { status: std.sys.Exit.Unknown, stdout: Vec.new(), stderr: Vec.new() };
     let results: Vec<std.sys.BytesOutput> = Vec.filled<std.sys.BytesOutput>(cmds.len(), blank);
@@ -808,15 +852,20 @@ priv fn batch_window(
     let next: u64 = 0;
     let idle_us: i32 = BATCH_NAP_MIN_US;
     let prior: std.sys.SigSet = provide { std.sys.ProcSys } { hold_signals() };
+    let term_hold = provide { std.sys.ProcSys } { hold_sigterm_latch(prior) }
+    let watch_term = term_hold.owned
     let failed: Option<std.sys.IoError> = try {
         let poller: std.sys.Poller = provide { std.os.Libc } { provide { std.sys.Poll.Live } { std.sys.Poll.open()? } };
         let events: Vec<std.sys.PollEvent> = Vec.new();
         let stepped: Option<std.sys.IoError> = loop {
-            if provide { std.sys.ProcSys } { signal_pending(prior) } {
+            if (watch_term && run_sigterm_pending()) || provide { std.sys.ProcSys } { signal_pending(prior) } {
                 break Option.Some(std.sys.io_of(std.os.EINTR, ""))
             };
             let finished: Vec<u64> = Vec.new();
-            let outcome: StepResult = batch_step(cmds, limit, launch, prior, progress.stopped_early, mut next, mut idle_us, mut active, mut poller, mut events, mut results, mut finished);
+            let outcome: StepResult = batch_step(
+                cmds, limit, launch, prior, progress.stopped_early, mut fd_wait, mut next,
+                mut idle_us, mut active, mut poller, mut events, mut results, mut finished,
+            )
             // Every index this step finished is reported before the step's own answer, so a batch
             // whose commands all failed to start still reaches `progress` and `on_done` before it
             // ends. `on_done`'s stop still stops the next step's launches.
@@ -868,8 +917,37 @@ priv fn batch_window(
         },
         Option.None => Result.Ok(results),
     };
-    provide { std.sys.ProcSys } { release_signals(prior) };
+    let reraise_term = provide { std.sys.ProcSys } {
+        let action = run_sigterm_release_take(move term_hold)
+        release_signals(prior)
+        action
+    }
+    if std.os.linux() {
+        match reraise_term {
+            .Quiet => ()
+            .RaiseSelf => run_sigterm_raise_self()
+            .KillProcess => {
+                let self_pid = std.os.current_pid()
+                if self_pid > 0 && self_pid.to_u64() <= std.sys.PID_MAX {
+                    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(self_pid.to_i32(), std.os.SIGTERM) }
+                }
+            }
+        }
+    }
     answer
+}
+
+/// On Linux, latches process-directed `SIGTERM` while a batch runs so delivery to another thread
+/// whose mask does not block `SIGTERM` (such as an idle runtime worker) still lets each active
+/// `batch_window` kill and reap its child process groups before the final owner re-raises an
+/// unconsumed `SIGTERM`. Returns an unheld guard off Linux (on macOS, XNU `sigprocmask` is
+/// process-wide), when the caller already blocked `SIGTERM` (for example a Linux `SignalWatcher`),
+/// or when an unowned disposition is not `SIG_DFL`. `SIGINT` and `SIGHUP` remain unlatched.
+priv fn hold_sigterm_latch(prior: std.sys.SigSet) -> SigtermHold needs { std.sys.ProcSys } {
+    if !std.os.linux() { return SigtermHold { owned: false } }
+    let term_bit: u64 = 1u64 << (std.os.SIGTERM - 1).to_u64()
+    if (prior.words[0] & term_bit) != 0 { return SigtermHold { owned: false } }
+    run_sigterm_hold_default()
 }
 
 /// Holds `BATCH_GUARD_BITS` back from this thread and answers the mask it had before, which each
@@ -1014,13 +1092,13 @@ pub fn std.sys.run_capture_batch(window: Vec<std.sys.Command>, width: u64) -> Ve
     }
 }
 
-/// One argv word as the `str` the C argv marshal reads: the word's own bytes, byte for byte.
-/// A POSIX argv entry is a byte string, and the marshal (`__blood_argv_copy`) copies one
-/// verbatim, refusing only an embedded NUL, so a name the OS stores as bytes that are not UTF-8
-/// reaches the child as itself. This is the only place a word becomes a `str`, it is private to
-/// this file, and nothing reads the result as text: [[command_of_raw]] and
-/// `env_map_os_words_for` hand it to the spawn/`execve` and the `Command` dies with the window.
-/// Takes raw bytes for the C argv `Vec<str>` bridge.
+/// One argv or `envp` word as the `str` the C argv marshal reads: its own bytes, byte for byte.
+/// A POSIX argv or `envp` entry is a byte string, and the marshal (`__blood_argv_copy`) copies
+/// one verbatim, refusing only an embedded NUL, so non-UTF-8 OS bytes reach the child as-is.
+/// This is the only place a word becomes a `str`, it is private to `std`, and nothing reads the
+/// result as text: [[command_of_raw]], `env_map_os_words_for`, and
+/// `inherited_env_without_profile_stats` hand it straight to spawn/`execve`.
+/// Takes raw bytes for the C argv/`envp` `Vec<str>` bridge.
 priv fn os_word(word: [u8]) -> str = @intrinsic("str_from_utf8_unchecked");
 
 /// Encodes `env`'s validated entries as `KEY=VALUE` OS words (carrying raw non-UTF-8 POSIX bytes
@@ -1326,7 +1404,7 @@ pub fn std.sys.which(prog: str, mode: std.sys.WhichMode) -> Option<str> needs { 
 }
 
 /// Builds a shell command for `script` under `flavor`:
-/// - POSIX: `/bin/sh -c <script>`.
+/// - POSIX: `/bin/sh -c -- <script>`.
 /// - Windows: fully-qualified `%ComSpec%` (falling back to fully-qualified
 ///   `%SystemRoot%\System32\cmd.exe`, else `C:\Windows\System32\cmd.exe`) invoked via
 ///   [[std.sys.Command.win_shell]] (`/d /s /c "<script>"`). Relative `ComSpec`/`SystemRoot`
@@ -1336,6 +1414,7 @@ pub fn std.sys.shell_command_for(flavor: std.path.PathFlavor, script: str) -> st
         std.path.PathFlavor.Posix => {
             let cmd: std.sys.Command = std.sys.command("/bin/sh");
             std.sys.arg(mut cmd, "-c");
+            std.sys.arg(mut cmd, "--")
             std.sys.arg(mut cmd, script);
             cmd
         },

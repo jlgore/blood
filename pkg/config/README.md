@@ -15,11 +15,11 @@ Annotate a struct with `@derive(config.Config)` and decode via `Snapshot.decode<
 
 ## Loader
 
-Build a layered loader by chaining consuming `with_*` methods, for example `Loader.new().with_defaults(pairs).with_dotenv_str(text, ".env").with_toml_str(text, "app.toml").with_override_pairs(overrides)`. Available layers are `with_defaults`, `with_snapshot`, `with_dotenv_file(path, optional: bool = false)`, `with_dotenv_str`, `with_toml_file(path, optional: bool = false)`, `with_toml_str`, `with_env_keys`, `with_env_prefixed`, and `with_override_pairs`. File layers default `optional` to `false` (a missing file records a `Missing` issue) and accept a positional `true` argument (for example `with_dotenv_file(path, true)`) to skip absent files; the free functions `load_dotenv_file(path, optional: bool = false)` and `load_toml_file(path, optional: bool = false)` behave the same way. `Loader.finish(move loader)` returns the merged `Snapshot` or every accumulated issue, and `Loader.decode<C>(move loader)` finishes and decodes into `C`.
+Build a layered loader by chaining consuming `with_*` methods, for example `Loader.new().with_defaults(pairs).with_dotenv_str(text, ".env").with_toml_str(text, "app.toml").with_override_pairs(overrides)`. Available layers are `with_defaults`, `with_snapshot`, `with_dotenv_file(path, optional: bool = false)`, `with_dotenv_str`, `with_toml_file(path, optional: bool = false)`, `with_toml_str`, `with_env_keys`, `with_env_prefixed`, and `with_override_pairs`. File layers default `optional` to `false` (a missing file records a `Missing` issue) and accept a positional `true` argument (for example `with_dotenv_file(path, true)`) to skip absent files; the free functions `load_dotenv_file(path, optional: bool = false)` and `load_toml_file(path, optional: bool = false)` behave the same way. Later layers win on conflicting keys; a TOML array (including `[]`) replaces earlier indexed entries (`<key>.<index>` and `<key>.<index>.*`, where `<index>` is `0` or `[1-9][0-9]*`) instead of merging by index, while single-key layers overwrite only their exact keys. `Loader.finish(move loader)` returns the merged `Snapshot` or every accumulated issue, and `Loader.decode<C>(move loader)` finishes and decodes into `C`.
 
 ## Files
 
-- `dotenv.blood`, `toml_source.blood` — `.env` and TOML source loaders
+- `dotenv/lib.blood`, `toml_source.blood` - `.env` and TOML source loaders
 - `loader.blood`, `snapshot.blood` — layered merge and immutable snapshots
 - `origin.blood`, `error.blood` — provenance tracking and error reporting
 - `derive_config.blood` — `@derive(config.Config)`, `ConfigAttrs`, `Config`, and `Value` decoders

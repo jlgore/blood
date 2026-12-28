@@ -223,7 +223,7 @@ test "patch_page small copies, multi-op program, shift, fill, writable_known, an
     }
 }
 
-test "pager savepoint rollback, release, and retag_slot preserve isolation and error semantics" {
+test "pager savepoint rollback and release preserve isolation and errors" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/w8-sp", numbered_pages(24)?)?
         let p = test_pager("/w8-sp", 24)?
@@ -263,14 +263,6 @@ test "pager savepoint rollback, release, and retag_slot preserve isolation and e
         assert w8_has(mut p, 5, 8, b"TMP5")?
         rollback_to(mut p, s3)?
         assert !w8_has(mut p, 5, 8, b"TMP5")?
-
-        // retag_slot with drop_if_present=false fails Corrupt and leaves `from` intact when `to` exists.
-        let t2 = fetch(mut p, pg(2), .Current, .Seek)?
-        let t3 = fetch(mut p, pg(3), .Current, .Seek)?
-        let stamp = tick(mut p.clock)?
-        assert try { let _ = retag_slot(mut p.pool, t2.tag, t3.tag, stamp, false)?; false } catch { e => e is .Corrupt }
-        assert resident(p.pool, t2.tag) is .Some
-        assert resident(p.pool, t3.tag) is .Some
 
         // Reverting a single dirty page back to its committed bytes makes seal return .None.
         abort(mut p)?
@@ -450,4 +442,302 @@ test "pager concurrent parked reader, WAL commit, VACUUM shrink, and fast_paths 
     if pin_res is .Err(e) { fail e }
     assert connection_int(mut c1, "SELECT SUM(v) FROM u")? == 750
     }
+}
+
+test "SeekBranchHint reuses 3-level interior page, crosses dividers, and guards request overflow" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/seek_branch_hint.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; PRAGMA cache_size=2000; CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT, pad TEXT); CREATE INDEX ix_k ON t(k); BEGIN;")?
+        let ins = db.prepare("INSERT INTO t VALUES(?1, ?2, ?3, '0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789')")?
+        let seeded = try {
+            for i in 1i64..401 {
+                ins.bind(1, .Int(i))?
+                ins.bind(2, .Int(i % 5))?
+                ins.bind(3, .Int(i * 17 - 3))?
+                assert ins.step(mut db)? == .Done
+                ins.reset(mut db)?
+            }
+            true
+        }
+        checked_finish(move ins, mut db)?
+        if seeded is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+
+        // Warm every table leaf and interior page into the pool (v is not in ix_k)
+        // and verify fast_paths 1/0 parity on 2-int and wider indexed lookups.
+        assert connection_int(mut db, "SELECT SUM(v) FROM t")? == 1_362_200
+        db.session.pager.fast_paths = true
+        let fast_int2 = w8_query_str(mut db, "SELECT id, v FROM t WHERE k = 2")?
+        let fast_wide = w8_query_str(mut db, "SELECT id, v, pad FROM t WHERE k = 2")?
+        db.session.pager.fast_paths = false
+        let slow_int2 = w8_query_str(mut db, "SELECT id, v FROM t WHERE k = 2")?
+        let slow_wide = w8_query_str(mut db, "SELECT id, v, pad FROM t WHERE k = 2")?
+        db.session.pager.fast_paths = true
+        assert fast_int2 == slow_int2
+        assert fast_wide == slow_wide
+
+        // Exercise resume_index_int2 directly (via try_resume_range) on the
+        // 3-level table and verify the in-place rb_vals prefetch matches.
+        let rst = db.prepare("SELECT id, v FROM t WHERE k = 2")?
+        let r_ok = try {
+            assert rst.step(mut db)? == .Row
+            assert test_integer(rst, 0)? == 2 && test_integer(rst, 1)? == 2 * 17 - 3
+            assert try_resume_range(mut db, mut rst)
+            assert test_integer(rst, 0)? == 7 && test_integer(rst, 1)? == 7 * 17 - 3
+            let rbl = rst.rb_len.to_u64()
+            assert rbl > 0
+            for j in 0..rbl {
+                let eid = 12 + j.to_i64() * 5
+                assert rst.rb_vals[j * 2] == eid && rst.rb_vals[j * 2 + 1] == eid * 17 - 3
+            }
+            true
+        }
+        checked_finish(move rst, mut db)?
+        if r_ok is .Err(e) { fail e }
+
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(ti) = cat.schema.table_index("t") else { fail Error.Corrupt }
+        let root = cat.trees[cat.tables[ti].primary.raw].root.raw
+
+        // Reset the page memo (keeping pool frames resident) so the first seek
+        // exercises the interior memo-miss path as well as the memo-hit path.
+        memo_reset_all(mut db.session.pager)
+        let gen = memo_gen(mut db.session.pager)
+        assert gen != 0
+        let limit = main_seek_limit(db.session.pager)
+        let rmark = seek_mark(db.session.pager)
+        let .Some((root_slot, root_sl, root_inc)) = seek_resident_slot(mut db.session.pager, root, gen, limit)? else { fail Error.Corrupt }
+        seek_undo(mut db.session.pager, rmark)
+        assert root_sl.header.kind == PAGE_INTERIOR_TABLE
+
+        let branch = SeekBranchHint {}
+        let hit = SeekLeafHit {}
+        let r0 = db.session.pager.requests
+        let s1 = seek_resident_rowid_from_root(mut db.session.pager, root, gen, limit, root_slot, root_inc, root_sl, 1, mut branch, mut hit)
+        let d1 = db.session.pager.requests - r0
+        assert s1 != 0
+        assert branch.depth >= 1
+        assert branch.lo <= 1 && 1 <= branch.hi && branch.hi < 400
+        assert d1 == branch.depth.to_u64() + 2
+        let b1_slot = branch.slot
+        let b1_depth = branch.depth
+        let b1_hi = branch.hi
+        assert db.session.pager.pool.frames[b1_slot.to_u64()] is .Some(bf1) && bf1.heat is .Branch
+
+        // Hit the cached branch at its exact upper divider, cross into the
+        // sibling interior page at b1_hi + 1, reach row 400, and cross back to 1
+        // (now via memo_table_probe), checking span, leaf hit, and request parity.
+        let probes = [b1_hi, b1_hi + 1, 400i64, 1i64]
+        for pi in 0..probes.len() {
+            let key = probes[pi]
+            let rh0 = db.session.pager.requests
+            let sh = seek_resident_rowid_from_root(mut db.session.pager, root, gen, limit, root_slot, root_inc, root_sl, key, mut branch, mut hit)
+            let dh = db.session.pager.requests - rh0
+
+            let fresh_branch = SeekBranchHint {}
+            let fresh_hit = SeekLeafHit {}
+            let rf0 = db.session.pager.requests
+            let sf = seek_resident_rowid_from_root(mut db.session.pager, root, gen, limit, root_slot, root_inc, root_sl, key, mut fresh_branch, mut fresh_hit)
+            let df = db.session.pager.requests - rf0
+
+            assert sh != 0 && sh == sf && dh == df
+            assert hit.slot == fresh_hit.slot && hit.pgno == fresh_hit.pgno && hit.inc == fresh_hit.inc
+            assert hit.lo == fresh_hit.lo && hit.hi == fresh_hit.hi
+            if pi == 0 { assert branch.slot == b1_slot && branch.depth == b1_depth }
+            if pi == 1 { assert branch.slot != b1_slot && branch.lo == b1_hi + 1 }
+            if pi == 3 { assert branch.slot == b1_slot && branch.depth == b1_depth }
+            assert db.session.pager.pool.frames[branch.slot.to_u64()] is .Some(bf) && bf.heat is .Branch
+        }
+
+        // Missing rowid inside the cached leftmost branch interval returns 0 and
+        // seek_undo restores the request counter.
+        let m_miss = seek_mark(db.session.pager)
+        let s_miss = seek_resident_rowid_from_root(mut db.session.pager, root, gen, limit, root_slot, root_inc, root_sl, 0, mut branch, mut hit)
+        assert s_miss == 0
+        seek_undo(mut db.session.pager, m_miss)
+        assert db.session.pager.requests == m_miss.requests
+
+        // Overflow guards on charge_requests near std.u64.MAX.
+        let saved_req = db.session.pager.requests
+        let charge = branch.depth.to_u64() + 1
+        db.session.pager.requests = std.u64.MAX - (charge - 1)
+        let s_ov1 = seek_resident_rowid_from_root(mut db.session.pager, root, gen, limit, root_slot, root_inc, root_sl, 1, mut branch, mut hit)
+        assert s_ov1 == 0 && db.session.pager.requests == std.u64.MAX - (charge - 1)
+
+        db.session.pager.requests = std.u64.MAX - charge
+        let m_ov2 = seek_mark(db.session.pager)
+        let s_ov2 = seek_resident_rowid_from_root(mut db.session.pager, root, gen, limit, root_slot, root_inc, root_sl, 1, mut branch, mut hit)
+        assert s_ov2 == 0 && db.session.pager.requests == std.u64.MAX
+        seek_undo(mut db.session.pager, m_ov2)
+        assert db.session.pager.requests == std.u64.MAX - charge
+
+        let empty_branch = SeekBranchHint {}
+        db.session.pager.requests = std.u64.MAX
+        let s_ov3 = seek_resident_rowid_from_root(mut db.session.pager, root, gen, limit, root_slot, root_inc, root_sl, 1, mut empty_branch, mut hit)
+        assert s_ov3 == 0 && db.session.pager.requests == std.u64.MAX
+        db.session.pager.requests = saved_req
+    }
+}
+
+test "memo_gen reuses and invalidates generations during clean Editing transactions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("memo-edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        for is_wal in [false, true] {
+            let tag = if is_wal { "wal" } else { "main" }
+            let db = Database.open_writer("$dir/$tag.db", dir)?
+            defer Database.close(move db)
+            if is_wal {
+                let _ = db.exec("PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?
+            } else {
+                let _ = db.exec("PRAGMA page_size=512; PRAGMA journal_mode=DELETE;")?
+            }
+            let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);")?
+            if is_wal {
+                assert db.session.pager.snap.base is .Wal
+            } else {
+                assert db.session.pager.snap.base is .Main
+            }
+            assert db.session.pager.phase is .Snapshot
+            let g0 = memo_gen(mut db.session.pager)
+            assert g0 != 0
+
+            // Enter a clean explicit transaction on a writer connection: phase is
+            // Editing with edits.live populated and no private page versions yet.
+            let _ = db.exec("BEGIN;")?
+            assert db.session.pager.phase is .Editing
+            assert db.session.pager.edits.heads.count == 0
+            let .Some(saved_live) = db.session.pager.edits.live else { fail Error.Corrupt }
+            let g1 = memo_gen(mut db.session.pager)
+            assert g1 == g0
+
+            // A changed live visible extent must invalidate and then hit on the new extent.
+            let .Stored(orig_pages) = saved_live.extent else { fail Error.Corrupt }
+            let grown = saved_live
+            grown.extent = .Stored(orig_pages + 1u32)
+            db.session.pager.edits.live = .Some(grown)
+            let g2 = memo_gen(mut db.session.pager)
+            assert g2 != 0
+            assert g2 != g1
+            assert memo_gen(mut db.session.pager) == g2
+
+            db.session.pager.edits.live = .Some(saved_live)
+            let prev = memo_gen(mut db.session.pager)
+            assert prev != 0
+            assert prev != g2
+
+            // Every field compared by memo_key_matches must force a fresh generation on mismatch.
+            db.session.pager.memo.key.snap.raw += 1
+            let gn = memo_gen(mut db.session.pager)
+            assert gn != 0
+            assert gn != prev
+            prev = gn
+
+            db.session.pager.memo.key.main.raw += 1
+            gn = memo_gen(mut db.session.pager)
+            assert gn != 0
+            assert gn != prev
+            prev = gn
+
+            db.session.pager.memo.key.main_bytes += 1
+            gn = memo_gen(mut db.session.pager)
+            assert gn != 0
+            assert gn != prev
+            prev = gn
+
+            db.session.pager.memo.key.extent += 1
+            gn = memo_gen(mut db.session.pager)
+            assert gn != 0
+            assert gn != prev
+            prev = gn
+
+            db.session.pager.memo.key.base = 0
+            gn = memo_gen(mut db.session.pager)
+            assert gn != 0
+            assert gn != prev
+            prev = gn
+
+            if is_wal {
+                db.session.pager.memo.key.log.raw += 1
+                gn = memo_gen(mut db.session.pager)
+                assert gn != 0
+                assert gn != prev
+                prev = gn
+
+                db.session.pager.memo.key.frames += 1
+                gn = memo_gen(mut db.session.pager)
+                assert gn != 0
+                assert gn != prev
+                prev = gn
+
+                db.session.pager.memo.key.pages += 1
+                gn = memo_gen(mut db.session.pager)
+                assert gn != 0
+                assert gn != prev
+                prev = gn
+
+                db.session.pager.memo.key.shared = !db.session.pager.memo.key.shared
+                gn = memo_gen(mut db.session.pager)
+                assert gn != 0
+                assert gn != prev
+            }
+
+            // Editing without edits.live disables the memo.
+            db.session.pager.edits.live = .None
+            assert memo_gen(mut db.session.pager) == 0
+            db.session.pager.edits.live = .Some(saved_live)
+
+            // Once a private page version exists, memo_gen returns 0.
+            let _ = db.exec("INSERT INTO t VALUES(2, 20);")?
+            assert db.session.pager.edits.heads.count > 0
+            assert memo_gen(mut db.session.pager) == 0
+            let _ = db.exec("ROLLBACK;")?
+        }
+    }
+}
+
+test "is_lock_page matches the pending-byte page across page-size boundaries" {
+    let g64 = Geometry { size: MAX_PAGE_SIZE, usable: MAX_PAGE_SIZE }
+    assert !is_lock_page(g64, 0)
+    assert !is_lock_page(g64, 1)
+    assert !is_lock_page(g64, 16384)
+    assert is_lock_page(g64, 16385)
+    assert !is_lock_page(g64, 16386)
+    assert !is_lock_page(g64, MAX_DB_PAGES)
+
+    let g4 = Geometry { size: 4096, usable: 4096 }
+    assert !is_lock_page(g4, 0)
+    assert !is_lock_page(g4, 16384)
+    assert !is_lock_page(g4, 16385)
+    assert !is_lock_page(g4, 262144)
+    assert is_lock_page(g4, 262145)
+    assert !is_lock_page(g4, 262146)
+    assert !is_lock_page(g4, MAX_DB_PAGES)
+
+    let g512 = Geometry { size: MIN_PAGE_SIZE, usable: MIN_PAGE_SIZE }
+    assert !is_lock_page(g512, 0)
+    assert !is_lock_page(g512, 16385)
+    assert !is_lock_page(g512, 2097152)
+    assert is_lock_page(g512, 2097153)
+    assert !is_lock_page(g512, 2097154)
+    assert !is_lock_page(g512, MAX_DB_PAGES)
+
+    let sizes: [u64; 5] = [1024, 2048, 8192, 16384, 32768]
+    for size in sizes {
+        let g = Geometry { size, usable: size }
+        let pending_page = lock_page(g)
+        assert !is_lock_page(g, 0)
+        assert !is_lock_page(g, pending_page - 1)
+        assert is_lock_page(g, pending_page)
+        assert !is_lock_page(g, pending_page + 1)
+        assert !is_lock_page(g, MAX_DB_PAGES)
+    }
+
+    let g0 = Geometry { size: 0, usable: 0 }
+    assert !is_lock_page(g0, 0)
+    assert !is_lock_page(g0, 1)
+    assert !is_lock_page(g0, MAX_DB_PAGES)
 }

@@ -1,502 +1,6 @@
-/// Lazy, checked-only CFG fact index for the UI idiom rules (`rules/ui_idioms.blood`): callee
-/// names, per-argument passing modes, move/mut read spans, and sequence-read spans. Walks
-/// `checked.cfg`, `checked.ops`, `checked.step_cfg`, and nested closures once on
-/// demand, keeping each root CFG's `param_count` unchanged across closure recursion. Also hosts
-/// `lint_cfg_first_call_arg0` for targeted first-call argument-type lookups without reading raw
-/// CFG op rows inside individual rule files.
+/// Shared checked-CFG helpers for lint rules: targeted lookups over checked graphs without
+/// reading raw CFG op rows inside individual rule files.
 namespace blood.lint;
-
-/// Lowered parameter-passing mode for one call argument at a draft expression span.
-@derive(Copy)
-pub enum ArgMode { Read, Mut, Move, Unknown }
-
-/// Whether a checked `Op.Read` or `Op.Bind` at a draft expression span moves its place.
-@derive(Copy)
-pub enum MoveMode { No, Maybe, Yes, Unknown }
-
-priv const CFG_FACTS_STEP_BUDGET: u64 = 1_048_576u64
-
-/// Lazy, checked-only CFG fact index keyed by draft expression id (`u32`).
-/// Absent spans, truncated graphs, and conflicting sites resolve conservatively via
-/// `ArgMode`/`MoveMode`.
-/// Cached facts belong to one immutable `LintSubject`: switching `subject.def_name` or toggling
-/// `subject.checked` presence auto-resets via `lint_cfg_facts_reset`. Reusing an instance after
-/// mutating `subject` while keeping both `def_name` and `checked` presence requires calling
-/// `lint_cfg_facts_reset` or constructing a fresh `LintCfgFacts {}`.
-pub struct LintCfgFacts {
-    priv bound: bool = false
-    priv bound_name: str = ""
-    priv bound_checked: bool = false
-    priv loaded: bool = false
-    priv has_checked: bool = false
-    priv truncated: bool = false
-    priv call_names: Map<u32, str> = Map.new<u32, str>()
-    priv call_len: Map<u32, u32> = Map.new<u32, u32>()
-    priv call_arg_unknown: Set<u32> = Set.new<u32>()
-    priv call_arg_modes: Map<u64, ArgMode> = Map.new<u64, ArgMode>()
-    priv call_non_read_spans: Set<u32> = Set.new<u32>()
-    priv move_yes: Set<u32> = Set.new<u32>()
-    priv move_maybe: Set<u32> = Set.new<u32>()
-    priv move_unknown: Set<u32> = Set.new<u32>()
-    priv mut_spans: Set<u32> = Set.new<u32>()
-    priv seq_read_spans: Set<u32> = Set.new<u32>()
-    priv non_seq_read_spans: Set<u32> = Set.new<u32>()
-    priv open_dot_loaded: bool = false
-    priv open_dot_words: Map<u32, str> = Map.new<u32, str>()
-}
-
-priv fn cfg_facts_join_arg(prev: ArgMode, next: ArgMode) -> ArgMode {
-    match prev {
-        ArgMode.Read => if next is ArgMode.Read { ArgMode.Read } else { ArgMode.Unknown },
-        ArgMode.Mut => if next is ArgMode.Mut { ArgMode.Mut } else { ArgMode.Unknown },
-        ArgMode.Move => if next is ArgMode.Move { ArgMode.Move } else { ArgMode.Unknown },
-        ArgMode.Unknown => ArgMode.Unknown,
-    }
-}
-
-/// Checked-CFG slot name from `subject.env.slot[slot]` -> `subject.env.names[row]` only; no
-/// `presentation.slots` fallback.
-priv fn lint_checked_slot_name_view(subject: LintSubject, slot: u16) -> view str from { subject } {
-    let si = slot.to_u64()
-    if si < subject.env.slot.len() {
-        let row = subject.env.slot[si].to_u64()
-        if subject.env.names.get_view(row) is Option.Some(name) && name.len != 0u64 {
-            return name
-        }
-    }
-    ""
-}
-
-priv fn lint_checked_slot_name(subject: LintSubject, slot: u16) -> str {
-    let v: view str = lint_checked_slot_name_view(subject, slot)
-    if v.len == 0u64 { "" } else { v.to_owned() }
-}
-
-priv fn lint_checked_ty_is_std_vec(subject: LintSubject, types: blood.Types, ty: blood.TyId) -> bool {
-    let ki = blood.Ordinal.index(ty)
-    if ki >= types.nodes.len() { return false }
-    match types.nodes[ki] {
-        blood.TyNode.Named { slot, args } => {
-            if args.len() != 1u64 { return false }
-            let Option.Some(row) = blood.row_at(subject.env, slot) else { return false }
-            let ri = row.to_u64()
-            if ri >= subject.env.sig_count() { return false }
-            match subject.env.sig_view(ri).node {
-                blood.SigNode.Struct { origin, ownership, .. } =>
-                    origin.a == blood.STD_VEC_ORIGIN.a
-                        && origin.b == blood.STD_VEC_ORIGIN.b
-                        && !ownership.is_linear()
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
-
-priv fn cfg_facts_record_call_len(mut facts: LintCfgFacts, sp: u32, n: u64) {
-    if n >= 65536u64 {
-        let _ = facts.call_arg_unknown.insert(sp)
-        facts.call_len.insert(sp, std.u32.MAX)
-        return
-    }
-    let n32 = n.to_u32()
-    match facts.call_len.get_cloned(sp) {
-        Option.Some(prev) => {
-            if prev != n32 {
-                facts.call_len.insert(sp, std.u32.MAX)
-                let _ = facts.call_arg_unknown.insert(sp)
-            }
-        }
-        Option.None => facts.call_len.insert(sp, n32),
-    }
-}
-
-priv fn cfg_facts_record_mode(mut facts: LintCfgFacts, sp: u32, ai: u64, mode: ArgMode) {
-    if ai >= 65536u64 { return }
-    let key = (sp.to_u64() << 16u64) | ai
-    let merged = match facts.call_arg_modes.get_cloned(key) {
-        Option.Some(prev) => cfg_facts_join_arg(prev, mode),
-        Option.None => mode,
-    }
-    facts.call_arg_modes.insert(key, merged)
-}
-
-priv fn cfg_facts_record_use(
-    subject: LintSubject,
-    g: blood.cfg.Cfg,
-    sp: u32,
-    site: blood.cfg.UseId,
-    root_param_count: u64,
-    classify_seq: bool,
-    mut facts: LintCfgFacts,
-) {
-    let ui = blood.Ordinal.index(site)
-    if ui >= g.uses.rows.len() {
-        let _ = facts.move_unknown.insert(sp)
-        let _ = facts.mut_spans.insert(sp)
-        let _ = facts.non_seq_read_spans.insert(sp)
-        return
-    }
-    let us = g.uses.rows[ui]
-    if us.how is blood.cfg.Use.Mut {
-        let _ = facts.mut_spans.insert(sp)
-    } else if us.how is blood.cfg.Use.Move {
-        let pi = blood.Ordinal.index(us.place)
-        // `CfgBuilder.lower_joins` (following-op/terminator span), `cfg_lower_one_min_max` (`call_oi`
-        // span), and `close_gap` (active builder span) emit whole `Root.Temp` `Use.Move` `Op.Read`s;
-        // skip them so join-slot reads do not taint that span.
-        if classify_seq && pi < g.places.rows.len()
-            && g.places.rows[pi].root is blood.cfg.Root.Temp
-            && g.places.rows[pi].steps.len() == 0u64 {
-            return
-        }
-        let _ = facts.move_yes.insert(sp)
-        if classify_seq { let _ = facts.non_seq_read_spans.insert(sp) }
-    } else if us.how is blood.cfg.Use.Value {
-        let pi = blood.Ordinal.index(us.place)
-        if pi < g.places.rows.len() && g.places.rows[pi].root is blood.cfg.Root.Local { local } {
-            let li = blood.Ordinal.index(local)
-            if li < g.locals.rows.len() {
-                // `for_seq` tags its saved handle `LoopSource` and emits element reads under `seq.id`;
-                // those `saved[i]` reads must not pollute the sequence's read spans.
-                if g.locals.rows[li].role is blood.LocalRole.LoopSource { return }
-                // A `Binder.View` root parameter is borrowed read-only and cannot be moved by `Use.Value`.
-                let is_view_param = li < root_param_count
-                    && g.locals.rows[li].binder is blood.Binder.View
-                if is_view_param { return }
-            }
-        }
-        if pi >= g.places.rows.len() {
-            let _ = facts.move_unknown.insert(sp)
-            if classify_seq { let _ = facts.non_seq_read_spans.insert(sp) }
-            return
-        }
-        let ty = g.places.rows[pi].ty
-        if blood.Ordinal.index(ty) >= g.types.nodes.len() {
-            let _ = facts.move_unknown.insert(sp)
-            if classify_seq { let _ = facts.non_seq_read_spans.insert(sp) }
-            return
-        }
-        if blood.check.v_value_may_move(g.types, g, us.place) {
-            let _ = facts.move_maybe.insert(sp)
-            if classify_seq {
-                if id_cfg_ty_is_seq(g.types, ty) || lint_checked_ty_is_std_vec(subject, g.types, ty) {
-                    let _ = facts.seq_read_spans.insert(sp)
-                } else {
-                    let _ = facts.non_seq_read_spans.insert(sp)
-                }
-            }
-        }
-    }
-}
-
-priv fn cfg_facts_collect(
-    subject: LintSubject,
-    g: blood.cfg.Cfg,
-    depth: u64,
-    root_param_count: u64,
-    mut budget: u64,
-    mut facts: LintCfgFacts,
-) {
-    if facts.truncated { return }
-    if depth >= MAX_LINT_DEPTH || budget == 0u64 || g.ops.rows.len() != g.spans.rows.len() {
-        facts.truncated = true
-        return
-    }
-    budget -= 1u64
-    let op_n = g.ops.rows.len()
-    if op_n > budget {
-        facts.truncated = true
-        return
-    }
-    budget -= op_n
-    for oi in 0..op_n {
-        let Option.Some(sp) = g.spans.rows[oi] else { continue }
-        if g.ops.rows[oi] is blood.cfg.Op.Call { callee, args: ca, conventions, .. } {
-            let name: str = match callee {
-                blood.Callee.Slot { slot } => lint_checked_slot_name(subject, slot),
-                _ => "",
-            }
-            let merged: str = if facts.call_names.get_view(sp) is Option.Some(prev) {
-                if prev.len != 0u64 && prev.to_owned() == name { prev.to_owned() } else { "" }
-            } else {
-                name.clone()
-            }
-            facts.call_names.insert(sp, merged)
-            cfg_facts_record_call_len(mut facts, sp, ca.len())
-            let conv_ok = conventions.len() == ca.len() && ca.len() < 65536u64
-            if !conv_ok {
-                let _ = facts.call_arg_unknown.insert(sp)
-                let _ = facts.call_non_read_spans.insert(sp)
-                continue
-            }
-            for ai in 0..conventions.len() {
-                let mode = match conventions[ai] {
-                    blood.Binder.View => ArgMode.Read,
-                    blood.Binder.Mut => ArgMode.Mut,
-                    blood.Binder.Move => ArgMode.Move,
-                }
-                if !(mode is ArgMode.Read) {
-                    let _ = facts.call_non_read_spans.insert(sp)
-                }
-                if ai < 65536u64 {
-                    cfg_facts_record_mode(mut facts, sp, ai, mode)
-                }
-            }
-        } else if g.ops.rows[oi] is blood.cfg.Op.Intrinsic { row, args: ia, .. } {
-            cfg_facts_record_call_len(mut facts, sp, ia.len())
-            let accepted = blood.intrinsics.accepts_id(row, ia.len())
-            if !accepted {
-                let _ = facts.call_arg_unknown.insert(sp)
-                let _ = facts.call_non_read_spans.insert(sp)
-            }
-            if accepted {
-                let spec = blood.intrinsics.row_at(row)
-                for ai in 0..ia.len() {
-                    let by = blood.intrinsics.binder_at(row, ia.len(), ai)
-                    let writes = blood.intrinsics.writes_elements_at(
-                        spec,
-                        blood.intrinsics.operand_at(spec, ia.len(), ai),
-                    )
-                    let mode = if by is blood.Binder.Move {
-                        ArgMode.Move
-                    } else if by is blood.Binder.Mut || writes {
-                        ArgMode.Mut
-                    } else {
-                        ArgMode.Read
-                    }
-                    if ia[ai] is blood.cfg.Arg.Site { site } {
-                        let ui = blood.Ordinal.index(site)
-                        if ui >= g.uses.rows.len() {
-                            mode = ArgMode.Unknown
-                            let _ = facts.call_arg_unknown.insert(sp)
-                        } else {
-                            match g.uses.rows[ui].how {
-                                blood.cfg.Use.Mut => if mode is ArgMode.Read { mode = ArgMode.Mut } else if mode is ArgMode.Move { mode = ArgMode.Unknown },
-                                blood.cfg.Use.Move => if mode is ArgMode.Read { mode = ArgMode.Move } else if mode is ArgMode.Mut { mode = ArgMode.Unknown },
-                                _ => (),
-                            }
-                        }
-                    }
-                    if !(mode is ArgMode.Read) {
-                        let _ = facts.call_non_read_spans.insert(sp)
-                    }
-                    if ai < 65536u64 {
-                        cfg_facts_record_mode(mut facts, sp, ai, mode)
-                    }
-                }
-            }
-        } else if g.ops.rows[oi] is blood.cfg.Op.Read { site } {
-            cfg_facts_record_use(subject, g, sp, site, root_param_count, true, mut facts)
-        } else if g.ops.rows[oi] is blood.cfg.Op.Bind { site, .. } {
-            cfg_facts_record_use(subject, g, sp, site, root_param_count, false, mut facts)
-        }
-    }
-    for ci in 0..g.closures.rows.len() {
-        if facts.truncated { return }
-        cfg_facts_collect(subject, g.closures.rows[ci].body, depth + 1u64, root_param_count, mut budget, mut facts)
-    }
-}
-
-/// Reset all cached CFG and open-dot facts so this instance can be reused on a different or
-/// mutated `LintSubject`.
-pub fn lint_cfg_facts_reset(mut facts: LintCfgFacts) {
-    facts = LintCfgFacts {}
-}
-
-priv fn cfg_facts_sync_subject(subject: LintSubject, mut facts: LintCfgFacts) {
-    let now_checked = subject.checked is Option.Some
-    if facts.bound && (facts.bound_name != subject.def_name || facts.bound_checked != now_checked) {
-        lint_cfg_facts_reset(mut facts)
-    }
-    if !facts.bound {
-        facts.bound = true
-        facts.bound_name = subject.def_name.clone()
-        facts.bound_checked = now_checked
-    }
-}
-
-pub fn lint_cfg_facts_ensure(subject: LintSubject, mut facts: LintCfgFacts) {
-    cfg_facts_sync_subject(subject, mut facts)
-    if facts.loaded { return }
-    facts.loaded = true
-    if subject.checked is Option.None { return }
-    facts.has_checked = true
-    let Option.Some(checked) = subject.checked else { return }
-    let budget = CFG_FACTS_STEP_BUDGET
-    cfg_facts_collect(subject, checked.cfg, 0u64, checked.cfg.header.param_count.to_u64(), mut budget, mut facts)
-    if facts.truncated { return }
-    for op in checked.ops {
-        cfg_facts_collect(subject, op, 0u64, op.header.param_count.to_u64(), mut budget, mut facts)
-        if facts.truncated { return }
-    }
-    if checked.step_cfg is Option.Some(sc) {
-        cfg_facts_collect(subject, sc, 0u64, sc.header.param_count.to_u64(), mut budget, mut facts)
-    }
-}
-
-priv fn lint_cfg_facts_truncated(subject: LintSubject, mut facts: LintCfgFacts) -> bool {
-    lint_cfg_facts_ensure(subject, mut facts)
-    facts.truncated
-}
-
-pub fn lint_cfg_facts_call_name(subject: LintSubject, mut facts: LintCfgFacts, eid: u32) -> str {
-    lint_cfg_facts_ensure(subject, mut facts)
-    if !facts.has_checked || facts.truncated { return "" }
-    if facts.call_names.get_view(eid) is Option.Some(name) && name.len != 0u64 {
-        return name.to_owned()
-    }
-    ""
-}
-
-priv fn cfg_facts_ensure_open_dot_words(subject: LintSubject, mut facts: LintCfgFacts) {
-    cfg_facts_sync_subject(subject, mut facts)
-    if facts.open_dot_loaded { return }
-    facts.open_dot_loaded = true
-    facts.open_dot_words = perf_build_open_dot(subject.open)
-}
-
-priv fn cfg_facts_sig_dot_owner_drop(node: blood.SigNode, word: view str) -> Option<bool> {
-    match node {
-        blood.SigNode.Service | blood.SigNode.Trait | blood.SigNode.Impl | blood.SigNode.Struct | blood.SigNode.Refined => Option<bool>.Some(true),
-        blood.SigNode.Enum { variants, .. } => {
-            let is_var = for v in variants { if word == v.name { break true } } else { false }
-            Option<bool>.Some(!is_var)
-        }
-        blood.SigNode.Const { .. } => Option<bool>.Some(false),
-        _ => Option<bool>.None,
-    }
-}
-
-priv fn cfg_facts_target_dot_owner_drop(subject: LintSubject, target: std.meta.Def, word: view str) -> Option<bool> {
-    if target.id >= subject.def.refs.len() { return Option<bool>.None }
-    match subject.def.refs[target.id] {
-        blood.DefRef.SelfRef => match subject.sig {
-            Option.Some(sig) => cfg_facts_sig_dot_owner_drop(sig.node, word),
-            Option.None => Option<bool>.None,
-        },
-        blood.DefRef.External { slot } => {
-            // `def_slot_env_row_in` resolves draft slot identity against compacted checked `env`.
-            let Option.Some(row) = def_slot_env_row_in(subject.def, subject.env, slot) else { return Option<bool>.None }
-            if row >= subject.env.sig_count() { return Option<bool>.None }
-            cfg_facts_sig_dot_owner_drop(subject.env.sig_view(row).node, word)
-        }
-        _ => Option<bool>.None,
-    }
-}
-
-priv fn cfg_facts_dot_owner_drop_with(
-    subject: LintSubject,
-    mut loaded: bool,
-    mut open_dot: Map<u32, str>,
-    eid: u32,
-) -> Option<bool> {
-    let ci = eid.to_u64()
-    let exprs = subject.def.exprs
-    if ci >= exprs.len() { return Option<bool>.None }
-    let std.meta.ExprNode.Call { callee, has_member, member, args, .. } = exprs[ci] else {
-        return Option<bool>.Some(false)
-    }
-    if has_member || member.len != 0u64 || args.len() == 0u64 { return Option<bool>.Some(false) }
-    if args[0].value.id >= exprs.len() { return Option<bool>.None }
-    let Option.Some(target) = blood.check.dot_owner_call_ref(exprs[ci], exprs) else {
-        return Option<bool>.Some(false)
-    }
-    if callee.id >= subject.def.refs.len() { return Option<bool>.None }
-    if !(subject.def.refs[callee.id] is blood.DefRef.Open) { return Option<bool>.Some(false) }
-    if !loaded {
-        loaded = true
-        open_dot = perf_build_open_dot(subject.open)
-    }
-    let Option.Some(word) = open_dot.get_view(eid) else { return Option<bool>.None }
-    cfg_facts_target_dot_owner_drop(subject, target, word)
-}
-
-priv fn cfg_facts_dot_owner_drop(subject: LintSubject, mut facts: LintCfgFacts, eid: u32) -> Option<bool> {
-    cfg_facts_sync_subject(subject, mut facts)
-    cfg_facts_dot_owner_drop_with(subject, mut facts.open_dot_loaded, mut facts.open_dot_words, eid)
-}
-
-pub fn lint_cfg_facts_arg_mode(
-    subject: LintSubject,
-    mut facts: LintCfgFacts,
-    eid: u32,
-    ai: u64,
-    ast_len: u64,
-) -> ArgMode {
-    lint_cfg_facts_ensure(subject, mut facts)
-    if !facts.has_checked || facts.truncated || facts.call_arg_unknown.contains(eid)
-        || ai >= ast_len || ai >= 65536u64 {
-        return ArgMode.Unknown
-    }
-    let Option.Some(cl) = facts.call_len.get_cloned(eid) else { return ArgMode.Unknown }
-    if cl == std.u32.MAX { return ArgMode.Unknown }
-    let cl64 = cl.to_u64()
-    let ci: u64 = match cfg_facts_dot_owner_drop(subject, mut facts, eid) {
-        Option.Some(true) => {
-            // Static/type owner receiver (`args[0]`) is dropped; require `ast_len == cl64 + 1`
-            // so an appended hidden CFG argument (layer state or default param) cannot cancel it.
-            if ast_len != cl64 + 1u64 || ai == 0u64 { return ArgMode.Unknown }
-            ai - 1u64
-        }
-        Option.Some(false) => {
-            if ast_len != cl64 { return ArgMode.Unknown }
-            ai
-        }
-        Option.None => return ArgMode.Unknown,
-    }
-    if ci >= cl64 || ci >= 65536u64 { return ArgMode.Unknown }
-    match facts.call_arg_modes.get_cloned((eid.to_u64() << 16u64) | ci) {
-        Option.Some(mode) => mode,
-        Option.None => ArgMode.Unknown,
-    }
-}
-
-/// `ai = 0` is the unshifted CFG operand; `ArgMode.Mut` includes element-writing `Binder.View` intrinsics (such as `IntrinsicId.SliceSwap`).
-pub fn lint_cfg_facts_cfg_arg0_mode(subject: LintSubject, mut facts: LintCfgFacts, eid: u32) -> ArgMode {
-    lint_cfg_facts_ensure(subject, mut facts)
-    if !facts.has_checked || facts.truncated || facts.call_arg_unknown.contains(eid) {
-        return ArgMode.Unknown
-    }
-    let Option.Some(cl) = facts.call_len.get_cloned(eid) else { return ArgMode.Unknown }
-    if cl == std.u32.MAX || cl == 0u32 { return ArgMode.Unknown }
-    match facts.call_arg_modes.get_cloned(eid.to_u64() << 16u64) {
-        Option.Some(mode) => mode,
-        Option.None => ArgMode.Unknown,
-    }
-}
-
-pub fn lint_cfg_facts_call_has_non_read(subject: LintSubject, mut facts: LintCfgFacts, eid: u32) -> Option<bool> {
-    lint_cfg_facts_ensure(subject, mut facts)
-    if !facts.has_checked || facts.truncated || facts.call_arg_unknown.contains(eid)
-        || !facts.call_len.contains(eid) {
-        return Option<bool>.None
-    }
-    Option<bool>.Some(facts.call_non_read_spans.contains(eid))
-}
-
-pub fn lint_cfg_facts_move_mode(subject: LintSubject, mut facts: LintCfgFacts, eid: u32) -> MoveMode {
-    lint_cfg_facts_ensure(subject, mut facts)
-    if !facts.has_checked || facts.truncated || facts.move_unknown.contains(eid) {
-        return MoveMode.Unknown
-    }
-    if facts.move_yes.contains(eid) { return MoveMode.Yes }
-    if facts.move_maybe.contains(eid) { return MoveMode.Maybe }
-    MoveMode.No
-}
-
-pub fn lint_cfg_facts_span_is_mut(subject: LintSubject, mut facts: LintCfgFacts, eid: u32) -> bool {
-    lint_cfg_facts_ensure(subject, mut facts)
-    !facts.has_checked || facts.truncated || facts.mut_spans.contains(eid)
-}
-
-pub fn lint_cfg_facts_is_readonly_seq(subject: LintSubject, mut facts: LintCfgFacts, eid: u32) -> bool {
-    lint_cfg_facts_ensure(subject, mut facts)
-    facts.has_checked && !facts.truncated
-        && facts.seq_read_spans.contains(eid)
-        && !facts.non_seq_read_spans.contains(eid)
-        && !facts.mut_spans.contains(eid)
-}
 
 priv fn cfg_facts_visit_call_arg0(
     g: blood.cfg.Cfg,
@@ -516,7 +20,7 @@ priv fn cfg_facts_visit_call_arg0(
         let .Call { args, .. } = g.ops.rows[oi] else { continue }
         if args.len() != arity { continue }
         let _ = seen.insert(sp)
-        visit(g.types, tag, copy_arg_ty(g, args[0]))
+        visit(g.types, tag, g.arg_ty(args[0]))
     }
     for ci in 0..g.closures.rows.len() {
         cfg_facts_visit_call_arg0(g.closures.rows[ci].body, wanted, arity, depth + 1, mut seen, visit)
@@ -526,8 +30,8 @@ priv fn cfg_facts_visit_call_arg0(
 /// Visit the first `Op.Call` of exact `arity` at each span keyed in `wanted` across `checked`
 /// (`cfg`, `ops`, `step_cfg` via `each_checked_cfg`) and nested closures below `MAX_LINT_DEPTH`,
 /// scanning `min(ops, spans)` rows per CFG. Each CFG owns its own `Types` arena, so `visit`
-/// receives `(g.types, tag, copy_arg_ty(g, args[0]))` inline instead of cloning `Types` into
-/// `LintCfgFacts`. A span is marked seen on its first matching-arity call even when `copy_arg_ty`
+/// receives `(g.types, tag, g.arg_ty(args[0]))` inline instead of cloning `Types` into a
+/// side table. A span is marked seen on its first matching-arity call even when `Cfg.arg_ty`
 /// returns `.None`, ignoring non-calls and calls of other arities, and traversal skips remaining
 /// ops once every span in `wanted` is seen. When `arity == 0` (no first argument) or `wanted`
 /// is empty, `visit` is never invoked.
@@ -540,4 +44,41 @@ priv fn lint_cfg_first_call_arg0(
     if arity == 0 { return }
     let seen: Set<u32> = Set.new()
     each_checked_cfg(checked, { g => cfg_facts_visit_call_arg0(g, wanted, arity, 0, mut seen, visit) })
+}
+
+priv fn visit_graph_pattern_roots(
+    g: blood.cfg.Cfg,
+    depth: u64,
+    visit: (blood.Types, u32, blood.TyId) -> (),
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    let op_n = if g.ops.rows.len() < g.spans.rows.len() { g.ops.rows.len() } else { g.spans.rows.len() }
+    for oi in 0..op_n {
+        let .Some(sp) = g.spans.rows[oi] else { continue }
+        let .Fill { dst, .. } = g.ops.rows[oi] else { continue }
+        let pi = blood.Ordinal.index(dst)
+        if pi >= g.places.rows.len() || g.places.rows[pi].steps.len() != 0 { continue }
+        let .Local { local } = g.places.rows[pi].root else { continue }
+        let li = blood.Ordinal.index(local)
+        if li >= g.locals.rows.len() { continue }
+        let row = g.locals.rows[li]
+        if row.role is blood.LocalRole.PatternRoot { exit: .Whole } {
+            visit(g.types, sp, row.ty)
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        visit_graph_pattern_roots(g.closures.rows[ci].body, depth + 1, visit)
+    }
+}
+
+/// Visit each whole-value `PatternRoot` staging `Op.Fill` across `checked` (`cfg`, `ops`,
+/// `step_cfg` via `each_checked_cfg`) and nested closures below `MAX_LINT_DEPTH`, scanning
+/// `min(ops, spans)` rows per graph in order. Only `exit: .Whole` roots are visited so a
+/// consuming `.Apart` binder cannot shadow an outer wildcard match. Each graph owns its own
+/// `Types` arena, so `visit` receives `(g.types, span, local_ty)` inline.
+priv fn visit_pattern_roots(
+    checked: blood.Checked,
+    visit: (blood.Types, u32, blood.TyId) -> (),
+) {
+    each_checked_cfg(checked, { g => visit_graph_pattern_roots(g, 0, visit) })
 }

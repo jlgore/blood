@@ -1,0 +1,953 @@
+/// Structural, role-authentication, confinement, and protocol verifier for `BirOp.Fork`.
+/// Runs after the structural CFG pass populates `BirCfg` defs, reads, and successors;
+/// the ownership pass checks full value moves separately via `fork_consumed_reg`.
+/// `CallHeaders.Optional` defers absent external layouts/headers; `.Required` requires them all.
+namespace blood.prove
+
+priv const FORK_NONE: u32 = std.u32.MAX
+
+/// Shared read-only inputs for one function's fork check; `OwnMemo`/`AbiMemo` stay separate.
+@derive(Copy)
+priv struct ForkCx {
+    priv m: view compiler.BirModule, priv f: view compiler.BirFunction, priv cfg: view BirCfg,
+    priv concrete: bool, priv req: bool,
+}
+
+priv fn fork_collect_rt_targets(m: compiler.BirModule, mut out: Set<u32>) {
+    for rt in m.runtime {
+        if compiler.ForkHelper.from_symbol(rt.name) is .Some { let _ = out.insert(rt.def) }
+    }
+}
+priv fn fork_role_bounds_ok(f: compiler.BirFunction, n_tys: u64) -> bool {
+    if f.fork_role.payload_ty() is .Some(pty) { return pty.to_u64() < n_tys }
+    match f.fork_role { .JobOnce { param } => param.to_u64() < f.params.len(), _ => true }
+}
+priv fn fork_consumed_reg(step: compiler.BirForkOp) -> Option<u32> {
+    match step {
+        .Publish { outcome: .Value { reg }, .. } | .Seal { raw_task: reg, .. } => .Some(reg)
+        _ => .None
+    }
+}
+
+priv fn fk_req(ok: bool, bi: u64, ii: u64, origin: Option<u32>) fails { BirFault } {
+    if !ok { fail struct_fault(bi, ii, .ForkProtocol, origin) }
+}
+priv fn fk_bump(mut v: Vec<u32>, i: u32) { if i.to_u64() < v.len() { v[i.to_u64()] += 1 } }
+priv fn fk_is_conf(c: Vec<u64>, r: u32) -> bool { r.to_u64() < c.len() && c[r.to_u64()] != 0 }
+priv fn fk_sym(n: str) -> compiler.SymbolHash { compiler.symbol_hash(compiler.public_symbol(n)) }
+priv fn fk_ref_sym(m: compiler.BirModule, def: u32, want: compiler.SymbolHash) -> bool {
+    def.to_u64() < m.refs.len() && m.refs[def.to_u64()] is .Callee { sym } && sym == want
+}
+priv fn fk_callee_opt(m: compiler.BirModule, c: Option<u32>) -> bool {
+    let .Some(d) = c else { return true }
+    d.to_u64() < m.refs.len() && compiler.bir_ref_symbol(m.refs[d.to_u64()]) is .Some
+}
+priv fn fk_ru64(m: compiler.BirModule, p: compiler.BirParam) -> bool {
+    p.convention is .Read && own_cd_is_u64(m, p.ty)
+}
+priv fn fk_fu64(m: compiler.BirModule, fd: compiler.BirField, name: str) -> bool {
+    fd.name == name && fd.align == 0 && own_cd_is_u64(m, fd.ty)
+}
+priv fn fk_no_ranges(ranges: Vec<Option<compiler.WrappingRange>>, n: u64) -> bool {
+    ranges.len() == n && ranges.all(|r| r is .None)
+}
+priv fn fk_pure_hdr(f: compiler.BirFunction) -> bool {
+    f.export_name is .None && !f.signal_safe && f.fails is .None
+}
+priv fn fk_ticket(m: compiler.BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Tuple { items } && items.len() == 4
+        && items.all(|t| own_cd_is_u64(m, t))
+}
+priv fn fk_job_ty(m: compiler.BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len()
+        && m.types[ty.to_u64()] is .Closure { params, ret, forwards_fails }
+        && params.len() == 0 && !forwards_fails && own_cd_is_unit(m, ret)
+}
+priv fn fk_plain_load(inst: compiler.BirInst, slot: u32) -> Option<u32> {
+    if inst.op is .LoadPlace { dst, place } && place.root == slot
+        && place.projections.len() == 0 && !(inst.ownership is .Some(.Take)) { .Some(dst) }
+    else { .None }
+}
+
+@derive(Copy)
+priv enum NomKind { Struct, Enum }
+/// Nominal layout lookup in `AbiMemo`. `Absent` passes only when `!req` because pre-pack units
+/// may omit external layout rows until linking; `Invalid` always fails closed.
+@derive(Copy)
+priv enum NomRow { Invalid, Absent, At(u64) }
+priv fn fk_def_row(
+    m: compiler.BirModule, abi: compiler.AbiMemo, def: u32, kind: NomKind,
+) -> NomRow {
+    if !own_cd_is_layout_ref(m, def) { return .Invalid }
+    let (row, lim) = if kind is .Enum { (compiler.memo_enum_row(abi, def), m.enums.len()) }
+        else { (compiler.memo_struct_row(abi, def), m.structs.len()) }
+    let .Some(i) = row else { return .Absent }
+    if i.to_u64() < lim { .At(i.to_u64()) } else { .Invalid }
+}
+priv fn fk_nom_row(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, kind: NomKind) -> NomRow {
+    if ty.to_u64() >= m.types.len() { return .Invalid }
+    let def = match m.types[ty.to_u64()] {
+        .Enum { def } if kind is .Enum => def
+        .Struct { def } if kind is .Struct => def
+        _ => return .Invalid
+    }
+    fk_def_row(m, abi, def, kind)
+}
+priv fn fk_res_var(v: compiler.BirVariantDef, vn: str, fnm: str) -> bool {
+    v.name == vn && v.fields.len() == 1 && v.fields[0].name == fnm && v.fields[0].align == 0
+        && v.field_ranges.len() == 1
+}
+/// Shared `std.Result<T, E>` outcome-box payload shape (also called by `own_cd_result_enum_ok`).
+/// Allows a `WrappingRange` on `Ok`/`Err` because refined integer type arguments carry one.
+priv fn fk_result_ok(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, req: bool) -> bool {
+    let r = fk_nom_row(m, abi, ty, .Enum)
+    let .At(ri) = r else { return r is .Absent && !req }
+    let ed = m.enums[ri]
+    !ed.linear && ed.repr is .Default && ed.align == 0 && ed.group.len() == 0
+        && ed.variants.len() == 2 && fk_res_var(ed.variants[0], "Ok", "value")
+        && fk_res_var(ed.variants[1], "Err", "error")
+}
+/// Shared 16-byte `CancelToken` layout (also called by `own_cd_is_cancel_token`); requires default
+/// repr, zero struct/field alignment, and unconstrained field ranges so both `u64` words stay at
+/// offsets 0 and 8. `fk_token_ok` adds the typed-fork `copy` and `private`-field rules.
+priv fn fk_token_shape_ok(m: compiler.BirModule, sd: compiler.BirStructDef) -> bool {
+    !sd.linear && !sd.interior_mut && sd.repr is .Default && sd.align == 0
+        && sd.fields.len() == 2 && fk_no_ranges(sd.field_ranges, 2)
+        && fk_fu64(m, sd.fields[0], "cancel_addr") && fk_fu64(m, sd.fields[1], "parent_addr")
+}
+priv fn fk_token_ok(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, req: bool) -> bool {
+    let r = fk_nom_row(m, abi, ty, .Struct)
+    let .At(ri) = r else { return r is .Absent && !req }
+    let sd = m.structs[ri]
+    fk_token_shape_ok(m, sd) && sd.copy && sd.fields[0].private && sd.fields[1].private
+}
+priv fn fk_frame_ok(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, req: bool) -> bool {
+    match fk_nom_row(m, abi, ty, .Struct) { .At => true, .Absent => !req, .Invalid => false }
+}
+@derive(Copy)
+priv enum TaskOutcome { AnyEnum, AnyOption, Payload(u32) }
+/// Shared `TaskInner` layout (also called by `own_cd_is_task_inner`).
+priv fn fk_task_inner_ok(
+    m: compiler.BirModule, abi: compiler.AbiMemo, idef: u32, outcome: TaskOutcome, req: bool,
+) -> bool {
+    let ir = fk_def_row(m, abi, idef, .Struct)
+    let .At(iri) = ir else { return ir is .Absent && !req }
+    let isd = m.structs[iri]
+    if isd.linear || isd.interior_mut || !(isd.repr is .Default) || isd.align != 0
+        || isd.fields.len() != 4 || !fk_no_ranges(isd.field_ranges, 4)
+        || !fk_fu64(m, isd.fields[0], "cancel_addr") || !fk_fu64(m, isd.fields[1], "task_id")
+        || !fk_fu64(m, isd.fields[2], "cell") || isd.fields[3].name != "outcome"
+        || isd.fields[3].align != 0 { return false }
+    let oty = isd.fields[3].ty
+    if outcome is .AnyEnum {
+        return oty.to_u64() < m.types.len() && m.types[oty.to_u64()] is .Enum
+    }
+    let er = fk_nom_row(m, abi, oty, .Enum)
+    let .At(eri) = er else { return er is .Absent && !req }
+    let ed = m.enums[eri]
+    if ed.linear || !(ed.repr is .Default) || ed.align != 0 || ed.variants.len() != 2
+        || ed.variants[0].name != "None" || ed.variants[0].fields.len() != 0
+        || ed.variants[1].name != "Some" || ed.variants[1].fields.len() != 1 { return false }
+    let .Payload(pty) = outcome else { return true }
+    compiler.same_bir_ty(m, ed.variants[1].fields[0].ty, pty)
+}
+/// Shared `Task` wrapper layout (also called by `own_cd_is_task`). `fk_task_ok` adds the
+/// typed-fork `private` requirement on `inner`.
+priv fn fk_task_def_ok(
+    m: compiler.BirModule, abi: compiler.AbiMemo, rdef: u32, outcome: TaskOutcome, req: bool,
+) -> bool {
+    let r = fk_def_row(m, abi, rdef, .Struct)
+    let .At(ri) = r else { return r is .Absent && !req }
+    let sd = m.structs[ri]
+    if !sd.linear || sd.copy || sd.interior_mut || !(sd.repr is .Default) || sd.align != 0
+        || sd.fields.len() != 1 || !fk_no_ranges(sd.field_ranges, 1)
+        || sd.fields[0].name != "inner" || sd.fields[0].align != 0 { return false }
+    let in_ty = sd.fields[0].ty
+    in_ty.to_u64() < m.types.len() && m.types[in_ty.to_u64()] is .Struct { def: idef }
+        && fk_task_inner_ok(m, abi, idef, outcome, req)
+}
+priv fn fk_task_ok(
+    m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, outcome: TaskOutcome, req: bool,
+) -> bool {
+    let r = fk_nom_row(m, abi, ty, .Struct)
+    let .At(ri) = r else { return r is .Absent && !req }
+    let sd = m.structs[ri]
+    sd.fields.len() == 1 && sd.fields[0].private && fk_task_def_ok(m, abi, sd.def, outcome, req)
+}
+
+priv fn verify_fork_op_types(
+    m: compiler.BirModule, f: compiler.BirFunction, step: compiler.BirForkOp,
+    abi: compiler.AbiMemo, call_headers: CallHeaders,
+) fails { compiler.InvalidBir } {
+    let req = call_headers is .Required
+    let rs = f.reg_types
+    let ok = match step {
+        .Open { dst, payload_ty, token, cleanup } =>
+            fk_ticket(m, rs[dst.to_u64()]) && fk_result_ok(m, abi, payload_ty, req)
+                && fk_token_ok(m, abi, rs[token.to_u64()], req) && fk_callee_opt(m, cleanup)
+        .Seal { dst, payload_ty, raw_task, ticket } =>
+            fk_result_ok(m, abi, payload_ty, req) && fk_ticket(m, rs[ticket.to_u64()])
+                && fk_task_ok(m, abi, rs[dst.to_u64()], .Payload(payload_ty), req)
+                && fk_task_ok(m, abi, rs[raw_task.to_u64()], .AnyOption, req)
+        .ReadToken { dst, cell } =>
+            own_cd_is_u64(m, rs[cell.to_u64()]) && fk_token_ok(m, abi, rs[dst.to_u64()], req)
+        .Publish { cell, payload_ty, outcome, cleanup } =>
+            own_cd_is_u64(m, rs[cell.to_u64()]) && fk_result_ok(m, abi, payload_ty, req)
+                && match outcome {
+                    .Value { reg } => rs[reg.to_u64()].to_u64() < m.types.len()
+                        && compiler.same_bir_ty(m, rs[reg.to_u64()], payload_ty)
+                        && fk_callee_opt(m, cleanup)
+                    .Interrupted => cleanup is .None
+                }
+        .DropBox { cell, payload_ty } =>
+            own_cd_is_u64(m, rs[cell.to_u64()]) && fk_result_ok(m, abi, payload_ty, req)
+    }
+    req_rule(ok, .ForkProtocol)?
+}
+
+priv fn fk_helper_abi_ok(
+    m: compiler.BirModule, abi: compiler.AbiMemo, h: compiler.BirFunction,
+    kind: compiler.ForkHelper, req: bool,
+) -> bool {
+    if !fk_pure_hdr(h) || h.needs.len() != 0 || h.wired.len() != 0 || compiler.checks_requires(h) {
+        return false
+    }
+    let ps = h.params
+    match kind {
+        .Open => ps.len() == 4 && fk_ru64(m, ps[0]) && fk_ru64(m, ps[1]) && fk_ru64(m, ps[3])
+            && ps[2].convention is .Read && fk_token_ok(m, abi, ps[2].ty, req)
+            && fk_ticket(m, h.return_type)
+        .Handoff => ps.len() == 4 && ps.all(|p| fk_ru64(m, p)) && own_cd_is_unit(m, h.return_type)
+        .Finish => ps.len() == 2 && ps.all(|p| fk_ru64(m, p)) && own_cd_is_u64(m, h.return_type)
+        .Release => ps.len() == 2 && ps.all(|p| fk_ru64(m, p)) && own_cd_is_unit(m, h.return_type)
+    }
+}
+
+@derive(Copy)
+priv enum ForkRtSlot { Absent, Valid { tok_ty: u32 }, Invalid }
+/// Lazily built per-module index of `m.services`, `m.consts` initializers, and `m.runtime` so
+/// restricted-role isolation and helper authentication stay O(1) per verified body on a reused
+/// `OwnMemo`. `rt_role` maps a runtime-bound `def` to `.Some(kind)` iff every `m.runtime` row for
+/// that `def` names `kind.symbol()`, and poisons it to `.None` on any other or conflicting row.
+priv struct ForkRefIndex {
+    priv blocked: Set<u32>,
+    priv rt_role: Map<u32, Option<compiler.ForkHelper>>,
+    priv helpers: [ForkRtSlot; 4],
+}
+priv enum ForkModRefs { Unbuilt, Built(ForkRefIndex) }
+priv fn fk_helper_slot(kind: compiler.ForkHelper) -> u64 {
+    match kind { .Open => 0, .Handoff => 1, .Finish => 2, .Release => 3 }
+}
+priv fn fk_build_mod_refs(m: compiler.BirModule, abi: compiler.AbiMemo) -> ForkRefIndex {
+    let blocked: Set<u32> = Set.new()
+    for (s, imp) in m.services {
+        let _ = blocked.insert(s)
+        let _ = blocked.insert(imp)
+    }
+    for c in m.consts {
+        let _ = blocked.insert(c.init_fn.def)
+        vb_collect_cb_targets(c.init_fn, mut blocked)
+    }
+    let rt_role: Map<u32, Option<compiler.ForkHelper>> = Map.new()
+    let helpers: [ForkRtSlot; 4] = [.Absent, .Absent, .Absent, .Absent]
+    for rt in m.runtime {
+        let kind_opt = compiler.ForkHelper.from_symbol(rt.name)
+        match rt_role.get_cloned(rt.def) {
+            .None => { let _ = rt_role.insert(rt.def, kind_opt) }
+            .Some(prev) if prev != kind_opt => { let _ = rt_role.insert(rt.def, .None) }
+            .Some(_) => ()
+        }
+        let .Some(kind) = kind_opt else { continue }
+        let si = fk_helper_slot(kind)
+        if helpers[si] is .Invalid { continue }
+        let next: ForkRtSlot = match compiler.fn_row(abi.functions, rt.def) {
+            .Some(row) => {
+                let h = m.functions[row].function
+                if fk_ref_sym(m, rt.def, fk_sym(rt.name))
+                    && h.fork_role == (compiler.ForkRole.Helper { kind })
+                    && fk_helper_abi_ok(m, abi, h, kind, true)
+                {
+                    .Valid { tok_ty: if kind is .Open { h.params[2].ty } else { 0u32 } }
+                } else { .Invalid }
+            }
+            .None => .Invalid
+        }
+        helpers[si] = match (helpers[si], next) {
+            (.Absent, v) => v
+            (.Valid { tok_ty: a }, .Valid { tok_ty: b })
+                if !(kind is .Open) || compiler.same_bir_ty(m, a, b) => .Valid { tok_ty: a }
+            _ => .Invalid
+        }
+    }
+    ForkRefIndex { blocked, rt_role, helpers }
+}
+priv fn fk_ensure_refs(m: compiler.BirModule, mut om: OwnMemo) {
+    if om.fork_refs is .Unbuilt { om.fork_refs = .Built(fk_build_mod_refs(m, om.abi)) }
+}
+priv fn fk_rt_ok(
+    m: compiler.BirModule, mut om: OwnMemo, kind: compiler.ForkHelper, tok: Option<u32>,
+) -> bool {
+    fk_ensure_refs(m, mut om)
+    let .Built(idx) = om.fork_refs else { return false }
+    let .Valid { tok_ty } = idx.helpers[fk_helper_slot(kind)] else { return false }
+    match tok { .Some(tt) => compiler.same_bir_ty(m, tok_ty, tt), .None => true }
+}
+
+/// Signature-only role contract shared by `fk_check_header` (for verified bodies) and reference
+/// sites (for unattached `UnitCallee` header stubs, which carry empty `slots`).
+priv fn fk_role_sig_ok(
+    m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, req: bool,
+) -> bool {
+    if !fork_role_bounds_ok(f, m.types.len()) { return false }
+    match f.fork_role {
+        .Unknown => !req
+        .Ordinary => true
+        .Helper { kind } => fk_helper_abi_ok(m, abi, f, kind, req)
+            && (!req || fk_ref_sym(m, f.def, fk_sym(kind.symbol())))
+        .Worker { payload_ty } | .Cleanup { payload_ty } => fk_pure_hdr(f)
+            && !f.always_inline && f.needs.len() == 0 && f.wired.len() == 0
+            && own_cd_is_unit(m, f.return_type) && f.params.len() >= 1 && fk_ru64(m, f.params[0])
+            && fk_result_ok(m, abi, payload_ty, req)
+            && (!(f.fork_role is .Cleanup)
+                || (f.params.len() == 1 && f.call_caps.len() == 0 && !compiler.checks_requires(f)))
+        .Sink => fk_pure_hdr(f) && f.params.len() >= 2 && f.params[0].convention is .Read
+            && fk_frame_ok(m, abi, f.params[0].ty, req) && f.params[1].convention is .Read
+            && fk_job_ty(m, f.params[1].ty)
+            && fk_task_ok(m, abi, f.return_type, .AnyOption, req)
+        .JobOnce { param } => f.params[param.to_u64()].convention is .Read
+            && fk_job_ty(m, f.params[param.to_u64()].ty)
+    }
+}
+/// Buffer-free linear payloads may omit `cleanup`: `Task.cancel` requires `Discard`, linear types
+/// have no user destructors, and `DropBox` is a no-op when `!owns_buf`.
+priv fn fk_cleanup_ok(cx: ForkCx, mut abi: compiler.AbiMemo, pty: u32, cl: Option<u32>) -> bool {
+    match cl {
+        .None => if cx.req { !compiler.owns_buf_or_unknown(cx.m, pty, mut abi) }
+            else { !cx.concrete || !(compiler.owns_buf_status(cx.m, pty, mut abi) is .Yes) }
+        .Some(c) => c != cx.f.def && match compiler.fn_row(abi.functions, c) {
+            .Some(row) => {
+                let cf = cx.m.functions[row].function
+                cf.fork_role is .Cleanup { payload_ty: cp }
+                    && compiler.same_bir_ty(cx.m, cp, pty)
+                    && fk_role_sig_ok(cx.m, abi, cf, cx.req)
+            }
+            .None => !cx.req
+        }
+    }
+}
+priv fn fk_plain_target(m: compiler.BirModule, abi: compiler.AbiMemo, def: u32, req: bool) -> bool {
+    let .Some(row) = compiler.fn_row(abi.functions, def) else { return !req }
+    match m.functions[row].function.fork_role {
+        .Ordinary | .Sink | .JobOnce => true, .Unknown => !req, _ => false
+    }
+}
+
+/// Validates role signature, slot-0 shape, and (under `req`) keeps `Worker`/`Cleanup`/`Helper` out
+/// of the module entry, service bindings, const initializers, and mismatched runtime entries.
+priv fn fk_check_header(cx: ForkCx, mut om: OwnMemo) fails { BirFault } {
+    let req = cx.req
+    let ok = fk_role_sig_ok(cx.m, om.abi, cx.f, req) && match cx.f.fork_role {
+        .Worker | .Cleanup => cx.f.slots.len() >= 1 && cx.f.params[0].slot == 0
+            && cx.f.slots[0].kind is .ParamValue && cx.f.slots[0].ownership is .Ordinary
+            && cx.f.slots[0].ty == cx.f.params[0].ty
+            && (!(cx.f.fork_role is .Cleanup) || cx.f.slots.len() == 1)
+        _ => true
+    }
+    fk_req(ok, 0, 0, .None)?
+    if !req || !(cx.f.fork_role is .Worker | .Cleanup | .Helper) { return () }
+    let self_def = cx.f.def
+    fk_req(!(om.has_entry && cx.m.entry == self_def), 0, 0, .None)?
+    fk_ensure_refs(cx.m, mut om)
+    let .Built(idx) = om.fork_refs else { return () }
+    fk_req(!idx.blocked.contains(self_def), 0, 0, .None)?
+    if idx.rt_role.get_cloned(self_def) is .Some(want) {
+        let rok = cx.f.fork_role is .Helper { kind } && want == .Some(kind)
+        fk_req(rok, 0, 0, .None)?
+    }
+}
+
+/// Exact permitted-use counts proving confined values never escape or alias.
+/// `conf_r`: 0 = unconfined, `u64.MAX` = confined (no single consumer), `g + 1` = consuming inst.
+/// `conf_s`: 0 = unconfined, 1 = read-only param slot (no `changes`), 2 = single spill slot.
+/// In `Worker`/`Cleanup`, slot 0 is checked both ways: every slot-0 use must be an unprojected
+/// non-`Take` load, and every loaded register enters `s0_reg` so only fork ops may read it.
+priv struct ForkUses {
+    reg_reads: Vec<u32>, perm_r: Vec<u32>, conf_r: Vec<u64>,
+    slot_uses: Vec<u32>, slot_drops: Vec<u32>, perm_s: Vec<u32>, conf_s: Vec<u8>,
+    bad_own: Vec<bool>, s0_reg: Vec<bool>,
+}
+priv fn fk_mark_bad_own(own: Option<compiler.OwnershipOp>, mut bad: Vec<bool>) {
+    match own {
+        .Some(.Read { access: .Through { at, .. }, .. } | .Copy { access: .Through { at, .. }, .. }
+            | .Take { access: .Through { at, .. }, .. } | .Fill { access: .Through { at, .. }, .. }
+            | .Replace { access: .Through { at, .. }, .. }
+            | .Drop { access: .Through { at, .. }, .. }) =>
+            if at.root.to_u64() < bad.len() { bad[at.root.to_u64()] = true }
+        .Some(.Drop { access: .Root { at }, .. }) if at.projections.len() != 0 =>
+            if at.root.to_u64() < bad.len() { bad[at.root.to_u64()] = true }
+        _ => ()
+    }
+}
+priv fn fk_collect_uses(f: compiler.BirFunction, cfg: BirCfg, track_s0: bool) -> ForkUses {
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    let su = Vec.filled(ns, 0u32)
+    let u = ForkUses {
+        reg_reads: Vec.filled(nr, 0), perm_r: Vec.filled(nr, 0), conf_r: Vec.filled(nr, 0),
+        slot_uses: [], slot_drops: Vec.filled(ns, 0),
+        perm_s: Vec.filled(ns, 0), conf_s: Vec.filled(ns, 0),
+        bad_own: Vec.filled(ns, false), s0_reg: Vec.filled(if track_s0 { nr } else { 0 }, false),
+    }
+    if track_s0 && ns > 0 { u.conf_s[0] = 1 }
+    let n_reads = cfg.read_off.get(cfg.read_off.len() - 1).to_u64()
+    for ri in 0..n_reads { fk_bump(mut u.reg_reads, cfg.read_regs.get(ri)) }
+    for blk in f.blocks {
+        for inst in blk.insts {
+            compiler.for_each_op_place(inst.op, { p, _ => fk_bump(mut su, p.root) })
+            let _ = compiler.any_op_bare_slot(inst.op, { s =>
+                fk_bump(mut su, s)
+                false
+            })
+            if inst.op is .DropSlot { slot } { fk_bump(mut u.slot_drops, slot) }
+            fk_mark_bad_own(inst.ownership, mut u.bad_own)
+            if track_s0 && fk_plain_load(inst, 0) is .Some(dst) {
+                u.s0_reg[dst.to_u64()] = true
+                u.perm_s[0] += 1
+                u.conf_r[dst.to_u64()] = std.u64.MAX
+            }
+        }
+        if own_term_read(blk.term) is .Some(r) { fk_bump(mut u.reg_reads, r) }
+    }
+    u.slot_uses = move su
+    u
+}
+
+/// Tracks one confined parent value (`ticket`, `cell`, or `raw_task`) across at most one
+/// `Ordinary` `Temp`/`Local` spill slot so lowering may stage it once before the next step.
+@derive(Copy)
+priv struct ForkVal {
+    reg: u32 = FORK_NONE, slot: u32 = FORK_NONE, load: u32 = FORK_NONE, taken: bool = false,
+}
+/// Intra-block parent fork protocol: `Idle -> Open -> Armed -> Spawned -> Idle` (or `.Trap`).
+@derive(Copy)
+priv enum ForkPhase { Idle, Open, Armed, Spawned }
+priv struct ForkSpan {
+    phase: ForkPhase = .Idle, got_cell: bool = false, pty: u32 = 0, job: u32 = FORK_NONE,
+    t: ForkVal = ForkVal {}, c: ForkVal = ForkVal {}, r: ForkVal = ForkVal {},
+}
+priv fn fk_use_r(mut u: ForkUses, r: u32, g: u64) {
+    u.perm_r[r.to_u64()] += 1
+    u.conf_r[r.to_u64()] = g + 1
+}
+priv fn fk_val_has(v: ForkVal, r: u32) -> bool {
+    if v.slot == FORK_NONE { v.reg != FORK_NONE && r == v.reg }
+    else { v.load != FORK_NONE && r == v.load }
+}
+priv fn fk_val_store(mut v: ForkVal, mut u: ForkUses, src: u32, s: u32, g: u64) {
+    if v.slot == FORK_NONE && src == v.reg {
+        fk_use_r(mut u, src, g)
+        u.conf_s[s.to_u64()] = 2
+        u.perm_s[s.to_u64()] += 1
+        v.slot = s
+    }
+}
+priv fn fk_val_load(mut v: ForkVal, mut u: ForkUses, s: u32, dst: u32, taken: bool) {
+    if v.slot != FORK_NONE && s == v.slot && v.load == FORK_NONE {
+        u.perm_s[s.to_u64()] += 1
+        u.conf_r[dst.to_u64()] = std.u64.MAX
+        v.load = dst
+        v.taken = taken
+    }
+}
+
+priv fn fk_span_mem(
+    f: compiler.BirFunction, inst: compiler.BirInst, g: u64, mut sp: ForkSpan, mut u: ForkUses,
+) -> bool {
+    let taken = inst.ownership is .Some(.Take)
+    match inst.op {
+        .StorePlace { place, src } if place.projections.len() == 0
+            && !(inst.ownership is .Some(.Replace)) => {
+            let s = place.root
+            let su = s.to_u64()
+            if su >= f.slots.len() || u.conf_s[su] != 0 || !(f.slots[su].kind is .Temp | .Local)
+                || !(f.slots[su].ownership is .Ordinary) { return true }
+            if !sp.got_cell { fk_val_store(mut sp.t, mut u, src, s, g) }
+            if sp.phase is .Open { fk_val_store(mut sp.c, mut u, src, s, g) }
+            if sp.phase is .Spawned { fk_val_store(mut sp.r, mut u, src, s, g) }
+        }
+        .LoadPlace { dst, place } if place.projections.len() == 0 => {
+            if place.root == sp.t.slot && taken && !sp.got_cell { return false }
+            fk_val_load(mut sp.t, mut u, place.root, dst, taken)
+            if sp.phase is .Open { fk_val_load(mut sp.c, mut u, place.root, dst, taken) }
+            if sp.phase is .Spawned { fk_val_load(mut sp.r, mut u, place.root, dst, taken) }
+        }
+        .LoadPlace { dst, place } if place.projections.len() == 1
+            && place.projections[0] is .Field { field_idx: 0, .. } && !taken
+            && sp.phase is .Open && !sp.got_cell && place.root == sp.t.slot => {
+            u.perm_s[place.root.to_u64()] += 1
+            u.conf_r[dst.to_u64()] = std.u64.MAX
+            sp.c.reg = dst
+            sp.got_cell = true
+        }
+        .TakeSlot { dst, slot } => {
+            if sp.got_cell { fk_val_load(mut sp.t, mut u, slot, dst, true) }
+            if sp.phase is .Spawned { fk_val_load(mut sp.r, mut u, slot, dst, true) }
+        }
+        .ExtractField { dst, base, field_idx: 0, .. } if sp.phase is .Open && !sp.got_cell
+            && fk_val_has(sp.t, base) && (sp.t.slot == FORK_NONE || !sp.t.taken) => {
+            if sp.t.slot == FORK_NONE { u.perm_r[base.to_u64()] += 1 }
+            else {
+                fk_use_r(mut u, base, g)
+                sp.t.load = FORK_NONE
+            }
+            u.conf_r[dst.to_u64()] = std.u64.MAX
+            sp.c.reg = dst
+            sp.got_cell = true
+        }
+        _ => ()
+    }
+    true
+}
+priv fn fk_span_arm(
+    cx: ForkCx, abi: compiler.AbiMemo, op: compiler.BirOp, g: u64,
+    mut sp: ForkSpan, mut u: ForkUses,
+) -> bool {
+    let .MakeStackFn { dst, code, captures: caps } = op else { return false }
+    let row = compiler.fn_row(abi.functions, code)
+    let is_w = row is .Some(ri) && cx.m.functions[ri].function.fork_role is .Worker
+    let hit = sp.phase is .Open && sp.got_cell && caps.len() >= 1 && match caps[0] {
+        .ByValue { reg, convention: .Read } => fk_val_has(sp.c, reg)
+        .ByPlace { place, convention: .Read } => sp.c.slot != FORK_NONE
+            && sp.c.load == FORK_NONE && place.root == sp.c.slot && place.projections.len() == 0
+        _ => false
+    }
+    if !is_w && !hit { return true }
+    let rok = hit && code != cx.f.def && match row {
+        .Some(ri) => {
+            let wf = cx.m.functions[ri].function
+            wf.fork_role is .Worker { payload_ty: wp } && compiler.same_bir_ty(cx.m, wp, sp.pty)
+                && fk_role_sig_ok(cx.m, abi, wf, cx.req)
+        }
+        .None => !cx.req
+    }
+    if !rok { return false }
+    if caps[0] is .ByValue { reg, .. } {
+        fk_use_r(mut u, reg, g)
+        sp.c.load = FORK_NONE
+    } else { u.perm_s[sp.c.slot.to_u64()] += 1 }
+    u.conf_r[dst.to_u64()] = std.u64.MAX
+    sp.job = dst
+    sp.phase = .Armed
+    true
+}
+priv fn fk_span_spawn(
+    cx: ForkCx, abi: compiler.AbiMemo, op: compiler.BirOp, g: u64,
+    mut sp: ForkSpan, mut u: ForkUses,
+) -> bool {
+    let .Call { dst, callee, args } = op else { return false }
+    if !(sp.phase is .Armed) || args.len() < 2 { return true }
+    let .ByValue { reg, convention: .Read } = args[1] else { return true }
+    if reg != sp.job { return true }
+    let a0 = match args[0] {
+        .ByValue { reg: r, convention: .Read } => cx.f.reg_types[r.to_u64()]
+        .ByPlace { place, convention: .Read } => compiler.place_ty(cx.f, place)
+        _ => return false
+    }
+    let ok = callee != cx.f.def && fk_frame_ok(cx.m, abi, a0, cx.req)
+        && match compiler.fn_row(abi.functions, callee) {
+            .Some(ri) => {
+                let sf = cx.m.functions[ri].function
+                sf.fork_role is .Sink && fk_role_sig_ok(cx.m, abi, sf, cx.req)
+                    && compiler.same_bir_ty(cx.m, a0, sf.params[0].ty)
+            }
+            .None => !cx.req
+        }
+    if !ok { return false }
+    fk_use_r(mut u, reg, g)
+    u.conf_r[dst.to_u64()] = std.u64.MAX
+    sp.r.reg = dst
+    sp.phase = .Spawned
+    true
+}
+priv fn fk_span_fork(
+    cx: ForkCx, step: compiler.BirForkOp, mut om: OwnMemo, g: u64,
+    mut sp: ForkSpan, mut u: ForkUses,
+) -> bool {
+    match step {
+        .Open { dst, payload_ty, token, cleanup } => {
+            let tok_ty = cx.f.reg_types[token.to_u64()]
+            if !(sp.phase is .Idle) || cx.f.fork_role is .Cleanup | .Helper
+                || !fk_cleanup_ok(cx, mut om.abi, payload_ty, cleanup)
+                || (cx.req && !fk_rt_ok(cx.m, mut om, .Open, .Some(tok_ty))) { return false }
+            u.conf_r[dst.to_u64()] = std.u64.MAX
+            sp = ForkSpan { phase: .Open, pty: payload_ty, t: ForkVal { reg: dst } }
+            true
+        }
+        .Seal { payload_ty, raw_task, ticket, .. } => {
+            if !(sp.phase is .Spawned) || !compiler.same_bir_ty(cx.m, payload_ty, sp.pty)
+                || !fk_val_has(sp.t, ticket) || !fk_val_has(sp.r, raw_task)
+                || sp.c.load != FORK_NONE
+                || (cx.req && !fk_rt_ok(cx.m, mut om, .Handoff, .None)) { return false }
+            fk_use_r(mut u, ticket, g)
+            fk_use_r(mut u, raw_task, g)
+            sp = ForkSpan {}
+            true
+        }
+        .ReadToken { dst, cell } => {
+            if !(cx.f.fork_role is .Worker) || !u.s0_reg[cell.to_u64()] { return false }
+            let dst_ty = cx.f.reg_types[dst.to_u64()]
+            if cx.req && !fk_rt_ok(cx.m, mut om, .Open, .Some(dst_ty)) { return false }
+            fk_use_r(mut u, cell, g)
+            true
+        }
+        .Publish { cell, payload_ty, outcome, cleanup } => {
+            let .Worker { payload_ty: wp } = cx.f.fork_role else { return false }
+            if !(sp.phase is .Idle) || !u.s0_reg[cell.to_u64()]
+                || !compiler.same_bir_ty(cx.m, payload_ty, wp) { return false }
+            if cx.req && (!fk_rt_ok(cx.m, mut om, .Finish, .None)
+                || !fk_rt_ok(cx.m, mut om, .Release, .None)) { return false }
+            fk_use_r(mut u, cell, g)
+            let .Value { reg } = outcome else { return cleanup is .None }
+            if !fk_cleanup_ok(cx, mut om.abi, wp, cleanup) { return false }
+            // Buffer-free linear values skip RC tracking, so enforce single def/read here.
+            let ty = cx.f.reg_types[reg.to_u64()]
+            !(own_linear_kind(om.linear_types, ty) == 1u8
+                && !compiler.owns_buf(cx.m, ty, mut om.abi))
+                || (cfg_single_def(cx.cfg, reg) && u.reg_reads[reg.to_u64()] == 1)
+        }
+        .DropBox { cell, .. } => {
+            if !(sp.phase is .Idle) || !(cx.f.fork_role is .Cleanup)
+                || !u.s0_reg[cell.to_u64()] { return false }
+            fk_use_r(mut u, cell, g)
+            true
+        }
+    }
+}
+
+@derive(Copy)
+priv enum DeadMode { CellSlot0, Job }
+priv fn fk_dead_ok(
+    list: Vec<u32>, conf_r: Vec<u64>, s0_reg: Vec<bool>,
+    mode: DeadMode, op: compiler.BirOp, g: u64,
+) -> bool {
+    for r in list {
+        let ru = r.to_u64()
+        if !fk_is_conf(conf_r, r) || conf_r[ru] == g + 1 { continue }
+        let ok = match mode {
+            .CellSlot0 => ru < s0_reg.len() && s0_reg[ru] && match op {
+                .Fork { step: .ReadToken { cell, .. } } | .Fork { step: .Publish { cell, .. } }
+                | .Fork { step: .DropBox { cell, .. } } => cell == r
+                _ => false
+            }
+            .Job => match op {
+                .CallFn { callee, .. } => callee == r
+                .RtJobParts { src, .. } => src == r
+                .Call { args, .. } => args.any(|a| a is .ByValue { reg, .. } && reg == r)
+                _ => false
+            }
+        }
+        if !ok { return false }
+    }
+    true
+}
+/// Shared `FnOwnership` side-table audit for confined registers and slots. Fails closed whenever
+/// `counted` block or instruction lengths disagree with `f`, and rejects stray drops or changes.
+priv fn fk_counted_ok(
+    f: compiler.BirFunction, conf_r: Vec<u64>, conf_s: Vec<u8>, s0_reg: Vec<bool>, mode: DeadMode,
+) -> bool {
+    let .Some(own) = f.counted else { return true }
+    if own.blocks.len() != f.blocks.len() { return false }
+    let g = 0u64
+    for bi in 0..f.blocks.len() {
+        let ob = own.blocks[bi]
+        let insts = f.blocks[bi].insts
+        if ob.insts.len() != insts.len() { return false }
+        if ob.dead_on_entry.any(|r| fk_is_conf(conf_r, r)) { return false }
+        for ii in 0..insts.len() {
+            let io = ob.insts[ii]
+            let op = insts[ii].op
+            if io.unused_def is .Some(r) && fk_is_conf(conf_r, r) { return false }
+            if !fk_dead_ok(io.dead_uses, conf_r, s0_reg, mode, op, g)
+                || !fk_dead_ok(io.single_use_dead, conf_r, s0_reg, mode, op, g) { return false }
+            for chg in io.changes {
+                let su = chg.slot.to_u64()
+                if su >= conf_s.len() || conf_s[su] == 0 { continue }
+                let names = conf_s[su] == 2 && match op {
+                    .StorePlace { place, .. } | .LoadPlace { place, .. } => place.root == chg.slot
+                    .TakeSlot { slot, .. } | .DropSlot { slot } => slot == chg.slot
+                    _ => false
+                }
+                if !names { return false }
+            }
+            g += 1
+        }
+    }
+    true
+}
+priv fn fk_check_confined(f: compiler.BirFunction, cfg: BirCfg, u: ForkUses) -> bool {
+    for r in 0..u.conf_r.len() {
+        if u.conf_r[r] != 0
+            && (!cfg_single_def(cfg, r.to_u32()) || u.reg_reads[r] != u.perm_r[r]) { return false }
+    }
+    for s in 0..u.conf_s.len() {
+        let k = u.conf_s[s]
+        if k == 0 { continue }
+        let ok = !u.bad_own[s] && if k == 1 {
+            u.slot_drops[s] == 0 && u.slot_uses[s] == u.perm_s[s]
+        } else { u.slot_drops[s] <= 1 && u.slot_uses[s] == u.perm_s[s] + u.slot_drops[s] }
+        if !ok { return false }
+    }
+    fk_counted_ok(f, u.conf_r, u.conf_s, u.s0_reg, .CellSlot0)
+}
+
+@derive(Copy)
+priv enum WalkKind { Worker, JobOnce }
+/// Bounded `(block, phase)` worklist over `cfg.succ_off`/`cfg.succ_to`. Visits at most
+/// `stride * nb` pairs with no recursion or lattice, handling irreducible CFGs and backedges.
+/// `Worker` phases: 0 = init, 1 = token read, 2 = published. `JobOnce`: 0 = unused, 1 = used.
+priv fn fk_walk_phases(
+    f: compiler.BirFunction, cfg: BirCfg, kind: WalkKind, blk_uses: Vec<u8>,
+) -> Option<(u64, u64, Option<u32>)> {
+    let nb = f.blocks.len()
+    let stride = if kind is .Worker { 3u64 } else { 2u64 }
+    let seen = Vec.filled(nb * stride, false)
+    let work: Vec<(u32, u8)> = [(0u32, 0u8)]
+    seen[0] = true
+    loop {
+        let (b, ph0) = work.pop() ?? break
+        let ph = ph0
+        let bi = b.to_u64()
+        let blk = f.blocks[bi]
+        if kind is .Worker {
+            for ii in 0..blk.insts.len() {
+                let (ok, next) = match blk.insts[ii].op {
+                    .Fork { step: .ReadToken { .. } } => (ph == 0, 1u8)
+                    .Fork { step: .Publish { .. } } => (ph != 2, 2u8)
+                    .Fork { step: .DropBox { .. } } => (false, ph)
+                    _ => (true, ph)
+                }
+                if !ok { return .Some((bi, ii, blk.insts[ii].origin)) }
+                ph = next
+            }
+            match blk.term {
+                .Return { origin, .. } | .Interrupt { origin } if ph != 2 =>
+                    return .Some((bi, blk.insts.len(), origin))
+                _ => ()
+            }
+        } else {
+            ph = ph + blk_uses[bi]
+            if ph > 1 { return .Some((bi, 0, .None)) }
+        }
+        for si in cfg.succ_off.get(bi).to_u64()..cfg.succ_off.get(bi + 1).to_u64() {
+            let s = cfg.succ_to.get(si)
+            let idx = s.to_u64() * stride + ph.to_u64()
+            if !seen[idx] {
+                seen[idx] = true
+                work.push((s, ph))
+            }
+        }
+    }
+    .None
+}
+priv fn fk_check_cleanup(m: compiler.BirModule, f: compiler.BirFunction, pty: u32) -> bool {
+    if f.blocks.len() != 1 { return false }
+    let blk = f.blocks[0]
+    let .Return { value: ret_reg, .. } = blk.term else { return false }
+    let drops = 0u32
+    let ret_unit = false
+    for inst in blk.insts {
+        match inst.op {
+            .LoadPlace => if fk_plain_load(inst, 0) is .None { return false }
+            .Const { dst, value: .Unit } => {
+                if inst.ownership is .Some { return false }
+                if dst == ret_reg { ret_unit = true }
+            }
+            .Fork { step: .DropBox { payload_ty, .. } } => {
+                if inst.ownership is .Some || drops != 0
+                    || !compiler.same_bir_ty(m, payload_ty, pty) { return false }
+                drops = 1
+            }
+            _ => return false
+        }
+    }
+    drops == 1 && ret_unit
+}
+
+priv fn fk_job_call_ok(
+    cx: ForkCx, abi: compiler.AbiMemo, callee: u32,
+    args: Vec<compiler.BirCallArg>, jr: Vec<u64>, ps: u32,
+) -> bool {
+    if callee == cx.f.def { return false }
+    let hits = 0u32
+    let hit_i = 0u64
+    for i in 0..args.len() {
+        match args[i] {
+            .ByValue { reg, convention } if fk_is_conf(jr, reg) => {
+                if !(convention is .Read) { return false }
+                hits += 1
+                hit_i = i
+            }
+            .ByPlace { place, convention } if place.root == ps => {
+                if !(convention is .Read) || place.projections.len() != 0 { return false }
+                hits += 1
+                hit_i = i
+            }
+            _ => ()
+        }
+    }
+    let .Some(ri) = compiler.fn_row(abi.functions, callee) else { return hits == 1 && !cx.req }
+    let cf = cx.m.functions[ri].function
+    hits == 1 && fk_role_sig_ok(cx.m, abi, cf, cx.req) && match cf.fork_role {
+        .Sink => hit_i == 1, .JobOnce { param } => hit_i == param.to_u64(), _ => false
+    }
+}
+/// Direct-forwarding at-most-once `job` check for `ForkRole.Sink` and `ForkRole.JobOnce`.
+/// Allows no spill slots or copies: only unprojected non-`Take` loads of the `ParamBorrow` slot,
+/// consumed once per path by `CallFn`, authorized `RtJobParts`, or a `Sink`/`JobOnce` `Call`
+/// passing exactly one `ByValue Read` or unprojected `ByPlace Read` argument.
+priv fn fork_job_once_ok(
+    m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, cfg: BirCfg,
+    param_idx: u32, is_job_once: bool, req: bool,
+) -> bool {
+    let nb = f.blocks.len()
+    if nb == 0 || param_idx.to_u64() >= f.params.len() { return false }
+    let p = f.params[param_idx.to_u64()]
+    let ps = p.slot
+    if ps.to_u64() >= f.slots.len() || !(p.convention is .Read) || !fk_job_ty(m, p.ty)
+        || !(f.slots[ps.to_u64()].kind is .ParamBorrow)
+        || !(f.slots[ps.to_u64()].ownership is .Ordinary) { return false }
+    let nr = f.reg_types.len()
+    let conf_r = Vec.filled(nr, 0u64)
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if fk_plain_load(inst, ps) is .Some(d) && d.to_u64() < nr {
+                conf_r[d.to_u64()] = std.u64.MAX
+            }
+        }
+    }
+    let cx = ForkCx { m, f, cfg, concrete: false, req }
+    let bad_own = Vec.filled(f.slots.len(), false)
+    let blk_uses = Vec.filled(nb, 0u8)
+    let rt_ok = is_job_once && (!req || own_cd_is_std_tasks_rt_sink(m, f.def))
+    let g = 0u64
+    for bi in 0..nb {
+        let blk = f.blocks[bi]
+        for inst in blk.insts {
+            let gi = g
+            g += 1
+            fk_mark_bad_own(inst.ownership, mut bad_own)
+            if fk_plain_load(inst, ps) is .Some(d) && fk_is_conf(conf_r, d) { continue }
+            let rc = 0u32
+            for ri in cfg.read_off.get(gi).to_u64()..cfg.read_off.get(gi + 1).to_u64() {
+                if fk_is_conf(conf_r, cfg.read_regs.get(ri)) { rc += 1 }
+            }
+            let ts = compiler.any_op_place(inst.op, |pl, _| pl.root == ps)
+                || compiler.any_op_bare_slot(inst.op, |s| s == ps)
+            if rc == 0 && !ts { continue }
+            let uok = inst.ownership is .None && !(ts && rc != 0) && rc <= 1 && match inst.op {
+                .CallFn { callee, args, .. } =>
+                    !ts && args.len() == 0 && fk_is_conf(conf_r, callee)
+                .RtJobParts { src, .. } => !ts && rt_ok && fk_is_conf(conf_r, src)
+                .Call { callee, args, .. } => fk_job_call_ok(cx, abi, callee, args, conf_r, ps)
+                _ => false
+            }
+            if !uok || blk_uses[bi] != 0 { return false }
+            blk_uses[bi] = 1
+        }
+        if own_term_read(blk.term) is .Some(r) && fk_is_conf(conf_r, r) { return false }
+    }
+    let conf_s = Vec.filled(f.slots.len(), 0u8)
+    conf_s[ps.to_u64()] = 1
+    !bad_own[ps.to_u64()] && fk_counted_ok(f, conf_r, conf_s, [], .Job)
+        && fk_walk_phases(f, cfg, .JobOnce, blk_uses) is .None
+}
+
+priv fn fk_scan_targets(cx: ForkCx, abi: compiler.AbiMemo) -> bool fails { BirFault } {
+    let has_fork = false
+    let ext: Vec<compiler.OpOperand> = []
+    for bi in 0..cx.f.blocks.len() {
+        let reach = cx.cfg.reachable.get(bi)
+        let insts = cx.f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let inst = insts[ii]
+            match inst.op {
+                .Call { callee, .. } | .MakeFn { code: callee, .. } =>
+                    fk_req(fk_plain_target(cx.m, abi, callee, cx.req), bi, ii, inst.origin)?
+                .CCall => {
+                    compiler.bir_op_operands(inst.op, mut ext)
+                    for op in ext {
+                        if op is .Callee(t) {
+                            fk_req(fk_plain_target(cx.m, abi, t, cx.req), bi, ii, inst.origin)?
+                        }
+                    }
+                }
+                .MakeStackFn { code, .. } => match compiler.fn_row(abi.functions, code) {
+                    .Some(ri) => match cx.m.functions[ri].function.fork_role {
+                        .Unknown => fk_req(!cx.req, bi, ii, inst.origin)?
+                        .Cleanup | .Helper => fk_req(false, bi, ii, inst.origin)?
+                        .Worker => {
+                            fk_req(reach, bi, ii, inst.origin)?
+                            has_fork = true
+                        }
+                        .Ordinary | .Sink | .JobOnce => ()
+                    }
+                    .None => fk_req(!cx.req, bi, ii, inst.origin)?
+                }
+                .Fork => {
+                    fk_req(reach && !(cx.f.fork_role is .Helper), bi, ii, inst.origin)?
+                    has_fork = true
+                }
+                _ => ()
+            }
+        }
+    }
+    has_fork
+}
+
+priv fn verify_bir_fork_structural(
+    m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg,
+    mut om: OwnMemo, concrete: bool, call_headers: CallHeaders,
+) fails { BirFault } {
+    let req = call_headers is .Required
+    let cx = ForkCx { m, f, cfg, concrete, req }
+    fk_check_header(cx, mut om)?
+    let has_fork = fk_scan_targets(cx, om.abi)?
+    match f.fork_role {
+        .Sink => fk_req(fork_job_once_ok(m, om.abi, f, cfg, 1, false, req), 0, 0, .None)?
+        .JobOnce { param } =>
+            fk_req(fork_job_once_ok(m, om.abi, f, cfg, param, true, req), 0, 0, .None)?
+        _ => ()
+    }
+    let track_s0 = f.fork_role is .Worker | .Cleanup
+    if !has_fork && !track_s0 { return () }
+    let u = fk_collect_uses(f, cfg, track_s0)
+    let g = 0u64
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        if !cfg.reachable.get(bi) {
+            g += blk.insts.len()
+            continue
+        }
+        let sp = ForkSpan {}
+        for ii in 0..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let ok = match inst.op {
+                .Fork { step } => fk_span_fork(cx, step, mut om, g, mut sp, mut u)
+                .MakeStackFn => fk_span_arm(cx, om.abi, inst.op, g, mut sp, mut u)
+                .Call => fk_span_spawn(cx, om.abi, inst.op, g, mut sp, mut u)
+                _ => sp.phase is .Idle || fk_span_mem(f, inst, g, mut sp, mut u)
+            }
+            fk_req(ok, bi, ii, inst.origin)?
+            g += 1
+        }
+        fk_req(sp.phase is .Idle || blk.term is .Trap, bi, blk.insts.len(), .None)?
+    }
+    fk_req(fk_check_confined(f, cfg, u), 0, 0, .None)?
+    match f.fork_role {
+        .Worker => if fk_walk_phases(f, cfg, .Worker, []) is .Some((bi, ii, orig)) {
+            fail struct_fault(bi, ii, .ForkProtocol, orig)
+        }
+        .Cleanup { payload_ty } => fk_req(fk_check_cleanup(m, f, payload_ty), 0, 0, .None)?
+        _ => ()
+    }
+}

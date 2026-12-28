@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
 > The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). The cryptography and TLS are unaudited. **Do not use them in production.**
 
-Blood is a systems programming language. It compiles to native code and WebAssembly.
+Blood is a general-purpose programming language. It compiles to native code and WebAssembly.
 
 - **Incremental checks.** `blood check` reuses earlier results, and `blood test` skips tests whose results can't have changed. In Blood's own 3.6 million lines, checking a one-line change to a compiler function took about 0.2 seconds.
 - **Easy to test.** Functions list the services they use, such as the file system or the clock, so tests can replace them. The compiler resolves service calls at compile time.
@@ -37,8 +37,7 @@ Blood is a systems programming language. It compiles to native code and WebAssem
 Run these commands in a terminal:
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
-  sh install.sh
+curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood new hello && cd hello
@@ -62,6 +61,8 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 To build for older CPUs, set `BLOOD_CPU=generic`. WebAssembly builds need `wasm-ld`. See [`docs/targets.md`](docs/targets.md) for all `--target` values.
 
 On macOS and Linux, `blood update` installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. Blood sends no usage data and never checks for updates by itself.
+
+Starting in v0.0.23, Blood keeps its cache outside your projects, in `~/.cache/blood` (`%LOCALAPPDATA%\blood\cache` on Windows). See [how to move, limit or clear it](docs/compiler-workflow.md#the-cache).
 
 ## Examples
 
@@ -126,7 +127,7 @@ The `ui` library draws native windows on the GPU and includes controls, layout, 
 
 <img src="docs/assets/ui.png" alt="A release checklist app with four switches, a progress bar and a Publish button" width="400">
 
-This code draws the switches and the button, and handles their clicks. The [whole app](pkg/ui/examples/checklist.blood) is 64 lines.
+This code draws the switches and the button, and handles their clicks. The [whole app](pkg/ui/examples/checklist.blood) is 59 lines.
 
 ```rust
 v.col("card", ui.Box { style: card }) { mut v =>
@@ -193,12 +194,12 @@ service Users {
     fn get(id: i64) -> User
 }
 
-layer UsersLive: Users {
+layer Users.Live: Users {
     fn get(id: i64) -> User { User { id, name: "Ada" } }
 }
 
 test "get a user" {
-    provide { UsersLive, Users.Http.App, http.Call.Loopback } {
+    provide { Users.Live, Users.Http.App, http.Call.Loopback } {
         assert Users.Http.Client { base: "http://local" }.get(42)?.name == "Ada"
     }
 }
@@ -218,7 +219,7 @@ test "get a user" {
 
 ### Tools
 
-The `blood` command builds, checks, lints, tests, benchmarks and profiles code. It also manages packages and includes a language server.
+The `blood` command builds, checks, lints, tests, benchmarks and profiles code. It also manages packages and includes a language server. [Editor support](editors/README.md) covers VS Code, Zed, Neovim and Sublime Text.
 
 ## Repository
 
@@ -228,6 +229,7 @@ The `blood` command builds, checks, lints, tests, benchmarks and profiles code. 
 | [`apps/`](apps/) | Applications including [`bgrep`](apps/bgrep/), [`bfd`](apps/bfd/) and [`bjq`](apps/bjq/) |
 | [`std/`](std/) | Standard library |
 | [`pkg/`](pkg/) | First-party packages |
+| [`editors/`](editors/README.md) | Editor setup for VS Code, Zed, Neovim and Sublime Text |
 | [`compiler/`](compiler/) | Self-hosting compiler |
 | [`bench/wasm/`](bench/wasm/README.md) | WebAssembly benchmarks |
 | [`skills/blood/`](skills/blood/SKILL.md) | Instructions for coding agents |

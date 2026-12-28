@@ -37,9 +37,11 @@ public). It sits alongside complementary checks:
 - **ISA baseline:** compiled with `BLOOD_CPU=x86-64` (baseline SSE2, avoiding AVX2/AVX-512/BMI2)
   to target the instruction subset supported by BINSEC's x86-64 decoder.
 - **CPUID latches:** `blood-binsec` verifies every `__blood_cpuid_*` symbol is 1 byte (and fails
-  closed if `__blood_sha256_dispatch`, `__blood_has_aesni`/`__blood_try_aes_ctr`, or
+  closed if `__blood_sha256_dispatch`/`__blood_sha1_x86_dispatch`/`__blood_sha1_shani`,
+  `__blood_has_aesni`/`__blood_try_aes_ctr`, or
   `__blood_has_pclmul`/`__blood_probe_pclmul`/`__blood_try_ghash`/`__blood_try_ghash_pows` is
-  present without its matching latch) and latches them
+  present, including `.llvm.<digits>` or `.<digits>` LTO suffixes, without its matching latch)
+  and latches them
   to `1` (software path), verifying the pure-Blood/scalar compressors without executing `cpuid`,
   SHA-NI, AES-NI, or PCLMULQDQ opcodes.
 - **Exported entry points:** built with `blood build --release --symbols --export-rt`, keeping
@@ -120,7 +122,7 @@ pass it through to `run` to record the matching metadata).
 ## CI workflows
 
 - `.github/workflows/crypto-binsec.yml` — builds the driver in a disposable workspace against the checkout's `std` with the pinned Linux seed; runs on path-filtered `push` to `dev` (see the workflow for the full filter), on `pull_request` touching
-  `std/crypto/**`, `std/bits.blood`, `std/bytes.blood`, `std/hash.blood`, `std/mem.blood`, `std/cli/**`, `pkg/tls/**`, `tools/binsec/**`, or the workflow itself, and on manual
+  `std/crypto/**`, `std/bits.blood`, `std/bytes.blood`, `std/hash.blood`, `std/mem.blood`, `std/mem/zeroable.blood`, `std/cli/**`, `pkg/tls/**`, `tools/binsec/**`, or the workflow itself, and on manual
   `workflow_dispatch` (optional `target` and `blood_lto`).
 - `.github/workflows/compiler-release.yml` — shards the `BINSEC/Rel` gate across 6 parallel
   `crypto-binsec-shard` jobs (`--shard K/6`, overlapping `docker pull` with the harness build)

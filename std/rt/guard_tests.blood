@@ -13,6 +13,126 @@
 /// return at once, so an ordinary `blood test` stays meaningful.
 namespace std.rt;
 
+/// Maps `bytes` of fresh read-write anonymous memory, or answers `0`/`MAP_FAILED`.
+/// Also shared with `std/rt/lockdep_tests.blood` in `namespace std.rt`.
+@overflow(trap)
+priv fn guard_map_rw(bytes: u64) -> u64 {
+    if std.os.target() is .Windows {
+        win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.virtual_alloc(
+                .None,
+                bytes,
+                WIN_MEM_RESERVE | WIN_MEM_COMMIT,
+                WIN_PAGE_READWRITE,
+            )
+        })
+    } else if std.os.target() is .Wasm {
+        0
+    } else {
+        provide { std.rt.RtSys } {
+            std.rt.RtSys.mmap(
+                0,
+                bytes,
+                std.rt.PROT_READ | std.rt.PROT_WRITE,
+                std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE,
+                -1,
+                0,
+            )
+        }
+    }
+}
+
+/// Reserves `bytes` of address space with no access. Windows reserves the address space without
+/// committing pages, so touching it is an access violation; POSIX creates a `PROT_NONE` mapping,
+/// so touching it faults (`SIGSEGV`, or `SIGBUS` on hosts that report one).
+@overflow(trap)
+priv fn guard_map_vault(bytes: u64) -> u64 {
+    if std.os.target() is .Windows {
+        win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.virtual_alloc(.None, bytes, WIN_MEM_RESERVE, WIN_PAGE_NOACCESS)
+        })
+    } else if std.os.target() is .Wasm {
+        0
+    } else {
+        provide { std.rt.RtSys } {
+            std.rt.RtSys.mmap(
+                0,
+                bytes,
+                std.rt.PROT_NONE,
+                std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE,
+                -1,
+                0,
+            )
+        }
+    }
+}
+
+/// Hands a whole mapping back to the host.
+@overflow(trap)
+priv fn guard_unmap(addr: u64, bytes: u64) {
+    if !guard_mapped(addr) { return }
+    if std.os.target() is .Windows {
+        provide { std.rt.WinRtSys } {
+            let _ = std.rt.WinRtSys.virtual_free(win_opt_ptr(addr), 0, WIN_MEM_RELEASE)
+            ()
+        }
+    } else if !(std.os.target() is .Wasm) {
+        provide { std.rt.RtSys } {
+            let _ = std.rt.RtSys.munmap(addr, bytes)
+            ()
+        }
+    }
+}
+
+/// Calls `protect` to request `PROT_READ | PROT_WRITE` on `[addr, addr + bytes)` and returns
+/// `true` on success. On failure, calls `protect` with `PROT_NONE`, invokes `release(addr, bytes)`
+/// if that rollback also returns `false`, and returns `false`. When `release` is [[guard_release]],
+/// it restores no access or traps [[TRAP_ARENA_OUT_OF_MEMORY]] if that fallback also fails; tests
+/// may pass a stub `release` to observe the call.
+@overflow(trap)
+priv fn guard_commit_posix_in(
+    addr: u64,
+    bytes: u64,
+    protect: (u64, u64, i32) -> bool,
+    release: (u64, u64) -> (),
+) -> bool {
+    if protect(addr, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE) { return true }
+    if !protect(addr, bytes, std.rt.PROT_NONE) { release(addr, bytes) }
+    false
+}
+
+/// Takes a quarantined span of at least `span` pages starting at the roving head via
+/// [[guard_recycle_span]], discarding the recorded span width and returning the first page (or `0`
+/// when none fits).
+@overflow(trap)
+priv fn guard_recycle(ctl: u64, span: u64) -> u64 {
+    let (p0, _) = guard_recycle_span(ctl, span)
+    p0
+}
+
+/// Allocates a guarded block against explicit vault geometry using `commit` to make payload pages
+/// writable; see [[rt_guard_alloc]], which calls `guard_commit` directly to avoid indirect
+/// `CallFn` calls in `std.rt`.
+@inline
+@overflow(trap)
+priv fn guard_alloc_in(
+    ctl: u64,
+    base: u64,
+    pages: u64,
+    meta: u64,
+    bytes: u64,
+    align: u64,
+    commit: (u64, u64) -> bool,
+) -> u64 {
+    let c = guard_alloc_claim(ctl, base, pages, meta, bytes, align)
+    if c.p0 == 0 { return 0 }
+    if c.rw_pages > 0 && !commit(c.rw_base, c.rw_bytes) {
+        guard_return_uncommitted(ctl, meta, c.p0, c.claimed_span, c.from_cursor)
+        return 0
+    }
+    guard_alloc_publish(ctl, meta, c, bytes)
+}
+
 /// Reads a byte inside a forked trap child and exits with its value so the load stays observable
 /// and cannot be eliminated when testing a `PROT_NONE` guard page.
 priv fn guard_read_or_exit(base: u64, off: u64) {
@@ -193,9 +313,9 @@ test "guard: a double free of a buffer block traps double_free, with BLOOD_RT_SC
 
 /// The quarantine ring under test: a `GuardCtl` page and `cap` zeroed slots on the host heap.
 priv fn guard_test_ring(cap: u64) -> u64 {
-    let ctl: u64 = rt_alloc(64u64)
+    let ctl: u64 = rt_alloc(GUARD_CTL_BYTES)
     let ring: u64 = rt_alloc(cap * 32u64)
-    zero_bytes(ctl, 64u64)
+    zero_bytes(ctl, GUARD_CTL_BYTES)
     zero_bytes(ring, cap * 32u64)
     rt_store_u64(ctl, GUARD_CTL_RING_CAP, cap)
     rt_store_u64(ctl, GUARD_CTL_RING_BASE, ring)
@@ -207,6 +327,23 @@ priv fn guard_test_ring_free(ctl: u64) {
     rt_free(ctl)
 }
 
+/// Zeroed standalone metadata table covering page indices `0..=max_page`.
+priv fn guard_test_meta(max_page: u64) -> u64 {
+    let bytes = (max_page + 1) << GUARD_META_STRIDE_SHIFT
+    let meta = rt_alloc(bytes)
+    zero_bytes(meta, bytes)
+    meta
+}
+
+/// Whether all 48 size-class freelist heads are empty.
+priv fn guard_test_free_heads_empty(ctl: u64) -> bool {
+    loop (i: u64 = 0u64) {
+        if i >= GUARD_FREE_CLASSES { break true }
+        if (rt_load_u64(ctl, GUARD_CTL_FREE_HEADS + i * 8u64) & GUARD_FREE_PAGE_MASK) != 0u64 { break false }
+        continue(i + 1u64)
+    }
+}
+
 /// Adds span `p0` (1..=64) to one worker's `mask` (eight bits at most), or answers all ones when the
 /// mask already held it.
 priv fn guard_mask_add(mask: u64, p0: u64) -> u64 {
@@ -214,13 +351,49 @@ priv fn guard_mask_add(mask: u64, p0: u64) -> u64 {
     if (mask & bit) != 0u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { mask | bit }
 }
 
-/// One pool worker's share of the ring stress test (`job` is the ring's control page times 256
-/// plus the worker's index): push eight spans, then reclaim eight, answering the reclaimed spans
-/// as a bit mask (all ones if one came back twice).
-priv fn guard_ring_worker(job: u64) -> u64 {
-    let ctl: u64 = job / 256u64
+/// Drains a ring and its freelists into `acc`, asserting no span repeats.
+priv fn guard_test_drain_mask(ctl: u64, meta: u64, acc: u64) -> u64 {
+    loop (seen: u64 = acc) {
+        let (fp0, _): (u64, u64) = guard_free_pop_from(ctl, meta, 0u64, 1u64)
+        let p0: u64 = if fp0 != 0u64 { fp0 } else { guard_recycle_span(ctl, 1u64).0 }
+        if p0 == 0u64 { break seen }
+        assert p0 <= 64u64
+        let bit: u64 = 1u64 << (p0 - 1u64)
+        assert (seen & bit) == 0u64
+        continue(seen | bit)
+    }
+}
+
+/// One pool worker's share of the ring eviction + freelist stress test (`job` is the 16-byte
+/// `(ctl, meta)` context address times 256 plus the worker's index): push eight unique spans,
+/// spilling evictions to freelists, then pop eight from freelists or ring and answer their bit mask.
+priv fn guard_ring_freelist_worker(job: u64) -> u64 {
+    let pair: u64 = job / 256u64
     let id: u64 = job % 256u64
-    for k in 0..8u64 { guard_ring_push(ctl, 1u64 + id * 8u64 + k, 1u64 + (k % 2u64)) }
+    let ctl: u64 = rt_load_u64(pair, 0u64)
+    let meta: u64 = rt_load_u64(pair, 8u64)
+    for k in 0..8u64 {
+        guard_ring_push(ctl, meta, 1u64 + id * 8u64 + k, 1u64 + (k % 3u64))
+    }
+    loop (k: u64 = 0u64, mask: u64 = 0u64) {
+        if k >= 8u64 { break mask }
+        let need: u64 = 1u64 + (k % 3u64)
+        let (fp0, fgot): (u64, u64) = guard_free_pop_from(ctl, meta, guard_free_class(need), need)
+        let (p0, got): (u64, u64) = if fp0 != 0u64 { (fp0, fgot) } else { guard_recycle_span(ctl, need) }
+        if p0 != 0u64 { assert got >= need }
+        continue(k + 1u64, if p0 == 0u64 { mask } else { guard_mask_add(mask, p0) })
+    }
+}
+
+/// One pool worker's share of the ring stress test (`job` is the 16-byte `(ctl, meta)` context
+/// address times 256 plus the worker's index): push eight spans, then reclaim eight, answering the
+/// reclaimed spans as a bit mask (all ones if one came back twice).
+priv fn guard_ring_worker(job: u64) -> u64 {
+    let pair: u64 = job / 256u64
+    let id: u64 = job % 256u64
+    let ctl: u64 = rt_load_u64(pair, 0u64)
+    let meta: u64 = rt_load_u64(pair, 8u64)
+    for k in 0..8u64 { guard_ring_push(ctl, meta, 1u64 + id * 8u64 + k, 1u64 + (k % 2u64)) }
     loop (k: u64 = 0u64, mask: u64 = 0u64) {
         if k >= 8u64 { break mask }
         else {
@@ -232,22 +405,36 @@ priv fn guard_ring_worker(job: u64) -> u64 {
 
 test "guard ring: a full lap evicts the oldest span and a reclaim takes the first that fits" {
     let ctl: u64 = guard_test_ring(2u64)
-    guard_ring_push(ctl, 10u64, 1u64)
-    guard_ring_push(ctl, 20u64, 2u64)
-    guard_ring_push(ctl, 30u64, 3u64)
+    defer guard_test_ring_free(ctl)
+    let meta = guard_test_meta(40)
+    defer rt_free(meta)
+    guard_ring_push(ctl, meta, 10u64, 1u64)
+    assert guard_test_free_heads_empty(ctl)
+    guard_ring_push(ctl, meta, 20u64, 2u64)
+    assert guard_test_free_heads_empty(ctl)
+    guard_ring_push(ctl, meta, 30u64, 3u64)
+    assert (rt_load_u64(ctl, GUARD_CTL_RING_PUB) >> GUARD_MISS_PUB_SHIFT) == 3
+    let (e0p, e0s) = guard_free_pop_class(ctl, meta, guard_free_class(1), 1)
+    assert e0p == 10
+    assert e0s == 1
     assert guard_recycle(ctl, 3u64) == 30u64
     assert guard_recycle(ctl, 1u64) == 20u64
     assert guard_recycle(ctl, 1u64) == 0u64
-    guard_ring_push(ctl, 40u64, 1u64)
+    guard_ring_push(ctl, meta, 40u64, 1u64)
     assert guard_recycle(ctl, 2u64) == 0u64
     assert guard_recycle(ctl, 1u64) == 40u64
-    guard_test_ring_free(ctl)
 }
 
 test "guard ring: concurrent pushes and reclaims never hand one span out twice" {
     let ctl: u64 = guard_test_ring(16u64)
+    let meta = guard_test_meta(64)
+    defer rt_free(meta)
+    let pair = rt_alloc(16)
+    defer rt_free(pair)
+    rt_store_u64(pair, 0, ctl)
+    rt_store_u64(pair, 8, meta)
     let jobs: Vec<u64> = Vec.with_capacity<u64>(8u64)
-    for i in 0..8u64 { jobs.push(ctl * 256u64 + i) }
+    for i in 0..8u64 { jobs.push(pair * 256u64 + i) }
     let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map(jobs.view_of(), guard_ring_worker)
     }
@@ -269,10 +456,179 @@ test "guard ring: concurrent pushes and reclaims never hand one span out twice" 
             continue(acc | bit)
         }
     }
-    assert all != 0u64
+    assert all != 0u64 && rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 0u64
     let ring: u64 = rt_load_u64(ctl, GUARD_CTL_RING_BASE)
     for s in 0..16u64 { assert rt_load_u64(ring, s * 32u64) == GUARD_SLOT_EMPTY }
     guard_test_ring_free(ctl)
+}
+
+test "guard ring: concurrent evictions, freelists, and reclaims never duplicate a span" {
+    let ctl: u64 = guard_test_ring(4u64)
+    defer guard_test_ring_free(ctl)
+    let meta = guard_test_meta(64)
+    defer rt_free(meta)
+    let pair: u64 = rt_alloc(16u64)
+    defer rt_free(pair)
+    rt_store_u64(pair, 0u64, ctl)
+    rt_store_u64(pair, 8u64, meta)
+    let jobs: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    for i in 0..8u64 { jobs.push(pair * 256u64 + i) }
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(jobs.view_of(), guard_ring_freelist_worker)
+    }
+    assert outs.len() == 8u64
+    let taken: u64 = loop (i: u64 = 0u64, acc: u64 = 0u64) {
+        if i >= outs.len() { break acc }
+        let m: u64 = outs[i]
+        assert m != 0xFFFF_FFFF_FFFF_FFFFu64 && (acc & m) == 0u64
+        continue(i + 1u64, acc | m)
+    }
+    let all: u64 = guard_test_drain_mask(ctl, meta, taken)
+    assert all != 0u64 && rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 0u64 && guard_test_free_heads_empty(ctl)
+    for s in 0..4u64 { assert rt_load_u64(rt_load_u64(ctl, GUARD_CTL_RING_BASE), s * 32u64) == GUARD_SLOT_EMPTY }
+}
+
+test "guard freelist: an odd bucket rejects a narrower head and skips to a wider class" {
+    let ctl: u64 = rt_alloc(GUARD_CTL_BYTES)
+    defer rt_free(ctl)
+    zero_bytes(ctl, GUARD_CTL_BYTES)
+    let meta = guard_test_meta(31)
+    defer rt_free(meta)
+    let odd_cls: u64 = guard_free_class(6u64)
+    assert odd_cls == 5u64
+    assert guard_free_class(8u64) == odd_cls
+    assert guard_free_class(9u64) == 6u64
+    guard_free_push(ctl, meta, 1u64, 8u64)
+    guard_free_push(ctl, meta, 10u64, 6u64)
+    guard_free_push(ctl, meta, 20u64, 9u64)
+    let (miss_p0, miss_span): (u64, u64) = guard_free_pop_class(ctl, meta, odd_cls, 8u64)
+    assert miss_p0 == 0u64
+    assert miss_span == 0u64
+    let (wide_p0, wide_span): (u64, u64) = guard_free_pop_from(ctl, meta, odd_cls, 8u64)
+    assert wide_p0 == 20u64
+    assert wide_span == 9u64
+    let (none_p0, none_span): (u64, u64) = guard_free_pop_from(ctl, meta, odd_cls, 8u64)
+    assert none_p0 == 0u64
+    assert none_span == 0u64
+    let (narrow_p0, narrow_span): (u64, u64) = guard_free_pop_class(ctl, meta, odd_cls, 6u64)
+    assert narrow_p0 == 10u64
+    assert narrow_span == 6u64
+    let (behind_p0, behind_span): (u64, u64) = guard_free_pop_class(ctl, meta, odd_cls, 8u64)
+    assert behind_p0 == 1u64
+    assert behind_span == 8u64
+    assert guard_test_free_heads_empty(ctl)
+}
+
+test "guard ring: roving head drains, caches misses, and wraps around" {
+    let ctl: u64 = guard_test_ring(4u64)
+    defer guard_test_ring_free(ctl)
+    let meta = guard_test_meta(500)
+    defer rt_free(meta)
+    guard_ring_push(ctl, meta, 100u64, 1u64)
+    guard_ring_push(ctl, meta, 200u64, 2u64)
+    guard_ring_push(ctl, meta, 300u64, 2u64)
+    guard_ring_push(ctl, meta, 400u64, 2u64)
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 4u64
+    let pm4: u64 = rt_load_u64(ctl, GUARD_CTL_RING_PUB)
+    assert (pm4 >> GUARD_MISS_PUB_SHIFT) == 4u64 && (pm4 & GUARD_MISS_SPAN_MASK) == 0u64
+    assert guard_recycle(ctl, 2u64) == 200u64
+    assert rt_load_u64(ctl, GUARD_CTL_RING_HEAD) == 2u64
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 3u64
+    assert guard_recycle(ctl, 2u64) == 300u64
+    assert guard_recycle(ctl, 2u64) == 400u64
+    assert guard_recycle(ctl, 2u64) == 0u64
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 1u64
+    assert rt_load_u64(ctl, GUARD_CTL_RING_HEAD) == 4u64
+    let miss: u64 = rt_load_u64(ctl, GUARD_CTL_RING_PUB)
+    assert miss == ((4u64 & GUARD_MISS_PUB_MASK) << GUARD_MISS_PUB_SHIFT) | 2u64
+    assert guard_recycle(ctl, 3u64) == 0u64
+    assert guard_recycle(ctl, 1u64) == 100u64
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 0u64
+    assert rt_load_u64(ctl, GUARD_CTL_RING_HEAD) == 1u64
+    guard_ring_push(ctl, meta, 450u64, 1u64)
+    assert guard_test_free_heads_empty(ctl)
+    let pm5: u64 = rt_load_u64(ctl, GUARD_CTL_RING_PUB)
+    assert (pm5 >> GUARD_MISS_PUB_SHIFT) == 5u64 && (pm5 & GUARD_MISS_SPAN_MASK) == 2u64
+    assert guard_recycle(ctl, 2u64) == 0u64
+    guard_ring_push(ctl, meta, 500u64, 3u64)
+    assert guard_test_free_heads_empty(ctl)
+    let pm6: u64 = rt_load_u64(ctl, GUARD_CTL_RING_PUB)
+    assert (pm6 >> GUARD_MISS_PUB_SHIFT) == 6u64 && (pm6 & GUARD_MISS_SPAN_MASK) == 0u64
+    assert guard_recycle(ctl, 3u64) == 500u64
+    assert guard_recycle(ctl, 1u64) == 450u64
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 0u64
+}
+
+test "guard ring: a late-published slot behind the head is still reclaimed" {
+    let ctl: u64 = guard_test_ring(2u64)
+    defer guard_test_ring_free(ctl)
+    let meta = guard_test_meta(77)
+    defer rt_free(meta)
+    guard_ring_push(ctl, meta, 77u64, 1u64)
+    rt_store_u64(ctl, GUARD_CTL_RING_HEAD, rt_load_u64(ctl, GUARD_CTL_RING_TICKET))
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 1u64
+    assert guard_recycle(ctl, 1u64) == 77u64
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 0u64
+    assert guard_recycle(ctl, 1u64) == 0u64
+}
+
+test "guard ring: cap one recycles and evicts with live bounded" {
+    let ctl: u64 = guard_test_ring(1u64)
+    defer guard_test_ring_free(ctl)
+    let meta = guard_test_meta(30)
+    defer rt_free(meta)
+    guard_ring_push(ctl, meta, 10u64, 1u64)
+    guard_ring_push(ctl, meta, 20u64, 2u64)
+    let (edp, eds) = guard_free_pop_class(ctl, meta, guard_free_class(1), 1)
+    assert edp == 10
+    assert eds == 1
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 1u64
+    let (got_p0, got_span): (u64, u64) = guard_recycle_span(ctl, 2u64)
+    assert got_p0 == 20u64
+    assert got_span == 2u64
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 0u64
+    guard_ring_push(ctl, meta, 30u64, 1u64)
+    assert guard_recycle(ctl, 1u64) == 30u64
+}
+
+test "guard ring: eviction spills to freelist before bumping RING_PUB or releasing FULL" {
+    if std.os.target_os() >= 2u8 { return }
+    let page = guard_page_bytes()
+    assert GUARD_CTL_BYTES <= 512
+    let prot = std.rt.PROT_READ | std.rt.PROT_WRITE
+    let flags = std.rt.MAP_SHARED | std.rt.MAP_ANON
+    let shm = provide { std.rt.RtSys } { std.rt.RtSys.mmap(0, page, prot, flags, -1, 0) }
+    assert guard_mapped(shm)
+    defer { let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(shm, page) } }
+    let bad_meta = guard_map_vault(page)
+    assert guard_mapped(bad_meta)
+    defer guard_unmap(bad_meta, page)
+    rt_store_u64(shm, GUARD_CTL_RING_CAP, 1)
+    rt_store_u64(shm, GUARD_CTL_RING_BASE, shm + 512)
+    guard_ring_push(shm, bad_meta, 1, 1)
+    // Evicting page 1 faults on `bad_meta` inside `guard_free_push` (pins call order, not fence).
+    let status = provide { std.test.TrapChild } {
+        std.test.run_child({ => guard_ring_push(shm, bad_meta, 2, 1) })?
+    }
+    assert guard_faulted(status)
+    assert (rt_load_u64(shm, GUARD_CTL_RING_PUB) >> GUARD_MISS_PUB_SHIFT) == 1
+    assert rt_load_u64(shm + 512, 0) == GUARD_SLOT_FILLING
+}
+
+test "guard ring: a full default-quarantine lap drains linearly and empty misses stay fast" {
+    let cap: u64 = GUARD_DEFAULT_QUARANTINE
+    let ctl: u64 = guard_test_ring(cap)
+    defer guard_test_ring_free(ctl)
+    let meta = guard_test_meta(cap)
+    defer rt_free(meta)
+    for i in 0..cap { guard_ring_push(ctl, meta, i + 1u64, 2u64) }
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == cap
+    for i in 0..cap {
+        assert guard_recycle(ctl, 2u64) == i + 1u64
+        assert rt_load_u64(ctl, GUARD_CTL_RING_HEAD) == i + 1u64
+    }
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 0u64
+    for _i in 0..1000u64 { assert guard_recycle(ctl, 1u64) == 0u64 }
 }
 
 priv fn guard_knob_test_c_string(text: str) -> u64 {
@@ -320,8 +676,8 @@ test "guard quarantine folds the key only on Windows and preserves an explicit z
 priv fn guard_test_vault_open(pages: u64, ring_cap: u64) -> (u64, u64, u64, u64, u64) {
     let page: u64 = guard_page_bytes()
     let shift: u64 = guard_shift_of(page)
-    let ctl: u64 = rt_alloc(64u64)
-    zero_bytes(ctl, 64u64)
+    let ctl: u64 = rt_alloc(GUARD_CTL_BYTES)
+    zero_bytes(ctl, GUARD_CTL_BYTES)
     let ring: u64 = if ring_cap == 0u64 { 0u64 } else { rt_alloc(ring_cap << GUARD_RING_STRIDE_SHIFT) }
     if ring != 0u64 { zero_bytes(ring, ring_cap << GUARD_RING_STRIDE_SHIFT) }
     rt_store_u64(ctl, GUARD_CTL_SHIFT, shift)
@@ -350,7 +706,7 @@ test "guard: failed commit rewinds an uncontended bump cursor without leaking ca
     let (ctl, base, meta, page, shift): (u64, u64, u64, u64, u64) = guard_test_vault_open(pages, 2u64)
     defer guard_test_vault_close(ctl, base, meta, pages, page, shift)
     assert guard_mapped(base) && guard_mapped(meta)
-    let (zp0, zspan, zfrom): (u64, u64, bool) = guard_claim_span(ctl, pages, 0u64)
+    let (zp0, zspan, zfrom): (u64, u64, bool) = guard_claim_span(ctl, meta, pages, 0u64)
     assert zp0 == 0u64 && zspan == 0u64 && !zfrom
     assert rt_load_u64(ctl, GUARD_CTL_CURSOR) == GUARD_FIRST_PAGE
     for _i in 0..64u64 {
@@ -545,9 +901,9 @@ test "guard: slot resolution and guard_free_in reject invalid pointers before re
     let page: u64 = guard_page_bytes()
     let shift: u64 = guard_shift_of(page)
     let pages: u64 = 4u64
-    let ctl: u64 = rt_alloc(64u64)
+    let ctl: u64 = rt_alloc(GUARD_CTL_BYTES)
     defer rt_free(ctl)
-    zero_bytes(ctl, 64u64)
+    zero_bytes(ctl, GUARD_CTL_BYTES)
     rt_store_u64(ctl, GUARD_CTL_SHIFT, shift)
     rt_store_u64(ctl, GUARD_CTL_PAGE_BYTES, page)
     let base: u64 = guard_map_vault(pages << shift)
@@ -587,6 +943,147 @@ test "guard: slot resolution and guard_free_in reject invalid pointers before re
             std.test.expect_trap_msg("double_free", || { rt_free(live + 1u64) })
         }
     }
+}
+
+test "guard: a full quarantine ring spills spans to freelists before the bump cursor advances" {
+    if std.os.target() is .Wasm { return }
+    let pages: u64 = 40u64
+    let (ctl, base, meta, page, shift): (u64, u64, u64, u64, u64) = guard_test_vault_open(pages, 2u64)
+    defer guard_test_vault_close(ctl, base, meta, pages, page, shift)
+    assert guard_mapped(base) && guard_mapped(meta)
+    assert guard_free_class(1u64) == 0u64 && guard_free_class(2u64) == 1u64 && guard_free_class(3u64) == 2u64
+    assert guard_free_class(4u64) == 3u64 && guard_free_class(5u64) == 4u64 && guard_free_class(6u64) == 5u64
+    assert guard_free_class(8u64) == 5u64 && guard_free_class(9u64) == 6u64 && guard_free_class(257u64) == 16u64
+    assert guard_free_class(258u64) == 17u64 && guard_free_class(GUARD_FREE_PAGE_MASK) == 47u64
+    // Hold `pages` above the rejected span so the bump cursor cannot mask the max-span guard;
+    // clear `RING_CAP` for `MASK + 2` (class 48) to avoid reading past `GUARD_CTL_BYTES`.
+    assert guard_free_class(GUARD_FREE_PAGE_MASK + 2) == GUARD_FREE_CLASSES
+    for (extra, cap) in [(1u64, 2u64), (2u64, 0u64)] {
+        let over = GUARD_FREE_PAGE_MASK + extra
+        rt_store_u64(ctl, GUARD_CTL_RING_CAP, cap)
+        let (lp0, lspan, lfc) = guard_claim_span(ctl, meta, over + GUARD_FIRST_PAGE, over)
+        assert lp0 == 0
+        assert lspan == 0
+        assert !lfc
+        assert rt_load_u64(ctl, GUARD_CTL_CURSOR) == GUARD_FIRST_PAGE
+    }
+    rt_store_u64(ctl, GUARD_CTL_RING_CAP, 2)
+    for want in [1u64, 3u64, 5u64, 1u64] {
+        let q: u64 = guard_alloc_in(ctl, base, pages, meta, 64u64, 16u64, guard_commit)
+        assert q != 0u64 && ((q - base) >> shift) == want
+        guard_free_in(ctl, base, pages, meta, q)
+    }
+    for _i in 0..6u64 {
+        let p: u64 = guard_alloc_in(ctl, base, pages, meta, 64u64, 16u64, guard_commit)
+        assert p != 0u64
+        guard_free_in(ctl, base, pages, meta, p)
+    }
+    assert rt_load_u64(ctl, GUARD_CTL_CURSOR) == 7u64
+    for _round in 0..4u64 {
+        let live: Vec<u64> = Vec.with_capacity<u64>(5u64)
+        for _j in 0..5u64 { live.push(guard_alloc_in(ctl, base, pages, meta, 64u64, 16u64, guard_commit)) }
+        for j in 0..5u64 {
+            assert live[j] != 0u64
+            guard_free_in(ctl, base, pages, meta, live[j])
+        }
+        assert rt_load_u64(ctl, GUARD_CTL_CURSOR) == 15u64
+    }
+    for _round in 0..4u64 {
+        let two: u64 = guard_alloc_in(ctl, base, pages, meta, 2u64 << shift, 16u64, guard_commit)
+        assert two != 0u64
+        guard_free_in(ctl, base, pages, meta, two)
+        let one: u64 = guard_alloc_in(ctl, base, pages, meta, 64u64, 16u64, guard_commit)
+        assert one != 0u64
+        guard_free_in(ctl, base, pages, meta, one)
+    }
+    assert rt_load_u64(ctl, GUARD_CTL_CURSOR) == 21u64
+    assert (rt_load_u64(ctl, GUARD_CTL_FREE_HEADS + guard_free_class(2u64) * 8u64) & GUARD_FREE_PAGE_MASK) != 0u64
+    assert (rt_load_u64(ctl, GUARD_CTL_FREE_HEADS + guard_free_class(3u64) * 8u64) & GUARD_FREE_PAGE_MASK) != 0u64
+}
+
+test "guard: an oversized recycled span splits into guarded blocks" {
+    if std.os.target() is .Wasm { return }
+    let pages: u64 = 7u64
+    let (ctl, base, meta, page, shift): (u64, u64, u64, u64, u64) = guard_test_vault_open(pages, 2u64)
+    defer guard_test_vault_close(ctl, base, meta, pages, page, shift)
+    assert guard_mapped(base) && guard_mapped(meta)
+    let wide: u64 = guard_alloc_in(ctl, base, pages, meta, 5u64 << shift, 16u64, guard_commit)
+    assert wide != 0u64 && ((wide - base) >> shift) == GUARD_FIRST_PAGE
+    assert rt_load_u64(ctl, GUARD_CTL_CURSOR) == pages
+    guard_free_in(ctl, base, pages, meta, wide)
+    let a: u64 = guard_alloc_in(ctl, base, pages, meta, 64u64, 16u64, guard_commit)
+    let b: u64 = guard_alloc_in(ctl, base, pages, meta, 64u64, 16u64, guard_commit)
+    let c: u64 = guard_alloc_in(ctl, base, pages, meta, 64u64, 16u64, guard_commit)
+    assert a != 0u64 && b != 0u64 && c != 0u64
+    assert ((a - base) >> shift) == 1u64
+    assert ((b - base) >> shift) == 3u64
+    assert ((c - base) >> shift) == 5u64
+    for p in [a, b, c] {
+        rt_store_u8(p, 0u64, 7u8)
+        assert rt_load_u8(p, 0u64) == 7u8
+    }
+    if !(std.os.target() is .Windows) {
+        let status: i32 = provide { std.test.TrapChild } {
+            std.test.run_child({ => guard_read_or_exit(a, 64u64) })?
+        }
+        assert guard_faulted(status)
+    }
+    let last = guard_alloc_claim(ctl, base, pages, meta, 64u64, 16u64)
+    assert last.p0 == 0u64 && last.exhausted
+    for p in [a, b, c] { guard_free_in(ctl, base, pages, meta, p) }
+}
+
+test "guard: a one-page split sliver is not requeued" {
+    if std.os.target() is .Wasm { return }
+    let pages: u64 = 4u64
+    let (ctl, base, meta, page, shift): (u64, u64, u64, u64, u64) = guard_test_vault_open(pages, 2u64)
+    defer guard_test_vault_close(ctl, base, meta, pages, page, shift)
+    assert guard_mapped(base) && guard_mapped(meta)
+    let wide: u64 = guard_alloc_in(ctl, base, pages, meta, 2u64 << shift, 16u64, guard_commit)
+    assert wide != 0u64 && rt_load_u64(ctl, GUARD_CTL_CURSOR) == pages
+    guard_free_in(ctl, base, pages, meta, wide)
+    assert rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 1u64
+    let small: u64 = guard_alloc_in(ctl, base, pages, meta, 64u64, 16u64, guard_commit)
+    assert small != 0u64 && rt_load_u64(ctl, GUARD_CTL_RING_LIVE) == 0u64
+    assert rt_load_u64(ctl, GUARD_CTL_RING_HEAD) == 1u64
+    assert guard_test_free_heads_empty(ctl)
+}
+
+test "guard: impossible requests do not report exhaustion while a full vault does" {
+    if std.os.target() is .Wasm { return }
+    let pages: u64 = 4u64
+    let (ctl, base, meta, page, shift): (u64, u64, u64, u64, u64) = guard_test_vault_open(pages, 2u64)
+    defer guard_test_vault_close(ctl, base, meta, pages, page, shift)
+    assert guard_mapped(base) && guard_mapped(meta)
+    let bad_align = guard_alloc_claim(ctl, base, pages, meta, 64u64, page * 2u64)
+    assert bad_align.p0 == 0u64 && !bad_align.exhausted
+    let too_big = guard_alloc_claim(ctl, base, pages, meta, 3u64 << shift, 16u64)
+    assert too_big.p0 == 0u64 && !too_big.exhausted
+    let live: u64 = guard_alloc_in(ctl, base, pages, meta, 64u64, 16u64, guard_commit)
+    assert live != 0u64
+    let full = guard_alloc_claim(ctl, base, pages, meta, 64u64, 16u64)
+    assert full.p0 == 0u64 && full.exhausted
+    guard_free_in(ctl, base, pages, meta, live)
+}
+
+test "guard: warn_once latches each bit once and writes its line" {
+    if std.os.target() is .Wasm || std.os.target() is .Windows { return }
+    let report: (i32, str) = provide { std.os.Libc, std.test.TrapChild } {
+        std.test.child_report({ =>
+            let ctl: u64 = rt_alloc(GUARD_CTL_BYTES)
+            zero_bytes(ctl, GUARD_CTL_BYTES)
+            guard_warn_once(ctl, GUARD_WARN_EXHAUSTED, "guard warn exhausted\n")
+            guard_warn_once(ctl, GUARD_WARN_COMMIT, "guard warn commit\n")
+            guard_warn_once(ctl, GUARD_WARN_EXHAUSTED, "guard warn exhausted\n")
+            guard_warn_once(ctl, GUARD_WARN_COMMIT, "guard warn commit\n")
+            let warned: u64 = std.rt.atomic_load_at<u64>(ctl + GUARD_CTL_WARNED, .Acquire)
+            assert (warned & GUARD_WARN_EXHAUSTED) != 0u64
+            assert (warned & GUARD_WARN_COMMIT) != 0u64
+            rt_free(ctl)
+        })?
+    }
+    assert report.0 == 0i32
+    assert report.1 == "guard warn exhausted\nguard warn commit\n"
 }
 
 test "rt_once_commit_u32 handles commit, sweep, stale trap code, rollback, and uncounted unmap" {

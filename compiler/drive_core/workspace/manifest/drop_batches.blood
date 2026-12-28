@@ -1,0 +1,567 @@
+/// Fail-closed planner for dropping default-equivalent `batches:` fields from `package.blood`.
+///
+/// Parses `batches:` from `blood.parse_data_expr` through the shared `pkg_batch` decoder (without
+/// calling `pkg_decode` on `batches:` or referencing `PackageManifest.batches`) and validates the
+/// spliced manifest through `pkg_decode_at`. When `batches:` leaves `PackageManifest`, move
+/// `Batch`, `pkg_batch`, and `pkg_marks` here as `priv` so one decoder exists at every commit.
+namespace blood.drive_core
+
+/// Planned `drop-batches` outcome across the selected local `package.blood` manifests.
+pub struct DropBatchesPlan {
+    pub scanned: u64 = 0
+    pub edits: Vec<DropBatchesPlan.Edit> = []
+    pub blocked: Vec<DropBatchesPlan.Note> = []
+    pub notes: Vec<DropBatchesPlan.Note> = []
+    pub walk_dirs: Vec<str> = []
+}
+
+/// One validated `package.blood` edit removing a default-equivalent `batches:` field.
+@derive(Eq)
+pub struct DropBatchesPlan.Edit {
+    pub rel: str
+    pub base: str
+    pub next: str
+}
+
+/// One diagnostic blocker or note anchored to a `package.blood` manifest.
+@derive(Eq)
+pub struct DropBatchesPlan.Note {
+    pub rel: str
+    pub line: u64
+    pub col: u64
+    pub message: str
+}
+
+@derive(Copy, Eq)
+priv enum ManifestRole { Member, UnlistedRoot }
+
+priv fn make_drop_note(rel: str, text: str, offset: u64, message: str) -> DropBatchesPlan.Note {
+    let lc = byte_to_line_col(text, offset)
+    DropBatchesPlan.Note { rel: rel.clone(), line: lc.line, col: lc.col, message: message.clone() }
+}
+
+priv fn manifest_matches_in_dirs(rel: str, in_dirs: [str]) -> bool {
+    if in_dirs.len() == 0 { return true }
+    for dir in in_dirs {
+        if dir == "" || rel == dir || std.path.is_under_in(.Posix, rel, dir) { return true }
+    }
+    false
+}
+
+priv fn any_in_dir_inside(pkg_dir: str, in_dirs: [str]) -> bool {
+    for dir in in_dirs {
+        if pkg_dir == "" || dir == pkg_dir || std.path.is_under_in(.Posix, dir, pkg_dir) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rskip_hspace(src: str, from: u64, limit: u64) -> u64 {
+    let i = from
+    while i > limit && (src.byte(i - 1) == ' ' || src.byte(i - 1) == '\t') { i -= 1 }
+    i
+}
+
+/// Whether `src[from..to]` contains any `//` or `///` comment outside string literals.
+priv fn slice_has_comment(src: str, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let slice: view str = src[from..to]
+    if !slice.contains("//") { return false }
+    let .Ok(toks) = (try blood.parse_lex_hole(slice)) else { return true }
+    let cursor: u64 = 0
+    for tok in toks {
+        if tok.kind is .End { break }
+        if tok.kind is .Doc { return true }
+        let tlo = tok.span.lo.to_u64()
+        let thi = tok.span.hi.to_u64()
+        if tlo > cursor && tlo <= slice.len && slice[cursor..tlo].contains("//") {
+            return true
+        }
+        if thi > cursor { cursor = thi }
+    }
+    cursor < slice.len && slice[cursor..slice.len].contains("//")
+}
+
+/// Compute the byte range `[from, to)` removing field `idx` (starting at `name_at`) from a
+/// `me_inspect`-validated `Package { .. }`, or `.None` when a comment would be dropped or orphaned
+/// on the field's closing line.
+priv fn field_removal_range(
+    src: str,
+    field_vals: [MeSpan],
+    idx: u64,
+    name_at: u64,
+    close_brace: u64,
+) -> Option<(u64, u64)> {
+    let val_hi = field_vals[idx].raw.hi.to_u64()
+    let n = field_vals.len()
+    let next_limit = if idx + 1 < n {
+        let vlo = field_vals[idx + 1].raw.lo.to_u64()
+        let np = me_skip_trivia(src, val_hi, close_brace)
+        let after = if np < close_brace && src.byte(np) == ',' { np + 1 } else { val_hi }
+        let found = me_skip_trivia(src, after, vlo)
+        if found < vlo { found } else { vlo }
+    } else {
+        close_brace
+    }
+    let comma_after = me_find_comma(src, val_hi, next_limit)
+    let own_end = me_own_line_end(src, val_hi, next_limit)
+    if own_end is .Some(le) && le.has_comment { return .None }
+    let (from, to): (u64, u64) = if me_only_hspace_before(src, name_at)
+        && own_end is .Some(le)
+        && (match comma_after { .Some(cp) => cp < le.before_eol, .None => true })
+    {
+        (me_line_start(src, name_at), le.after_eol)
+    } else if idx + 1 < n && comma_after is .Some(cp) {
+        let after_cp = me_skip_hspace(src, cp + 1, next_limit)
+        let at_eol = after_cp < next_limit
+            && (src.byte(after_cp) == '\n' || src.byte(after_cp) == '\r')
+        let start = if at_eol && idx > 0 && !me_only_hspace_before(src, name_at) {
+            rskip_hspace(src, name_at, field_vals[idx - 1].raw.hi.to_u64())
+        } else {
+            name_at
+        }
+        (start, after_cp)
+    } else if idx > 0 {
+        let prev_hi = field_vals[idx - 1].raw.hi.to_u64()
+        let end = match comma_after { .Some(cp) => cp + 1, .None => val_hi }
+        let start = if me_has_comment(src, prev_hi, name_at) {
+            name_at
+        } else {
+            match (me_find_comma(src, prev_hi, name_at), comma_after) {
+                (.Some(pc), .Some(_)) => pc + 1
+                _ => prev_hi
+            }
+        }
+        (start, end)
+    } else {
+        let end = match comma_after { .Some(cp) => cp + 1, .None => val_hi }
+        (name_at, end)
+    }
+    if slice_has_comment(src, from, to) { return .None }
+    .Some((from, to))
+}
+
+priv fn is_canonical_test_exclude(src_dir: str, norm_spec: str) -> bool {
+    if norm_spec == "" { return false }
+    let inside_src = src_dir == "" || std.path.is_under_in(.Posix, norm_spec, src_dir)
+    // An unanchored glob (such as `*/tests/a.blood`) can match a `tests` segment inside `src_dir`
+    // itself, so only trust its trailing filename stem when it is not anchored under `src_dir`.
+    let rel = if inside_src {
+        pkg_rel_to_src(src_dir, norm_spec)
+    } else {
+        std.path.file_name_in(.Posix, norm_spec) ?? ""
+    }
+    if rel == "" { return false }
+    if is_test_file_path(rel) { return true }
+    inside_src && !rel.contains("*") && !rel.ends_with("/") && is_test_file_path("$rel/")
+}
+
+priv fn spec_matches_any(sorted: Vec<str>, spec: str) -> bool {
+    let cs = compile_spec(sorted, spec)
+    for i in cs.lo..sorted.len() {
+        let p = sorted[i]
+        if cs.prefix.len() > 0u64 && !p.starts_with(cs.prefix) { break }
+        if compiled_matches(cs, spec, p) { return true }
+    }
+    false
+}
+
+priv fn find_matching_exclude(
+    batches: [(Batch, u64)],
+    base: str,
+    path: str,
+) -> Option<str> {
+    for (b, _) in batches {
+        for raw in b.exclude {
+            if manifest_match(pkg_spec_at(base, raw), path) { return .Some(raw.clone()) }
+        }
+    }
+    .None
+}
+
+/// Check whether `batches` selects the exact same `(prod, test)` file sets (ignoring load order) as
+/// omitting `batches:` from `decoded`, using `manifest_batch_is_test` so `LoadPurpose.Ordinary` and
+/// test-bearing loads both keep identical membership. Returns `.Some((offset, message))` on the
+/// first refusal, or `.None` when safe to drop.
+priv fn check_batches_equivalent(
+    dir: str,
+    rel: str,
+    decoded: PackageManifest,
+    base: str,
+    src_dir: str,
+    batches: [(Batch, u64)],
+    field_at: u64,
+    paths: Vec<str>,
+    unnamed: Vec<str>,
+    mut pending_notes: Vec<(u64, str)>,
+) -> Option<(u64, str)> {
+    for (b, at) in batches {
+        for m in b.marks {
+            match m {
+                .Early => return .Some((at, "batch `${b.name}` uses `.Early`, which has no inferred equivalent; remove `batches:` manually"))
+                .Group => return .Some((at, "batch `${b.name}` uses `.Group`, which has no inferred equivalent; remove `batches:` manually"))
+                .Leaf | .Test => ()
+            }
+        }
+        if b.include.len() == 0 {
+            return .Some((at, "batch `${b.name}` has an empty `include:` list; remove `batches:` manually"))
+        }
+    }
+
+    let explicit_plan = ManifestPlan {
+        name: rel.clone(),
+        roots: [src_dir.clone()],
+        unloaded: pkg_specs(base, decoded.unloaded),
+    }
+    let idx_by_tag = Map.with_capacity<str, u64>(batches.len())
+    for i in 0..batches.len() {
+        let (b, _) = batches[i]
+        let tag = "$i"
+        idx_by_tag.insert(tag.clone(), i)
+        explicit_plan.batches.push(ManifestBatch {
+            name: tag,
+            marks: b.marks.clone(),
+            include: pkg_specs(base, b.include),
+            exclude: pkg_specs(base, b.exclude),
+        })
+    }
+    let inferred_plan = pkg_plan(
+        PkgFound { dir: dir.clone(), manifest: decoded.clone() }, base, paths.view_of(),
+    )
+    if unnamed.len() > 0 {
+        let exp_bad = pkg_unnameable_kept(explicit_plan, unnamed, .Tool)
+        let inf_bad = pkg_unnameable_kept(inferred_plan, unnamed, .Tool)
+        if exp_bad.len() > 0 {
+            return .Some((field_at, "cannot verify `batches:` with non-UTF-8 source path `${exp_bad[0]}`"))
+        }
+        if inf_bad.len() > 0 {
+            return .Some((field_at, "dropping `batches:` would load non-UTF-8 source path `${inf_bad[0]}`; add it to `unloaded:` or remove `batches:` manually"))
+        }
+    }
+
+    let order = blood.sort_order<str>(paths)
+    let sorted = blood.permute<str>(paths, order)
+    let exp_claims = Claims { owners: Map.new<str, str>() }
+    let exp_files: Vec<ManifestFile> = []
+    match (try claim_plan(explicit_plan, .Tool, sorted, mut exp_claims, mut exp_files)) {
+        .Ok(()) => ()
+        .Err(err) => return .Some((field_at, "${pkg_manifest_refusal_text(err)}; fix or remove `batches:` manually"))
+    }
+    let inf_claims = Claims { owners: Map.new<str, str>() }
+    let inf_files: Vec<ManifestFile> = []
+    match (try claim_plan(inferred_plan, .Tool, sorted, mut inf_claims, mut inf_files)) {
+        .Ok(()) => ()
+        .Err(err) => return .Some((field_at, "inferred default failed: ${pkg_manifest_refusal_text(err)}"))
+    }
+
+    let claimed_by: Vec<Vec<str>> = Vec.with_capacity(batches.len())
+    for _ in 0..batches.len() { claimed_by.push([]) }
+    for mf in exp_files {
+        if idx_by_tag.get_cloned(mf.batch) is .Some(bi) {
+            claimed_by[bi].push(mf.path.clone())
+        }
+    }
+
+    let exp_prod = Set.new<str>()
+    let exp_test = Set.new<str>()
+    let prod_batches: u64 = 0
+    let test_batches: u64 = 0
+    for i in 0..batches.len() {
+        let (b, at) = batches[i]
+        let first_prod: Option<str> = .None
+        let first_test: Option<str> = .None
+        for p in claimed_by[i] {
+            if is_test_file_path(pkg_rel_to_src(src_dir, p)) {
+                if first_test is .None { first_test = .Some(p.clone()) }
+            } else if first_prod is .None {
+                first_prod = .Some(p.clone())
+            }
+        }
+        let is_test_batch = manifest_batch_is_test(explicit_plan.batches[i])
+        let has_leaf = for m in b.marks { if m is .Leaf { break true } } else { false }
+        if is_test_batch {
+            if first_prod is .Some(p) {
+                return .Some((at, "batch `${b.name}` is marked `.Test` but matches non-test file `$p`; rename it to a canonical test filename or remove `batches:` manually"))
+            }
+        } else if has_leaf {
+            if first_prod is .Some(_) && first_test is .Some(tp) {
+                return .Some((at, "batch `${b.name}` mixes production and canonical test file `$tp` without `.Test`; dropping `batches:` moves test files into the inferred `.Test` batch"))
+            }
+            if first_test is .Some(tp) {
+                return .Some((at, "batch `${b.name}` uses `marks: [.Leaf]` without `.Test` on canonical test file `$tp`; ordinary builds currently load it, and dropping `batches:` moves it into the inferred `.Test` batch (verify with `blood build` that no production or downstream code references it, then remove `batches:` manually)"))
+            }
+            if first_prod is .Some(_) {
+                return .Some((at, "batch `${b.name}` uses `marks: [.Leaf]` on non-test files; verify no caller relies on `.Leaf` isolation and remove `batches:` manually"))
+            }
+            return .Some((at, "batch `${b.name}` uses `marks: [.Leaf]` and claims no loaded files; remove `batches:` manually"))
+        } else if first_test is .Some(tp) {
+            return .Some((at, "batch `${b.name}` includes canonical test file `$tp` in a non-`.Test` batch; dropping `batches:` moves it into the inferred `.Test` batch"))
+        }
+        // `unit_default_ns` and std-fault attribution treat batch name `"std"` specially.
+        let inferred_is_std = !is_test_batch && decoded.name == "std"
+        if (b.name == "std") != inferred_is_std {
+            return .Some((at, "batch `${b.name}` would change whether its batch name is `std` (affecting the default `std` namespace); remove `batches:` manually"))
+        }
+        if is_test_batch {
+            test_batches += 1
+            for p in claimed_by[i] { let _ = exp_test.insert(p.clone()) }
+        } else {
+            prod_batches += 1
+            for p in claimed_by[i] { let _ = exp_prod.insert(p.clone()) }
+        }
+    }
+    if prod_batches > 1 {
+        return .Some((field_at, "manifest declares $prod_batches production batches; dropping `batches:` merges them into one batch (move any batch-name ordering or DAG checks to subpackages or path rules, then remove `batches:` manually)"))
+    }
+
+    // Refuse unmatched `exclude:` patterns so guards for currently-empty paths are not dropped
+    // silently. Only unmatched canonical test patterns on a production batch are redundant with the
+    // inferred test split.
+    for i in 0..batches.len() {
+        let (b, at) = batches[i]
+        let is_test = manifest_batch_is_test(explicit_plan.batches[i])
+        for j in 0..b.exclude.len() {
+            let norm = explicit_plan.batches[i].exclude[j].spec
+            if !is_test && is_canonical_test_exclude(src_dir, norm) { continue }
+            if !spec_matches_any(sorted, norm) {
+                let raw = b.exclude[j]
+                if is_test {
+                    return .Some((at, "test batch `${b.name}` has `exclude:` pattern `$raw` matching no current files; verify it is obsolete and remove `batches:` manually"))
+                }
+                return .Some((at, "`exclude:` pattern `$raw` matches no current files and is not a canonical test pattern; verify it is obsolete and remove `batches:` manually"))
+            }
+        }
+    }
+
+    let inf_prod = Set.new<str>()
+    let inf_test = Set.new<str>()
+    for mf in inf_files {
+        if mf.is_test { let _ = inf_test.insert(mf.path.clone()) }
+        else { let _ = inf_prod.insert(mf.path.clone()) }
+        let in_exp = if mf.is_test { exp_test.contains(mf.path) } else { exp_prod.contains(mf.path) }
+        if !in_exp {
+            if find_matching_exclude(batches, base, mf.path) is .Some(spec) {
+                let kind = if mf.is_test { "test" } else { "non-test" }
+                return .Some((field_at, "`exclude:` pattern `$spec` omits $kind file `${mf.path}`; move it to `unloaded:` before removing `batches:`"))
+            }
+            return .Some((field_at, "`batches:` omits sibling file `${mf.path}` (not listed in `unloaded:`); add it to `unloaded:` or remove `batches:` manually"))
+        }
+    }
+    for mf in exp_files {
+        let in_inf = if mf.is_test { inf_test.contains(mf.path) } else { inf_prod.contains(mf.path) }
+        if !in_inf {
+            return .Some((field_at, "`batches:` selects `${mf.path}` differently from the inferred default; remove `batches:` manually"))
+        }
+    }
+    if test_batches > 1 {
+        pending_notes.push((
+            field_at,
+            "manifest declares $test_batches test batches; once `batches:` is dropped they merge into the single inferred test batch",
+        ))
+    }
+    .None
+}
+
+priv struct MemberWalk {
+    priv src_dir: str
+    priv paths: Vec<str> = []
+    priv unnamed: Vec<str> = []
+    priv walked_ok: bool = false
+}
+
+priv fn walk_member_src(
+    mut disk: Disk,
+    clean: str,
+    dir: str,
+    declared_src: str,
+    record_dirs: bool,
+    for_equiv: bool,
+    mut walk_dirs: Vec<str>,
+) -> MemberWalk needs { std.os.Libc } fails { WorkspaceFault } {
+    pkg_check_local_src_root(dir, declared_src)?
+    let src_dir = pkg_src(dir, declared_src)
+    if record_dirs {
+        let (_, _, visited, nested_ws) =
+            pkg_walk_names(mut disk, clean, src_dir, dir, .Checkout, .Strict)?
+        if visited.len() == 0 { return MemberWalk { src_dir } }
+        append_local_walk_dirs_into(
+            mut disk, clean, src_dir, visited.view_of(), nested_ws.view_of(), mut walk_dirs,
+        )?
+    } else if pkg_walk_dir_prefixes(mut disk, clean, src_dir, .Strict)? is .Excluded {
+        return MemberWalk { src_dir }
+    }
+    if !for_equiv { return MemberWalk { src_dir, walked_ok: true } }
+    // Match ordinary discovery's subtree membership (including root `target/` and unfenced nested
+    // `.git` directories, stopping at nested `package.blood` and `workspace.blood`) while failing
+    // closed on unreadable directories.
+    let (paths, unnamed, _, _) =
+        pkg_walk_names(mut disk, clean, src_dir, dir, .Checkout, .StrictUnpruned)?
+    MemberWalk { src_dir, paths, unnamed, walked_ok: true }
+}
+
+priv fn plan_one_manifest(
+    mut disk: Disk,
+    clean: str,
+    vouched: bool,
+    dir: str,
+    rel: str,
+    role: ManifestRole,
+    selected: bool,
+    record_dirs: bool,
+    mut plan: DropBatchesPlan,
+) needs { std.os.Libc } fails { WorkspaceFault } {
+    let path = pkg_file_of(clean, dir)
+    let text = try { pkg_file_text(mut disk, path)? } catch {
+        WorkspaceFault.Missing { path: mp } => {
+            if !pkg_at_root(dir) { pkg_reject_manifest_aliases(mut disk, clean, dir, .Nested)? }
+            fail WorkspaceFault.Missing { path: mp.clone() }
+        }
+        _ => ?
+    }
+    if !pkg_at_root(dir) { pkg_reject_manifest_aliases(mut disk, clean, dir, .Nested)? }
+    let (tree, root_id) = try { blood.parse_data_expr(text)? } catch {
+        blood.Rejected { diags } => fail WorkspaceFault.Malformed {
+            path: path.clone(), at: pkg_rejected_at(text, diags, "not a `Package { .. }` value"),
+        }
+    }
+    let (fields, declared_src) = try {
+        let (tag, fs) = pkg_tag(tree, root_id, "Package")?
+        if tag != "Package" {
+            fail ManifestError.ExpectedTag { at: tree.exprs[root_id.index()].span, want: "Package" }
+        }
+        let ds = pkg_src_text(tree, fs)?
+        (fs, ds)
+    } catch {
+        err => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_error_at(text, err) }
+    }
+    let is_member = role is .Member
+    if !selected {
+        if is_member && record_dirs {
+            let _ = walk_member_src(mut disk, clean, dir, declared_src, true, false, mut plan.walk_dirs)?
+        }
+        return
+    }
+    plan.scanned += 1
+    let batches_idx: Option<u64> = for i in 0..fields.len() {
+        if fields[i].name == "batches" { break .Some(i) }
+    } else { .None }
+    let .Some(bi) = batches_idx else {
+        if is_member && record_dirs {
+            let _ = walk_member_src(mut disk, clean, dir, declared_src, true, false, mut plan.walk_dirs)?
+        }
+        return
+    }
+    let (info, batches) = try {
+        let inspected = me_inspect(text, tree, root_id, "batches")?
+        let items = pkg_list(tree, fields, "batches", "a list of Batch")?
+        let parsed: Vec<(Batch, u64)> = [
+            (pkg_batch(tree, it)?, tree.exprs[it.index()].span.lo.to_u64()) for it in items
+        ]
+        (inspected, parsed)
+    } catch {
+        err => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_error_at(text, err) }
+    }
+    let val_raw = info.field_vals[bi].raw
+    let name_at = info.field_start ?? val_raw.lo.to_u64()
+    let close_brace = info.pkg.raw.hi.to_u64() - 1
+    let .Some((from, to)) = field_removal_range(text, info.field_vals.view_of(), bi, name_at, close_brace) else {
+        if is_member && record_dirs {
+            let _ = walk_member_src(mut disk, clean, dir, declared_src, true, false, mut plan.walk_dirs)?
+        }
+        plan.blocked.push(make_drop_note(
+            rel, text, name_at,
+            "`batches:` contains or ends with a comment that would be dropped; move or remove the comment, then re-run",
+        ))
+        return
+    }
+    let next = try { me_splice(text, from, to, "", val_raw, "batches")? } catch {
+        err => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_error_at(text, err) }
+    }
+    let decoded = pkg_decode_at(path, next)?
+    if batches.len() == 0 {
+        if is_member {
+            let walk = walk_member_src(mut disk, clean, dir, decoded.src, record_dirs, false, mut plan.walk_dirs)?
+            if !walk.walked_ok {
+                plan.blocked.push(make_drop_note(
+                    rel, text, name_at,
+                    "cannot rewrite `batches:` because `src` directory `${walk.src_dir}` is excluded from strict workspace walks; remove `batches:` manually",
+                ))
+                return
+            }
+        }
+        plan.edits.push(DropBatchesPlan.Edit { rel: rel.clone(), base: text, next })
+        return
+    }
+    if !is_member {
+        plan.blocked.push(make_drop_note(
+            rel, text, name_at,
+            "root `package.blood` is not listed in `workspace.blood` `members` and declares non-empty `batches:`; remove `batches:` manually",
+        ))
+        return
+    }
+    let walk = walk_member_src(mut disk, clean, dir, decoded.src, record_dirs, true, mut plan.walk_dirs)?
+    if !walk.walked_ok {
+        plan.blocked.push(make_drop_note(
+            rel, text, name_at,
+            "cannot verify `batches:` because `src` directory `${walk.src_dir}` is excluded from strict workspace walks; remove `batches:` manually",
+        ))
+        return
+    }
+    let base = pkg_spec_base(clean, vouched, dir)
+    let pending_notes: Vec<(u64, str)> = []
+    if check_batches_equivalent(
+        dir, rel, decoded, base, walk.src_dir, batches.view_of(), name_at,
+        walk.paths, walk.unnamed, mut pending_notes,
+    ) is .Some((off, msg)) {
+        plan.blocked.push(make_drop_note(rel, text, off, msg))
+        return
+    }
+    for (off, msg) in move pending_notes {
+        plan.notes.push(make_drop_note(rel, text, off, msg))
+    }
+    plan.edits.push(DropBatchesPlan.Edit { rel: rel.clone(), base: text, next })
+}
+
+/// Plan fail-closed `batches:` removal across local `package.blood` manifests under `root` without
+/// decoding `batches:` through `pkg_decode` or consulting `package.lock`. `in_dirs` holds
+/// normalized checkout-relative directory filters (`""` for the workspace root); an empty slice
+/// selects every local package manifest outside strict-excluded `target/` and nested `.git`
+/// member prefixes.
+pub fn manifest_plan_drop_batches(
+    mut disk: Disk,
+    root: str,
+    in_dirs: [str],
+) -> DropBatchesPlan needs { std.os.Libc } fails { WorkspaceFault } {
+    let clean = pkg_clean(root)
+    let shape = pkg_shape(mut disk, clean)?
+    let plan = DropBatchesPlan {}
+    let seen = Set.new<str>()
+    let has_listed_root = false
+    let record_dirs = in_dirs.len() > 0
+    for raw_dir in shape.dirs {
+        let dir = pkg_fold_dir(raw_dir)
+        let at_root = pkg_at_root(dir)
+        if at_root { has_listed_root = true }
+        let rel = pkg_manifest_name(dir)
+        if !seen.insert(rel.clone()) { continue }
+        let selected = manifest_matches_in_dirs(rel, in_dirs)
+        let pkg_dir = if at_root { "" } else { dir.clone() }
+        let need_dirs = record_dirs && (selected || any_in_dir_inside(pkg_dir, in_dirs))
+        if !selected && !need_dirs { continue }
+        if !at_root && pkg_walk_dir_prefixes(mut disk, clean, pkg_dir, .Strict)? is .Excluded {
+            continue
+        }
+        plan_one_manifest(
+            mut disk, clean, shape.vouched, dir, rel, .Member, selected, need_dirs, mut plan,
+        )?
+    }
+    if shape.root && !has_listed_root && manifest_matches_in_dirs("package.blood", in_dirs) {
+        plan_one_manifest(
+            mut disk, clean, shape.vouched, ".", "package.blood", .UnlistedRoot, true, false,
+            mut plan,
+        )?
+    }
+    plan.walk_dirs.sort()
+    plan
+}

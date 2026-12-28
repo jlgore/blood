@@ -146,18 +146,19 @@ upload() {
   if [ "$size" -le "$SINGLE_LIMIT" ]; then
     single_upload "$app" "$path" "$name" "$sha256" "$size"
   else
-    trap 'rm -rf "$parts"' EXIT
-    mkdir -p "$parts"
-    split -b "$PART_SIZE" "$path" "$parts/part."
-    # A failed finish may still have stored the file; otherwise start a new upload.
-    until multipart "$app" "$name" "$sha256" "$parts"; do
-      stored "$app" "$sha256" "$name" "$size" && break
-      [ "$attempt" -lt "$UPLOADS" ] || die "giving up on $name after $attempt multipart uploads"
-      log "multipart upload $attempt of $name failed; starting a new one in $((attempt * 2))s"
-      sleep $((attempt * 2))
-      attempt=$((attempt + 1))
-    done
-    rm -rf "$parts"
+    (
+      trap 'rm -rf "$parts"' EXIT
+      mkdir -p "$parts"
+      split -b "$PART_SIZE" "$path" "$parts/part."
+      # A failed finish may still have stored the file; otherwise start a new upload.
+      until multipart "$app" "$name" "$sha256" "$parts"; do
+        stored "$app" "$sha256" "$name" "$size" && break
+        [ "$attempt" -lt "$UPLOADS" ] || die "giving up on $name after $attempt multipart uploads"
+        log "multipart upload $attempt of $name failed; starting a new one in $((attempt * 2))s"
+        sleep $((attempt * 2))
+        attempt=$((attempt + 1))
+      done
+    )
   fi
   log "uploaded $name ($size bytes, $sha256) in $(($(date +%s) - started))s"
 }

@@ -163,39 +163,77 @@ priv fn control(mut s: Session, move op: Control, header: bool, mut out: Output)
     }
 }
 
-priv fn index_uses_coll(ix: DbIndex, coll: Collation) -> bool {
-    for key in ix.layout.keys {
-        if key.coll == coll { return true }
+/// True when any physical column of `spec` uses `coll`, including the trailing
+/// BINARY rowid locator on rowid secondary indexes and stored non-key columns
+/// on WITHOUT ROWID primary trees (virtual columns are absent from `slots`).
+priv fn tree_uses_collation(spec: TreeSpec, t: Table, coll: Collation) -> bool {
+    for term in spec.order {
+        if term.coll == coll { return true }
+    }
+    if spec.kind is .Clustered {
+        for i in spec.order.len()..spec.slots.len() {
+            if spec.slots[i] is .Column(ci) && t.cols[ci.raw].coll == coll { return true }
+        }
     }
     false
 }
 
-priv fn reindex_targets(cat: Catalog, name: Option<str>) -> Vec<(u64, TreeId)> fails { Error } {
+/// True when `target` selects a WITHOUT ROWID table's clustered primary tree,
+/// either bare, by table name, or by its synthetic autoindex name.
+priv fn matches_clustered_target(t: Table, rules: Rules, target: ReindexTarget) -> bool {
+    match target {
+        .All => true,
+        .Named(n) | .Qualified(n) => name_eq(t.name, n) ||
+            (rules.primary_index is .Some(pn) && name_eq(ddl_auto_name(t.name, pn), n)),
+    }
+}
+
+priv fn reindex_targets(cat: Catalog, target: ReindexTarget) -> Vec<(u64, TreeId)> fails { Error } {
     let targets: Vec<(u64, TreeId)> = []
-    let coll: Collation = match name {
-        .Some(n) => collation(n),
-        .None => .Unknown,
+    let coll: Collation = match target {
+        .Named(n) => collation(n),
+        .All | .Qualified => .Unknown,
     }
-    if !(coll is .Unknown) {
-        for j in 0..cat.schema.indexes.len() {
-            let ix = cat.schema.indexes[j]
-            if !index_uses_coll(ix, coll) { continue }
-            let .Some(oi) = cat.schema.table_index(ix.table) else { fail Error.Corrupt }
-            targets.push((oi, ss_index_tree(cat, j)?))
+    let by_coll = !(coll is .Unknown)
+    // Rebuild WITHOUT ROWID primary trees before secondary indexes so each
+    // secondary index scans an already-ordered primary B-tree.
+    for i in 0..cat.tables.len() {
+        let t = cat.schema.tables[i]
+        if !t.without_rowid { continue }
+        let rules = cat.tables[i]
+        let spec = cat.trees[rules.primary.raw]
+        if !(spec.kind is .Clustered) { continue }
+        let wanted = if by_coll {
+            tree_uses_collation(spec, t, coll)
+        } else {
+            matches_clustered_target(t, rules, target)
         }
-        return targets
+        if wanted { targets.push((i, rules.primary)) }
     }
-    for j in 0..cat.schema.indexes.len() {
-        let ix = cat.schema.indexes[j]
-        let .Some(oi) = cat.schema.table_index(ix.table) else { fail Error.Corrupt }
-        let wanted = if name is .Some(n) {
-            name_eq(ix.name, n) || name_eq(ix.table, n)
-        } else { true }
-        if wanted { targets.push((oi, ss_index_tree(cat, j)?)) }
+    for i in 0..cat.tables.len() {
+        let t = cat.schema.tables[i]
+        for tree in cat.tables[i].secondaries {
+            let spec = cat.trees[tree.raw]
+            let .Secondary(iid) = spec.kind else { fail Error.Corrupt }
+            let ix = cat.schema.indexes[iid.raw]
+            let wanted = if by_coll {
+                tree_uses_collation(spec, t, coll)
+            } else {
+                match target {
+                    .All => true,
+                    .Named(n) | .Qualified(n) => name_eq(ix.name, n) || name_eq(ix.table, n),
+                }
+            }
+            if wanted { targets.push((i, tree)) }
+        }
     }
-    if name is .Some(n) {
-        let known = targets.len() != 0 || cat.schema.table_index(n) is .Some
-        if !known { fail Error.NotFound }
+    if !by_coll && targets.is_empty() {
+        match target {
+            .All => (),
+            .Named(n) | .Qualified(n) => {
+                if cat.schema.table_index(n) is .None { fail Error.NotFound }
+            }
+        }
     }
     targets
 }
@@ -215,7 +253,7 @@ priv fn acquire_auto_write_lock(mut s: Session) -> bool needs { std.sys.Fs } fai
     false
 }
 
-priv fn reindex_control(mut s: Session, name: Option<str>) needs { std.sys.Fs } fails { Error } {
+priv fn reindex_control(mut s: Session, req: ReindexTarget) needs { std.sys.Fs } fails { Error } {
     require_writer(mut s)?
     let auto_lock = acquire_auto_write_lock(mut s)?
     defer {
@@ -225,7 +263,7 @@ priv fn reindex_control(mut s: Session, name: Option<str>) needs { std.sys.Fs } 
     }
     fresh_catalog(mut s)?
     let targets: Vec<(u64, TreeId)> = match s.catalog {
-        .Some(cat) => reindex_targets(cat, name)?,
+        .Some(cat) => reindex_targets(cat, req)?,
         .None => fail Error.Corrupt,
     }
     if targets.len() == 0 { return }
@@ -236,8 +274,13 @@ priv fn reindex_control(mut s: Session, name: Option<str>) needs { std.sys.Fs } 
         ss_format_schema(mut s.pager)?
         for target in targets {
             let spec = cat.trees[target.1.raw]
-            clear_index_cells(mut s.pager, spec)?
-            ss_build_index(mut s.pager, cat, target.0, target.1, mut s.work, mut s.tree)?
+            if spec.kind is .Clustered {
+                rebuild_clustered_tree(mut s.pager, cat, target.1, mut s.tree)?
+            } else {
+                let _ = clear_tree_cells(mut s.pager, spec)?
+                ss_build_index(mut s.pager, cat, target.0, target.1, mut s.work, mut s.tree)?
+            }
+            rewind_spool(mut s.pager.work, floor)
         }
         ss_bump_cookie(mut s.pager)?
         s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
@@ -279,32 +322,45 @@ priv fn collect_index_node_chains(p: Pager, t: Ticket, id: PageId, n: Node, mut 
     }
 }
 
-/// Strictly read-only depth-bounded walk of an index tree, claiming every
-/// reachable node and overflow page in `p.work` to reject cycles, duplicate
-/// edges, bounds errors, and excessive depth before any page is mutated.
-priv fn validate_index_clear(mut p: Pager, spec: TreeSpec, mut claims: Claims, max_pages: u64, ov_cap: u64) needs { std.sys.Fs } fails { Error } {
+/// Strictly read-only depth-bounded walk of a table or index B-tree, claiming
+/// every reachable node and overflow page in `p.work` to reject cycles,
+/// duplicate edges, bounds errors, and excessive depth before any page is
+/// mutated. Returns the total payload-bearing cell count (leaf cells for rowid
+/// trees; leaf and interior cells for index and WITHOUT ROWID trees).
+priv fn validate_tree_clear(
+    mut p: Pager, spec: TreeSpec, mut claims: Claims, max_pages: u64, ov_cap: u64,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let trunk = header(p).freelist_trunk
+    if trunk != 0 {
+        claim_index_clear_page(mut p.work, mut claims, max_pages, sp_ref(p, trunk)?)?
+    }
     claim_index_clear_page(mut p.work, mut claims, max_pages, spec.root)?
     let frames: Vec<IndexClearFrame> = []
     let chains: Vec<(PageId, u64)> = []
     let pending: Option<PageId> = .Some(spec.root)
+    let rows: u64 = 0
     loop {
         if pending is .Some(id) {
             pending = .None
             if frames.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
             let t = fetch(mut p, id, .Current, .Seek)?
             let n = tr_view_head(p, t, id, spec)?
-            if !(n.kind is .IndexLeaf | .IndexBranch) { fail Error.Corrupt }
-            collect_index_node_chains(p, t, id, n, mut chains)?
-            for (first, bytes) in chains {
-                let count = (bytes - 1) / ov_cap + 1
-                if count > max_pages { fail Error.Corrupt }
-                let cur = sp_ref(p, first.raw)?
-                for step in 0..count {
-                    claim_index_clear_page(mut p.work, mut claims, max_pages, cur)?
-                    if sp_chain_next(mut p, cur, step + 1 == count)? is .Some(nxt) { cur = nxt }
+            // Table interior pages carry only separator keys and child links;
+            // tr_child_view validates every cell when descending below.
+            if !(n.kind is .TableBranch) {
+                rows += n.count.to_u64()
+                collect_index_node_chains(p, t, id, n, mut chains)?
+                for (first, bytes) in chains {
+                    let count = (bytes - 1) / ov_cap + 1
+                    if count > max_pages { fail Error.Corrupt }
+                    let cur = sp_ref(p, first.raw)?
+                    for step in 0..count {
+                        claim_index_clear_page(mut p.work, mut claims, max_pages, cur)?
+                        if sp_chain_next(mut p, cur, step + 1 == count)? is .Some(nxt) { cur = nxt }
+                    }
                 }
             }
-            if n.kind is .IndexBranch {
+            if !tr_leaf(n.kind) {
                 frames.push(IndexClearFrame { page: id, next_child: 0, count: n.count })
             }
         } else {
@@ -324,6 +380,7 @@ priv fn validate_index_clear(mut p: Pager, spec: TreeSpec, mut claims: Claims, m
             pending = .Some(child)
         }
     }
+    rows
 }
 
 /// Free validated overflow chains, reading each page's next link before
@@ -340,10 +397,13 @@ priv fn free_index_chains(mut p: Pager, tree: TreeId, chains: [(PageId, u64)], o
     }
 }
 
-/// Post-order re-walk of an index tree already proven acyclic and disjoint by
-/// `validate_index_clear`, freeing every overflow page and non-root node with
-/// at most `MAX_BTREE_DEPTH` stack frames, then resetting `spec.root`.
-priv fn free_validated_index_tree(mut p: Pager, spec: TreeSpec, ov_cap: u64) needs { std.sys.Fs } fails { Error } {
+/// Post-order re-walk of a B-tree already proven acyclic and disjoint by
+/// `validate_tree_clear`, freeing every overflow page and non-root node with
+/// at most `MAX_BTREE_DEPTH` stack frames, then resetting `spec.root` to an
+/// empty leaf matching `spec.kind`.
+priv fn free_validated_tree(
+    mut p: Pager, spec: TreeSpec, ov_cap: u64,
+) needs { std.sys.Fs } fails { Error } {
     errdefer { p.phase = .Poisoned }
     let frames: Vec<IndexClearFrame> = []
     let chains: Vec<(PageId, u64)> = []
@@ -354,9 +414,11 @@ priv fn free_validated_index_tree(mut p: Pager, spec: TreeSpec, ov_cap: u64) nee
             if frames.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
             let t = fetch(mut p, id, .Current, .Seek)?
             let n = tr_view_head(p, t, id, spec)?
-            collect_index_node_chains(p, t, id, n, mut chains)?
-            free_index_chains(mut p, spec.id, chains.view_of(), ov_cap)?
-            if n.kind is .IndexBranch {
+            if !(n.kind is .TableBranch) {
+                collect_index_node_chains(p, t, id, n, mut chains)?
+                free_index_chains(mut p, spec.id, chains.view_of(), ov_cap)?
+            }
+            if !tr_leaf(n.kind) {
                 frames.push(IndexClearFrame { page: id, next_child: 0, count: n.count })
             } else if id != spec.root {
                 free_page(mut p, sp_detach(id, .Node(spec.id)))?
@@ -381,27 +443,45 @@ priv fn free_validated_index_tree(mut p: Pager, spec: TreeSpec, ov_cap: u64) nee
     }
     let u = usable(p)
     let empty = std.bytes.Bytes.zeroed(u)
-    empty.set(0, PAGE_LEAF_INDEX)
+    empty.set(0, if node_table_tree(spec.kind) { PAGE_LEAF_TABLE } else { PAGE_LEAF_INDEX })
     if u != 65536 { empty.put_u16_be(5, u.to_u16()) }
     overwrite_usable(mut p, spec.root, empty.view_of())?
 }
 
-/// Clear an index-format B-tree at the page level with bounded memory.
-/// Phase 1 validates every reachable node, child link, and overflow chain
-/// read-only via `p.work`'s claim tracker (always released before returning
-/// or starting phase 2); phase 2 re-walks in post-order to free all overflow
-/// and non-root pages and overwrites `spec.root` as an empty `PAGE_LEAF_INDEX`.
-priv fn clear_index_cells(mut p: Pager, spec: TreeSpec) needs { std.sys.Fs } fails { Error } {
+/// Clear a non-schema B-tree (rowid table, WITHOUT ROWID table, or secondary
+/// index) at the page level with bounded memory, returning the removed row or
+/// entry count. Phase 1 validates every reachable node, child link, and
+/// overflow chain read-only via `p.work`'s claim tracker (always released
+/// before returning or starting phase 2); phase 2 re-walks in post-order to
+/// free all overflow and non-root pages and resets `spec.root` to an empty
+/// leaf.
+priv fn clear_tree_cells(
+    mut p: Pager, spec: TreeSpec,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let ov_cap = overflow_capacity(p.pool.geometry)
+    let .Some(rows) = check_tree_clear(mut p, spec, ov_cap)? else { return 0 }
+    free_validated_tree(mut p, spec, ov_cap)?
+    rows
+}
+
+/// Phase 1 of `clear_tree_cells`: validate a non-schema B-tree read-only and
+/// release its claim tracker. Returns `.None` when `spec.root` is already an
+/// empty leaf, or `.Some(rows)` once every reachable node and overflow page is
+/// proven acyclic, disjoint, and in bounds.
+priv fn check_tree_clear(
+    mut p: Pager, spec: TreeSpec, ov_cap: u64,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
     require_edit(p)?
-    if node_table_tree(spec.kind) || spec.root.raw < 2 { fail Error.Corrupt }
+    if spec.kind is .Schema || spec.root.raw < 2 { fail Error.Corrupt }
     let _ = sp_ref(p, spec.root.raw)?
+    let trunk = header(p).freelist_trunk
+    if trunk != 0 && sp_ref(p, trunk)? == spec.root { fail Error.Corrupt }
     let root_node = tr_node(mut p, spec, .Current, spec.root)?
-    if root_node.kind is .IndexLeaf && root_node.count == 0 { return }
+    if tr_leaf(root_node.kind) && root_node.count == 0 { return .None }
     let pages = page_count(p)
     let max_pages = if pages > 1 { pages - 1 } else { 0u64 }
-    let ov_cap = overflow_capacity(p.pool.geometry)
     let claims = Claims { count: 0 }
-    let checked = try validate_index_clear(mut p, spec, mut claims, max_pages, ov_cap)
+    let checked = try validate_tree_clear(mut p, spec, mut claims, max_pages, ov_cap)
     try { finish_claims(mut p.work, mut claims)? } catch {
         fe => {
             p.phase = .Poisoned
@@ -409,8 +489,10 @@ priv fn clear_index_cells(mut p: Pager, spec: TreeSpec) needs { std.sys.Fs } fai
             fail fe
         }
     }
-    if checked is .Err(e) { fail e }
-    free_validated_index_tree(mut p, spec, ov_cap)?
+    match checked {
+        .Ok(n) => .Some(n),
+        .Err(e) => fail e,
+    }
 }
 
 priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
@@ -445,10 +527,10 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
             if !on { clear_debt(mut s.rules.log)? }
             s.rules.defer_all = on
         }
-        .TrustedSchema => pragma_output(op, [.Int(if s.trusted_schema { 1 } else { 0 })], labels, mut out)?,
+        .TrustedSchema => pragma_output(op, [.Int(if s.pager.trusted_schema { 1 } else { 0 })], labels, mut out)?,
         .SetTrustedSchema(on) => {
             tick_semantics(mut s)?
-            s.trusted_schema = on
+            s.pager.trusted_schema = on
         }
         .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList => {
             foreign_report(mut s, op, labels, mut out)?
@@ -702,8 +784,12 @@ priv fn ss_text(s: str) -> OwnedVal {
     .Text(v)
 }
 
-/// Append one sqlite_schema row after the current largest rowid.
-priv fn ss_schema_row(mut p: Pager, cat: Catalog, kind: str, name: str, table: str, root: PageId, sql: str, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+/// Append one sqlite_schema row after the current largest rowid and return its
+/// rowid and buffered-record byte charge.
+priv fn ss_schema_row(
+    mut p: Pager, cat: Catalog, kind: str, name: str, table: str, root: PageId, sql: str,
+    mut work: StatementWork, mut tmp: TreeWork,
+) -> SchemaRowPos needs { std.sys.Fs } fails { Error } {
     let spec = cat.trees[0]
     let c = open_cursor(p, spec, .Current, .Desc)
     let last: i64 = match first(mut p, spec, mut c)? {
@@ -711,10 +797,13 @@ priv fn ss_schema_row(mut p: Pager, cat: Catalog, kind: str, name: str, table: s
         .None => 0
     }
     if last == std.i64.MAX { fail Error.ResourceLimit }
+    let rowid = last + 1
     let text: OwnedVal = if sql.len == 0 { .Null } else { ss_text(sql) }
     let vals: Vec<OwnedVal> = [ss_text(kind), ss_text(name), ss_text(table), .Int(root.raw.to_i64()), text]
-    put_record(vals.view_of(), last + 1, [], mut work.val_buf.bytes)?
-    change_cell(mut p, spec, .Add(.Rowid(last + 1), work.val_buf.bytes.view_of()), mut tmp)?
+    put_record(vals.view_of(), rowid, [], mut work.val_buf.bytes)?
+    let bytes = work.val_buf.bytes.len() + 128
+    change_cell(mut p, spec, .Add(.Rowid(rowid), work.val_buf.bytes.view_of()), mut tmp)?
+    SchemaRowPos { rowid, bytes }
 }
 
 /// Remove every sqlite_schema row naming one of names (by name, field 1).
@@ -768,21 +857,10 @@ priv fn ss_drop_rows(mut p: Pager, cat: Catalog, names: [str], mut tmp: TreeWork
     for id in ids { change_cell(mut p, spec, .Remove(.Rowid(id)), mut tmp)? }
 }
 
-/// Detach one tree: remove rowid-table cells through the editor, or clear an
-/// index-format tree at the page level (freeing every non-root node and
-/// overflow chain), then return the root page.
-priv fn ss_drop_tree(mut p: Pager, spec: TreeSpec, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    if spec.kind is .Rowids {
-        loop {
-            let c = open_cursor(p, spec, .Current, .Asc)
-            let .Some(pos) = first(mut p, spec, mut c)? else { break }
-            let id = place_rowid(mut p, spec, c, pos)?
-            change_cell(mut p, spec, .Remove(.Rowid(id)), mut tmp)?
-        }
-    } else {
-        clear_index_cells(mut p, spec)?
-    }
-    if spec.root.raw < 2 { fail Error.Corrupt }
+/// Detach one non-schema tree at the page level (freeing every non-root node
+/// and overflow chain), then return the root page.
+priv fn ss_drop_tree(mut p: Pager, spec: TreeSpec) needs { std.sys.Fs } fails { Error } {
+    let _ = clear_tree_cells(mut p, spec)?
     free_page(mut p, sp_detach(spec.root, .Root(spec.id)))?
 }
 
@@ -815,6 +893,37 @@ priv fn ss_defaults_at(t: Table, now_ns: i64) -> Vec<OwnedVal> fails { Error } {
     let buf: Buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
     for i in 0..t.cols.len() { out.push(owned_of(col_default(q, i.to_u32()), buf)) }
     out
+}
+
+/// Rebuild a WITHOUT ROWID primary B-tree in place: validate page disjointness
+/// first (rejecting cycles and DAGs before scanning), sort raw records into the
+/// spilling sorter, then free the validated tree and rebuild it bottom-up.
+priv fn rebuild_clustered_tree(
+    mut p: Pager, cat: Catalog, tree: TreeId, mut tmp: TreeWork,
+) needs { std.sys.Fs } fails { Error } {
+    let spec = cat.trees[tree.raw]
+    let ov_cap = overflow_capacity(p.pool.geometry)
+    if check_tree_clear(mut p, spec, ov_cap)? is .None { return }
+    let rows = sort_new(.BuildKeys)
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let d = decode_new()
+    let seq: u64 = 0
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, .Current, data, mut d.bytes)?
+        checked_record(d.bytes.view_of(), d.bytes.len(), mut d.left)?
+        let fields = d.left.types.len()
+        if fields < spec.order.len() || fields > spec.slots.len() { fail Error.Corrupt }
+        sort_add(mut p.work, mut rows, cat, tree, .Add, seq, d.bytes.view_of())?
+        seq += 1
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    sort_seal(mut p.work, mut rows, cat)?
+    // free_validated_tree touches only page edits, leaving any spilled sorter
+    // runs in p.work.spool_file intact; no pages changed since check_tree_clear.
+    free_validated_tree(mut p, spec, ov_cap)?
+    build_sorted(mut p, spec, mut rows, mut tmp)?
 }
 
 /// CREATE INDEX / REINDEX: build an index root bottom-up from the primary
@@ -957,8 +1066,8 @@ priv fn ss_charge_default_expr(q: Query, mut retained: u64) fails { Error } {
 priv fn ss_default_exprs(t: Table, mode: DefaultExprMode, mut retained: u64) -> Vec<DefaultExpr> fails { Error } {
     let bound: Vec<DefaultExpr> = []
     for i in 0..t.cols.len() {
-        let .Expr(text) = t.cols[i].dflt else { continue }
-        match (try bind_default_expr(text)) {
+        let .Expr(expr) = t.cols[i].dflt else { continue }
+        match (try bind_default_expr(expr.text)) {
             .Ok(q) => {
                 // Subquery-only metadata is unused by scalar default evaluation.
                 q.dup_coll_exprs = []
@@ -967,7 +1076,7 @@ priv fn ss_default_exprs(t: Table, mode: DefaultExprMode, mut retained: u64) -> 
             }
             .Err(e) => {
                 if mode == .Strict || e is .ResourceLimit | .Corrupt { fail e }
-                validate_stored_default_expr(text)?
+                validate_stored_default_expr(expr.text)?
                 charge(mut retained, 64)?
                 bound.push(DefaultExpr { col: i.to_u32(), state: .Unsupported })
             }
@@ -1021,7 +1130,7 @@ priv fn eval_col_default(t: Table, rules: Rules, defaults: [OwnedVal], col: u64,
 /// and names, never a later lookup by unqualified text before a write.
 priv enum SchemaEdit {
     NoChange,
-    CreateTable(WriteDef),
+    CreateTable { def: WriteDef, untrusted_check: bool },
     CreateIndex(DbIndex),
     CreateFts(FtsTable),
     Delta(SchemaDelta),

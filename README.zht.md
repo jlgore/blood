@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 > **Blood 目前處於早期 pre-alpha 階段，後續會有大量變動，在 1.0 之前不保證向下相容。**
 > 所有權檢查器仍有[已知缺口](.github/SECURITY.md#what-blood-does-and-doesnt-protect)。密碼學與 TLS 實作尚未經過安全稽核。**請勿用於正式環境。**
 
-Blood 是一門系統程式語言，可編譯為原生程式碼與 WebAssembly。
+Blood 是一門通用程式語言，可編譯為原生程式碼與 WebAssembly。
 
 - **增量檢查。** `blood check` 會重複使用先前的結果，`blood test` 會略過結果不可能改變的測試。在 Blood 自身 360 萬行程式碼中，檢查一處編譯器函式的單行修改耗時約 0.2 秒。
 - **易於測試。** 函式會列出自己使用的服務（如檔案系統或時鐘），因此測試可以替換這些服務。編譯器會在編譯期解析服務呼叫。
@@ -62,6 +62,8 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 若要為較舊的 CPU 建置，請設定 `BLOOD_CPU=generic`。WebAssembly 建置需要 `wasm-ld`。所有 `--target` 取值請見 [`docs/targets.md`](docs/targets.md)。
 
 在 macOS 與 Linux 上，`blood update` 會安裝最新版本；若本機尚未安裝專案鎖定的編譯器版本，Blood 會自動下載。在 Windows 上，請重新執行安裝程式。Blood 不會傳送任何使用資料，也不會自行檢查更新。
+
+從 v0.0.23 起，Blood 的快取不再放在專案目錄中，而是放在 `~/.cache/blood`（Windows 上為 `%LOCALAPPDATA%\blood\cache`）。如何移動、限制或清除快取，請參閱[快取說明](docs/compiler-workflow.md#the-cache)。
 
 ## 範例
 
@@ -126,7 +128,7 @@ Blood 內建原生 UI、資料庫、網路、資料格式、壓縮等領域的�
 
 <img src="docs/assets/ui.png" alt="帶有四個開關、一個進度條與一個 Publish 按鈕的發佈檢查清單應用程式" width="400">
 
-這段程式碼繪製開關與按鈕，並處理它們的點擊事件。[完整應用程式](pkg/ui/examples/checklist.blood)共 64 行。
+這段程式碼繪製開關與按鈕，並處理它們的點擊事件。[完整應用程式](pkg/ui/examples/checklist.blood)共 59 行。
 
 ```rust
 v.col("card", ui.Box { style: card }) { mut v =>
@@ -193,12 +195,12 @@ service Users {
     fn get(id: i64) -> User
 }
 
-layer UsersLive: Users {
+layer Users.Live: Users {
     fn get(id: i64) -> User { User { id, name: "Ada" } }
 }
 
 test "get a user" {
-    provide { UsersLive, Users.Http.App, http.Call.Loopback } {
+    provide { Users.Live, Users.Http.App, http.Call.Loopback } {
         assert Users.Http.Client { base: "http://local" }.get(42)?.name == "Ada"
     }
 }
@@ -218,7 +220,7 @@ test "get a user" {
 
 ### 工具
 
-`blood` 指令提供建置、檢查、lint、測試、基準測試與效能分析功能，同時管理套件並內建語言伺服器。
+`blood` 指令提供建置、檢查、lint、測試、基準測試與效能分析功能，同時管理套件並內建語言伺服器。[編輯器支援](editors/README.md)涵蓋 VS Code、Zed、Neovim 與 Sublime Text。
 
 ## 儲存庫結構
 
@@ -228,6 +230,7 @@ test "get a user" {
 | [`apps/`](apps/) | 各類應用程式，包括 [`bgrep`](apps/bgrep/)、[`bfd`](apps/bfd/) 與 [`bjq`](apps/bjq/) |
 | [`std/`](std/) | 標準函式庫 |
 | [`pkg/`](pkg/) | 第一方套件 |
+| [`editors/`](editors/README.md) | VS Code、Zed、Neovim 與 Sublime Text 的編輯器設定 |
 | [`compiler/`](compiler/) | 自舉編譯器 |
 | [`bench/wasm/`](bench/wasm/README.md) | WebAssembly 基準測試 |
 | [`skills/blood/`](skills/blood/SKILL.md) | 供編碼 Agent 閱讀的使用說明 |

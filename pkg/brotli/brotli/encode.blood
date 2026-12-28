@@ -1,0 +1,665 @@
+/// Pure-Blood RFC 7932 encoder: LSB-first stream framing, uncompressed meta-blocks,
+/// greedy hash-chain LZ77 commands, and canonical simple/complex prefix codes.
+namespace brotli
+
+priv const CHUNK: u64 = 1_048_576
+priv const HASH_BITS: u64 = 15
+priv const CHAIN_DEPTHS: [u64; 7] = [4u64, 4u64, 8u64, 16u64, 32u64, 64u64, 128u64]
+
+@derive(Copy)
+priv enum BlockEncoding { Compressed, Uncompressed }
+
+@derive(Copy)
+priv enum CommandDistance { Implicit, Explicit }
+
+/// LSB-first bit writer. Fewer than eight bits remain pending after every write.
+@derive(Copy)
+priv struct Writer { priv acc: u64, priv nb: u64 }
+
+priv fn writer() -> Writer { Writer { acc: 0, nb: 0 } }
+
+@overflow(wrap)
+priv fn put(mut w: Writer, mut out: Vec<u8>, value: u64, n: u64) {
+    if n == 0u64 { return }
+    w.acc |= value << (w.nb & 63u64)
+    w.nb += n
+    while w.nb >= 8u64 {
+        out.push(w.acc.to_u8())
+        w.acc >>= 8u64
+        w.nb -= 8u64
+    }
+}
+
+/// Emits zero padding through the next byte boundary.
+priv fn align(mut w: Writer, mut out: Vec<u8>) {
+    if w.nb > 0u64 {
+        out.push(w.acc.to_u8())
+        w.acc = 0u64
+        w.nb = 0u64
+    }
+}
+
+/// RFC 7932 section 9.1 WBITS, including the compact one-bit window-16 form.
+priv fn write_wbits(mut w: Writer, mut out: Vec<u8>, window_log: u64) {
+    if window_log == 16u64 {
+        put(mut w, mut out, 0u64, 1u64)
+        return
+    }
+    put(mut w, mut out, 1u64, 1u64)
+    if window_log >= 18u64 {
+        put(mut w, mut out, window_log - 17u64, 3u64)
+        return
+    }
+    put(mut w, mut out, 0u64, 3u64)
+    put(mut w, mut out, if window_log == 17u64 { 0u64 } else { window_log - 8u64 }, 3u64)
+}
+
+/// Writes ISLAST=0, MNIBBLES, the shortest MLEN for this block, and ISUNCOMPRESSED.
+priv fn write_mlen(mut w: Writer, mut out: Vec<u8>, len: u64, encoding: BlockEncoding) {
+    let mnib: u64 = if len <= 65_536u64 { 0u64 } else { 1u64 }
+    put(mut w, mut out, 0u64, 1u64)
+    put(mut w, mut out, mnib, 2u64)
+    put(mut w, mut out, len - 1u64, (mnib + 4u64) * 4u64)
+    put(mut w, mut out, if encoding is .Uncompressed { 1u64 } else { 0u64 }, 1u64)
+}
+
+priv fn write_uncompressed(mut w: Writer, mut out: Vec<u8>, input: [u8], start: u64, len: u64) {
+    write_mlen(mut w, mut out, len, .Uncompressed)
+    align(mut w, mut out)
+    out.push_bytes(input[start..start + len])
+}
+
+@derive(Copy)
+priv struct Distance { priv code: u64, priv extra: u64, priv nbits: u64, priv value: u64 }
+
+priv struct Token {
+    priv at: u64,
+    priv insert: u64,
+    priv cmd: u64,
+    priv ins_extra: u64,
+    priv ins_nbits: u64,
+    priv copy_extra: u64,
+    priv copy_nbits: u64,
+    priv distance: Option<Distance>,
+}
+
+@derive(Copy)
+priv struct CodeLengthToken { priv sym: u8, priv extra: u8 }
+
+/// A canonical code and its used symbols, ordered by symbol number.
+priv struct Prefix {
+    priv lens: Vec<u8>,
+    priv codes: Vec<u32>,
+    priv symbols: Vec<u16>,
+}
+
+@inline
+@overflow(wrap)
+priv fn length_code(value: u64, offsets: [u16], extra: [u8]) -> (u64, u64, u64) {
+    let code: u64 = 0u64
+    while code + 1u64 < offsets.len() && value >= offsets[code + 1u64].to_u64() { code += 1u64 }
+    let nbits: u64 = extra[code].to_u64()
+    (code, value - offsets[code].to_u64(), nbits)
+}
+
+/// Combines insert/copy length codes using the RFC 7932 section 5 cell tables.
+@overflow(wrap)
+priv fn command(ic: u64, cc: u64, mode: CommandDistance) -> u64 {
+    let insert_base: u64 = ic - (ic & 7u64)
+    let copy_base: u64 = cc - (cc & 7u64)
+    let cell: u64 = 0u64
+    while cell + 1u64 < CMD_INSERT_BASE.len() {
+        let mode_matches: bool = if mode is .Implicit { cell < 2u64 } else { cell >= 2u64 }
+        if mode_matches && CMD_INSERT_BASE[cell].to_u64() == insert_base && CMD_COPY_BASE[cell].to_u64() == copy_base {
+            break
+        }
+        cell += 1u64
+    }
+    (cell << 6u64) | ((ic & 7u64) << 3u64) | (cc & 7u64)
+}
+
+/// Picks the cheapest last-distance form when available, otherwise an NPOSTFIX=0 extra-bit code.
+@overflow(wrap)
+priv fn distance_code(value: u64, ring: [u64; 4]) -> Distance {
+    for code in 0u64..16u64 {
+        let base: u64 = ring[DIST_ROFF[code].to_u64()]
+        let delta: i64 = DIST_DELTA[code].to_i64()
+        let candidate: i64 = base.to_i64() + delta
+        if candidate > 0 && candidate.to_u64() == value {
+            return Distance { code, extra: 0u64, nbits: 0u64, value }
+        }
+    }
+    for adj in 0u64..48u64 {
+        let packed: u64 = DIST0_LUT[adj].to_u64()
+        let nbits: u64 = packed & 31u64
+        let base: u64 = packed >> 5u64
+        if value >= base && value - base <= bits_mask(nbits) {
+            return Distance { code: 16u64 + adj, extra: value - base, nbits, value }
+        }
+    }
+    // Every distance admitted by the RFC window is covered above.
+    Distance { code: 63u64, extra: 0u64, nbits: 24u64, value }
+}
+
+priv fn remember_distance(mut ring: [u64; 4], distance: u64) {
+    ring[3] = ring[2]
+    ring[2] = ring[1]
+    ring[1] = ring[0]
+    ring[0] = distance
+}
+
+@overflow(wrap)
+priv fn match_token(at: u64, insert: u64, copy: u64, value: u64, mut ring: [u64; 4]) -> Token {
+    let (ic, ie, ib): (u64, u64, u64) = length_code(insert, INSERT_OFF, INSERT_EXTRA)
+    let (cc, ce, cb): (u64, u64, u64) = length_code(copy, COPY_OFF, COPY_EXTRA)
+    let implicit: bool = value == ring[0] && ic < 8u64 && cc < 16u64
+    let encoded: Distance = if implicit { Distance { code: 0u64, extra: 0u64, nbits: 0u64, value } } else { distance_code(value, ring) }
+    let cmd: u64 = command(ic, cc, if implicit { .Implicit } else { .Explicit })
+    if !implicit && encoded.code != 0u64 { remember_distance(mut ring, value) }
+    Token { at, insert, cmd, ins_extra: ie, ins_nbits: ib, copy_extra: ce, copy_nbits: cb, distance: .Some(encoded) }
+}
+
+priv fn final_token(at: u64, insert: u64) -> Token {
+    let (ic, ie, ib): (u64, u64, u64) = length_code(insert, INSERT_OFF, INSERT_EXTRA)
+    let (cc, ce, cb): (u64, u64, u64) = length_code(4u64, COPY_OFF, COPY_EXTRA)
+    let cmd: u64 = command(ic, cc, .Explicit)
+    Token { at, insert, cmd, ins_extra: ie, ins_nbits: ib, copy_extra: ce, copy_nbits: cb, distance: .None }
+}
+
+@inline
+priv fn hash_bits_for(n: u64) -> u64 {
+    let bits: u64 = 4u64
+    while bits < HASH_BITS && (1u64 << bits) < n { bits += 1u64 }
+    bits
+}
+
+@inline
+@overflow(wrap)
+priv fn hash(data: [u8], at: u64, shift: u64, mask: u64) -> u64 {
+    let value: u64 = std.bytes.load_u32_le(data, at).to_u64()
+    ((value * 0x9e37_79b1u64) >> shift) & mask
+}
+
+/// Hash chains use four-byte offsets from `base`. Ring slots use absolute positions, so
+/// rebasing never moves a link. A short input ends before its first ring wrap.
+priv struct MatchTable {
+    priv heads: Vec<Option<std.NonMaxU32>>,
+    priv prev: Vec<Option<std.NonMaxU32>>,
+    priv base: u64,
+    priv win_cap: u64,
+    priv hash_shift: u64,
+}
+
+priv fn match_table(input_len: u64, window_log: u8) -> MatchTable {
+    let win_cap = 1u64 << window_log.to_u64()
+    let size = std.num.min<u64>(input_len, win_cap)
+    let bits = hash_bits_for(size)
+    MatchTable {
+        heads: Vec.filled(1u64 << bits, .None),
+        prev: Vec.filled(size, .None),
+        base: 0u64,
+        win_cap,
+        hash_shift: 32u64 - bits,
+    }
+}
+
+priv fn rebase_offsets(mut entries: [Option<std.NonMaxU32>], delta: u64) {
+    for entry in mut entries {
+        if entry is .Some(raw) {
+            let offset = raw.to_u64()
+            entry = if offset < delta { .None } else { std.NonMaxU32.new((offset - delta).to_u32()) }
+        }
+    }
+}
+
+/// Keep the full window before the next block. Its end is then at most 17 MiB from base,
+/// well below the reserved NonMaxU32 value.
+priv fn rebase(mut table: MatchTable, start: u64, end: u64) {
+    if end - table.base < std.u32.MAX.to_u64() { return }
+    let base = start.saturating_sub(table.win_cap)
+    let delta = base - table.base
+    rebase_offsets(mut table.heads, delta)
+    rebase_offsets(mut table.prev, delta)
+    table.base = base
+}
+
+@inline
+@overflow(wrap)
+priv fn insert(mut table: MatchTable, data: [u8], pos: u64) {
+    let h = hash(data, pos, table.hash_shift, table.heads.len() - 1u64)
+    table.prev[pos & (table.win_cap - 1u64)] = table.heads[h]
+    table.heads[h] = std.NonMaxU32.new((pos - table.base).to_u32())
+}
+
+/// Each link points strictly backwards. Check distance before following it: a ring slot
+/// can only have been overwritten after a full turn, 16 bytes beyond the RFC window.
+@overflow(wrap)
+priv fn find_match(table: MatchTable, data: [u8], pos: u64, max_depth: u64) -> (u64, u64) {
+    let mask = table.win_cap - 1u64
+    let max_dist = table.win_cap - 16u64
+    let cand_raw = table.prev[pos & mask]
+    let best: u64 = 3u64
+    let best_dist: u64 = 1u64
+    let max_len: u64 = data.len() - pos
+    let depth: u64 = 0u64
+    while cand_raw is .Some(raw) && depth < max_depth {
+        let candidate = table.base + raw.to_u64()
+        if candidate >= pos { break }
+        let distance = pos - candidate
+        if distance > max_dist { break }
+        if data[candidate] == data[pos] && data[candidate + 1u64] == data[pos + 1u64] &&
+            data[candidate + 2u64] == data[pos + 2u64] && data[candidate + 3u64] == data[pos + 3u64] {
+            if best == 3u64 || data[candidate + best] == data[pos + best] {
+                let len: u64 = 4u64
+                while len < max_len && data[candidate + len] == data[pos + len] { len += 1u64 }
+                if len > best {
+                    best = len
+                    best_dist = distance
+                    if best == max_len { break }
+                }
+            }
+        }
+        cand_raw = table.prev[candidate & mask]
+        depth += 1u64
+    }
+    (best, best_dist)
+}
+
+/// `data` ends at this meta-block's boundary. Copies may overlap, but never cross that end.
+@overflow(wrap)
+priv fn tokenize(data: [u8], start: u64, quality: u8, mut table: MatchTable, mut ring: [u64; 4]) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let end = data.len()
+    if end - start < 4u64 {
+        tokens.push(final_token(start, end - start))
+        return tokens
+    }
+    rebase(mut table, start, end)
+    // Both literals and copies insert through end - 4 inclusive. Only the preceding
+    // block's last three positions need the new bytes to complete their four-byte hash.
+    let stop = end - 3u64
+    for p in start.saturating_sub(3u64)..start { insert(mut table, data, p) }
+    let max_depth = CHAIN_DEPTHS[quality.to_u64()]
+    let pos = start
+    let literal_at = start
+    while pos < stop {
+        insert(mut table, data, pos)
+        let (best, best_dist) = find_match(table, data, pos, max_depth)
+        if best >= 4u64 {
+            tokens.push(match_token(literal_at, pos - literal_at, best, best_dist, mut ring))
+            let match_end = pos + best
+            for p in pos + 1u64..std.num.min<u64>(match_end, stop) { insert(mut table, data, p) }
+            pos = match_end
+            literal_at = match_end
+        } else {
+            pos += 1u64
+        }
+    }
+    if literal_at < end { tokens.push(final_token(literal_at, end - literal_at)) }
+    tokens
+}
+
+/// Repairs an over-deep length assignment to satisfy the Kraft equality at the depth limit,
+/// assigning the longest codes to the rarest leaves.
+@overflow(wrap)
+priv fn repair_lengths(order: [u16], n: u64, limit: u64, mut lens: [u8]) {
+    let leaves_len: u64 = order.len()
+    let bl = [0u16; 16]
+    for m in 0u64..leaves_len {
+        let s: u64 = order[m].to_u64()
+        let d: u64 = lens[s].to_u64()
+        if d > limit { bl[limit] += 1u16 } else { bl[d] += 1u16 }
+    }
+    let target: u64 = 1u64 << limit
+    let kraft: u64 = 0u64
+    for bits in 1u64..=limit { kraft += bl[bits].to_u64() << (limit - bits) }
+    // Clipping a full tree creates less excess than the number of limit-depth leaves.
+    // Each step consumes at most one of them. With at most target leaves, positive
+    // excess also guarantees a shallower leaf to split.
+    while kraft > target {
+        let bits: u64 = limit - 1u64
+        while bl[bits] == 0u16 { bits -= 1u64 }
+        bl[bits] -= 1u16
+        bl[bits + 1u64] += 2u16
+        bl[limit] -= 1u16
+        kraft -= 1u64
+    }
+    for s in 0u64..n { lens[s] = 0u8 }
+    let m: u64 = 0u64
+    let bits: u64 = limit
+    while bits > 0u64 {
+        for _ in 0u16..bl[bits] {
+            lens[order[m].to_u64()] = bits.to_u8()
+            m += 1u64
+        }
+        bits -= 1u64
+    }
+}
+
+/// Length-limited Huffman construction over nonzero-frequency leaves. The two sorted queues
+/// avoid recursion; Kraft repair assigns the longest codes to the rarest leaves.
+@overflow(wrap)
+priv fn huffman_lengths(freqs: [u32], symbols: [u16], limit: u64, mut lens: [u8]) {
+    let n: u64 = freqs.len()
+    let used: u64 = symbols.len()
+    if used == 1u64 {
+        lens[symbols[0].to_u64()] = 0u8
+        return
+    }
+    let leaves = [0u16; 704]
+    let internals = [0u16; 704]
+    let weight = [0u64; 1408]
+    let parent = [0u16; 1408]
+    for m in 0u64..used {
+        let s: u16 = symbols[m]
+        leaves[m] = s
+        weight[s.to_u64()] = freqs[s.to_u64()].to_u64()
+    }
+    let k: u64 = 1u64
+    while k < used {
+        let v: u16 = leaves[k]
+        let wv: u64 = weight[v.to_u64()]
+        let j: u64 = k
+        while j > 0u64 && weight[leaves[j - 1u64].to_u64()] > wv {
+            leaves[j] = leaves[j - 1u64]
+            j -= 1u64
+        }
+        leaves[j] = v
+        k += 1u64
+    }
+    let int_len: u64 = 0u64
+    let li: u64 = 0u64
+    let ii: u64 = 0u64
+    let next: u64 = n
+    while (used - li) + (int_len - ii) > 1u64 {
+        let a: u64 = if li < used && (ii >= int_len || weight[leaves[li].to_u64()] <= weight[internals[ii].to_u64()]) {
+            let v: u64 = leaves[li].to_u64()
+            li += 1u64
+            v
+        } else {
+            let v: u64 = internals[ii].to_u64()
+            ii += 1u64
+            v
+        }
+        let b: u64 = if li < used && (ii >= int_len || weight[leaves[li].to_u64()] <= weight[internals[ii].to_u64()]) {
+            let v: u64 = leaves[li].to_u64()
+            li += 1u64
+            v
+        } else {
+            let v: u64 = internals[ii].to_u64()
+            ii += 1u64
+            v
+        }
+        weight[next] = weight[a] + weight[b]
+        parent[a] = next.to_u16()
+        parent[b] = next.to_u16()
+        internals[int_len] = next.to_u16()
+        int_len += 1u64
+        next += 1u64
+    }
+    parent[next - 1u64] = 0u16
+    let idx: u64 = next - 1u64
+    while idx > n {
+        idx -= 1u64
+        parent[idx] = parent[parent[idx].to_u64()] + 1u16
+    }
+    let maxlen: u64 = 0u64
+    for m in 0u64..used {
+        let s: u64 = leaves[m].to_u64()
+        let depth: u64 = parent[parent[s].to_u64()].to_u64() + 1u64
+        lens[s] = depth.to_u8()
+        if depth > maxlen { maxlen = depth }
+    }
+    if maxlen > limit { repair_lengths(leaves[0u64..used], n, limit, mut lens) }
+}
+
+@overflow(wrap)
+priv fn canonical_codes(lens: [u8], mut codes: [u32]) {
+    let counts = [0u32; 16]
+    for width in lens { counts[(width & 15u8).to_u64()] += 1u32 }
+    counts[0] = 0u32
+    let next = [0u32; 16]
+    for i in 1u64..=MAX_BITS { next[i] = (next[i - 1u64] + counts[i - 1u64]) << 1u32 }
+    for i in 0u64..lens.len() {
+        let len: u64 = lens[i].to_u64()
+        if len != 0u64 {
+            let code: u32 = next[len]
+            next[len] = code + 1u32
+            codes[i] = std.compress.deflate.reverse_bits(code, len)
+        }
+    }
+}
+
+priv fn prefix_from_freqs(freqs: [u32], limit: u64) -> Prefix {
+    let lens: Vec<u8> = Vec.filled(freqs.len(), 0u8)
+    let codes: Vec<u32> = Vec.filled(freqs.len(), 0u32)
+    let symbols: Vec<u16> = []
+    for s in 0u64..freqs.len() {
+        if freqs[s] != 0u32 { symbols.push(s.to_u16()) }
+    }
+    if symbols.len() == 0u64 { symbols.push(0u16) }
+    huffman_lengths(freqs, symbols, limit, mut lens)
+    canonical_codes(lens, mut codes)
+    Prefix { lens, codes, symbols }
+}
+
+/// Writes the fixed 2/3/4-bit representation of one code-length-code length.
+priv fn write_code_length_width(mut w: Writer, mut out: Vec<u8>, width: u64) {
+    for encoded in 0u64..CL_PREFIX_VALUE.len() {
+        if CL_PREFIX_VALUE[encoded].to_u64() == width {
+            put(mut w, mut out, encoded, CL_PREFIX_LEN[encoded].to_u64())
+            return
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn push_code_length(mut tokens: Vec<CodeLengthToken>, mut freq: [u32; 18], sym: u64, extra: u64) {
+    tokens.push(CodeLengthToken { sym: sym.to_u8(), extra: extra.to_u8() })
+    freq[sym] += 1u32
+}
+
+/// Run-lengths the main code's widths with codes 16/17. A literal separator prevents adjacent
+/// repeat codes from invoking the RFC's cumulative-repeat rule, keeping each emitted count exact.
+@overflow(wrap)
+priv fn code_length_tokens(lens: [u8]) -> (Vec<CodeLengthToken>, [u32; 18]) {
+    let tokens: Vec<CodeLengthToken> = []
+    let freq = [0u32; 18]
+    let end: u64 = lens.len()
+    while end > 1u64 && lens[end - 1u64] == 0u8 { end -= 1u64 }
+    let i: u64 = 0u64
+    while i < end {
+        let value: u8 = lens[i]
+        let run: u64 = 1u64
+        while i + run < end && lens[i + run] == value { run += 1u64 }
+        if value == 0u8 {
+            if run >= 3u64 {
+                let rep: u64 = std.num.min<u64>(10u64, run)
+                push_code_length(mut tokens, mut freq, 17u64, rep - 3u64)
+                i += rep
+                if i < end && lens[i] == 0u8 {
+                    push_code_length(mut tokens, mut freq, 0u64, 0u64)
+                    i += 1u64
+                }
+            } else {
+                push_code_length(mut tokens, mut freq, 0u64, 0u64)
+                i += 1u64
+            }
+        } else {
+            push_code_length(mut tokens, mut freq, value.to_u64(), 0u64)
+            i += 1u64
+            let left: u64 = run - 1u64
+            if left >= 3u64 {
+                let rep: u64 = std.num.min<u64>(6u64, left)
+                push_code_length(mut tokens, mut freq, 16u64, rep - 3u64)
+                i += rep
+            }
+        }
+    }
+    (tokens, freq)
+}
+
+/// RFC 7932 section 3.5 complex prefix-code representation.
+@overflow(wrap)
+priv fn write_complex(mut w: Writer, mut out: Vec<u8>, code: Prefix) {
+    let (tokens, freq): (Vec<CodeLengthToken>, [u32; 18]) = code_length_tokens(code.lens)
+    let code_length: Prefix = prefix_from_freqs(freq, 5u64)
+    put(mut w, mut out, 0u64, 2u64) // HSKIP = 0
+    let last: u64 = 17u64
+    while last > 0u64 && code_length.lens[CL_ORDER[last].to_u64()] == 0u8 { last -= 1u64 }
+    for i in 0u64..=last {
+        let sym: u64 = CL_ORDER[i].to_u64()
+        write_code_length_width(mut w, mut out, code_length.lens[sym].to_u64())
+    }
+    for token in tokens {
+        let sym: u64 = token.sym.to_u64()
+        put(mut w, mut out, code_length.codes[sym].to_u64(), code_length.lens[sym].to_u64())
+        if token.sym == 16u8 { put(mut w, mut out, token.extra.to_u64(), 2u64) }
+        else if token.sym == 17u8 { put(mut w, mut out, token.extra.to_u64(), 3u64) }
+    }
+}
+
+/// RFC 7932 section 3.4 one/two/three/four-symbol short forms, or section 3.5 above.
+@overflow(wrap)
+priv fn write_prefix(mut w: Writer, mut out: Vec<u8>, code: Prefix, alphabet: u64) {
+    let used: u64 = code.symbols.len()
+    if used > 4u64 {
+        write_complex(mut w, mut out, code)
+        return
+    }
+    let abits: u64 = alphabet_bits(alphabet)
+    let flat: bool = used == 4u64
+        && code.lens[code.symbols[0].to_u64()] == 2u8
+        && code.lens[code.symbols[1].to_u64()] == 2u8
+        && code.lens[code.symbols[2].to_u64()] == 2u8
+        && code.lens[code.symbols[3].to_u64()] == 2u8
+    put(mut w, mut out, 1u64, 2u64)
+    put(mut w, mut out, used - 1u64, 2u64)
+    if used <= 2u64 || flat {
+        for sym in code.symbols { put(mut w, mut out, sym.to_u64(), abits) }
+    } else if used == 3u64 {
+        let first: u64 = 0u64
+        for sym in code.symbols {
+            if code.lens[sym.to_u64()] == 1u8 { first = sym.to_u64() }
+        }
+        put(mut w, mut out, first, abits)
+        for sym in code.symbols {
+            if code.lens[sym.to_u64()] == 2u8 { put(mut w, mut out, sym.to_u64(), abits) }
+        }
+    } else {
+        for wanted in 1u64..=3u64 {
+            for sym in code.symbols {
+                if code.lens[sym.to_u64()] == wanted.to_u8() { put(mut w, mut out, sym.to_u64(), abits) }
+            }
+        }
+    }
+    if used == 4u64 {
+        let tree_select: u64 = if flat { 0u64 } else { 1u64 }
+        put(mut w, mut out, tree_select, 1u64)
+    }
+}
+
+@inline
+priv fn write_symbol(mut w: Writer, mut out: Vec<u8>, code: Prefix, symbol: u64) {
+    put(mut w, mut out, code.codes[symbol].to_u64(), code.lens[symbol].to_u64())
+}
+
+/// Single-block-type compressed meta-block with one literal, command, and distance tree.
+@overflow(wrap)
+priv fn write_compressed(
+    mut w: Writer,
+    mut out: Vec<u8>,
+    data: [u8],
+    start: u64,
+    quality: u8,
+    mut table: MatchTable,
+    mut ring: [u64; 4],
+) {
+    let tokens = tokenize(data, start, quality, mut table, mut ring)
+    let lit_freq = [0u32; 256]
+    let cmd_freq = [0u32; 704]
+    let dist_freq = [0u32; 64]
+    for token in tokens {
+        cmd_freq[token.cmd] += 1u32
+        for j in 0u64..token.insert { lit_freq[data[token.at + j].to_u64()] += 1u32 }
+        if token.distance is .Some(distance) && token.cmd >= 128u64 { dist_freq[distance.code] += 1u32 }
+    }
+    let lit: Prefix = prefix_from_freqs(lit_freq, MAX_BITS)
+    let cmd: Prefix = prefix_from_freqs(cmd_freq, MAX_BITS)
+    let dist: Prefix = prefix_from_freqs(dist_freq, MAX_BITS)
+
+    write_mlen(mut w, mut out, data.len() - start, .Compressed)
+    put(mut w, mut out, 0u64, 1u64) // NBLTYPESL = 1
+    put(mut w, mut out, 0u64, 1u64) // NBLTYPESI = 1
+    put(mut w, mut out, 0u64, 1u64) // NBLTYPESD = 1
+    put(mut w, mut out, 0u64, 2u64) // NPOSTFIX = 0
+    put(mut w, mut out, 0u64, 4u64) // NDIRECT = 0
+    put(mut w, mut out, 0u64, 2u64) // literal context mode LSB6
+    put(mut w, mut out, 0u64, 1u64) // NTREESL = 1
+    put(mut w, mut out, 0u64, 1u64) // NTREESD = 1
+    write_prefix(mut w, mut out, lit, 256u64)
+    write_prefix(mut w, mut out, cmd, CMD_SYMBOLS)
+    write_prefix(mut w, mut out, dist, 64u64)
+
+    for token in tokens {
+        write_symbol(mut w, mut out, cmd, token.cmd)
+        put(mut w, mut out, token.ins_extra, token.ins_nbits)
+        put(mut w, mut out, token.copy_extra, token.copy_nbits)
+        for j in 0u64..token.insert {
+            write_symbol(mut w, mut out, lit, data[token.at + j].to_u64())
+        }
+        if token.distance is .Some(distance) && token.cmd >= 128u64 {
+            write_symbol(mut w, mut out, dist, distance.code)
+            put(mut w, mut out, distance.extra, distance.nbits)
+        }
+    }
+}
+
+/// Bytes appended for an uncompressed block, including pending bits, header, padding and payload.
+@inline
+@overflow(trap)
+priv fn uncompressed_length(w: Writer, len: u64) -> u64 {
+    let mnib: u64 = if len <= 65_536u64 { 0u64 } else { 1u64 }
+    let bits: u64 = w.nb + 4u64 + (mnib + 4u64) * 4u64
+    ((bits + 7u64) >> 3u64) + len
+}
+
+/// Validated encoder core. Each compressed candidate is compared with the exact uncompressed
+/// representation at the same incoming bit position, including alignment and header overhead.
+/// Retained history is available even when the preceding chunk selected uncompressed fallback.
+@overflow(wrap)
+priv fn encode_valid(input: [u8], quality: u8, window_log: u8, mut out: Vec<u8>) {
+    let w: Writer = writer()
+    write_wbits(mut w, mut out, window_log.to_u64())
+    let start: u64 = 0u64
+    if quality == 0u8 || input.len() < 5u64 {
+        while start < input.len() {
+            let len = std.num.min<u64>(CHUNK, input.len() - start)
+            write_uncompressed(mut w, mut out, input, start, len)
+            start += len
+        }
+    } else {
+        let table = match_table(input.len(), window_log)
+        let ring: [u64; 4] = [4u64, 11u64, 15u64, 16u64]
+        let compressed: Vec<u8> = []
+        while start < input.len() {
+            let len = std.num.min<u64>(CHUNK, input.len() - start)
+            compressed.clear()
+            let cw: Writer = w
+            let next_ring: [u64; 4] = ring
+            write_compressed(mut cw, mut compressed, input[0u64..start + len], start, quality, mut table, mut next_ring)
+            if compressed.len() < uncompressed_length(w, len) {
+                out.reserve_u8(compressed.len())
+                out.push_bytes(compressed)
+                w = cw
+                ring = next_ring
+            } else {
+                write_uncompressed(mut w, mut out, input, start, len)
+            }
+            start += len
+        }
+    }
+    put(mut w, mut out, 1u64, 1u64) // ISLAST
+    put(mut w, mut out, 1u64, 1u64) // ISLASTEMPTY
+    align(mut w, mut out)
+}

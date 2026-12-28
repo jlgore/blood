@@ -635,20 +635,87 @@ pub fn deref_thin_view_ptr(mut out: str, mut fe: FnEmitter, m: BirModule, move p
 /// Only an actual C field (or an indexed element of it) uses compact storage.
 /// In particular, an ordinary [Ptr; N] and a local Ptr still have 8-byte strides.
 priv fn compact_field(m: BirModule, memo: AbiMemo, parent: u32, ty: u32) -> Option<u64> {
-    if memo.ptr is PtrWidth.B64 || parent.to_u64() >= m.types.len() { return .None }
-    let BirTypeNode.Struct { def } = m.types[parent.to_u64()] else { return .None }
+    if memo.ptr is .B64 || parent.to_u64() >= m.types.len() { return .None }
+    let .Struct { def } = m.types[parent.to_u64()] else { return .None }
     let row = memo_struct_row(memo, def) ?? return .None
     compact_c_words(m, memo, m.structs[row.to_u64()].repr, ty)
 }
 
+/// Compact C pointer slot count for a field of enum `def`'s `variant`, or
+/// `.None` for non-C, recursive cell, or 64-bit storage.
+priv fn compact_variant_field(
+    m: BirModule, memo: AbiMemo, def: u32, variant: u32, ty: u32,
+) -> Option<u64> {
+    if memo.ptr is .B64 { return .None }
+    let row = memo_enum_row(memo, def) ?? return .None
+    let e = m.enums[row.to_u64()]
+    if variant.to_u64() >= e.variants.len() { return .None }
+    compact_c_words(m, memo, variant_layout_repr(m, e, variant), ty)
+}
+
+/// Whether storing `fields` under layout `repr` cannot trap narrowing a compact
+/// C pointer field on 32-bit targets. Fails closed on out-of-range registers or types.
+priv fn fields_narrow_trap_free(
+    m: BirModule, memo: AbiMemo, f: BirFunction, repr: BirRepr, fields: Vec<u32>,
+) -> bool {
+    for r in fields {
+        let ru = r.to_u64()
+        if ru >= f.reg_types.len() { return false }
+        let rty = f.reg_types[ru]
+        if rty.to_u64() >= m.types.len() { return false }
+        if compact_c_words(m, memo, repr, rty) is .Some(n) && n > 0 { return false }
+    }
+    true
+}
+
+/// Whether `MakeStruct` into `dst` cannot trap narrowing a compact C pointer
+/// field on 32-bit targets. Fails closed on non-struct or unknown destinations,
+/// mismatched field counts (unions take at most one initializer), or bad regs/types.
+priv fn make_struct_narrow_trap_free(
+    m: BirModule, memo: AbiMemo, f: BirFunction, dst: u32, fields: Vec<u32>,
+) -> bool {
+    if memo.ptr is .B64 { return true }
+    let du = dst.to_u64()
+    if du >= f.reg_types.len() { return false }
+    let dty = f.reg_types[du].to_u64()
+    if dty >= m.types.len() { return false }
+    let .Struct { def } = m.types[dty] else { return false }
+    let row = memo_struct_row(memo, def) ?? return false
+    let s = m.structs[row.to_u64()]
+    let count_ok = if s.repr is .Union { fields.len() <= 1 } else { fields.len() == s.fields.len() }
+    if !count_ok { return false }
+    fields_narrow_trap_free(m, memo, f, s.repr, fields)
+}
+
+/// Whether `MakeEnum` for `def`'s `variant` cannot trap narrowing a compact C
+/// pointer field on 32-bit targets. Fails closed on unknown enums, out-of-range
+/// variants, mismatched field counts, or out-of-range registers and types.
+priv fn make_enum_narrow_trap_free(
+    m: BirModule, memo: AbiMemo, f: BirFunction, def: u32, variant: u32, fields: Vec<u32>,
+) -> bool {
+    if memo.ptr is .B64 { return true }
+    let row = memo_enum_row(memo, def) ?? return false
+    let e = m.enums[row.to_u64()]
+    let vi = variant.to_u64()
+    if vi >= e.variants.len() || fields.len() != e.variants[vi].fields.len() { return false }
+    fields_narrow_trap_free(m, memo, f, variant_layout_repr(m, e, variant), fields)
+}
+
 /// A register whose source has a narrower representation must own a copy.
 priv fn compact_place(m: BirModule, memo: AbiMemo, f: BirFunction, place: BirPlace) -> bool {
-    if memo.ptr is PtrWidth.B64 { return false }
+    if memo.ptr is .B64 { return false }
     if place.root.to_u64() >= f.slots.len() { return false }
     let ty = f.slots[place.root.to_u64()].ty
     for proj in place.projections {
         let next = projection_ty(proj)
-        if (proj is BirProj.Field || proj is BirProj.UnionField) && compact_field(m, memo, ty, next) is .Some { return true }
+        let is_compact = match proj {
+            .Field | .UnionField => compact_field(m, memo, ty, next) is .Some
+            .Variant { variant_idx, .. } => ty.to_u64() < m.types.len()
+                && m.types[ty.to_u64()] is .Enum { def }
+                && compact_variant_field(m, memo, def, variant_idx, next) is .Some
+            .Index | .Deref => false
+        }
+        if is_compact { return true }
         ty = next
     }
     false
@@ -753,7 +820,26 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
     }
     for i in first..place.projections.len() {
         let n = fresh_tmp(mut fe)
-        if compact is .Some && !(place.projections[i] is BirProj.Index) { fail BodyGap { reason: "cannot project through a compact C pointer; copy the handle first" } }
+        if compact is .Some(words) {
+            let through_wrapper = words == 1
+                && ty.to_u64() < m.types.len()
+                && m.types[ty.to_u64()] is .Struct { def }
+                && memo_struct_row(memo.abi, def) is .Some(row)
+                && bir_transparent_single_field(m, m.structs[row.to_u64()]) is .Some(actual)
+                && place.projections[i] is .Field { field_idx: 0, field_ty }
+                && same_bir_ty(m, actual, field_ty)
+                && m.types[actual.to_u64()] is .Struct
+                && compact_c_words(m, memo.abi, .C { nopad: false }, actual) == .Some(1u64)
+            if through_wrapper {
+                ty = projection_ty(place.projections[i])
+                continue
+            }
+            if !(place.projections[i] is .Index) {
+                fail BodyGap {
+                    reason: "cannot project through a compact C pointer; copy the handle first",
+                }
+            }
+        }
         match place.projections[i] {
             BirProj.Field { field_idx, field_ty } => {
                 compact = compact_field(m, memo.abi, ty, field_ty)
@@ -787,7 +873,10 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                         let voff = require_variant_payload_offset(m, mut memo.abi, def, variant_idx)?
                         let off = variant_field_byte_offset(m, mut memo.abi, def, variant_idx, field_idx) ?? fail BodyGap { reason: "a variant place names a field its variant's layout lacks" }
                         let row = body_enum_row(memo.abi, def)?
-                        ptr = if is_cell(m.enums[row], m, variant_idx) {
+                        let cell = is_cell(m.enums[row], m, variant_idx)
+                        let vrepr = variant_layout_repr(m, m.enums[row], variant_idx)
+                        compact = compact_c_words(m, memo.abi, vrepr, field_ty)
+                        ptr = if cell {
                             let pay = byte_gep(mut out, fe, ir_id("%variant_", n), ptr, voff)
                             let data = row_data_ptr(mut out, fe, m, mut memo.abi, row, variant_idx, pay, n)
                             byte_gep(mut out, fe, ir_id("%vfield_", n), data, off)
@@ -968,16 +1057,16 @@ pub fn ty_contains_union(m: BirModule, memo: AbiMemo, ty: u32, depth: u32) -> bo
 }
 
 /// Size and alignment of struct or enum definition `def`.
-pub fn def_size_align(m: BirModule, mut memo: AbiMemo, def: u32) -> SizeAlign {
+pub fn def_size_align(m: BirModule, mut memo: AbiMemo, def: u32) -> TypeLayout {
     if memo_struct_row(memo, def) is Option.Some {
         return match struct_plan(m, mut memo, def) {
-            Option.Some { value } => SizeAlign { size: value.total.size, align: value.total.align },
-            Option.None => SizeAlign { size: 0, align: 1 },
+            Option.Some { value } => value.total,
+            Option.None => TypeLayout { size: 0, align: 1 },
         }
     }
     match enum_layout(m, mut memo, def) {
-        Option.Some(value) => SizeAlign { size: value.total.size, align: value.total.align },
-        Option.None => SizeAlign { size: 0, align: 1 },
+        Option.Some(value) => value.total,
+        Option.None => TypeLayout { size: 0, align: 1 },
     }
 }
 
@@ -1031,32 +1120,207 @@ pub fn ty_may_have_padding(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32)
     ty_may_have_padding_seen(m, mut memo, ty, depth, mut seen, mut spill)
 }
 
-priv fn vec_cast_to_f32_src(m: BirModule, fe: FnEmitter, kind: BirCastKind, src_ty: u32, dst_ty: u32) -> Option<(BirCastKind, BirScalar)> {
-    if src_ty.to_u64() >= m.types.len() || dst_ty.to_u64() >= m.types.len() { return .None }
-    if !(m.types[dst_ty.to_u64()] is .Scalar { scalar: .F32 }) { return .None }
-    match (kind, m.types[src_ty.to_u64()]) {
-        (.IntToFloatSigned, .Scalar { scalar: .I32 }) => .Some((kind, .I32))
-        (.IntToFloatUnsigned, .Scalar { scalar: .U32 }) => .Some((kind, .U32))
-        (.FloatExtend, .Scalar { scalar: .F16 }) if !fe.monotonic_contracts => .Some((kind, .F16))
-        _ => .None
+@derive(Copy)
+priv enum X86CvttMode { Sse2, Avx }
+
+/// Returns the native lane width and LLVM intrinsic name for `mode`.
+priv fn X86CvttMode.spec(mode: X86CvttMode) -> (u32, str) {
+    match mode {
+        .Sse2 => (4, "llvm.x86.sse2.cvttps2dq")
+        .Avx => (8, "llvm.x86.avx.cvtt.ps2dq.256")
     }
 }
 
-/// Fold an `[f32; N]` (`N` in `{4, 8, 16}`) built element-by-element from same-block `i32`/`u32`
-/// `IntToFloat{Signed,Unsigned}` or `f16` `FloatExtend` casts into one vector conversion
-/// (`sitofp`/`uitofp`/`fpext` to `<N x float>`).
+@derive(Copy)
+priv enum VecCastTarget { ToF32, X86F32ToI32(X86CvttMode), X86F32ToU32(X86CvttMode) }
+
+/// Selects the x86-64 `cvttps2dq` intrinsic width for saturating `f32 -> i32`/`u32` vector casts.
+/// Fails closed to `.None` on non-x86-64 targets, malformed `target_attrs`, `+soft-float`,
+/// disabled SSE2, or empty `target_attrs` paired with `SimdIsa.Generic`.
+priv fn x86_cvtt_mode(c: FnCtx, len: u32) -> Option<X86CvttMode> {
+    if !is_x86_64_target(c.target) { return .None }
+    let cpu = c.target_attrs.cpu.trim()
+    let feats = c.target_attrs.features.trim()
+    if cpu == "" && feats == "" {
+        return match fn_simd_isa(c.simd_isa, c.simd_features) {
+            .X86Avx2 | .X86Avx512Bw => if len >= 8 { .Some(.Avx) } else { .Some(.Sse2) }
+            .X86Ssse3 => .Some(.Sse2)
+            .Generic | .Neon | .NeonCrypto | .WasmSimd128 => .None
+        }
+    }
+    if split_cpu_spec(cpu).1 is .Some { return .None }
+    let .Some(entries) = parse_strict_attr_features(feats) else { return .None }
+    let st = x86_cpu_init_state(cpu)
+    for e in entries { x86_apply_feature(mut st, e.feat, e.toggle) }
+    if st.soft_float { return .None }
+    // An effective AVX-512 or VAES `@target_feature` mask appends `+avx512f,...`
+    // or `+vaes` after `target_attrs.features`, guaranteeing AVX and SSE2 on this
+    // function; `aes` alone does not imply AVX.
+    if (c.simd_features & (TARGET_FEATURE_AVX512_MASK | TARGET_FEATURE_VAES)) != 0 {
+        return if len >= 8 { .Some(.Avx) } else { .Some(.Sse2) }
+    }
+    if !st.sse2 { return .None }
+    if len >= 8 && st.avx { .Some(.Avx) } else { .Some(.Sse2) }
+}
+
+/// Converts `<len x float>` `sv` (`len` a power of two >= intrinsic width) using x86 `cvttps2dq`
+/// chunks, returning the `<len x i32>` SSA name whose out-of-range and NaN lanes hold `0x80000000`.
+priv fn emit_x86_cvtt_chunks(
+    mut out: str, mut fe: FnEmitter, mode: X86CvttMode, len: u32, sv: str,
+) -> str {
+    let (chunk, intr) = mode.spec()
+    let fvt = lane_ty_text("<", ">", "float", len)
+    let ivt = lane_ty_text("<", ">", "i32", len)
+    let k = fresh_tmp(mut fe)
+    if len == chunk {
+        let r = ir_id("%vcr_", k)
+        emit_ir4(mut out, fe, "  ~0 = call ~1 @~2(~3 ", 0, r, ivt, intr, fvt)
+        emit_ir1(mut out, fe, "~0)\n", 0, sv)
+        return r
+    }
+    let half = len / 2
+    let hw = half.to_u64()
+    let mvt = lane_ty_text("<", ">", "i32", half)
+    let lo_in = ir_id("%vcl_", k)
+    let hi_in = ir_id("%vch_", k)
+    let lo_mask = lane_range_mask(0, hw)
+    let hi_mask = lane_range_mask(hw, hw)
+    emit_ir4(mut out, fe, "  ~0 = shufflevector ~1 ~2, ~1 poison, ~3 ", 0, lo_in, fvt, sv, mvt)
+    emit_ir1(mut out, fe, "~0\n", 0, lo_mask)
+    emit_ir4(mut out, fe, "  ~0 = shufflevector ~1 ~2, ~1 poison, ~3 ", 0, hi_in, fvt, sv, mvt)
+    emit_ir1(mut out, fe, "~0\n", 0, hi_mask)
+    let lo_out = emit_x86_cvtt_chunks(mut out, mut fe, mode, half, lo_in)
+    let hi_out = emit_x86_cvtt_chunks(mut out, mut fe, mode, half, hi_in)
+    let r = ir_id("%vcm_", k)
+    let full_mask = lane_range_mask(0, len.to_u64())
+    emit_ir4(mut out, fe, "  ~0 = shufflevector ~1 ~2, ~1 ~3, ", 0, r, mvt, lo_out, hi_out)
+    emit_ir2(mut out, fe, "~0 ~1\n", 0, ivt, full_mask)
+    r
+}
+
+priv fn emit_x86_cvtt_decl(mut fe: FnEmitter, mode: X86CvttMode) {
+    let (chunk, intr) = mode.spec()
+    let decl = "declare <$chunk x i32> @$intr(<$chunk x float>) nounwind readnone"
+    fe.traps.sites.push(c_decl(intr, decl))
+}
+
+/// Emits saturating truncating `f32 -> i32` for `<len x float>` `sv` into `dst` on x86-64.
+/// Matches `std.f32.to_i32` for every `f32` bit pattern without `fptosi` poison: `cvttps2dq` yields
+/// `0x80000000` (`i32.MIN`) for `< -2^31`, `>= 2^31`, and NaN; XORing with `x >= 2^31` flips
+/// positive overflow to `0x7fffffff` (`i32.MAX`), and ANDing with `ord(x, x)` clears NaN to `0`.
+priv fn emit_x86_f32_to_i32_sat(
+    mut out: str, mut fe: FnEmitter, mode: X86CvttMode, len: u32, n: u64, sv: str, dst: str,
+) {
+    emit_x86_cvtt_decl(mut fe, mode)
+    let raw = emit_x86_cvtt_chunks(mut out, mut fe, mode, len, sv)
+    let fvt = lane_ty_text("<", ">", "float", len)
+    let ivt = lane_ty_text("<", ">", "i32", len)
+    let bvt = lane_ty_text("<", ">", "i1", len)
+    // 0x41E0000000000000 is exact +2^31 (2147483648.0f32), the first f32 above i32.MAX.
+    let lim = lane_splat_const("float", len.to_u64(), "0x41E0000000000000")
+    emit_ir3(mut out, fe, "  %vcg_~n = fcmp oge ~0 ~1, ~2\n", n, fvt, sv, lim)
+    emit_ir2(mut out, fe, "  %vco_~n = fcmp ord ~0 ~1, ~1\n", n, fvt, sv)
+    emit_ir2(mut out, fe, "  %vcgm_~n = sext ~0 %vcg_~n to ~1\n", n, bvt, ivt)
+    emit_ir2(mut out, fe, "  %vcom_~n = sext ~0 %vco_~n to ~1\n", n, bvt, ivt)
+    emit_ir2(mut out, fe, "  %vcx_~n = xor ~0 ~1, %vcgm_~n\n", n, ivt, raw)
+    emit_ir2(mut out, fe, "  ~0 = and ~1 %vcx_~n, %vcom_~n\n", n, dst, ivt)
+}
+
+/// Emits saturating truncating `f32 -> u32` for `<len x float>` `sv` into `dst` on x86-64.
+/// Matches `std.f32.to_u32` for every `f32` bit pattern without `fptoui` poison: clamping via
+/// `ogt(x, 0.0)` maps `<= 0` and NaN to `+0.0` (folding to `maxps`); subtracting `2^31` when
+/// `x >= 2^31` is exact on `[2^31, 2^32)` (Sterbenz) and stays `>= 2^31` on `[2^32, +inf]`;
+/// `cvttps2dq` converts `[0, 2^31)` cleanly, ORing `0x80000000` restores bit 31 for `x >= 2^31`,
+/// and ORing `sext(x >= 2^32)` saturates `[2^32, +inf]` to `0xffffffff` (`u32.MAX`).
+priv fn emit_x86_f32_to_u32_sat(
+    mut out: str, mut fe: FnEmitter, mode: X86CvttMode, len: u32, n: u64, sv: str, dst: str,
+) {
+    emit_x86_cvtt_decl(mut fe, mode)
+    let fvt = lane_ty_text("<", ">", "float", len)
+    let ivt = lane_ty_text("<", ">", "i32", len)
+    let bvt = lane_ty_text("<", ">", "i1", len)
+    let w = len.to_u64()
+    // 0x41E0000000000000 is exact +2^31; 0x41F0000000000000 is exact +2^32 (first f32 > u32.MAX).
+    let half = lane_splat_const("float", w, "0x41E0000000000000")
+    let top = lane_splat_const("float", w, "0x41F0000000000000")
+    let sign = lane_splat_const("i32", w, "-2147483648")
+    let adj = ir_id("%vcua_", n)
+    emit_ir2(mut out, fe, "  %vcup_~n = fcmp ogt ~0 ~1, zeroinitializer\n", n, fvt, sv)
+    emit_ir3(
+        mut out, fe, "  %vcux_~n = select ~0 %vcup_~n, ~1 ~2, ~1 zeroinitializer\n",
+        n, bvt, fvt, sv,
+    )
+    emit_ir2(mut out, fe, "  %vcuh_~n = fcmp oge ~0 %vcux_~n, ~1\n", n, fvt, half)
+    emit_ir2(mut out, fe, "  %vcum_~n = fcmp oge ~0 %vcux_~n, ~1\n", n, fvt, top)
+    emit_ir3(
+        mut out, fe, "  %vcub_~n = select ~0 %vcuh_~n, ~1 ~2, ~1 zeroinitializer\n",
+        n, bvt, fvt, half,
+    )
+    emit_ir2(mut out, fe, "  ~0 = fsub ~1 %vcux_~n, %vcub_~n\n", n, adj, fvt)
+    let raw = emit_x86_cvtt_chunks(mut out, mut fe, mode, len, adj)
+    emit_ir2(mut out, fe, "  %vcuhm_~n = sext ~0 %vcuh_~n to ~1\n", n, bvt, ivt)
+    emit_ir2(mut out, fe, "  %vcumm_~n = sext ~0 %vcum_~n to ~1\n", n, bvt, ivt)
+    emit_ir2(mut out, fe, "  %vcus_~n = and ~0 %vcuhm_~n, ~1\n", n, ivt, sign)
+    emit_ir2(mut out, fe, "  %vcuo_~n = or ~0 ~1, %vcus_~n\n", n, ivt, raw)
+    emit_ir2(mut out, fe, "  ~0 = or ~1 %vcuo_~n, %vcumm_~n\n", n, dst, ivt)
+}
+
+/// Validates one scalar `BirOp.Cast` lane against `target`, returning its `(kind, src_scalar)`.
+priv fn vec_cast_src(
+    m: BirModule, fe: FnEmitter, target: VecCastTarget, kind: BirCastKind, src_ty: u32, dst_ty: u32,
+) -> Option<(BirCastKind, BirScalar)> {
+    if src_ty.to_u64() >= m.types.len() || dst_ty.to_u64() >= m.types.len() { return .None }
+    match target {
+        .ToF32 => {
+            if !(m.types[dst_ty.to_u64()] is .Scalar { scalar: .F32 }) { return .None }
+            match (kind, m.types[src_ty.to_u64()]) {
+                (.IntToFloatSigned, .Scalar { scalar: .I32 }) => .Some((kind, .I32))
+                (.IntToFloatUnsigned, .Scalar { scalar: .U32 }) => .Some((kind, .U32))
+                (.FloatExtend, .Scalar { scalar: .F16 }) if !fe.monotonic_contracts =>
+                    .Some((kind, .F16))
+                _ => .None
+            }
+        }
+        .X86F32ToI32 => {
+            if !(m.types[dst_ty.to_u64()] is .Scalar { scalar: .I32 }) { return .None }
+            match (kind, m.types[src_ty.to_u64()]) {
+                (.FloatToIntSatSigned, .Scalar { scalar: .F32 }) => .Some((kind, .F32))
+                _ => .None
+            }
+        }
+        .X86F32ToU32 => {
+            if !(m.types[dst_ty.to_u64()] is .Scalar { scalar: .U32 }) { return .None }
+            match (kind, m.types[src_ty.to_u64()]) {
+                (.FloatToIntSatUnsigned, .Scalar { scalar: .F32 }) => .Some((kind, .F32))
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Fold an `[f32; N]` or (on x86-64) `[i32; N]`/`[u32; N]` (`N` in `{4, 8, 16}`) built
+/// element-by-element from same-block scalar casts into one vector conversion.
 ///
-/// Emitting the vector conversion directly lets `InstCombine` fold `insertelement(extractelement)`
-/// back to the source vector and keeps WebAssembly SIMD128 selection out of LLVM 23's
-/// `WebAssemblyISelLowering::LowerConvertLow` bug (`llvm/llvm-project#129786`), which turns a
-/// `v4f32` `BUILD_VECTOR` of 4 lane-extracted `sitofp`/`uitofp`/`fpext` conversions into an
-/// unselectable `v4f32 = WebAssemblyISD::{CONVERT_LOW_S,CONVERT_LOW_U,PROMOTE_LOW}` node.
-priv fn maybe_push_vec_cast_to_f32_array(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, elems: Vec<u32>) -> bool {
+/// For `[f32; N]`, emitting `sitofp`/`uitofp`/`fpext` directly lets `InstCombine` fold
+/// `insertelement(extractelement)` back to the source vector and avoids LLVM 23's
+/// `WebAssemblyISelLowering::LowerConvertLow` bug (`llvm/llvm-project#129786`). For `[i32; N]` and
+/// `[u32; N]` on x86-64, LLVM 18-23 scalarize `fptosi.sat`/`fptoui.sat`, so this lowers `f32` to
+/// `i32`/`u32` via `cvttps2dq` plus mask repair while leaving earlier dead scalar casts to DCE.
+priv fn maybe_push_vec_cast_array(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    dst: u32, elems: Vec<u32>,
+) -> bool {
     let dty = body_reg_ty(c, dst)
     if dty.to_u64() >= m.types.len() { return false }
     let .Array { elem, len } = m.types[dty.to_u64()] else { return false }
     if len < 4 || len > 16 || !lane_is_pow2(len) || len.to_u64() != elems.len() { return false }
-    if elem.to_u64() >= m.types.len() || !(m.types[elem.to_u64()] is .Scalar { scalar: .F32 }) { return false }
+    if elem.to_u64() >= m.types.len() { return false }
+    let target: VecCastTarget = match m.types[elem.to_u64()] {
+        .Scalar { scalar: .F32 } => .ToF32
+        .Scalar { scalar: .I32 } => .X86F32ToI32(x86_cvtt_mode(c, len) ?? return false)
+        .Scalar { scalar: .U32 } => .X86F32ToU32(x86_cvtt_mode(c, len) ?? return false)
+        _ => return false
+    }
     let .Some(pos) = fe.at else { return false }
     let bi = pos.block
     if bi.to_u64() >= c.f.blocks.len() || c.f.blocks[bi.to_u64()].id != bi { return false }
@@ -1070,7 +1334,9 @@ priv fn maybe_push_vec_cast_to_f32_array(mut out: str, mut fe: FnEmitter, c: FnC
         let .Some(cast_pos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, r) else { return false }
         let .Cast { dst: cdst, src_ty, dst_ty, kind, src } = insts[cast_pos.index].op else { return false }
         if cdst != r { return false }
-        let .Some((ck, sc)) = vec_cast_to_f32_src(m, fe, kind, src_ty, dst_ty) else { return false }
+        let .Some((ck, sc)) = vec_cast_src(m, fe, target, kind, src_ty, dst_ty) else {
+            return false
+        }
         match want {
             .None => { want = .Some((ck, sc)) }
             .Some((_, prev_sc)) => if prev_sc != sc { return false }
@@ -1086,7 +1352,8 @@ priv fn maybe_push_vec_cast_to_f32_array(mut out: str, mut fe: FnEmitter, c: FnC
     let src_sc_text = llvm_scalar(src_sc)
     let n = fresh_tmp(mut fe)
     let svt = lane_ty_text("<", ">", src_sc_text, len)
-    let fvt = lane_ty_text("<", ">", "float", len)
+    let dst_sc_text = match target { .ToF32 => "float", .X86F32ToI32 | .X86F32ToU32 => "i32" }
+    let dvt = lane_ty_text("<", ">", dst_sc_text, len)
     let prev = "poison"
     for k in 0..srcs.len() {
         let cur = "%vci_${n}_${k}"
@@ -1096,9 +1363,15 @@ priv fn maybe_push_vec_cast_to_f32_array(mut out: str, mut fe: FnEmitter, c: FnC
         prev = cur
     }
     let fv = ir_id("%vcf_", n)
-    emit_cast(mut out, fe, kind, src_sc, CastOperands { sty: svt, dty: fvt, s: prev, d: fv })
+    match target {
+        .ToF32 => emit_cast(
+            mut out, fe, kind, src_sc, CastOperands { sty: svt, dty: dvt, s: prev, d: fv },
+        )
+        .X86F32ToI32(mode) => emit_x86_f32_to_i32_sat(mut out, mut fe, mode, len, n, prev, fv)
+        .X86F32ToU32(mode) => emit_x86_f32_to_u32_sat(mut out, mut fe, mode, len, n, prev, fv)
+    }
     let da = type_size_align(m, mut memo.abi, dty).align
-    store_lane_vec(mut out, fe, dst, fvt, fv, da)
+    store_lane_vec(mut out, fe, dst, dvt, fv, da)
     true
 }
 
@@ -1106,13 +1379,13 @@ pub fn push_fields(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
     let dty = body_reg_ty(c, dst)
     for i in 0..regs.len() {
         if reg_is_dest_field(fe, regs[i], dst, i) {
-            finish_copy(mut out, mut fe, c, m, mut memo, regs[i], ir_id("%areg_", regs[i].to_u64()), CopyMode.Move)?
+            finish_copy(mut out, mut fe, c, m, mut memo, regs[i], reg_cell(fe, regs[i]), CopyMode.Move)?
             continue
         }
         let name: str = "%"; name.push(prefix); name.push("_"); name.push_u64(fresh_tmp(mut fe))
-        let ptr = field_gep(mut out, fe, m, mut memo, dty, i, name, ir_id("%areg_", dst.to_u64()))
+        let ptr = field_gep(mut out, fe, m, mut memo, dty, i, name, reg_cell(fe, dst))
         if compact_field(m, memo.abi, dty, body_reg_ty(c, regs[i])) is .Some(count) {
-            copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, ir_id("%areg_", regs[i].to_u64()))
+            copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, reg_cell(fe, regs[i]))
         } else { init_value(mut out, mut fe, c, m, mut memo, regs[i], ptr, CopyMode.Move)? }
     }
 }
@@ -1122,7 +1395,7 @@ pub fn push_take_slot(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut m
     // A moved slice parameter kept as its SSA `{ ptr, len }` pair has no storage to load from or
     // clear: the new owner takes the pair itself, and a slice owns nothing the frame would drop.
     if slot.to_u64() >= fe.frame.slots.len() { fail BodyGap { reason: "take slot out of range" } }
-    if fe.frame.slots[slot.to_u64()] is SlotStorage.SsaSlice { ptr, len } {
+    if slot_ssa_slice(fe, slot) is Option.Some((ptr, len)) {
         let dty = body_reg_ty(c, dst).to_u64()
         if dty >= m.types.len() { fail BodyGap { reason: "take slot type out of range" } }
         if m.types[dty] is BirTypeNode.Str { fail BodyGap { reason: "moved str view parameter" } }
@@ -1156,7 +1429,7 @@ priv fn push_str_handle(mut out: str, mut fe: FnEmitter, dst: u32, ptr: str, len
     } else {
         emit_ir3(mut out, fe, "  %lvs0_~n = insertvalue ~s poison, ptr ~0, 0\n  %lvs1_~n = insertvalue ~s %lvs0_~n, i64 ~1, 1\n  %lvs2_~n = insertvalue ~s %lvs1_~n, i64 ~2, 2\n", n, ptr, len, cap)
     }
-    emit_ir1(mut out, fe, "  store ~s %lvs2_~n, ptr ~0, align 8\n", n, ir_id("%areg_", dst.to_u64()))
+    emit_ir1(mut out, fe, "  store ~s %lvs2_~n, ptr ~0, align 8\n", n, reg_cell(fe, dst))
 }
 
 pub fn push_view_str_as_owned(mut out: str, mut fe: FnEmitter, dst: u32, ptr: str, len: str) {
@@ -1171,7 +1444,7 @@ pub fn rehome_borrowed_strs(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirMod
     if !c.ownership.regs[dst.to_u64()].borrowed { return }
     let ty = body_reg_ty(c, dst)
     if !uses_reg_cell(m, mut memo.abi, ty) || !holds_inline_str(m, ty, mut memo.abi) { return }
-    rehome_strs_at(mut out, mut fe, c, m, mut memo, ty, "%areg_$dst", src)?
+    rehome_strs_at(mut out, mut fe, c, m, mut memo, ty, reg_cell(fe, dst), src)?
 }
 
 /// Rewrites the `ty` copy at `d` to borrow the inline `str`s of the value at `s`; `d` and `s` are
@@ -1184,44 +1457,112 @@ pub fn rehome_strs_at(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
     } else { glue_rehome(mut out, mut fe, c, m, mut memo, ty, d, s)? }
 }
 
+@derive(Copy)
+priv enum PlaceLoadHome {
+    None,
+    BorrowPlace { slot: u32 },
+    InlinePlace,
+    BorrowedIndirect { slot: u32 },
+}
+
+priv fn place_load_home(fe: FnEmitter, dst: u32) -> PlaceLoadHome {
+    let du = dst.to_u64()
+    if du >= fe.frame.homes.len() { return PlaceLoadHome.None }
+    match fe.frame.homes[du] {
+        RegHome.BorrowPlace { slot } => PlaceLoadHome.BorrowPlace { slot }
+        RegHome.InlinePlace => PlaceLoadHome.InlinePlace
+        RegHome.BorrowedPtr { slot } => {
+            let su = slot.to_u64()
+            if su < fe.frame.slots.len() && fe.frame.slots[su] is SlotStorage.IndirectPtr { .. } {
+                PlaceLoadHome.BorrowedIndirect { slot }
+            } else { PlaceLoadHome.None }
+        }
+        _ => PlaceLoadHome.None
+    }
+}
+
+priv fn place_load_ssa_view(fe: FnEmitter, place: BirPlace) -> Option<str> {
+    let ru = place.root.to_u64()
+    if place.projections.len() == 0 && ru < fe.frame.slots.len()
+        && fe.frame.slots[ru] is SlotStorage.SsaView { ptr, .. }
+    {
+        Option.Some(ptr.clone())
+    } else { Option.None }
+}
+
+priv fn slot_ssa_slice(fe: FnEmitter, slot: u32) -> Option<(str, str)> {
+    let su = slot.to_u64()
+    if su < fe.frame.slots.len() && fe.frame.slots[su] is SlotStorage.SsaSlice { ptr, len } {
+        Option.Some((ptr.clone(), len.clone()))
+    } else { Option.None }
+}
+
+priv fn place_load_ssa_slice(fe: FnEmitter, place: BirPlace) -> Option<(str, str)> {
+    if place_is_whole_or_deref(place) { slot_ssa_slice(fe, place.root) } else { Option.None }
+}
+
+/// Exact SSA operand text `push_place_load` writes via `push_select` when `dst` needs no new LLVM
+/// value. Callers still emit `push_place_load` so bounds checks and union-cap invalidation run.
+priv fn place_load_identity(
+    fe: FnEmitter, f: BirFunction, m: BirModule, mut abi: AbiMemo, dst: u32, place: BirPlace,
+) -> Option<str> {
+    if !(place_load_home(fe, dst) is PlaceLoadHome.None) { return Option.None }
+    if place_load_ssa_view(fe, place) is Option.Some(ptr) { return Option.Some(ptr) }
+    if !reg_load_is_unit_zero(f, m, mut abi, dst) { return Option.None }
+    if place_load_ssa_slice(fe, place) is Option.Some { Option.None } else { Option.Some("0") }
+}
+
+/// Exact SSA operand text `OwnershipOp.Take` writes via `push_select`. Whole-slot `SsaView` is
+/// excluded because `push_take_slot` loads from its backing `%vcell_` via `slot_ptr`.
+priv fn take_place_identity(
+    fe: FnEmitter, f: BirFunction, m: BirModule, mut abi: AbiMemo, dst: u32, access: BirMem,
+) -> Option<str> {
+    let BirMem.Root { at: place } = access else { return Option.None }
+    if !reg_load_is_unit_zero(f, m, mut abi, dst) { return Option.None }
+    if place.projections.len() == 0 && slot_ssa_slice(fe, place.root) is Option.Some {
+        Option.None
+    } else { Option.Some("0") }
+}
+
 pub fn push_place_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, place: BirPlace, retain: bool) fails { BodyGap } {
     invalidate_union_caps(mut out, fe, place)
-    if dst.to_u64() < fe.frame.homes.len() {
-        match fe.frame.homes[dst.to_u64()] {
-            RegHome.BorrowPlace { slot } => {
-                if retain { fail BodyGap { reason: "retained load into a borrow-place register" } }
-                let cell: str = match fe.frame.slots[slot.to_u64()] {
-                    SlotStorage.IndirectPtr { cell } => cell.clone()
-                    _ => fail BodyGap { reason: "borrow-place register without indirect slot" }
-                }
-                let (ptr, _): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
-                push_ir_store(mut out, fe, "ptr", ptr, cell, ptr_bytes(fe.ptr_width))
-                return
+    match place_load_home(fe, dst) {
+        PlaceLoadHome.BorrowPlace { slot } => {
+            if retain { fail BodyGap { reason: "retained load into a borrow-place register" } }
+            let cell: str = match fe.frame.slots[slot.to_u64()] {
+                SlotStorage.IndirectPtr { cell } => cell.clone()
+                _ => fail BodyGap { reason: "borrow-place register without indirect slot" }
             }
-            RegHome.InlinePlace => {
-                if retain { fail BodyGap { reason: "retained load into an inline-place register" } }
-                let (ptr, _): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
-                inst_ir3(mut out, fe, "  %areg_~0 = getelementptr inbounds i8, ptr ~1, ~2 0", ir_id("", dst.to_u64()), ptr, ptr_idx_ty(fe.ptr_width))
-                return
-            }
-            RegHome.BorrowedPtr { slot } => if fe.frame.slots[slot.to_u64()] is SlotStorage.IndirectPtr { cell } {
-                if retain { fail BodyGap { reason: "retained load into a borrowed indirect register" } }
-                emit_ir2(mut out, fe, "  %areg_~0 = load ptr, ptr ~1, align ~p\n", 0, ir_id("", dst.to_u64()), cell)
-                return
-            }
-            _ => ()
+            let (ptr, _): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+            push_ir_store(mut out, fe, "ptr", ptr, cell, ptr_bytes(fe.ptr_width))
+            return
         }
+        PlaceLoadHome.InlinePlace => {
+            if retain { fail BodyGap { reason: "retained load into an inline-place register" } }
+            let (ptr, _): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+            bind_inline_cell(mut fe, dst, move ptr)?
+            return
+        }
+        PlaceLoadHome.BorrowedIndirect { slot } => {
+            if retain { fail BodyGap { reason: "retained load into a borrowed indirect register" } }
+            let SlotStorage.IndirectPtr { cell } = fe.frame.slots[slot.to_u64()] else {
+                fail BodyGap { reason: "borrowed indirect register without indirect slot" }
+            }
+            emit_ir2(mut out, fe, "  %areg_~0 = load ptr, ptr ~1, align ~p\n", 0, ir_id("", dst.to_u64()), cell)
+            return
+        }
+        PlaceLoadHome.None => ()
     }
-    if place.projections.len() == 0 && fe.frame.slots[place.root.to_u64()] is SlotStorage.SsaView { ptr, .. } { push_select(mut out, fe, reg_ssa(fe, dst), "ptr", ptr); return }
+    if place_load_ssa_view(fe, place) is Option.Some(ptr) { push_select(mut out, fe, reg_ssa(fe, dst), "ptr", ptr); return }
     if place.projections.len() == 0 && fe.frame.slots[place.root.to_u64()] is SlotStorage.Ptr { name } {
         if retain { retained_load(mut out, mut fe, c, m, mut memo, dst, name)?; return }
         push_load(mut out, fe, c, m, mut memo, dst, name)?; rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, name)?; return
     }
     let dst_is_str = m.types[body_reg_ty(c, dst).to_u64()] is BirTypeNode.Str
-    if place_is_whole_or_deref(place) && fe.frame.slots[place.root.to_u64()] is SlotStorage.SsaSlice { ptr, len } {
+    if place_load_ssa_slice(fe, place) is Option.Some((ptr, len)) {
         if dst_is_str {
             push_view_str_as_owned(mut out, mut fe, dst, ptr, len)
-            if retain { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), ir_id("%areg_", dst.to_u64()))? }
+            if retain { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), reg_cell(fe, dst))? }
         } else {
             let n = fresh_tmp(mut fe)
             emit_ir3(mut out, fe, "  %lsl0_~n = insertvalue { ptr, i64 } poison, ptr ~0, 0\n  ~1 = insertvalue { ptr, i64 } %lsl0_~n, i64 ~2, 1\n", n, ptr, reg_ssa(fe, dst), len)
@@ -1229,7 +1570,7 @@ pub fn push_place_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
     } else {
         let (ptr, _, compact) = walk_storage(mut out, mut fe, c, m, mut memo, place, false)?
         if compact is .Some(count) {
-            copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, ir_id("%areg_", dst.to_u64()))
+            copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, reg_cell(fe, dst))
             return
         }
         let deref_str = dst_is_str && place.projections.len() > 0 && place.projections[place.projections.len() - 1] is BirProj.Deref
@@ -1237,10 +1578,10 @@ pub fn push_place_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             let n = fresh_tmp(mut fe)
             emit_slice_pair_load(mut out, fe, m, mut memo.abi, "lvp", "lvp", n, ptr, body_reg_ty(c, dst))
             push_view_str_as_owned(mut out, mut fe, dst, ir_id("%lvpp_", n), ir_id("%lvpl_", n))
-            if retain { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), ir_id("%areg_", dst.to_u64()))? }
+            if retain { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), reg_cell(fe, dst))? }
         } else if place_has_union_field(place) {
             push_frozen_load(mut out, mut fe, c, m, mut memo, dst, ptr)?
-            if retain && owns_buf(m, body_reg_ty(c, dst), mut memo.abi) { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), ir_id("%areg_", dst.to_u64()))? }
+            if retain && owns_buf(m, body_reg_ty(c, dst), mut memo.abi) { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), reg_cell(fe, dst))? }
             else if !retain { rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, ptr)? }
         } else if dst_is_str && staged_const_read_only_place(c, fe, m, place) {
             emit_staged_const_str_load(mut out, mut fe, m, mut memo, dst, ptr, body_reg_ty(c, dst))
@@ -1259,9 +1600,10 @@ pub fn push_place_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
         BirOp.CheckBounds { place, index } => push_check_bounds(mut out, mut fe, ctx, mut memo, place, index)?
         BirOp.SwapPlaces { a, b } => push_swap_places(mut out, mut fe, ctx, mut memo, a, b)?
         BirOp.ReadRecTag { dst, enum_hash, place } => push_read_rec_tag(mut out, mut fe, ctx, mut memo, dst, enum_hash, place)?
-        .MakeTuple { dst, elems, .. } => if !maybe_push_vec_cast_to_f32_array(mut out, mut fe, c, m, mut memo, dst, elems) {
-            push_fields(mut out, mut fe, c, m, mut memo, dst, elems, "mtf")?
-        }
+        .MakeTuple { dst, elems, .. } =>
+            if !maybe_push_vec_cast_array(mut out, mut fe, c, m, mut memo, dst, elems) {
+                push_fields(mut out, mut fe, c, m, mut memo, dst, elems, "mtf")?
+            }
         BirOp.MakeStruct { dst, struct_hash: _, fields } => push_make_struct(mut out, mut fe, ctx, mut memo, dst, fields)?
         BirOp.MakeArrayRepeat { dst, elem_ty: _, len, elem } => push_make_array_repeat(mut out, mut fe, ctx, mut memo, dst, len, elem)?
         _ => fail BodyGap { reason: "place emitter received a foreign op" }

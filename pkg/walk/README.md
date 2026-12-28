@@ -30,25 +30,25 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   `ignore_file_case_insensitive` (`--ignore-file-case-insensitive`: rule patterns keep their
   exact bytes and only the `exact`/`ext` bucket keys and Bloom masks are indexed folded, so the
   matchers fold literals and class ranges while matching and `[[:upper:]]` or `[A-_]` keep their
-  meaning; queried paths are never rewritten). `RawOptions.one_file_system`
+  meaning; queried paths are never rewritten). `Options.one_file_system`
   (`--one-file-system`) records each root's `st_dev` and never descends into a child directory on a
-  different one. `Options.ignore` / `RawOptions.ignore` default to today's sources, so a caller that names
+  different one. `Options.ignore` default to today's sources, so a caller that names
   none of them walks exactly as before.
-- **`.fdignore` is opt-in and outranks every shared source.** `RawOptions.tool = ToolIgnore.FdIgnore` (bfd) loads
+- **`.fdignore` is opt-in and outranks every shared source.** `Options.tool = ToolIgnore.FdIgnore` (bfd) loads
   `.fdignore` from the walked root, every ancestor and every entered directory at `Tier.FdIgnore`,
   above `.rgignore`/ignore/global rules, so its `!` rules re-include (and prune) exactly like the
   shared tiers while a broken `.fdignore` reports through `bad`/`errors` like any ignore file.
 - **A whitelist beats the hidden filter, exactly like `rg`.** A dotfile/dotdir is kept when hidden
   entries are requested or an ignore rule re-includes it with `!` (`!.env.example`, `!.gitignore`,
   `!.dir/`); `.git` stays skipped unless `enter_git` is set or a `!` rule names it. `hidden_allowed`
-  is the single policy behind `Walk`, `RawWalk`, and bgrep's raw walkers.
+  is the single policy behind `Walk` and bgrep's raw walkers.
 - **A forward-only glob matcher.** `*` stays inside one path segment, `**` spans zero or more whole
   segments (`**/x` matches `x` at the root, `a/**/b` matches `a/b`), and a single star is retried
   one byte further on a mismatch, so `*a*a*a*a*b` is linear and never backtracks exponentially.
 - **No recursion.** An explicit frame stack, capped at `MAX_DEPTH = 4096`, ends any pathological tree.
 - **Nothing ends the walk.** A directory that cannot be listed, and an ignore file that cannot be
   read (or is not valid UTF-8 when `IgnoreOptions.report_non_utf8` or `ToolIgnore.FdIgnore` is active),
-  are recorded in `Walk.all_errors` / `RawWalk.all_errors` while the walk continues.
+  are recorded in `Walk.all_errors` while the walk continues.
 - **Parallel work stealing (`par_walk.blood`).** Bounded descriptor-relative traversal up to
   `MAX_WORKERS = 32`, with per-worker FD pin budgeting (`FdPlan`, `compute_fd_plan`,
   `compute_fd_plan_for`), `DirJob` / `ActiveDirJob`, `StealConfig`, `StealShared`, `StealWorker`, and
@@ -63,11 +63,16 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   `peek_repo`, `restore_repo`; a tiered stack of rules, the last match winning.
 - `Glob` — `parse`, `matches` (taking `EntryKind`); plus `excluded`, `excluded_bytes`,
   `exclude_verdict_entry`, `allowed`, and `allowed_entry` for `-E` and `--glob` lists.
-- `glob_at`, `glob_at_bytes` (taking `CaseMode`), `glob_at_bytes_with` / `GlobOptions` — the
-  matcher itself, with optional ASCII case folding and (on `glob_at_bytes_with`) `cross_separator`
-  so `*`, `?`, and `[...]` may match `/` (with `**` collapsing to `*`).
-- `Walk` / `Options` / `Entry` — `GitIgnorePolicy`, `IgnoreOptions`, `Options.new` (`sorted = true`,
-  `global_ignore`), `resolve_global_ignore`, `root_stat`, `Walk.new`, `Walk.next`, `Walk.all_errors`.
+- `glob_at`, `glob_at_bytes` (taking `CaseMode`), `glob_at_bytes_with` / `GlobOptions`, and
+  `glob_at_plain_bytes` / `GlobstarMode`: the matcher itself, with optional ASCII case folding,
+  `cross_separator` on `glob_at_bytes_with` so `*`, `?`, and `[...]` may match `/` (with `**`
+  collapsing to `*`), and zero-allocation brace-free raw-`[u8]` pattern matching on
+  `glob_at_plain_bytes` (with opt-in `GlobstarMode.MultiStar` for whole-segment `***`+ runs).
+- `Walk` / `Options` / `Entry` — `GitIgnorePolicy`, `IgnoreOptions`, `Options.new` (`Vec<std.path.OsPath>`),
+  `Options.from_strs` (`[str]`), `max_depth: Option<u64>`, `tool`, `one_file_system`, `resolve_global_ignore`,
+  `root_stat`, `Walk.new`, `Walk.next` (`std.sys.Fs`), `Walk.next_raw` (raw `DirFd`), `Walk.all_errors`, `dir_dev`.
+  `Entry.{path,rel,name}` are `std.path.OsPath`. An explicit non-regular root (`/dev/null`, a FIFO) is yielded
+  like `rg --files /dev/null` answers it; do not interleave `next` and `next_raw` on one `Walk`.
 - `RootIgnore` / `DirIgnore` — `is_ignored_entry` and `entry_verdict` (taking `EntryKind`; `Some(true)` ignored,
   `Some(false)` re-included, `None` unmatched) so a `!` whitelist can also un-hide a dot-entry.
 - `par_walk.blood` — `MAX_WORKERS = 32`, `FdPlan`, `compute_fd_plan`, `compute_fd_plan_for`,
@@ -79,8 +84,5 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   that `bgrep` and `bfd` both queue jobs through (bgrep's three walkers share `walk.DigBank`).
   Each handle packs a generation beside its slot, so a stale handle from a finished job can never
   free, read or bump the snapshot that later recycled its slot.
-- `RawWalk` / `RawOptions` — the raw `DirFd` backend: `RawWalk.new`, `RawWalk.next`,
-  `RawWalk.all_errors`, `RawOptions.ignore`, `RawOptions.one_file_system`, `dir_dev`. An explicit
-  non-regular root (`/dev/null`, a FIFO) is yielded like `rg --files /dev/null` answers it.
 
 Pure Blood: `package.blood` declares `caps: [.Env, .Fs]` and `test_caps: [.Env, .Fs, .Process, .Scheduler]` (authority follows each function's `needs {}`: `std.sys.Fs`, `std.sys.Env`, `std.os.Libc`, and `DarwinBulkSys`), no C sources, no `unsafe`, and one macOS-only FFI symbol (`getattrlistbulk(2)` via `DarwinBulkSys` in `darwin_bulk.blood`).

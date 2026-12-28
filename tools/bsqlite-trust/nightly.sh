@@ -1003,6 +1003,17 @@ else
     rc=0
     log="$OUT/logs/diff_selftest_mutate.log"
     "$DIFF_BIN" --bsqlite "$LIB_PATH" --selftest-mutate > "$log" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        for _zflag in --seeds --steps --max-failures; do
+            _zrc=0
+            _zout=$("$DIFF_BIN" --bsqlite "$LIB_PATH" "$_zflag" 0 2>&1) || _zrc=$?
+            if [ "$_zrc" -ne 2 ] || ! printf '%s\n' "$_zout" | grep -qF "diff_fuzz: $_zflag must be at least 1"; then
+                printf 'diff_selftest_mutate: zero-count guard failed for %s 0 (rc=%s): %s\n' "$_zflag" "$_zrc" "$_zout" >> "$log"
+                rc=1
+                break
+            fi
+        done
+    fi
     line=$(grep '^selftest-mutate:' "$log" 2>/dev/null | tail -n 1 || true)
     # Strip surrounding parentheses so key=value parsing handles "(orig=48 ... sig=...)".
     clean_line=$(printf '%s' "$line" | tr '()' '  ')

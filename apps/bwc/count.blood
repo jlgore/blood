@@ -15,15 +15,22 @@ namespace bwc;
 pub const READ_CHUNK: u64 = 262144
 
 /// Thresholds for parallel positioned-read (`read_at`, never `mmap`) striping on non-Windows
-/// regular files whose `fstat` size holds (see `count_stripe` and `count_stripes`):
-/// - `STRIPE_MIN`: minimum file size (8 MiB) to amortize worker startup.
-/// - `MAX_STRIPES`: upper bound on concurrent stripes (further clamped by `Tasks.width()`).
-/// - `STRIPE_CHUNK`: per-stripe `read_at` buffer size (512 KiB).
-/// - `NL_PROBE_MAX`: maximum forward scan (256 KiB) per newline stripe cut.
+/// regular files whose `fstat` size holds (see `count_range_additive` and `count_range_segments`):
+/// - `STRIPE_MIN`: minimum remaining byte span (8 MiB) to amortize worker startup.
+/// - `MAX_STRIPES`: upper bound on concurrent workers (further clamped by `Tasks.width()`).
+/// - `STRIPE_CHUNK`: per-worker `read_at` buffer size (512 KiB).
 const STRIPE_MIN: u64 = 8_388_608
-const MAX_STRIPES: u64 = 4
+const MAX_STRIPES: u64 = 8
 const STRIPE_CHUNK: u64 = 524_288
-const NL_PROBE_MAX: u64 = 262_144
+/// Dynamic work-stealing tile sizing: 4 MiB target, 2 MiB floor for spans below `width * 4 MiB`,
+/// and a 4096-tile cap so huge sparse files never allocate unbounded merge arrays.
+priv const STRIPE_TILE: u64 = 4_194_304
+priv const STRIPE_TILE_MIN: u64 = 2_097_152
+priv const MAX_STRIPE_TILES: u64 = 4096
+/// Maximum UTF-8 continuation bytes after one lead (5 covers 6-byte extended sequences on Linux).
+priv const MAX_UTF8_CONT: u64 = 5
+/// Bytes that snap or reset `-L`'s display column (`\t`, `\n`, `\f`, `\r`; skips `\v` = 11).
+priv const LINE_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\t\n\x0c\r")
 
 /// How `wc` turns bytes into characters: `LC_ALL=C`/`POSIX` counts one byte a character, and
 /// every other locale decodes UTF-8.
@@ -412,16 +419,20 @@ pub fn stat_follow(path: [u8]) -> Option<std.sys.Stat> needs { std.os.Libc } {
     res
 }
 
-/// Opens `path` read-only via `openat(AT_FDCWD, path, O_RDONLY)`.
-priv fn open_read_path(path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+priv fn open_read_flags(path: [u8], flags: i32) -> Result<std.os.Fd, i32> needs { std.os.Libc } {
     let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
     let res: Result<std.os.Fd, i32> = try {
-        Result.Ok(cwd.open_at_bytes(path, std.os.O_RDONLY, 0u32)?)
+        Result.Ok(cwd.open_at_bytes(path, flags, 0u32)?)
     } catch {
         std.os.Errno { code } => Result.Err(code),
     }
     let _handed_back: i32 = std.os.DirFd.into_raw(move cwd)
-    match res {
+    res
+}
+
+/// Opens `path` read-only via `openat(AT_FDCWD, path, O_RDONLY)`.
+priv fn open_read_path(path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    match open_read_flags(path, std.os.O_RDONLY) {
         Result.Ok(fd) => fd,
         Result.Err(code) => fail std.sys.io_of(code, std.text.from_utf8_lossy(path)),
     }
@@ -439,14 +450,7 @@ pub fn probe_path(path: [u8]) -> Sized needs { std.os.Libc } {
 /// What standard input reports: `fstat(0)`'s size for the print width, and the bytes left from
 /// its current offset for a byte-only count, so `bwc -c < huge` never reads a byte.
 pub fn probe_stdin() -> Sized needs { std.sys.Fs, std.os.Libc } {
-    let fd: std.os.Fd = std.os.from_raw(0)
-    let st: Option<std.sys.Stat> = try {
-        Option.Some(std.sys.Fs.stat_fd(fd)?)
-    } catch {
-        std.sys.IoError { .. } => Option.None,
-    }
-    let _handed_back: i32 = std.os.into_raw(move fd)
-    match st {
+    match std.sys.stdin_stat() {
         Option.Some { value } => {
             let regular: bool = value.kind is std.sys.FileKind.File
             let pos: u64 = if regular { current_offset() } else { 0u64 }
@@ -585,175 +589,454 @@ fn count_stripe(raw: i32, lo: u64, hi: u64, len: u64, w: Wants, enc: Encoding) -
     count_stripe_into(raw, lo, hi, len, w, enc, mut buf)
 }
 
-/// Splits `0..end` (within a file of length `len`) into `width` balanced contiguous stripes
-/// (`cuts[k]..cuts[k + 1]`) and scans them concurrently with `std.tasks.par_map` over positioned
-/// `read_at` reads (no `mmap`; `width == 1` runs inline). Valid only for additive, boundary-free
-/// flag sets: UTF-8 `chars_only` (`-m`, `-lm`, `-cm`, `-lcm`) and `lines_only` (`-l`, `-lc`).
-///
-/// Positioned reads leave `raw`'s offset untouched on a short read, `Errno`, or trailing `fstat`
-/// via `raw_size_holds` failing or reporting a descriptor size different from `len`, so returning
-/// `.None` lets `count_opened_fd` fall back cleanly to the sequential streaming loop from byte zero
-/// and surface any real I/O error.
-fn count_stripes(raw: i32, len: u64, w: Wants, enc: Encoding, width: u64, end: u64) -> Option<Counts>
-    needs { std.os.Libc, std.tasks.Tasks }
-{
-    if width == 1 {
-        let .Some(single) = count_stripe(raw, 0, end, len, w, enc) else { return .None }
-        let .Some(cur_len) = raw_size_holds(raw) else { return .None }
-        if cur_len != len { return .None }
+priv fn size_still_matches(raw: i32, expected: u64) -> bool needs { std.os.Libc } {
+    raw_size_holds(raw) is .Some(cur_len) && cur_len == expected
+}
+
+/// Computes `(tile_bytes, tile_count)` for a non-empty `span` and `width >= 1` workers.
+/// Uses 4 MiB tiles for large spans, shrinks down to 2 MiB when `span < width * 4 MiB` so
+/// `STRIPE_MIN`-sized inputs still fan out, and grows past 4 MiB above 16 GiB to cap tile count.
+priv fn tile_plan(span: u64, width: u64) -> (u64, u64) {
+    let max_default: u64 = MAX_STRIPE_TILES * STRIPE_TILE
+    if span > max_default {
+        let raw_tile: u64 = (span - 1u64) / MAX_STRIPE_TILES + 1u64
+        let tile: u64 = if raw_tile <= std.sys.MAX_FILE_LEN - 4095u64 {
+            (raw_tile + 4095u64) & ~4095u64
+        } else {
+            raw_tile
+        }
+        return (tile, (span - 1u64) / tile + 1u64)
+    }
+    if span / STRIPE_TILE >= width {
+        return (STRIPE_TILE, (span - 1u64) / STRIPE_TILE + 1u64)
+    }
+    let want: u64 = std.num.max(2u64, span / STRIPE_TILE_MIN)
+    let target: u64 = std.num.min(width, std.num.min(want, span))
+    let raw_tile: u64 = (span - 1u64) / target + 1u64
+    let tile: u64 = if raw_tile >= 4096u64 { (raw_tile + 4095u64) & ~4095u64 } else { raw_tile }
+    (tile, (span - 1u64) / tile + 1u64)
+}
+
+/// Scans `base..end` (expecting `raw_size_holds(raw) == end`) in dynamic `tile`-byte chunks for
+/// additive, boundary-free flag sets (`chars_only` and `lines_only`). Each worker allocates one
+/// 512 KiB buffer lazily and reuses it across every chunk it claims.
+priv fn count_range_additive(
+    raw: i32, base: u64, end: u64, w: Wants, enc: Encoding, width: u64, tile: u64,
+) -> Option<Counts> needs { std.os.Libc, std.tasks.Tasks } {
+    if raw < 0i32 || base > end || end > std.sys.MAX_FILE_LEN || width == 0u64 { return .None }
+    if base == end {
+        if !size_still_matches(raw, end) { return .None }
+        return .Some(Counts.new(enc))
+    }
+    if tile == 0u64 { return .None }
+    let n_tiles: u64 = (end - base - 1u64) / tile + 1u64
+    let workers: u64 = std.num.min(std.num.min(width, MAX_STRIPES), n_tiles)
+    if workers <= 1u64 {
+        let .Some(single) = count_stripe(raw, base, end, end, w, enc) else { return .None }
+        if !size_still_matches(raw, end) { return .None }
         return .Some(single)
     }
-    // Stripe `k` is `cuts[k]..cuts[k + 1]`; each cut splits its prefix as `hi / k * (k - 1)`.
-    let cuts = Vec.filled<u64>(width + 1, 0)
-    cuts[width] = end
-    for j in 0..width - 1 {
-        let k = width - j
-        cuts[k - 1] = cuts[k] / k * (k - 1)
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let parts: Vec<Option<Counts>> = std.tasks.run_workers<Option<Counts>>(workers) { _wi: u64 =>
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let acc: Counts = Counts.new(enc)
+        let ok: bool = true
+        loop {
+            if failed.load(std.sync.Ordering.Relaxed) != 0u64 {
+                ok = false
+                break
+            }
+            let idx: u64 = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if idx >= n_tiles { break }
+            let lo: u64 = base + idx * tile
+            let hi: u64 = if end - lo > tile { lo + tile } else { end }
+            let .Some(part) = count_stripe_into(raw, lo, hi, end, w, enc, mut buf) else {
+                failed.store(1u64, std.sync.Ordering.Relaxed)
+                ok = false
+                break
+            }
+            add(mut acc, part)
+        }
+        if ok { .Some(acc) } else { .None }
     }
-    let ks = Vec.with_capacity<u64>(width)
-    for k in 0..width { ks.push(k) }
-    let parts = std.tasks.par_map(ks.view_of(), |k: u64| -> Option<Counts> { count_stripe(raw, cuts[k], cuts[k + 1], len, w, enc) })
-    let .Some(total) = parts[0] else { return .None }
-    for k in 1..width {
-        let .Some(part) = parts[k] else { return .None }
-        add(mut total, part)
+    if failed.load(std.sync.Ordering.Relaxed) != 0u64 { return .None }
+    let total: Counts = Counts.new(enc)
+    for part in parts {
+        let .Some(c) = part else { return .None }
+        add(mut total, c)
     }
-    let .Some(cur_len) = raw_size_holds(raw) else { return .None }
-    if cur_len != len { return .None }
+    if !size_still_matches(raw, end) { return .None }
     .Some(total)
 }
 
-/// Searches `[start, min(limit, start + NL_PROBE_MAX))` on `raw` for the first `'\n'` byte via
-/// positioned reads (`read_at`, starting at 4 KiB and growing to 64 KiB for long lines) and returns
-/// the offset immediately after it (`pos + 1`), or `.None` on invalid bounds, short read, `Errno`,
-/// or if no newline lies inside the window. Because `'\n'` terminates any pending UTF-8 sequence,
-/// closes any open word, and flushes `linepos` to `max_line`, every stripe ending on `'\n'` resets
-/// all `Counts` boundary state for all flag combinations (`-l`, `-w`, `-c`, `-m`, `-L`).
-fn find_newline_cut(raw: i32, start: u64, limit: u64) -> Option<u64> needs { std.os.Libc } {
-    if raw < 0i32 || start >= limit || start > std.sys.MAX_FILE_LEN { return .None }
-    let span: u64 = std.num.min(limit - start, NL_PROBE_MAX)
-    let stop: u64 = start + span
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-    let at: u64 = start
-    let step_sz: u64 = 4096u64
-    while at < stop {
-        buf.clear()
-        let want: u64 = std.num.min(stop - at, step_sz)
-        let got: u64 = try { buf.read_at(raw, at, want)? } catch { std.os.Errno { .. } => return .None }
-        if got != want { return .None }
-        let view: [u8] = buf.view_of()
-        let pos: u64 = std.bytes.find_byte(view, 0u64, view.len(), 10u8)
-        if pos < view.len() { return .Some(at + pos + 1u64) }
-        at += got
-        if step_sz < 65_536u64 { step_sz = step_sz << 2u64 }
-    }
-    .None
-}
-
-/// Counts a newline-delimited half-open stripe `lo..hi` (`hi <= end`) via positioned `read_at`
-/// reads. For every non-final stripe (`hi < end`), verifies the actual final byte read is `'\n'`
-/// (catching a cut-boundary newline change between cut discovery and scanning); returns `.None` on
-/// any invalid range, short read, `Errno`, or missing delimiter so the caller falls back sequentially.
-fn count_stripe_nl(raw: i32, lo: u64, hi: u64, end: u64, w: Wants, enc: Encoding) -> Option<Counts>
+priv fn read_exact_at(raw: i32, at: u64, n: u64, mut buf: std.bytes.Bytes) -> bool
     needs { std.os.Libc }
 {
-    if raw < 0i32 || lo > hi || hi > end { return .None }
-    let c: Counts = Counts.new(enc)
-    if lo == hi { return .Some(finish(mut c, w)) }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STRIPE_CHUNK)
-    let at: u64 = lo
-    while at < hi {
-        buf.clear()
-        let n: u64 = std.num.min(hi - at, STRIPE_CHUNK)
-        let got: u64 = try { buf.read_at(raw, at, n)? } catch { std.os.Errno { .. } => return .None }
-        if got != n { return .None }
+    buf.clear()
+    let got: u64 = try { buf.read_at(raw, at, n)? } catch { std.os.Errno { .. } => return false }
+    got == n && buf.len() == n
+}
+
+@derive(Copy)
+priv enum SegmentKind {
+    Origin,
+    Interior,
+}
+
+/// Boundary summary of one UTF-8-aligned byte range `lo..hi` for exact left-to-right merging.
+/// Before the first line break (`\n`, `\f`, `\r`), the column map is `col -> col + pre_tab` when
+/// `!pre_has_tab`, or `col -> tab(col + pre_tab) + post_tab` when `pre_has_tab`, because the first
+/// tab snaps every starting column to a multiple of 8 so all later tabs share the same phase.
+/// When `has_break` is true, `counts.max_line` holds the longest complete line after the first
+/// break and `counts.linepos` holds the trailing column after the last break.
+priv struct Segment {
+    priv lo: u64,
+    priv hi: u64,
+    priv counts: Counts,
+    priv pre_tab: u64,
+    priv post_tab: u64,
+    priv starts_word: bool,
+    priv pre_has_tab: bool,
+    priv has_break: bool,
+}
+
+priv struct IndexedSegment {
+    priv idx: u64,
+    priv seg: Segment,
+}
+
+priv struct SegmentScan {
+    priv counts: Counts,
+    priv probe: Counts,
+    priv pre_tab: u64,
+    priv post_tab: u64,
+    priv probe_started: bool,
+    priv probe_done: bool,
+    priv pre_has_tab: bool,
+    priv has_break: bool,
+}
+
+/// Number of leading UTF-8 continuation bytes (`0x80..=0xBF`) in `d`, capped at `MAX_UTF8_CONT`.
+/// Advancing an interior cut by this count is monotonic and guarantees `step` enters the next
+/// segment with `need == 0` (either on a non-continuation byte or past the longest 6-byte lead).
+priv fn leading_utf8_cont(d: [u8]) -> u64 {
+    let lim: u64 = std.num.min(d.len(), MAX_UTF8_CONT)
+    let i: u64 = 0u64
+    while i < lim && (d[i] & 192u8) == 128u8 { i += 1u64 }
+    i
+}
+
+priv fn segment_scan_new(enc: Encoding, kind: SegmentKind, w: Wants) -> SegmentScan {
+    let is_origin: bool = kind is .Origin
+    SegmentScan {
+        counts: Counts.new(enc),
+        probe: Counts.new(enc),
+        pre_tab: 0u64,
+        post_tab: 0u64,
+        probe_started: false,
+        probe_done: is_origin || !w.words,
+        pre_has_tab: false,
+        has_break: is_origin || !w.max_line,
+    }
+}
+
+priv fn segment_scan_feed(mut s: SegmentScan, data: [u8], w: Wants) {
+    if data.len() == 0u64 { return }
+    if !s.probe_done {
+        // Step the first token via `step` so Unicode spaces, `0xA0`, and aborted leads match.
+        let ww: Wants = Wants {
+            lines: false, words: true, bytes: false, chars: false, max_line: false,
+        }
+        let i: u64 = 0u64
+        while i < data.len() && !s.probe_done {
+            step(mut s.probe, data[i], ww)
+            s.probe_started = true
+            if s.probe.need == 0u8 || s.probe.words > 0u64 { s.probe_done = true }
+            i += 1u64
+        }
+    }
+    let cur: [u8] = data
+    if !s.has_break && !s.pre_has_tab {
+        let pos: u64 = LINE_STOPS.find_first(cur, 0u64) ?? cur.len()
+        if pos == cur.len() {
+            scan(mut s.counts, cur, w)
+            return
+        }
+        if pos > 0u64 { scan(mut s.counts, cur[0u64..pos], w) }
+        s.pre_tab = s.counts.linepos
+        if cur[pos] == '\t' {
+            scan(mut s.counts, cur[pos..pos + 1u64], w)
+            s.counts.linepos = 0u64
+            s.counts.max_line = 0u64
+            s.pre_has_tab = true
+            cur = cur[pos + 1u64..cur.len()]
+            if cur.len() == 0u64 { return }
+        } else {
+            s.counts.linepos = 0u64
+            s.counts.max_line = 0u64
+            s.has_break = true
+            scan(mut s.counts, cur[pos..cur.len()], w)
+            return
+        }
+    }
+    if !s.has_break {
+        let brk: u64 = std.bytes.find_byte3(cur, 0u64, cur.len(), '\n', 12u8, '\r')
+        if brk == cur.len() {
+            scan(mut s.counts, cur, w)
+            return
+        }
+        if brk > 0u64 { scan(mut s.counts, cur[0u64..brk], w) }
+        s.post_tab = s.counts.linepos
+        s.counts.linepos = 0u64
+        s.counts.max_line = 0u64
+        s.has_break = true
+        scan(mut s.counts, cur[brk..cur.len()], w)
+        return
+    }
+    scan(mut s.counts, cur, w)
+}
+
+priv fn segment_scan_finish(move s: SegmentScan, lo: u64, hi: u64, w: Wants) -> Segment {
+    let c: Counts = s.counts
+    end_pending(mut c, w)
+    let starts_word: bool = if w.words && s.probe_started {
+        let p: Counts = s.probe
+        let ww: Wants = Wants {
+            lines: false, words: true, bytes: false, chars: false, max_line: false,
+        }
+        end_pending(mut p, ww)
+        p.words > 0u64
+    } else {
+        false
+    }
+    let pre_tab: u64 = if !s.has_break && !s.pre_has_tab { c.linepos } else { s.pre_tab }
+    let post_tab: u64 = if !s.has_break && s.pre_has_tab { c.linepos } else { s.post_tab }
+    Segment {
+        lo,
+        hi,
+        counts: c,
+        pre_tab,
+        post_tab,
+        starts_word,
+        pre_has_tab: s.pre_has_tab,
+        has_break: s.has_break,
+    }
+}
+
+priv fn apply_line_prefix(col: u64, has_tab: bool, pre_tab: u64, post_tab: u64) -> u64 {
+    let at: u64 = sat_add(col, pre_tab)
+    if !has_tab { return at }
+    let stepped: u64 = sat_add(at, 8u64 - (at & 7u64))
+    sat_add(stepped, post_tab)
+}
+
+/// Folds `seg` onto running prefix `acc` (caller invokes `finish` once after the last segment).
+priv fn merge_segment(mut acc: Counts, seg: Segment, w: Wants) {
+    if seg.counts.bytes == 0u64 { return }
+    acc.lines = sat_add(acc.lines, seg.counts.lines)
+    acc.bytes = sat_add(acc.bytes, seg.counts.bytes)
+    acc.chars = sat_add(acc.chars, seg.counts.chars)
+    if w.words {
+        let join_word: bool = acc.in_word && seg.starts_word && seg.counts.words > 0u64
+        let rw: u64 = if join_word { seg.counts.words - 1u64 } else { seg.counts.words }
+        acc.words = sat_add(acc.words, rw)
+        acc.in_word = seg.counts.in_word
+    }
+    if w.max_line {
+        let joined: u64 = apply_line_prefix(
+            acc.linepos, seg.pre_has_tab, seg.pre_tab, seg.post_tab,
+        )
+        if seg.has_break {
+            if joined > acc.max_line { acc.max_line = joined }
+            if seg.counts.max_line > acc.max_line { acc.max_line = seg.counts.max_line }
+            acc.linepos = seg.counts.linepos
+        } else {
+            acc.linepos = joined
+        }
+    }
+}
+
+/// Reads and summarizes one tile `orig_lo..orig_hi` within `..end`, advancing interior UTF-8 cuts
+/// past up to `MAX_UTF8_CONT` continuation bytes while keeping 512 KiB `read_at` calls aligned.
+priv fn count_segment_into(
+    raw: i32, orig_lo: u64, orig_hi: u64, end: u64, kind: SegmentKind,
+    w: Wants, enc: Encoding, mut buf: std.bytes.Bytes,
+) -> Option<Segment> needs { std.os.Libc } {
+    if raw < 0i32 || orig_lo > orig_hi || orig_hi > end || end > std.sys.MAX_FILE_LEN {
+        return .None
+    }
+    let s: SegmentScan = segment_scan_new(enc, kind, w)
+    if orig_lo == orig_hi { return .Some(segment_scan_finish(move s, orig_lo, orig_hi, w)) }
+    let want_cap: u64 = if end >= STRIPE_CHUNK {
+        STRIPE_CHUNK
+    } else {
+        std.num.max(orig_hi - orig_lo + MAX_UTF8_CONT, 64u64)
+    }
+    if buf.cap() < want_cap { buf = std.bytes.Bytes.with_capacity(want_cap) }
+    let align_lo: bool = (kind is .Interior) && (enc is .Utf8)
+    let align_hi: bool = orig_hi < end && (enc is .Utf8)
+    if align_lo && orig_hi - orig_lo < MAX_UTF8_CONT {
+        let peek_lo: u64 = std.num.min(MAX_UTF8_CONT, end - orig_lo)
+        if !read_exact_at(raw, orig_lo, peek_lo, mut buf) { return .None }
+        let lo: u64 = orig_lo + leading_utf8_cont(buf.view_of())
+        let hi: u64 = if align_hi {
+            let peek_hi: u64 = std.num.min(MAX_UTF8_CONT, end - orig_hi)
+            if !read_exact_at(raw, orig_hi, peek_hi, mut buf) { return .None }
+            orig_hi + leading_utf8_cont(buf.view_of())
+        } else {
+            orig_hi
+        }
+        if lo > hi { return .None }
+        if lo < hi {
+            if !read_exact_at(raw, lo, hi - lo, mut buf) { return .None }
+            segment_scan_feed(mut s, buf.view_of(), w)
+        }
+        return .Some(segment_scan_finish(move s, lo, hi, w))
+    }
+    let lo: u64 = orig_lo
+    let at: u64 = orig_lo
+    let first: bool = true
+    while at < orig_hi {
+        let n: u64 = std.num.min(orig_hi - at, STRIPE_CHUNK)
+        if !read_exact_at(raw, at, n, mut buf) { return .None }
         let view: [u8] = buf.view_of()
-        if view.len() != n { return .None }
-        if at + n == hi && hi < end && view[n - 1u64] != 10u8 { return .None }
-        scan(mut c, view, w)
+        let skip: u64 = if first && align_lo { leading_utf8_cont(view) } else { 0u64 }
+        if first {
+            lo = orig_lo + skip
+            first = false
+        }
+        segment_scan_feed(mut s, view[skip..n], w)
         at += n
     }
-    .Some(finish(mut c, w))
-}
-
-/// Computes `width + 1` monotonically non-decreasing stripe endpoints for `0..end` (`cuts[0] == 0`,
-/// `cuts[width] == end`, each interior cut `cuts[1..width]` strictly increasing and landing
-/// immediately after a `'\n'` found by `find_newline_cut`). Runs without `std.tasks.Tasks` so
-/// callers can reject newline-poor files before starting the worker pool.
-fn plan_newline_cuts(raw: i32, end: u64, width: u64) -> Option<Vec<u64>> needs { std.os.Libc } {
-    if raw < 0i32 || width <= 1u64 || width > MAX_STRIPES || end < width || end > std.sys.MAX_FILE_LEN { return .None }
-    let cuts: Vec<u64> = Vec.filled<u64>(width + 1u64, 0u64)
-    cuts[width] = end
-    let k: u64 = 1u64
-    while k < width {
-        let target: u64 = (end / width) * k
-        let start: u64 = if target > cuts[k - 1u64] { target } else { cuts[k - 1u64] }
-        let .Some(cut) = find_newline_cut(raw, start, end) else { return .None }
-        if cut <= cuts[k - 1u64] || cut > end { return .None }
-        cuts[k] = cut
-        k += 1u64
+    let hi: u64 = orig_hi
+    if align_hi {
+        let peek: u64 = std.num.min(MAX_UTF8_CONT, end - orig_hi)
+        if !read_exact_at(raw, orig_hi, peek, mut buf) { return .None }
+        let view: [u8] = buf.view_of()
+        let take: u64 = leading_utf8_cont(view)
+        hi = orig_hi + take
+        if take > 0u64 { segment_scan_feed(mut s, view[0u64..take], w) }
     }
-    .Some(cuts)
+    .Some(segment_scan_finish(move s, lo, hi, w))
 }
 
-/// Scans `0..end` concurrently across pre-validated `cuts` (`cuts[0] == 0`, `cuts[width] == end`,
-/// `cuts[1..width]` strictly increasing and `<= end`) via `std.tasks.par_map`. Each non-final
-/// stripe verifies its trailing byte is `'\n'`, totals merge with saturating `add()`, and a
-/// trailing `raw_size_holds(raw)` recheck rejects concurrent growth or truncation.
-fn count_stripes_nl_cuts(raw: i32, end: u64, w: Wants, enc: Encoding, cuts: [u64]) -> Option<Counts>
+/// Scans `base..end` (expecting `raw_size_holds(raw) == end`) across dynamic `tile`-byte chunks
+/// for arbitrary flag combinations, including files without newlines, merging segments in order.
+/// Verifies adjacent aligned cut endpoints match so concurrent cut-byte edits fall back cleanly.
+priv fn count_range_segments(
+    raw: i32, base: u64, end: u64, w: Wants, enc: Encoding, width: u64, tile: u64,
+) -> Option<Counts> needs { std.os.Libc, std.tasks.Tasks } {
+    if raw < 0i32 || base > end || end > std.sys.MAX_FILE_LEN || width == 0u64 { return .None }
+    if base == end {
+        if !size_still_matches(raw, end) { return .None }
+        return .Some(Counts.new(enc))
+    }
+    if tile == 0u64 { return .None }
+    let n_tiles: u64 = (end - base - 1u64) / tile + 1u64
+    if n_tiles > MAX_STRIPE_TILES { return .None }
+    let workers: u64 = std.num.min(std.num.min(width, MAX_STRIPES), n_tiles)
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let batches: Vec<Vec<IndexedSegment>> = std.tasks.run_workers<Vec<IndexedSegment>>(workers) {
+        _wi: u64 =>
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: Vec<IndexedSegment> = []
+        loop {
+            if failed.load(std.sync.Ordering.Relaxed) != 0u64 { break }
+            let idx: u64 = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if idx >= n_tiles { break }
+            let lo: u64 = base + idx * tile
+            let hi: u64 = if end - lo > tile { lo + tile } else { end }
+            let kind: SegmentKind = if idx == 0u64 { .Origin } else { .Interior }
+            let got = count_segment_into(raw, lo, hi, end, kind, w, enc, mut buf)
+            let .Some(seg) = move got else {
+                failed.store(1u64, std.sync.Ordering.Relaxed)
+                break
+            }
+            out.push(IndexedSegment { idx, seg: move seg })
+        }
+        out
+    }
+    if failed.load(std.sync.Ordering.Relaxed) != 0u64 { return .None }
+    let ordered: Vec<Option<Segment>> = Vec.with_capacity(n_tiles)
+    for _i in 0u64..n_tiles { ordered.push(.None) }
+    for batch in move batches {
+        for item in move batch {
+            let idx: u64 = item.idx
+            if idx >= n_tiles || ordered[idx] is .Some { return .None }
+            ordered[idx] = .Some(move item.seg)
+        }
+    }
+    let acc: Counts = Counts.new(enc)
+    let expect_lo: u64 = base
+    for slot in move ordered {
+        let .Some(seg) = move slot else { return .None }
+        if seg.lo != expect_lo || seg.hi < seg.lo { return .None }
+        expect_lo = seg.hi
+        merge_segment(mut acc, seg, w)
+    }
+    if expect_lo != end || !size_still_matches(raw, end) { return .None }
+    .Some(finish(mut acc, w))
+}
+
+priv fn count_range_parallel(
+    raw: i32, base: u64, end: u64, w: Wants, enc: Encoding, width: u64,
+) -> Option<Counts> needs { std.os.Libc, std.tasks.Tasks } {
+    if base >= end || width <= 1u64 { return .None }
+    let (tile, _n_tiles): (u64, u64) = tile_plan(end - base, width)
+    if chars_only(w) || lines_only(w) {
+        count_range_additive(raw, base, end, w, enc, width, tile)
+    } else {
+        count_range_segments(raw, base, end, w, enc, width, tile)
+    }
+}
+
+priv fn seek_raw(raw: i32, offset: i64, whence: i32) -> Option<u64> needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let res: Option<u64> = try {
+        .Some(std.os.Fd.lseek(fd, offset, whence)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let _handed_back: i32 = std.os.into_raw(move fd)
+    res
+}
+
+/// Counts `[cur, size)` of a seekable regular-file descriptor `raw` in parallel via positioned
+/// reads and advances its offset to `size` on success. Returns `.None` leaving the offset at `cur`
+/// when `raw` is not a trusted regular file, cannot seek, has fewer than `STRIPE_MIN` bytes left,
+/// has at most one worker, fails or changes size mid-read, or fails the final `SEEK_SET`.
+priv fn count_seekable_fd_parallel(raw: i32, w: Wants, enc: Encoding) -> Option<Counts>
     needs { std.os.Libc, std.tasks.Tasks }
 {
-    if raw < 0i32 || end > std.sys.MAX_FILE_LEN || cuts.len() < 3u64 || cuts.len() > MAX_STRIPES + 1u64 { return .None }
-    let width: u64 = cuts.len() - 1u64
-    if cuts[0u64] != 0u64 || cuts[width] != end { return .None }
-    for k in 1u64..width {
-        if cuts[k] <= cuts[k - 1u64] || cuts[k] > end { return .None }
+    if raw < 0i32 || std.os.target() is .Windows || std.os.cpu_count() <= 1u64 { return .None }
+    let .Some(size) = raw_size_holds(raw) else { return .None }
+    if size < STRIPE_MIN || size > std.sys.MAX_FILE_LEN { return .None }
+    let .Some(cur) = seek_raw(raw, 0i64, std.os.SEEK_CUR) else { return .None }
+    if cur >= size || size - cur < STRIPE_MIN { return .None }
+    let width: u64 = std.num.min(std.tasks.Tasks.width(), MAX_STRIPES)
+    if width <= 1u64 { return .None }
+    let .Some(done) = count_range_parallel(raw, cur, size, w, enc, width) else { return .None }
+    let .Some(landed) = seek_raw(raw, size.to_i64(), std.os.SEEK_SET) else { return .None }
+    if landed != size {
+        let _ = seek_raw(raw, cur.to_i64(), std.os.SEEK_SET)
+        return .None
     }
-    let ks: Vec<u64> = Vec.with_capacity<u64>(width)
-    for idx in 0u64..width { ks.push(idx) }
-    let parts: Vec<Option<Counts>> = std.tasks.par_map(ks.view_of(), |idx: u64| -> Option<Counts> {
-        count_stripe_nl(raw, cuts[idx], cuts[idx + 1u64], end, w, enc)
-    })
-    if parts.len() != width { return .None }
-    let .Some(total) = parts[0u64] else { return .None }
-    for idx in 1u64..width {
-        let .Some(part) = parts[idx] else { return .None }
-        add(mut total, part)
-    }
-    let .Some(cur_len) = raw_size_holds(raw) else { return .None }
-    if cur_len != end { return .None }
-    .Some(total)
-}
-
-/// Splits `0..end` into up to `width` newline-aligned stripes and scans them concurrently via
-/// `std.tasks.par_map`. Safe for every flag combination (`-l`, `-w`, `-c`, `-m`, `-L`) because each
-/// interior cut lands immediately after a verified `'\n'`. Returns `.None` (leaving `raw`'s offset
-/// untouched) so the caller falls back sequentially if `width <= 1`, `width > MAX_STRIPES`,
-/// `end < width`, any cut lacks a newline inside its `NL_PROBE_MAX` search window, interior cuts
-/// are not strictly increasing (the final interior cut `cuts[width - 1]` may equal `end`, leaving
-/// a safe empty trailing stripe), any stripe encounters a short read, `Errno`, or cut-boundary
-/// newline change, or a trailing `fstat` via `raw_size_holds` fails or reports a descriptor size
-/// different from `end`. In-place same-size byte overwrites between stripes are not detected,
-/// matching standard `read_at` snapshotting.
-fn count_stripes_nl(raw: i32, end: u64, w: Wants, enc: Encoding, width: u64) -> Option<Counts>
-    needs { std.os.Libc, std.tasks.Tasks }
-{
-    let .Some(cuts) = plan_newline_cuts(raw, end, width) else { return .None }
-    count_stripes_nl_cuts(raw, end, w, enc, cuts.view_of())
+    .Some(done)
 }
 
 /// Uses the `fstat` size shortcut when `stat_sized` holds. Otherwise, on non-Windows regular files
-/// of at least `STRIPE_MIN` (8 MiB) whose `raw_size_holds` succeeds, runs up to `MAX_STRIPES` (4)
-/// parallel positioned-read (`read_at`) stripes via `count_stripes` for UTF-8 `chars_only`
-/// (`-m`, `-lm`, `-cm`, `-lcm`) or `lines_only` (`-l`, `-lc`) (reusing `buf` via
-/// `count_stripe_into_checked` when `width <= 1`, including its trailing `raw_size_holds` size
-/// recheck), or via newline-aligned `count_stripes_nl_cuts` for all
-/// other flag combinations when `std.os.cpu_count() > 1` and `Tasks.width() > 1`. `raw_size_holds`,
-/// `std.os.cpu_count()`, and (for non-additive flags) `plan_newline_cuts` are all checked before
-/// `Tasks.width()` so tiny files, non-regular descriptors, single-CPU affinities, and files whose
-/// cuts lack a newline do not start the task pool. If striping is ineligible or returns `.None`,
-/// falls back to streaming sequentially from byte zero through `buf`.
-priv fn count_opened_fd(move opened: std.os.Fd, w: Wants, enc: Encoding, known: Sized, sized: bool, known_checked: bool, mut buf: std.bytes.Bytes) -> Counts needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+/// of at least `STRIPE_MIN` whose `raw_size_holds` succeeds, runs up to
+/// `min(Tasks.width(), MAX_STRIPES)` workers over dynamic 4 MiB positioned-read (`read_at`) tiles
+/// (reusing `buf` via `count_stripe_into_checked` for additive flags when `width <= 1`, and merging
+/// UTF-8-aligned segments for `-w`/`-L` even without newlines). Checks `raw_size_holds` and
+/// `std.os.cpu_count()` before `Tasks.width()` so small files, non-regular descriptors, and
+/// single-CPU affinities never start the pool. Falls back sequentially from byte zero on `.None`.
+priv fn count_opened_fd(
+    move opened: std.os.Fd, w: Wants, enc: Encoding, known: Sized,
+    sized: bool, known_checked: bool, mut buf: std.bytes.Bytes,
+) -> Counts needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let c: Counts = Counts.new(enc)
     let raw: i32 = std.os.into_raw(move opened)
     let fd: std.os.Fd = std.os.from_raw(raw)
@@ -764,32 +1047,20 @@ priv fn count_opened_fd(move opened: std.os.Fd, w: Wants, enc: Encoding, known: 
         }
     }
     let size_may_stripe: bool = !known_checked || (known.regular && known.len >= STRIPE_MIN)
-    if !std.os.windows() && size_may_stripe {
-        let additive_stripe: bool = (enc is Encoding.Utf8 && chars_only(w)) || lines_only(w)
+    if !sized && !(std.os.target() is .Windows) && size_may_stripe {
+        let additive: bool = chars_only(w) || lines_only(w)
         let cpus: u64 = std.os.cpu_count()
-        if additive_stripe || cpus > 1u64 {
+        if additive || cpus > 1u64 {
             if raw_size_holds(raw) is .Some(bytes) && bytes >= STRIPE_MIN {
-                if additive_stripe {
-                    let pool_w: u64 = if cpus > 1u64 { std.tasks.Tasks.width() } else { 1u64 }
-                    let width: u64 = std.num.min(pool_w, MAX_STRIPES)
-                    let result: Option<Counts> = if width <= 1u64 {
-                        count_stripe_into_checked(raw, bytes, w, enc, mut buf)
-                    } else {
-                        count_stripes(raw, bytes, w, enc, width, bytes)
+                let pool_w: u64 = if cpus > 1u64 { std.tasks.Tasks.width() } else { 1u64 }
+                let width: u64 = std.num.min(pool_w, MAX_STRIPES)
+                if width > 1u64 {
+                    if count_range_parallel(raw, 0u64, bytes, w, enc, width) is .Some(done) {
+                        return done
                     }
-                    if result is .Some(done) { return done }
-                } else {
-                    let cand_w: u64 = std.num.min(cpus, MAX_STRIPES)
-                    if plan_newline_cuts(raw, bytes, cand_w) is .Some(cuts) {
-                        let pool_w: u64 = std.num.min(std.tasks.Tasks.width(), MAX_STRIPES)
-                        if pool_w > 1u64 {
-                            let result: Option<Counts> = if pool_w == cand_w {
-                                count_stripes_nl_cuts(raw, bytes, w, enc, cuts.view_of())
-                            } else {
-                                count_stripes_nl(raw, bytes, w, enc, pool_w)
-                            }
-                            if result is .Some(done) { return done }
-                        }
+                } else if additive {
+                    if count_stripe_into_checked(raw, bytes, w, enc, mut buf) is .Some(done) {
+                        return done
                     }
                 }
             }
@@ -805,6 +1076,133 @@ priv fn count_opened_fd(move opened: std.os.Fd, w: Wants, enc: Encoding, known: 
     finish(mut c, w)
 }
 
+priv struct IndexedFile {
+    priv idx: u64,
+    priv outcome: Result<Counts, std.sys.IoKind>,
+}
+
+/// Reusable per-worker scratch for `count_file_batch`, keeping one read buffer alive across
+/// every file and every bounded batch in a multi-file invocation.
+priv struct FileWorkerSlot {
+    priv buf: std.bytes.Bytes,
+    priv out: Vec<IndexedFile>,
+}
+
+/// Linux `O_PATH` (`<asm-generic/fcntl.h>`, shared by `x86_64` and `aarch64`).
+priv const LINUX_O_PATH: i32 = 0x0020_0000i32
+
+/// Linux-only: `O_PATH` avoids FIFO rendezvous, and `/dev/fd/N` opens a fresh regular-file offset.
+priv fn supports_file_batch(os: std.os.Os) -> bool { os is .Linux }
+
+/// Counts one pre-statted regular-file operand directly via `std.os.Libc` without nested striping
+/// or per-read pool blocking-hook transitions, reusing `buf` (grown to `STRIPE_CHUNK` for files
+/// larger than `READ_CHUNK`). On Linux, pins `path` with `O_PATH`, checks `fstat` for a regular
+/// file, and reopens `/proc/self/fd/<pin>` with `O_RDONLY | O_NONBLOCK` so a swapped FIFO never
+/// wakes a waiting writer; non-regular targets and any pin, fstat, or reopen error return `.None`.
+priv fn count_file_bytes_batch(
+    path: [u8], w: Wants, enc: Encoding, mut buf: std.bytes.Bytes,
+) -> Option<Result<Counts, std.sys.IoKind>> needs { std.os.Libc } {
+    if !supports_file_batch(std.os.target()) { return .None }
+    let .Ok(pin) = open_read_flags(path, LINUX_O_PATH) else { return .None }
+    let .Ok(st) = try pin.fstat() else {
+        std.os.close_quiet(move pin)
+        return .None
+    }
+    let meta: std.sys.Stat = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.File) {
+        std.os.close_quiet(move pin)
+        return .None
+    }
+    // Reopen the pinned regular inode and close `pin` before reading. Defer any reopen error
+    // (lease EAGAIN, EMFILE/ENFILE, missing/restricted /proc, mode-000 EACCES) to serial retry.
+    let pin_raw: i32 = pin.borrow().raw_fd()
+    buf.clear()
+    buf.push_bytes(b"/proc/self/fd/")
+    buf.push_u64(pin_raw.to_u64())
+    let reopened = open_read_flags(buf.view_of(), std.os.O_RDONLY | std.os.O_NONBLOCK)
+    std.os.close_quiet(move pin)
+    let .Ok(fd) = move reopened else { return .None }
+    defer std.os.close_quiet(move fd)
+    let want_cap: u64 = if meta.len > READ_CHUNK { STRIPE_CHUNK } else { READ_CHUNK }
+    if buf.cap() < want_cap { buf = std.bytes.Bytes.with_capacity(want_cap) }
+    count_batch_fd(fd, w, enc, mut buf)
+}
+
+/// Reads `fd` (reopened with `O_NONBLOCK` solely to avoid blocking on open) to EOF into `buf`.
+/// Defers to serial blocking retry (`.None`) on `WouldBlock` before any byte is read; once bytes
+/// are consumed, clears `O_NONBLOCK` once and retries so non-seekable streams keep prior bytes.
+priv fn count_batch_fd(
+    fd: std.os.Fd, w: Wants, enc: Encoding, mut buf: std.bytes.Bytes,
+) -> Option<Result<Counts, std.sys.IoKind>> needs { std.os.Libc } {
+    let c: Counts = Counts.new(enc)
+    let cleared_nonblock: bool = false
+    loop {
+        buf.clear()
+        let got: u64 = match try buf.read_from_fd(fd, std.sys.READ_SPARE) {
+            .Ok(n) => n,
+            .Err(e) => {
+                let kind: std.sys.IoKind = std.sys.io_of(e.code, "").kind
+                if kind is .WouldBlock {
+                    if c.bytes == 0u64 { return .None }
+                    if !cleared_nonblock {
+                        cleared_nonblock = true
+                        match try std.os.fcntl_nonblocking(fd.borrow().raw_fd(), false) {
+                            .Ok(_) => continue,
+                            .Err(fe) => return .Some(.Err(std.sys.io_of(fe.code, "").kind)),
+                        }
+                    }
+                }
+                return .Some(.Err(kind))
+            },
+        }
+        if got == 0u64 { break }
+        scan(mut c, buf.view_of(), w)
+    }
+    .Some(.Ok(finish(mut c, w)))
+}
+
+/// Counts `inputs` (pre-statted non-stdin regular files) concurrently across up to `workers`
+/// persistent `slots` via dynamic atomic claiming, returning outcomes in exact input order.
+/// Entries left `.None` must be retried serially after the batch drains.
+priv fn count_file_batch(
+    inputs: [Input], w: Wants, enc: Encoding, workers: u64, mut slots: Vec<FileWorkerSlot>,
+) -> Vec<Option<Result<Counts, std.sys.IoKind>>>
+    needs { std.os.Libc, std.tasks.Tasks }
+{
+    let n: u64 = inputs.len()
+    let ordered: Vec<Option<Result<Counts, std.sys.IoKind>>> = Vec.with_capacity(n)
+    for _i in 0u64..n { ordered.push(.None) }
+    let active: u64 = std.num.min(std.num.min(workers, MAX_STRIPES), n)
+    if active == 0u64 || !supports_file_batch(std.os.target()) { return ordered }
+    while slots.len() < active {
+        slots.push(FileWorkerSlot { buf: std.bytes.Bytes.new(), out: [] })
+    }
+    for k in 0u64..active { slots[k].out.clear() }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let slice: [FileWorkerSlot] = slots.slice_mut(0u64, active)
+    std.tasks.par_for_chunks_mut<FileWorkerSlot>(mut slice, 1u64) {
+        _wi: u64, mut slot: [FileWorkerSlot] =>
+        loop {
+            let idx: u64 = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if idx >= n { break }
+            let got = count_file_bytes_batch(inputs[idx].path.view_of(), w, enc, mut slot[0u64].buf)
+            if move got is .Some(outcome) {
+                slot[0u64].out.push(IndexedFile { idx, outcome: move outcome })
+            }
+        }
+    }
+    for k in 0u64..active {
+        while slots[k].out.len() > 0u64 {
+            let popped = try slots[k].out.pop()
+            if move popped is .Ok(item) {
+                let idx: u64 = item.idx
+                if idx < n { ordered[idx] = .Some(move item.outcome) }
+            }
+        }
+    }
+    ordered
+}
+
 /// Counts the file at raw OS path `path`, reusing `buf` (allocated lazily to `READ_CHUNK` only
 /// when reading). When `known_checked` is true, `known` is trusted to skip the open-fd `fstat`
 /// before checking the striped fast path on small files.
@@ -813,17 +1211,47 @@ pub fn count_file_bytes(path: [u8], w: Wants, enc: Encoding, known: Sized, known
     count_opened_fd(move opened, w, enc, known, stat_sized(w, enc), known_checked, mut buf)?
 }
 
+/// Whether `Source.Stdin` reads strictly through `std.sys.Stdio` (`.Service`) or may inspect and
+/// seek OS descriptor 0 directly (`.NativeFd`, only from `main` where `SystemStdio` owns fd 0).
+@derive(Copy)
+priv enum StdinMode {
+    Service,
+    NativeFd,
+}
+
+/// Attempts OS descriptor 0 fast paths (`SEEK_END` for `stat_sized`, or parallel positioned-read
+/// striping when at least `STRIPE_MIN` bytes remain) strictly when `stdin_mode` is `.NativeFd`.
+priv fn try_native_stdin(
+    w: Wants, enc: Encoding, known: Sized, known_checked: bool, stdin_mode: StdinMode,
+) -> Option<Counts> needs { std.os.Libc, std.tasks.Tasks } {
+    if !(stdin_mode is .NativeFd) { return .None }
+    if stat_sized(w, enc) {
+        if known.regular && known.rest > 0u64 {
+            if stdin_rest() is Option.Some(rest) {
+                let c: Counts = Counts.new(enc)
+                return .Some(sized_counts(mut c, rest))
+            }
+        }
+        return .None
+    }
+    let may_stripe: bool = if known_checked || known.statted {
+        known.regular && known.rest >= STRIPE_MIN
+    } else {
+        true
+    }
+    if may_stripe { return count_seekable_fd_parallel(0i32, w, enc) }
+    .None
+}
+
 /// Counts `src` through caller-owned `buf` (allocated lazily to `READ_CHUNK` only when reading);
 /// the descriptor closes on every path. When `known_checked` is true, `known` is trusted to skip
-/// the open-fd `fstat` before checking the striped fast path on small files.
+/// the open-fd `fstat` before checking the striped fast path on small files. `Source.Stdin` always
+/// reads through `std.sys.Stdio` without touching OS descriptor 0.
 pub fn count_source_buf(src: Source, w: Wants, enc: Encoding, known: Sized, known_checked: bool, mut buf: std.bytes.Bytes) -> Counts needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     match src {
         Source.File { path } => count_file_bytes(path.view_of(), w, enc, known, known_checked, mut buf)?,
         Source.Stdin => {
             let c: Counts = Counts.new(enc)
-            if stat_sized(w, enc) && known.regular && known.rest > 0u64 {
-                if stdin_rest() is Option.Some(rest) { return sized_counts(mut c, rest) }
-            }
             if buf.cap() < READ_CHUNK { buf = std.bytes.Bytes.with_capacity(READ_CHUNK) }
             loop {
                 buf.clear()
@@ -838,8 +1266,8 @@ pub fn count_source_buf(src: Source, w: Wants, enc: Encoding, known: Sized, know
 
 /// Counts `src` with a 256 KiB buffer budget; the descriptor closes on every path. `known` is the
 /// stat the caller took (GNU `wc` stats an input before it reads), so a byte-only count of a
-/// non-empty regular file answers from its size and reads nothing, and standard input is seeked
-/// to its end so the size answer still consumes it.
+/// non-empty regular file answers from its size and reads nothing; `Source.Stdin` always reads
+/// through `std.sys.Stdio` (only `main` enables the native descriptor 0 seek and stripe paths).
 pub fn count_source(src: Source, w: Wants, enc: Encoding, known: Sized) -> Counts needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     count_source_buf(src, w, enc, known, false, mut buf)?

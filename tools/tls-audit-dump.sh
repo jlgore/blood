@@ -27,8 +27,12 @@
 #     and `$HOME`. Writes `.tls-audit-dump-marker` containing `blood-tls-audit-dump-v1`
 #     when populating <out-dir>; `--force` refuses any non-empty directory without a
 #     matching regular marker file.
-#   - Forces `BLOOD_STD_STORE=0` and `BLOOD_OBJ_CACHE=0` so builds compile directly from
-#     the staged checkout with no cached objects.
+#   - Scrubs all ambient `BLOOD_*` variables (retaining only `BLOOD_JOBS` and `BLOOD_OFFLINE`,
+#     plus the resolved `--cc` and `--cpu` values) and `LLVM_PROFILE_FILE`, and forces
+#     `BLOOD_STD_STORE=0`, `BLOOD_OBJ_CACHE=0`, `BLOOD_DAEMON=0`, and a staged `0700`
+#     `XDG_CACHE_HOME` (leaving `BLOOD_CACHE_DIR` unset) so builds compile directly from the
+#     staged checkout with no cached objects or ambient `BLOOD_*` overrides. Ambient `BLOOD_LTO` and
+#     `BLOOD_NO_LTO` are ignored; pass `--lto` to select a non-default LTO mode.
 #   - `--lto` and `--opt` apply only to the linked binary build; `blood build --emit-ir`
 #     exports plain un-LTO'd release IR and rejects `--lto` and `--opt`.
 #   - Runs `objdump -d` and `nm -n` from inside <out-dir> on relative `bin/<harness>` so
@@ -151,7 +155,7 @@ cc_spec="${BLOOD_CC:-}"
 objdump_spec=""
 target=""
 cpu="${BLOOD_CPU:-}"
-lto="${BLOOD_LTO:-off}"
+lto="off"
 opt=""
 ir_only=0
 force=0
@@ -433,6 +437,7 @@ if [ "$dry_run" -eq 1 ]; then
 fi
 
 command -v git >/dev/null 2>&1 || die_usage "git not found on PATH"
+command -v awk >/dev/null 2>&1 || die_usage "awk not found on PATH"
 blood_abs=$(resolve_cmd "$blood_spec" "blood compiler")
 cc_abs=$(resolve_cmd "$cc_label" "C/LLVM compiler")
 
@@ -501,7 +506,10 @@ stage_abs=$(CDPATH='' cd -P -- "$stage_dir" && pwd -P)
 
 ws_dir="$stage_abs/ws"
 db_dir="$stage_abs/db"
+cache_dir="$stage_abs/cache"
+blood_env_list="$stage_abs/blood-env.txt"
 mkdir -p -- "$ws_dir/pkg" "$(dirname -- "$ws_dir/$harness_dst")"
+mkdir -m 0700 -- "$cache_dir"
 cp -P -- "$repo_root/package.blood" "$ws_dir/package.blood"
 cp -R -P -- "$repo_root/std" "$ws_dir/std"
 cp -R -P -- "$repo_root/pkg/verify" "$ws_dir/pkg/verify"
@@ -528,7 +536,24 @@ else
     git_status="clean"
 fi
 
-blood_version=$("$blood_abs" --version 2>&1)
+# Snapshot inherited BLOOD_* names directly from POSIX awk's ENVIRON (immune to
+# multiline values) so future compiler/release knobs cannot leak past a static list.
+awk 'BEGIN { for (k in ENVIRON) if (k ~ /^BLOOD_[A-Za-z0-9_]*$/) print k }' > "$blood_env_list"
+scrub_blood_env() {
+    while IFS= read -r _blood_var; do
+        case "$_blood_var" in
+            "" | BLOOD_JOBS | BLOOD_OFFLINE) ;;
+            *) unset "$_blood_var" || return 1 ;;
+        esac
+    done < "$blood_env_list" || return 1
+    unset _blood_var LLVM_PROFILE_FILE
+}
+
+blood_version=$(
+    CDPATH='' cd -- "$ws_dir" &&
+    scrub_blood_env &&
+    "$blood_abs" --version 2>&1
+)
 cc_version_full=$("$cc_abs" --version 2>&1)
 cc_version_first=$(printf '%s\n' "$cc_version_full" | sed -n '1p')
 host_triple=$("$cc_abs" -dumpmachine 2>/dev/null || printf 'unknown')
@@ -544,10 +569,12 @@ fi
 printf 'tls-audit-dump: staging %s (%s) into %s\n' "$harness" "$entry" "$out_dir"
 
 (
-    cd "$ws_dir"
-    unset BLOOD_LTO BLOOD_PGO BLOOD_OPT BLOOD_CPU BLOOD_CC
+    CDPATH='' cd -- "$ws_dir"
+    scrub_blood_env
     export BLOOD_STD_STORE=0
     export BLOOD_OBJ_CACHE=0
+    export BLOOD_DAEMON=0
+    export XDG_CACHE_HOME="$cache_dir"
     export BLOOD_DB="$db_dir"
     export BLOOD_CC="$cc_abs"
     if [ -n "$cpu" ]; then

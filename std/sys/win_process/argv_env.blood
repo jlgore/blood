@@ -6,14 +6,61 @@ namespace std;
 // Pure Blood Windows helpers (100% offline, testable on all OSes)
 // ---------------------------------------------------------------------------
 
+/// Whether `code` is mapped to `IoKind.Invalid` by [[std.sys.win_error_to_io]] instead of
+/// delegating to `win32_error_to_errno`.
+priv fn winp_is_invalid_error(code: u32) -> bool {
+    code == WINP_ERROR_INVALID_HANDLE
+        || code == WINP_ERROR_FILENAME_EXCED_RANGE
+        || code == WINP_ERROR_BAD_EXE_FORMAT
+}
+
 /// Maps a Win32 error code from `GetLastError()` to `std.sys.IoError`. Every
 /// `IoKind.Other.code` is a target errno, including for Winsock and unmapped Win32 codes.
 /// Invalid handles, overlong filenames, and bad executable formats keep their `Invalid` classification.
 pub fn std.sys.win_error_to_io(code: u32, path: str) -> std.sys.IoError {
-    if code == WINP_ERROR_INVALID_HANDLE || code == WINP_ERROR_FILENAME_EXCED_RANGE || code == WINP_ERROR_BAD_EXE_FORMAT {
+    if winp_is_invalid_error(code) {
         return std.sys.io(.Invalid, path)
     }
     std.sys.io_of(std.sys.win32_error_to_errno(code), path)
+}
+
+/// Maps a selected Windows working-directory errno to `IoError`, keeping `ENAMETOOLONG` as
+/// `IoKind.Invalid` to match [[std.sys.win_error_to_io]].
+priv fn winp_cwd_io_error(code: i32, cwd: str) -> std.sys.IoError {
+    if code == std.os.ENAMETOOLONG {
+        std.sys.io(.Invalid, cwd)
+    } else {
+        std.sys.io_of(code, cwd)
+    }
+}
+
+/// Whether a failed `CreateProcessW` error code can be caused by `lpCurrentDirectory`, leaving
+/// `win_error_to_io`'s `Invalid` overrides untouched.
+priv fn winp_can_be_cwd_error(create_err: u32) -> bool {
+    if create_err == WIN_ERR_DIRECTORY {
+        return true
+    }
+    if winp_is_invalid_error(create_err) {
+        return false
+    }
+    spawn_is_cwd_errno(std.sys.win32_error_to_errno(create_err))
+}
+
+/// Picks the `cwd` errno explaining a failed `CreateProcessW` call when `cwd` is non-empty:
+/// `ERROR_DIRECTORY` (267) always points at `lpCurrentDirectory` (refining to `cwd_errno` when it
+/// is a working-directory errno, else keeping `ENOTDIR`), while other eligible errors must match.
+priv fn winp_select_cwd_errno(create_err: u32, cwd_errno: Option<i32>) -> Option<i32> {
+    if !winp_can_be_cwd_error(create_err) {
+        return .None
+    }
+    if create_err == WIN_ERR_DIRECTORY {
+        return match cwd_errno {
+            .Some(code) if spawn_is_cwd_errno(code) => .Some(code),
+            .Some | .None => .Some(std.os.ENOTDIR),
+        }
+    }
+    let .Some(code) = cwd_errno else { return .None }
+    if code == std.sys.win32_error_to_errno(create_err) { .Some(code) } else { .None }
 }
 
 /// Maps a 32-bit Win32 process exit code (`DWORD` from `GetExitCodeProcess`, read ONLY after
@@ -285,29 +332,29 @@ priv enum WinResolveHit {
     NotFound,
 }
 
+/// Whether `program` is a non-rooted relative path with a separator (`./tool`, `.\bin\app`,
+/// `bin/app`) that rebases onto a non-empty `cmd.cwd`.
+priv fn win_program_uses_cwd(program: str) -> bool {
+    if program.len() == 0 || !win_has_path_prefix(program) {
+        return false
+    }
+    let b0 = program.byte(0)
+    b0 != '/'
+        && b0 != '\\'
+        && !std.path.is_abs_in(.Windows, program)
+        && !std.path.has_win_prefix(program)
+}
+
 /// Rebases a non-rooted relative Windows `program` path containing a path separator (`./tool`,
 /// `.\bin\app`, `bin/app`) onto `cwd` when `cwd` is non-empty, so `CreateProcessW` resolves
 /// relative separator paths against `cmd.cwd` rather than the parent's CWD. Bare names,
 /// rooted/absolute paths (`C:\...`, `\...`, `\\srv\share\...`), and drive-relative paths
 /// (`C:foo`) pass through unchanged.
 priv fn win_rebase_program_for_cwd(program: str, cwd: str) -> str {
-    if cwd.len == 0u64 || program.len == 0u64 {
+    if cwd.len() == 0 || !win_program_uses_cwd(program) {
         return program.clone()
     }
-    if !win_has_path_prefix(program) {
-        return program.clone()
-    }
-    let b0: u8 = program.byte(0u64)
-    if b0 == '/' || b0 == '\\'
-        || std.path.is_abs_in(std.path.PathFlavor.Windows, program)
-        || std.path.has_win_prefix(program)
-    {
-        return program.clone()
-    }
-    std.path.normalize_in(
-        std.path.PathFlavor.Windows,
-        std.path.join_in(std.path.PathFlavor.Windows, cwd, program),
-    )
+    std.path.normalize_in(.Windows, std.path.join_in(.Windows, cwd, program))
 }
 
 /// Single Windows executable resolver shared by [[std.sys.which_for]] and `winp_resolve_program`:
@@ -528,28 +575,60 @@ priv fn winp_env_key_len(entry: str) -> u64 {
     if eq < entry.len { eq } else { entry.len }
 }
 
-priv fn winp_env_key_cmp(a: str, b: str) -> i32 {
-    let na: u64 = winp_env_key_len(a)
-    let nb: u64 = winp_env_key_len(b)
-    let n: u64 = if na < nb { na } else { nb }
-    for i in 0u64..n {
-        let ca: u8 = winp_ascii_upper(a.byte(i))
-        let cb: u8 = winp_ascii_upper(b.byte(i))
-        if ca < cb { return -1 }
-        if ca > cb { return 1 }
+/// Folds a key suffix into ASCII-uppercased UTF-16 units, or raw bytes if ill-formed WTF-8.
+priv fn fold_env_key_tail(bytes: [u8], mut out: Vec<u16>) -> bool {
+    out.clear()
+    try {
+        std.utf16.wtf8_to_utf16_into(bytes, mut out)?
+        for u in mut out {
+            if u < 0x80 { u = winp_ascii_upper(u.to_u8()).to_u16() }
+        }
+        true
+    } catch {
+        std.Malformed => {
+            for b in bytes { out.push(winp_ascii_upper(b).to_u16()) }
+            false
+        },
     }
-    if na < nb { -1 } else if na > nb { 1 } else { 0 }
+}
+
+/// Compares environment keys in ASCII case-insensitive UTF-16 code-unit order without allocating
+/// for ASCII keys; valid WTF-8 suffixes sort before ill-formed raw-byte suffixes.
+priv fn winp_env_key_cmp(a: str, b: str, mut sa: Vec<u16>, mut sb: Vec<u16>) -> Ordering {
+    let na = winp_env_key_len(a)
+    let nb = winp_env_key_len(b)
+    for i in 0..std.num.min(na, nb) {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < 0x80 || bb < 0x80 {
+            let ord = winp_ascii_upper(ba).cmp(winp_ascii_upper(bb))
+            if !(ord is .Equal) { return ord }
+        } else {
+            // Slice as [u8] so stray continuation bytes skip str's UTF-8 boundary check;
+            // 0..i is ASCII, so i is a valid WTF-8 boundary.
+            let ra: [u8] = a
+            let rb: [u8] = b
+            let ok_a = fold_env_key_tail(ra[i..na], mut sa)
+            let ok_b = fold_env_key_tail(rb[i..nb], mut sb)
+            if ok_a != ok_b { return if ok_a { .Less } else { .Greater } }
+            return std.slice.cmp(sa, sb)
+        }
+    }
+    na.cmp(nb)
 }
 
 /// Indices into `entries` after ASCII case-insensitive key deduplication (later entry wins, e.g.
-/// `"PATH=..."` overrides an earlier `"Path=..."`) and ASCII case-insensitive key sorting.
+/// `"PATH=..."` overrides an earlier `"Path=..."`) and ASCII case-insensitive UTF-16 code-unit
+/// key sorting.
 priv fn winp_env_order(entries: Vec<str>) -> Vec<u64> {
     let n: u64 = entries.len()
     let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let sa: Vec<u16> = Vec.new()
+    let sb: Vec<u16> = Vec.new()
     for i in 0u64..n {
         let ei: str = entries[i]
         let replaced: bool = for idx in mut order {
-            if winp_env_key_cmp(entries[idx], ei) == 0 {
+            if winp_env_key_cmp(entries[idx], ei, mut sa, mut sb) is .Equal {
                 idx = i
                 break true
             }
@@ -563,9 +642,11 @@ priv fn winp_env_order(entries: Vec<str>) -> Vec<u64> {
         let cur_idx: u64 = order[i]
         let cur_entry: str = entries[cur_idx]
         let pos: u64 = i
-        while pos > 0u64 && winp_env_key_cmp(entries[order[pos - 1u64]], cur_entry) > 0 {
-            order[pos] = order[pos - 1u64]
-            pos -= 1u64
+        while pos > 0 {
+            let prev = entries[order[pos - 1]]
+            if !(winp_env_key_cmp(prev, cur_entry, mut sa, mut sb) is .Greater) { break }
+            order[pos] = order[pos - 1]
+            pos -= 1
         }
         order[pos] = cur_idx
     }
@@ -573,7 +654,8 @@ priv fn winp_env_order(entries: Vec<str>) -> Vec<u64> {
 }
 
 /// Deduplicates `entries` by ASCII case-insensitive key name (later entry wins) and returns them
-/// sorted ASCII case-insensitively, matching Windows `CREATE_UNICODE_ENVIRONMENT` rules.
+/// sorted in ASCII case-insensitive UTF-16 code-unit order for Windows
+/// `CREATE_UNICODE_ENVIRONMENT`.
 pub fn std.sys.win_sort_env(entries: Vec<str>) -> Vec<str> {
     let order: Vec<u64> = winp_env_order(entries)
     let out: Vec<str> = Vec.with_capacity<str>(order.len())
@@ -584,8 +666,8 @@ pub fn std.sys.win_sort_env(entries: Vec<str>) -> Vec<str> {
 }
 
 /// Builds the UTF-16 `CREATE_UNICODE_ENVIRONMENT` block for `CreateProcessW`: each `"KEY=VALUE"`
-/// entry deduplicated and sorted ASCII case-insensitively, NUL-terminated, ending in an extra
-/// `0u16` sentinel (`[0u16, 0u16]` when empty).
+/// entry deduplicated and sorted in ASCII case-insensitive UTF-16 code-unit order,
+/// NUL-terminated, ending in an extra `0u16` sentinel (`[0u16, 0u16]` when empty).
 pub fn std.sys.win_build_env_block(entries: Vec<str>) -> Vec<u16> {
     let order: Vec<u64> = winp_env_order(entries)
     if order.len() == 0u64 {
@@ -601,4 +683,34 @@ pub fn std.sys.win_build_env_block(entries: Vec<str>) -> Vec<u16> {
     }
     block.push(0u16)
     block
+}
+
+/// Encodes `cwd` as NUL-terminated UTF-16 for `CreateProcessW`'s `lpCurrentDirectory`, rewriting
+/// `'/'` to `'\\'` outside paths matching `std.path.win_is_verbatim_path` (`\\?\`, `\\.\`,
+/// and their `'/'` device forms).
+///
+/// Unlike `to_win32_wide_path`, this never adds `\\?\` or `\\?\UNC\`: `CreateProcessW` forwards a
+/// verbatim prefix directly to the child (causing tools such as `cmd.exe` to reject it and fall
+/// back to `C:\Windows`) and rejects directories longer than `WINP_MAX_CWD_U16` (258 UTF-16 code
+/// units plus NUL) regardless of `LongPathsEnabled`, `longPathAware`, or a verbatim prefix.
+/// Raw `cwd` values above that limit fail `IoKind.Invalid` naming `cwd`; relative, rooted, or
+/// drive-relative paths that cross `MAX_PATH - 2` only after resolution remain for
+/// `CreateProcessW` to reject. Callers skip empty `cwd` to inherit the parent directory and
+/// reject embedded NULs beforehand (`validate_command`).
+priv fn winp_encode_cwd(cwd: str) -> Vec<u16> fails { std.sys.IoError } {
+    let max_units = WINP_MAX_CWD_U16 - 1
+    // Valid UTF-8 uses at most 3 bytes per UTF-16 code unit (3-byte BMP scalar -> 1 unit).
+    if cwd.len() > max_units * 3 {
+        fail std.sys.io(.Invalid, cwd)
+    }
+    let out = std.sys.utf8_to_utf16_nul(cwd)
+    if out.len() > WINP_MAX_CWD_U16 {
+        fail std.sys.io(.Invalid, cwd)
+    }
+    if !std.path.win_is_verbatim_path(cwd) {
+        for u in mut out {
+            if u == 47 { u = 92 }
+        }
+    }
+    out
 }

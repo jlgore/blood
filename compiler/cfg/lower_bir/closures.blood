@@ -3,13 +3,7 @@
 namespace blood.cfg;
 
 priv fn lower_i32_bir(mut env: WriteEnv) -> u32 {
-    for i in 0..env.module.types.len() {
-        if env.module.types[i] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I32 } { break i.to_u32() }
-    } else {
-        let id = env.module.types.len().to_u32()
-        env.module.types.push(compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I32 })
-        id
-    }
+    lower_module_prim_bir(mut env, compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I32 })
 }
 
 priv fn lower_i32(mut env: WriteEnv) -> blood.TyId {
@@ -212,7 +206,7 @@ priv fn lower_slot_ref(sigs: blood.Sigs, mut env: WriteEnv, slot: u16) -> u32 fa
     if slot.to_u64() >= sigs.slot.len() { fail cfg_malformed() }
     let row = sigs.slot[slot.to_u64()]
     if lower_uses_unit_refs(env) {
-        lower_find_unit_ref(env, LowerUnitRefKey.Slot { slot })
+        lower_find_unit_ref(mut env, LowerUnitRefKey.Slot { slot })
             ?? lower_push_unit_ref(mut env, blood.UnitRef.Slot { slot: blood.SlotPath { slots: [slot] }, type_args: [], evidence: [] }, LowerPlanRef.Fixed { bir_ref: lower_plan_callee_ref("plan.slot", row) })
     } else {
         if row.to_u64() >= env.module.refs.len() { fail cfg_malformed() }
@@ -263,105 +257,164 @@ priv fn lower_fwd_closure_bir_ty(source: Cfg, mut env: WriteEnv, closure: blood.
 priv fn lower_closure_ref(mut env: WriteEnv, closure: blood.ClosureId) -> u32 {
     let cidx = blood.Ordinal.index(closure).to_u32()
     if lower_uses_unit_refs(env) {
-        lower_find_unit_ref(env, LowerUnitRefKey.Closure { index: cidx })
+        lower_find_unit_ref(mut env, LowerUnitRefKey.Closure { index: cidx })
             ?? lower_push_unit_ref(mut env, blood.UnitRef.Closure { index: cidx }, LowerPlanRef.CalleeById { prefix: "plan.closure" })
     } else {
         lower_intern_module_ref(mut env, lower_plan_callee_ref("plan.closure", cidx))
     }
 }
 
-// Replacing the closure with a unit literal is sound only for a single-use argument.
-priv fn lower_callback_single_use(g: Cfg, temp: TempId) -> bool {
-    let uses: u64 = 0
-    for op in g.ops.rows {
-        uses += temp_occurrences(temp_operands(g, op).reads, temp)
-        if uses > 1 { return false }
+/// Saturating per-temp read counts (capped at 2) for `lower_extern_callbacks`; terminator
+/// reads mark a temp as 2 so `counts[t] == 1` holds iff `t` has one op read and no term read.
+priv struct TempUseCounts { priv counts: Vec<u8> }
+impl TempReads for TempUseCounts {
+    fn read(mut s: Self, t: TempId) {
+        let ti = blood.Ordinal.index(t)
+        if ti < s.counts.len() && s.counts[ti] < 2u8 { s.counts[ti] += 1u8 }
     }
-    for block in g.blocks.rows { if temp_term(block.term) == .Some(temp) { return false } }
-    uses == 1
+    fn def(mut s: Self, _t: TempId) {}
+}
+impl RoleSink for TempUseCounts { fn role(mut s: Self, g: Cfg, r: Role) { temp_role(g, r, mut s) } }
+
+// Replacing a closure with a unit literal is sound only for a single-use argument.
+priv fn lower_callback_use_counts(g: Cfg) -> Vec<u8> {
+    let sink = TempUseCounts { counts: Vec.filled(g.temps.rows.len(), 0u8) }
+    for op in g.ops.rows { Cfg.each_role<TempUseCounts>(g, op, mut sink) }
+    for block in g.blocks.rows {
+        if temp_term(block.term) is .Some(t) {
+            let ti = blood.Ordinal.index(t)
+            if ti < sink.counts.len() { sink.counts[ti] = 2u8 }
+        }
+    }
+    sink.counts
+}
+
+/// Maximum capture alignment in bytes supported by `_Block_copy` heap blocks.
+pub const OBJC_BLOCK_MAX_ALIGN: u32 = 16
+
+/// Why a type cannot be captured by an escaping Objective-C block (`Once` / `Repeatable`).
+@derive(Copy)
+pub enum BlockCapRefusal {
+    Reference, Closure, TypeParam, NonEscaping, OverAligned(u32), Unsupported,
 }
 
 /// Inspects one `(home, ty)` worklist item against its borrowed `types` table (`home == u32.MAX`
 /// for the caller's `Cfg.types`, otherwise a `Sigs` row whose `sig.types` is lent in place).
 /// Out-of-range indices and non-`Named` leaves or rejects return without inserting into `seen`,
 /// `seen_sigs`, or `work`. The `Named` arm inserts `key` into `seen` before validating the target
-/// row, arity, or crossing rule (and pushes `args` into `work` and inserts `target` into `seen_sigs`
-/// before checking the signature node kind), so a `Named` rejection leaves them partial.
-priv fn lower_block_cap_step(types: blood.Types, sigs: blood.Sigs, home: u32, ty: blood.TyId, mut work: Vec<(u32, blood.TyId)>, mut seen: Set<u64>, mut seen_sigs: Set<u32>) -> bool {
+/// row, arity, crossing rule, or shell flags (and pushes `args` into `work` and inserts `target`
+/// into `seen_sigs` before checking the signature node kind), so a `Named` rejection leaves them
+/// partial.
+priv fn lower_block_cap_step(
+    types: blood.Types, sigs: blood.Sigs, home: u32, ty: blood.TyId,
+    mut work: Vec<(u32, blood.TyId)>, mut seen: Set<u64>, mut seen_sigs: Set<u32>,
+) -> Option<BlockCapRefusal> {
     let idx = blood.Ordinal.index(ty)
-    if idx >= types.nodes.len() || idx > std.u32.MAX.to_u64() { return true }
-    let key = (home.to_u64() << 32u64) | idx
+    if idx >= types.nodes.len() || idx > std.u32.MAX.to_u64() { return .Some(.Unsupported) }
+    let key = (home.to_u64() << 32) | idx
     match types.nodes[idx] {
-        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool
-        | blood.TyNode.Int { .. } | blood.TyNode.Float { .. } | blood.TyNode.Str
-        | blood.TyNode.Simd { .. } | blood.TyNode.Fn { .. } => false
-        blood.TyNode.Slice { .. } | blood.TyNode.View { .. } | blood.TyNode.Mut { .. }
-        | blood.TyNode.Closure { .. } | blood.TyNode.Variant { .. } | blood.TyNode.Infer { .. } => true
-        // Caller-local uninstantiated type params fail closed; inside an instantiated nominal `sig`,
-        // every actual type argument is checked at the enclosing `Named` site.
-        blood.TyNode.Param { .. } => home == std.u32.MAX
-        blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } => {
+        .Unit | .Never | .Bool | .Int | .Float | .Str | .Simd | .Fn => .None
+        .Slice | .View | .Mut => .Some(.Reference)
+        .Closure => .Some(.Closure)
+        .Variant | .Infer => .Some(.Unsupported)
+        // Caller-local uninstantiated type params fail closed; inside an instantiated nominal
+        // `sig`, every actual type argument is checked at the enclosing `Named` site.
+        .Param => if home == std.u32.MAX { .Some(.TypeParam) } else { .None }
+        .Array { elem, .. } | .Buf { elem } => {
             if seen.insert(key) { work.push((home, elem)) }
-            false
+            .None
         }
-        blood.TyNode.Tuple { items } => {
+        .Tuple { items } => {
             if seen.insert(key) {
                 for item in items { work.push((home, item)) }
             }
-            false
+            .None
         }
-        blood.TyNode.Named { slot, args } => {
-            if !seen.insert(key) { return false }
-            let Option.Some(target) = blood.row_from(sigs, home, slot) else { return true }
-            if target == std.u32.MAX || target.to_u64() >= sigs.sig_count() { return true }
+        .Named { slot, args } => {
+            if !seen.insert(key) { return .None }
+            let .Some(target) = blood.row_from(sigs, home, slot) else {
+                return .Some(.Unsupported)
+            }
+            if target == std.u32.MAX || target.to_u64() >= sigs.sig_count() {
+                return .Some(.Unsupported)
+            }
             let sig = sigs.sig_view(target.to_u64())
-            if args.len() != sig.generics.len() { return true }
-            if blood.own.sig_origin(sig) is Option.Some(origin) {
-                if !(blood.own.crossing_nominal_rule(origin, sig) is blood.own.NominalCrossing.Structural) { return true }
+            if args.len() != sig.generics.len() { return .Some(.Unsupported) }
+            if blood.own.sig_origin(sig) is .Some(origin)
+                && !(blood.own.crossing_nominal_rule(origin, sig) is .Structural)
+            {
+                return .Some(.NonEscaping)
+            }
+            if sigs.shell(target.to_u64()) is .Some(facts) {
+                if facts.has(blood.SHELL_HOLDS_REF | blood.SHELL_HAS_REGION_SLICE) {
+                    return .Some(.Reference)
+                }
+                let blocked = blood.SHELL_IS_TASK | blood.SHELL_INLINE_CELL
+                    | blood.SHELL_NON_PORTABLE | blood.SHELL_NON_SHAREABLE
+                    | blood.SHELL_NON_SCOPED | blood.SHELL_LINEAR
+                if facts.has(blocked) || (facts.packet & 3) == 2 { return .Some(.NonEscaping) }
+                if facts.has(blood.SHELL_NEEDS_FIELDS) { return .Some(.Unsupported) }
             }
             // Push all type arguments before deduplicating `target` so later instantiations
             // (e.g. `Box<view i32>` after `Box<i32>`, or `Wrap<view i32>` inside `Wrap<T>`)
             // are still checked.
             for arg in args { work.push((home, arg)) }
-            if !seen_sigs.insert(target) { return false }
+            if !seen_sigs.insert(target) { return .None }
             match sig.node {
-                blood.SigNode.Struct { fields, .. } => {
-                    for f in fields { work.push((target, f.ty)) }
-                    false
-                }
-                blood.SigNode.Enum { variants, .. } => {
-                    for v in variants {
-                        for f in v.fields { work.push((target, f.ty)) }
+                .Struct { fields, align, .. } => {
+                    if align > OBJC_BLOCK_MAX_ALIGN { return .Some(.OverAligned(align)) }
+                    for f in fields {
+                        if f.align > OBJC_BLOCK_MAX_ALIGN { return .Some(.OverAligned(f.align)) }
+                        work.push((target, f.ty))
                     }
-                    false
+                    .None
                 }
-                blood.SigNode.Refined { base, .. } => {
+                .Enum { variants, align, .. } => {
+                    if align > OBJC_BLOCK_MAX_ALIGN { return .Some(.OverAligned(align)) }
+                    for v in variants {
+                        for f in v.fields {
+                            if f.align > OBJC_BLOCK_MAX_ALIGN {
+                                return .Some(.OverAligned(f.align))
+                            }
+                            work.push((target, f.ty))
+                        }
+                    }
+                    .None
+                }
+                .Refined { base, .. } => {
                     work.push((target, base))
-                    false
+                    .None
                 }
-                blood.SigNode.Fn | blood.SigNode.Const | blood.SigNode.Test | blood.SigNode.Service
-                | blood.SigNode.Layer | blood.SigNode.Trait | blood.SigNode.Impl | blood.SigNode.Bundle => true
+                .Fn | .Const | .Test | .Service | .Layer | .Trait | .Impl | .Bundle =>
+                    .Some(.Unsupported)
             }
         }
     }
 }
 
 /// Exhaustive fail-closed check for captures of an escaping Objective-C block (`Once` /
-/// `Repeatable`): rejects borrows, slices, closures, unresolved types, and any nominal outside
-/// `NominalCrossing.Structural` (such as `ScopeBound` `BorrowedFd`/`CancelToken`, `Pinned`
-/// `Retained`/`Id`/`CStr`, `Linear`, `Guard`, `InteriorMut`, `SharedCell`, `AlwaysShared`),
-/// including when nested inside containers (`Buf`, `Array`, `Tuple`, `Named`).
+/// `Repeatable`): rejects borrows, slices, closures, unresolved types, `align > 16`, shell-stripped
+/// non-escaping wrappers, and any nominal outside `NominalCrossing.Structural` (such as
+/// `ScopeBound` `BorrowedFd`/`CancelToken`, `Pinned` `Retained`/`Id`/`CStr`, `Linear`, `Guard`,
+/// `InteriorMut`, `SharedCell`, `AlwaysShared`), including when nested inside containers (`Buf`,
+/// `Array`, `Tuple`, `Named`).
 ///
 /// Uses an iterative worklist with persistent `(home, ty_idx)` and signature-row visited sets
 /// (cycle-safe greatest fixed point for recursive structural types, no depth cutoff, and zero
-/// heap allocation for non-`Named` leaf captures or immediate non-`Named` rejects). Returns `true`
-/// when `ty` is rejected (may escape) and `false` when accepted. Callers may reuse `seen` and
-/// `seen_sigs` only after a `false` return; returning `true` leaves them partial.
-priv fn lower_block_cap_may_escape(types: blood.Types, sigs: blood.Sigs, ty: blood.TyId, mut seen: Set<u64>, mut seen_sigs: Set<u32>) -> bool {
+/// heap allocation for non-`Named` leaf captures or immediate non-`Named` rejects). Returns
+/// `.Some(reason)` when `ty` is rejected and `.None` when accepted. Callers may reuse `seen` and
+/// `seen_sigs` only after a `.None` return; returning `.Some` leaves them partial.
+pub fn lower_block_cap_may_escape(
+    types: blood.Types, sigs: blood.Sigs, ty: blood.TyId,
+    mut seen: Set<u64>, mut seen_sigs: Set<u32>,
+) -> Option<BlockCapRefusal> {
     let work: Vec<(u32, blood.TyId)> = []
-    if lower_block_cap_step(types, sigs, std.u32.MAX, ty, mut work, mut seen, mut seen_sigs) { return true }
+    let first = lower_block_cap_step(
+        types, sigs, std.u32.MAX, ty, mut work, mut seen, mut seen_sigs,
+    )
+    if first is .Some { return first }
     loop {
-        let (home, cur_ty) = work.pop() ?? break false
+        let (home, cur_ty) = work.pop() ?? break .None
         // Borrow each signature's `Types` table in place from `sig_view` without copying it.
         let bad = if home == std.u32.MAX {
             lower_block_cap_step(types, sigs, home, cur_ty, mut work, mut seen, mut seen_sigs)
@@ -369,7 +422,7 @@ priv fn lower_block_cap_may_escape(types: blood.Types, sigs: blood.Sigs, ty: blo
             let sig = sigs.sig_view(home.to_u64())
             lower_block_cap_step(sig.types, sigs, home, cur_ty, mut work, mut seen, mut seen_sigs)
         }
-        if bad { break true }
+        if bad is .Some { break bad }
     }
 }
 
@@ -435,6 +488,7 @@ priv fn lower_match_extern_callbacks(source: Cfg, g: Cfg, oi: OpId, f: compiler.
 }
 
 priv fn lower_extern_callbacks(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<OpId, compiler.CSignature>, defs: Vec<Option<u64>>, named: Vec<Option<u16>>, mut g: Cfg, mut env: WriteEnv) fails { blood.Unsupported } {
+    let use_counts: Vec<u8> = []
     let seen_block_tys: Set<u64> = Set.new()
     let seen_block_sigs: Set<u32> = Set.new()
     for i in 0..g.ops.rows.len() {
@@ -447,15 +501,20 @@ priv fn lower_extern_callbacks(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<O
         let binds = lower_match_extern_callbacks(source, g, oi, f, args, conventions, defs, named)?
         if binds.len() == 0 { continue }
         // Validate every callback before mutating `g` or `env` (including duplicate `fn_temp`).
+        if use_counts.len() == 0 { use_counts = lower_callback_use_counts(g) }
         for b in binds {
-            if !lower_callback_single_use(g, b.temp) { fail cfg_malformed() }
+            let ti = blood.Ordinal.index(b.temp)
+            if ti >= use_counts.len() || use_counts[ti] != 1u8 { fail cfg_malformed() }
             let Op.Closure { captures, .. } = g.ops.rows[b.def_op] else { fail cfg_malformed() }
             let cl = source.closure_view(b.closure)
             if captures.len() != cl.captures.len() || (cl.capture_modes.len() != 0 && cl.capture_modes.len() != captures.len()) { fail cfg_malformed() }
             if b.escaping_block {
                 for cap_site in captures {
                     let pi = blood.Ordinal.index(g.use_site(cap_site).place)
-                    if pi >= g.places.rows.len() || lower_block_cap_may_escape(source.types, sigs, g.places.rows[pi].ty, mut seen_block_tys, mut seen_block_sigs) {
+                    if pi >= g.places.rows.len() || lower_block_cap_may_escape(
+                        source.types, sigs, g.places.rows[pi].ty,
+                        mut seen_block_tys, mut seen_block_sigs,
+                    ) is .Some {
                         fail blood.Unsupported { feature: blood.Feature.Closure, site: g.op_site(oi) }
                     }
                 }
@@ -511,6 +570,8 @@ priv fn lower_extern_callbacks(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<O
             for b in binds {
                 blood.put(mut g.ops, blood.Ordinal.of(b.def_op), Op.Pure { dst: b.temp, scalar: Scalar.Lit { bits: 0 }, args: [], traps: false })?
                 blood.put(mut g.temps, b.temp, unit_ty)?
+                // Splicing moves each capture site from `Op.Closure` to `Op.Call`; only `b.temp` drops.
+                use_counts[blood.Ordinal.index(b.temp)] = 0u8
             }
         } catch { NotFound {} => fail cfg_malformed() }
     }

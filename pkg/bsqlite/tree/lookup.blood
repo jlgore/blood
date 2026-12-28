@@ -1,5 +1,5 @@
 /// Mutation-side table-node header checks, leaf and root lookup caches (`tr_lc_*`, `tr_rt_*`),
-/// rowid lookup (`tr_rowid_hit`, `tr_rowid_lookup`), and key descent (`tr_find`) for `tree.blood`.
+/// rowid lookup (`tr_rowid_hit`, `tr_rowid_lookup`), and key descent (`tr_find_record`) for `tree.blood`.
 namespace bsqlite;
 
 // ---- mutation ----------------------------------------------------------------
@@ -391,38 +391,24 @@ priv fn tr_ir_fill_text1(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, 
 priv fn tr_ticket_after_patch(p: Pager, slot: FrameId, tag: Tag, inc: Epoch) -> Option<Ticket> {
     if slot.raw.to_u64() >= p.pool.frames.len() { return .None }
     let .Some(f) = p.pool.frames[slot.raw] else { return .None }
-    if f.incarnation.raw == inc.raw && tr_tag_eq(f.tag, tag) { .Some(ticket_for(slot, f)) } else { .None }
+    if f.incarnation.raw == inc.raw && f.tag == tag { .Some(ticket_for(slot, f)) } else { .None }
 }
 
 /// Cold fetch path for `tr_rowid_hit` when the hoisted editing memo misses.
 priv fn tr_hit_fetch_miss(mut p: Pager, id: PageId, mut memo_gen: u64, mut memo_mask: u64, mut memo_ext: u64) -> u32 needs { std.sys.Fs } fails { Error } {
     let t = fetch(mut p, id, .Current, .Seek)?
-    let n = p.memo.pages.len()
-    if p.fast_paths && (p.phase is .Editing) && p.edits.heads.count != 0 &&
-       p.memo.edit_gen != 0 && n != 0 && p.memo.edit_snap.raw == p.snap.id.raw {
-        if p.edits.live is .Some(live) {
-            memo_gen = p.memo.edit_gen
-            memo_mask = n - 1
-            memo_ext = extent_pages(live)
-        } else {
-            memo_gen = 0
-        }
-    } else {
-        memo_gen = 0
-    }
+    let (g, m, e) = tr_memo_params(p)
+    memo_gen = g
+    memo_mask = m
+    memo_ext = e
     t.slot.raw
 }
 
 /// Validate pool geometry, table tree kind and root page id before rowid descent.
 @inline
 priv fn tr_table_geometry(p: Pager, spec: TreeSpec) -> Geometry fails { Error } {
-    let ps = p.pool.geometry.size
-    let u = p.pool.geometry.usable
-    if ps < MIN_PAGE_SIZE || ps > MAX_PAGE_SIZE || (ps & (ps - 1)) != 0 ||
-       u < MIN_USABLE_SIZE || u > ps || ps - u > 255 || !node_table_tree(spec.kind) {
-        fail Error.Corrupt
-    }
-    let g = Geometry { size: ps, usable: u }
+    let g = p.pool.geometry
+    if !node_table_tree(spec.kind) { fail Error.Corrupt }
     let _ = page_id(g, spec.root.raw.to_u64(), MAX_DB_PAGES)?
     g
 }
@@ -615,9 +601,14 @@ priv fn tr_rt_maybe_fill(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, 
     }
 }
 
-/// Cached rowid lookup into `out` for fast_update / fast_delete, returning the landing ticket.
-/// Caller must hold an open `.Editing` transaction.
-priv fn tr_rowid_lookup(mut p: Pager, spec: TreeSpec, target: i64, mut tmp: TreeWork, mut out: RowidHit) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
+/// Shared cached rowid descent reusing `tmp`'s editing-epoch leaf and root-branch caches.
+/// Records the path through the landing leaf in `tmp.path`, writes the leaf header, cached
+/// free-byte count (or `LC_NO_FREE`), and optional matching cell via out-parameters, and
+/// returns the landing pool frame slot. Caller must hold an open `.Editing` transaction.
+@inline
+priv fn tr_rowid_descend_cached(mut p: Pager, spec: TreeSpec, target: i64, mut tmp: TreeWork,
+                                mut out_node: Node, mut out_free: u32,
+                                mut out_landed: Option<(Payload, LocalCell)>) -> u32 needs { std.sys.Fs } fails { Error } {
     if tmp.path.len() != 0 { tmp.path.clear() }
     let g = tr_table_geometry(p, spec)?
     let u = g.usable
@@ -625,17 +616,20 @@ priv fn tr_rowid_lookup(mut p: Pager, spec: TreeSpec, target: i64, mut tmp: Tree
     let max_local = u - 35
     let probe = tr_probe(p)
     let id = tr_rt_step(mut p, spec.root, target, probe, mut tmp)?
-    let free_bytes = LC_NO_FREE
     loop {
         if tmp.path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
-        let slot = tr_lc_slot(mut p, id, mut tmp, mut free_bytes)?
+        let slot = tr_lc_slot(mut p, id, mut tmp, mut out_free)?
         let page = slot_bytes(p.pool, FrameId { raw: slot })
         let n = tr_table_head(page, id, g, spec)?
         let i = tr_rowid_slot(page, id, g, n, target, false, probe)?
         let depth = tmp.path.len().to_u32()
         tmp.path.push(Step { page: id, child: i })
         if i == n.count {
-            let .Some(right) = n.right else { return .None }
+            let .Some(right) = n.right else {
+                out_node = n
+                out_landed = .None
+                return slot
+            }
             tr_rt_maybe_fill(p, id, slot, g, n, depth, probe, mut tmp)
             id = right
             continue
@@ -648,64 +642,46 @@ priv fn tr_rowid_lookup(mut p: Pager, spec: TreeSpec, target: i64, mut tmp: Tree
             id = cid
             continue
         }
-        let .Some((payload, cell)) = tr_land_leaf(bytes, id, g, n, i, off, max_local, target)? else { return .None }
-        let hf = free_bytes != LC_NO_FREE
-        out.has_overflow = payload.first is .Some
-        out.has_free = hf
-        out.free_bytes = if hf { free_bytes } else { 0u32 }
-        out.off = payload.off
-        out.total = payload.total
-        out.begin = cell.begin
-        out.end = cell.end
-        out.leaf = id
-        out.slot = i
-        out.depth = depth
-        out.node = n
-        return .Some(tr_slot_ticket(p.pool, slot)?)
+        out_landed = tr_land_leaf(bytes, id, g, n, i, off, max_local, target)?
+        out_node = n
+        return slot
     }
+}
+
+/// Cached rowid lookup into `out` for fast_update / fast_delete, returning the landing ticket.
+/// Caller must hold an open `.Editing` transaction.
+priv fn tr_rowid_lookup(mut p: Pager, spec: TreeSpec, target: i64, mut tmp: TreeWork, mut out: RowidHit) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
+    let n = Node { kind: .TableLeaf, first: 0, count: 0, content: 0, right: .None, free_bytes: 0 }
+    let free_bytes = LC_NO_FREE
+    let landed: Option<(Payload, LocalCell)> = .None
+    let slot = tr_rowid_descend_cached(mut p, spec, target, mut tmp, mut n, mut free_bytes, mut landed)?
+    let .Some((payload, cell)) = landed else { return .None }
+    let depth = (tmp.path.len() - 1).to_u32()
+    let step = tmp.path[depth]
+    let hf = free_bytes != LC_NO_FREE
+    out.has_overflow = payload.first is .Some
+    out.has_free = hf
+    out.free_bytes = if hf { free_bytes } else { 0u32 }
+    out.off = payload.off
+    out.total = payload.total
+    out.begin = cell.begin
+    out.end = cell.end
+    out.leaf = step.page
+    out.slot = step.child
+    out.depth = depth
+    out.node = n
+    .Some(tr_slot_ticket(p.pool, slot)?)
 }
 
 /// Cached `tr_rowid_hit` reusing `tmp`'s editing-epoch leaf and root-branch caches.
 /// Caller must hold an open `.Editing` transaction and call `tr_lc_update`/`tr_lc_drop`
 /// after any local edit that preserves other cached pages.
 priv fn tr_rowid_hit_cached(mut p: Pager, spec: TreeSpec, target: i64, mut tmp: TreeWork) -> (Option<(Payload, LocalCell)>, Node, Ticket) needs { std.sys.Fs } fails { Error } {
-    if tmp.path.len() != 0 { tmp.path.clear() }
-    let g = tr_table_geometry(p, spec)?
-    let u = g.usable
-    let max_local = u - 35
-    let probe = tr_probe(p)
-    let id = if p.fast_paths {
-        tr_lc_sync(p, mut tmp)
-        tr_rt_step(mut p, spec.root, target, probe, mut tmp)?
-    } else {
-        spec.root
-    }
+    let n = Node { kind: .TableLeaf, first: 0, count: 0, content: 0, right: .None, free_bytes: 0 }
     let free_bytes = LC_NO_FREE
-    loop {
-        if tmp.path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
-        let slot = tr_lc_slot(mut p, id, mut tmp, mut free_bytes)?
-        let page = slot_bytes(p.pool, FrameId { raw: slot })
-        let n = tr_table_head(page, id, g, spec)?
-        let i = tr_rowid_slot(page, id, g, n, target, false, probe)?
-        let depth = tmp.path.len().to_u32()
-        tmp.path.push(Step { page: id, child: i })
-        if i == n.count {
-            let .Some(right) = n.right else { return (.None, n, tr_slot_ticket(p.pool, slot)?) }
-            tr_rt_maybe_fill(p, id, slot, g, n, depth, probe, mut tmp)
-            id = right
-            continue
-        }
-        let bytes = page[0..u]
-        let off = tr_cell_off(bytes, n, i, u)?
-        if n.kind is .TableBranch {
-            let cid = tr_branch_child(bytes, id, g, off, probe)?
-            tr_rt_maybe_fill(p, id, slot, g, n, depth, probe, mut tmp)
-            id = cid
-            continue
-        }
-        let landed = tr_land_leaf(bytes, id, g, n, i, off, max_local, target)?
-        return (landed, n, tr_slot_ticket(p.pool, slot)?)
-    }
+    let landed: Option<(Payload, LocalCell)> = .None
+    let slot = tr_rowid_descend_cached(mut p, spec, target, mut tmp, mut n, mut free_bytes, mut landed)?
+    (landed, n, tr_slot_ticket(p.pool, slot)?)
 }
 
 /// Descend for a full physical record key, returning whether the landing slot
@@ -752,14 +728,5 @@ priv fn tr_find_record(mut p: Pager, spec: TreeSpec, right: [u8], terms: u32, mu
         tmp.path.push(Step { page: id, child: i })
         if tr_leaf(n.kind) || hit { return (hit, n, t) }
         id = tr_child_view(p, t, id, n, i)?
-    }
-}
-
-/// Descend for a full physical key. tmp.path holds the route; the last step's
-/// child is the hit or insertion slot. An index-format hit may stop at a branch.
-priv fn tr_find(mut p: Pager, spec: TreeSpec, key: Key, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
-    match key {
-        .Rowid(target) => tr_rowid_path(mut p, spec, target, mut tmp.path)? is .Some
-        .Record(right, terms) => tr_find_record(mut p, spec, right, terms, mut tmp)?.0
     }
 }

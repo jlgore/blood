@@ -105,6 +105,7 @@ pub struct PublishSidecars {
     pdb: Option<StagedSidecar> = Option<StagedSidecar>.None
     implib: Option<StagedSidecar> = Option<StagedSidecar>.None
     dsym_stage: Option<str> = Option<str>.None
+    header: Option<StagedSidecar> = Option<StagedSidecar>.None
     keep_syms: bool = false
     retire_dsym: bool = false
 }
@@ -173,7 +174,7 @@ priv fn link_publish_sidecar_file(sc: StagedSidecar) -> Option<i32> needs { std.
 /// or a sidecar presence probe failing for any errno other than `ENOENT`/`ENOTDIR` best-effort
 /// unlinks any stale destination file, and the first `Errno` is returned after every sidecar is
 /// attempted and the lock is released.
-pub fn link_publish_staged(out_path: str, staged_tmp: str, sidecars: PublishSidecars) needs { std.os.Libc } fails { std.os.Errno } {
+pub fn link_publish_staged(out_path: str, staged_tmp: str, sidecars: PublishSidecars) needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     provide { std.sys.Clock.Live } { link_publish_staged_wait(out_path, staged_tmp, sidecars, PUBLISH_LOCK_WAIT_MS)? }
 }
 
@@ -189,16 +190,226 @@ priv layer HostDsymProbe: DsymProbe needs { std.os.Libc } {
     }
 }
 
-priv fn link_publish_staged_wait(out_path: str, staged_tmp: str, sidecars: PublishSidecars, wait_ms: u64) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+/// Refusal message shared by preflight and locked-publish `--emit-header` / `-o` collision checks.
+pub const LINK_HEADER_COLLISION_MSG: str = "--emit-header path must differ from the -o output path"
+
+/// POSIX `EMLINK` (31 on Linux and macOS), absent from `std.os`.
+priv const LINK_ERRNO_EMLINK: i32 = 31
+
+priv enum PublishError {
+    Errno(i32),
+    Fault(LinkFault),
+}
+
+priv fn link_header_fault(path: str, msg: str) -> LinkFault {
+    LinkFault.Cc { at: "header $path", exit: 1u32, stderr: msg.clone() }
+}
+
+/// Fail-closed check that `hdr_id` does not match any existing active sidecar destination.
+priv fn link_header_aliases_sidecar(hdr_out: str, hdr_id: Option<std.sys.FileId>, sidecar_outs: [str]) -> Option<LinkFault> needs { std.os.Libc } {
+    for sc in sidecar_outs {
+        let st = std.sys.zero_stat()
+        let probe = std.os.lstat_code(sc, mut st)
+        if probe == std.os.ENOENT { continue }
+        if probe != 0 {
+            return .Some(link_header_fault(hdr_out, "could not write C header $hdr_out (errno $probe)"))
+        }
+        if link_file_id_eq(hdr_id, std.sys.stat_meta(st).file_id()) {
+            return .Some(link_header_fault(hdr_out, LINK_HEADER_COLLISION_MSG))
+        }
+    }
+    .None
+}
+
+/// Fail-closed `lstat` probe of a C header destination: allows only `ENOENT` (`.Ok(false)`) or a
+/// regular file (`.Ok(true)`) whose `FileId` does not alias `out_id` or any active sidecar.
+priv fn link_probe_header_dest(hdr_out: str, out_id: Option<std.sys.FileId>, sidecar_outs: [str]) -> std.Result<bool, LinkFault> needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    let probe = std.os.lstat_code(hdr_out, mut st)
+    if probe == std.os.ENOENT { return .Ok(false) }
+    if probe != 0 {
+        return .Err(link_header_fault(hdr_out, "could not write C header $hdr_out (errno $probe)"))
+    }
+    let meta = std.sys.stat_meta(st)
+    let hdr_id = meta.file_id()
+    if link_file_id_eq(out_id, hdr_id) {
+        return .Err(link_header_fault(hdr_out, LINK_HEADER_COLLISION_MSG))
+    }
+    if link_header_aliases_sidecar(hdr_out, hdr_id, sidecar_outs) is .Some(fault) {
+        return .Err(fault)
+    }
+    if !(meta.kind is .File) {
+        return .Err(link_header_fault(hdr_out, "could not write C header $hdr_out"))
+    }
+    .Ok(true)
+}
+
+/// Replace an existing non-directory `out_path` with `staged_tmp`, returning the backup path holding
+/// the displaced prior entry. Tries `std.os.exchange` first so unlocked readers see no `ENOENT`
+/// window and the displaced entry stays at `staged_tmp` inside the caller's swept stage directory.
+/// Falls back only when exchange is unsupported (`ENOTSUP`, `EINVAL`, `ENOSYS`, or macOS
+/// `EOPNOTSUPP`), preferring `std.os.link` + single atomic `rename` for regular files before
+/// renaming `out_path` aside, and placing the fallback `.bak` beside `staged_tmp`.
+priv fn link_replace_existing_primary(out_path: str, staged_tmp: str, out_kind: std.sys.FileKind) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let exch_err: i32 = try { std.os.exchange(staged_tmp, out_path)?; 0 } catch {
+        std.os.Errno { code } => code
+    }
+    if exch_err == 0 { return staged_tmp.clone() }
+    let mac_opnotsupp = (std.os.target() is .MacOs) && exch_err == std.rt.TH_EOPNOTSUPP
+    if exch_err != std.os.ENOTSUP && exch_err != std.os.EINVAL && exch_err != std.os.ENOSYS && !mac_opnotsupp {
+        fail std.os.Errno { code: exch_err }
+    }
+    let src_st = std.sys.zero_stat()
+    let src_probe = std.os.lstat_code(staged_tmp, mut src_st)
+    if src_probe != 0 { fail std.os.Errno { code: src_probe } }
+    let pid = std.os.current_pid().to_i32()
+    let bak = for attempt in 0u64..8u64 {
+        let nonce = std.rt.temp_nonce(pid, out_path) ^ attempt
+        let cand = "${link_scratch_stem(staged_tmp, pid, nonce)}.bak"
+        let bst = std.sys.zero_stat()
+        let bp = std.os.lstat_code(cand, mut bst)
+        if bp == std.os.ENOENT { break cand }
+        if bp != 0 { fail std.os.Errno { code: bp } }
+    } else {
+        fail std.os.Errno { code: std.os.EEXIST }
+    }
+    if out_kind is .File {
+        let link_err: i32 = try { std.os.link(out_path, bak)?; 0 } catch {
+            std.os.Errno { code } => code
+        }
+        if link_err == 0 {
+            try { std.os.rename(staged_tmp, out_path)? } catch {
+                std.os.Errno { code } => {
+                    std.os.unlink_quiet(bak)
+                    fail std.os.Errno { code }
+                }
+            }
+            return bak
+        }
+        let link_unsup = link_err == std.os.ENOTSUP
+            || link_err == std.os.ENOSYS
+            || link_err == std.os.EPERM
+            || ((std.os.target() is .MacOs) && link_err == std.rt.TH_EOPNOTSUPP)
+            || ((std.os.target() is .Linux | .MacOs) && link_err == LINK_ERRNO_EMLINK)
+        if !link_unsup { fail std.os.Errno { code: link_err } }
+    }
+    std.os.rename(out_path, bak)?
+    try { std.os.rename(staged_tmp, out_path)? } catch {
+        std.os.Errno { code } => {
+            std.os.rename(bak, out_path) ?? ()
+            fail std.os.Errno { code }
+        }
+    }
+    bak
+}
+
+priv fn link_rollback_primary(out_path: str, backup: Option<str>, published_id: Option<std.sys.FileId>) needs { std.os.Libc } {
+    match backup {
+        .Some(bak) => { std.os.rename(bak, out_path) ?? () }
+        .None => {
+            let cur_st = std.sys.zero_stat()
+            if std.os.lstat_code(out_path, mut cur_st) == 0
+                && link_file_id_eq(std.sys.stat_meta(cur_st).file_id(), published_id)
+            {
+                std.os.unlink_quiet(out_path)
+            }
+        }
+    }
+}
+
+/// Under `out_path`'s publish lock, publish `staged_tmp` onto `out_path` and commit `hdr` before
+/// any managed sidecar is published or retired. Probes `out_path`, `hdr.out`, and active sidecars
+/// fail-closed (`ENOENT` only), replaces any prior `out_path` via [[link_replace_existing_primary]]
+/// so a late header collision or rename failure restores the prior binary (or unlinks the newly
+/// published one when absent), and rejects `FileId` aliases between `hdr.out` and `out_path` or any
+/// active sidecar (including aliases only visible once created on disk, such as NFC/NFD on APFS).
+priv fn link_publish_primary_and_header(out_path: str, staged_tmp: str, hdr: StagedSidecar, sidecar_outs: [str]) needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+    let hdr_committed = false
+    defer { if !hdr_committed { std.os.unlink_quiet(hdr.tmp) } }
+    let out_st = std.sys.zero_stat()
+    let out_probe = std.os.lstat_code(out_path, mut out_st)
+    let out_meta: Option<std.sys.Stat> = if out_probe == 0 {
+        let meta = std.sys.stat_meta(out_st)
+        if meta.kind is .Dir { fail std.os.Errno { code: std.os.EISDIR } }
+        .Some(meta)
+    } else if out_probe == std.os.ENOENT {
+        .None
+    } else {
+        fail std.os.Errno { code: out_probe }
+    }
+    let pre_out_id: Option<std.sys.FileId> = match out_meta {
+        .Some(meta) => meta.file_id()
+        .None => .None
+    }
+    if link_probe_header_dest(hdr.out, pre_out_id, sidecar_outs) is .Err(fault) {
+        fail fault
+    }
+    let backup: Option<str> = match out_meta {
+        .Some(meta) => .Some(link_replace_existing_primary(out_path, staged_tmp, meta.kind)?)
+        .None => {
+            std.os.rename(staged_tmp, out_path)?
+            .None
+        }
+    }
+    let new_st = std.sys.zero_stat()
+    let new_probe = std.os.lstat_code(out_path, mut new_st)
+    if new_probe != 0 {
+        if backup is .Some(bak) { std.os.rename(bak, out_path) ?? () }
+        fail std.os.Errno { code: new_probe }
+    }
+    let new_id = std.sys.stat_meta(new_st).file_id()
+    let hdr_existed = match link_probe_header_dest(hdr.out, new_id, sidecar_outs) {
+        .Ok(existed) => existed
+        .Err(fault) => {
+            link_rollback_primary(out_path, backup, new_id)
+            fail fault
+        }
+    }
+    try { std.os.rename(hdr.tmp, hdr.out)? } catch {
+        std.os.Errno { code } => {
+            link_rollback_primary(out_path, backup, new_id)
+            fail link_header_fault(hdr.out, "could not write C header ${hdr.out} (errno $code)")
+        }
+    }
+    hdr_committed = true
+    if !hdr_existed {
+        let hdr_st = std.sys.zero_stat()
+        let hdr_probe = std.os.lstat_code(hdr.out, mut hdr_st)
+        let post_fault: Option<LinkFault> = if hdr_probe != 0 {
+            .Some(link_header_fault(hdr.out, "could not write C header ${hdr.out} (errno $hdr_probe)"))
+        } else {
+            link_header_aliases_sidecar(hdr.out, std.sys.stat_meta(hdr_st).file_id(), sidecar_outs)
+        }
+        if post_fault is .Some(fault) {
+            if hdr_probe == 0 { std.os.unlink_quiet(hdr.out) }
+            link_rollback_primary(out_path, backup, new_id)
+            fail fault
+        }
+    }
+    if backup is .Some(bak) { std.os.unlink_quiet(bak) }
+}
+
+priv fn link_publish_staged_wait(out_path: str, staged_tmp: str, sidecars: PublishSidecars, wait_ms: u64) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, LinkFault } {
     provide { HostDsymProbe } { link_publish_staged_wait_with(out_path, staged_tmp, sidecars, wait_ms)? }
 }
 
-priv fn link_publish_staged_wait_with(out_path: str, staged_tmp: str, sidecars: PublishSidecars, wait_ms: u64) needs { std.os.Libc, std.sys.Clock, DsymProbe } fails { std.os.Errno } {
+priv fn link_publish_staged_wait_with(out_path: str, staged_tmp: str, sidecars: PublishSidecars, wait_ms: u64) needs { std.os.Libc, std.sys.Clock, DsymProbe } fails { std.os.Errno, LinkFault } {
     let lock = link_acquire_publish_lock_wait(out_path, wait_ms)?
-    let error: Option<i32> = try {
-        std.os.rename(staged_tmp, out_path)?
+    let error: Option<PublishError> = try {
+        let state_out = "${out_path}.state-abi.json"
+        let dsym_active = sidecars.retire_dsym || sidecars.dsym_stage is .Some(_)
+        match sidecars.header {
+            .Some(hdr) => {
+                let sidecar_outs: Vec<str> = [state_out.clone()]
+                if sidecars.pdb is .Some(pdb) { sidecar_outs.push(pdb.out.clone()) }
+                if sidecars.implib is .Some(imp) { sidecar_outs.push(imp.out.clone()) }
+                if dsym_active { sidecar_outs.push("${out_path}.dSYM") }
+                link_publish_primary_and_header(out_path, staged_tmp, hdr, sidecar_outs.view_of())?
+            }
+            .None => std.os.rename(staged_tmp, out_path)?
+        }
         let first_err: Option<i32> = Option.None
-        let state_err = link_replace_or_retire_file(sidecars.state_stage, "${out_path}.state-abi.json")
+        let state_err = link_replace_or_retire_file(sidecars.state_stage, state_out)
         if state_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
         if sidecars.pdb is .Some(pdb) {
             let pdb_err: Option<i32> = if !sidecars.keep_syms {
@@ -212,7 +423,7 @@ priv fn link_publish_staged_wait_with(out_path: str, staged_tmp: str, sidecars: 
             let imp_err: Option<i32> = link_publish_sidecar_file(imp)
             if imp_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
         }
-        if sidecars.retire_dsym || sidecars.dsym_stage is .Some(_) {
+        if dsym_active {
             let dsym = "${out_path}.dSYM"
             let st = std.sys.zero_stat()
             let can_rename = true
@@ -240,9 +451,23 @@ priv fn link_publish_staged_wait_with(out_path: str, staged_tmp: str, sidecars: 
                 if mv_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
             }
         }
-        first_err
-    } catch { std.os.Errno { code } => Option.Some(code) }
-    link_release_publish_lock(move lock, error)?
+        match first_err {
+            .Some(code) => .Some(.Errno(code))
+            .None => .None
+        }
+    } catch {
+        std.os.Errno { code } => .Some(.Errno(code))
+        LinkFault.Cc { at, exit, stderr } => .Some(.Fault(LinkFault.Cc { at, exit, stderr }))
+        LinkFault.Spawn { at, path } => .Some(.Fault(LinkFault.Spawn { at, path }))
+    }
+    match move error {
+        .Some(.Fault(fault)) => {
+            std.os.close_quiet(move lock)
+            fail fault
+        }
+        .Some(.Errno(code)) => link_release_publish_lock(move lock, .Some(code))?
+        .None => link_release_publish_lock(move lock, .None)?
+    }
 }
 
 priv fn link_release_publish_lock(move lock: std.os.Fd, primary_err: Option<i32>) needs { std.os.Libc } fails { std.os.Errno } {
@@ -265,17 +490,18 @@ priv struct HotStateAbiV3 { schema: str, hash: str }
 /// `plan.debug_symbols` is set (so a missing/failed `dsymutil` never leaves a stale bundle behind),
 /// and publishes any staged `scratch.dsym_stage` beside `plan.out_path`.
 /// For a staged Windows PE, `.res`/`.exp` stay in `stage_dir` for cleanup.
-pub fn link_publish(plan: LinkPlan, scratch: LinkScratch) needs { std.os.Libc } fails { std.os.Errno } {
+pub fn link_publish(plan: LinkPlan, scratch: LinkScratch) needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     provide { std.sys.Clock.Live } { link_publish_wait(plan, scratch, PUBLISH_LOCK_WAIT_MS)? }
 }
 
-priv fn link_publish_wait(plan: LinkPlan, scratch: LinkScratch, wait_ms: u64) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+priv fn link_publish_wait(plan: LinkPlan, scratch: LinkScratch, wait_ms: u64) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, LinkFault } {
     let keep_syms = link_effective_keep_syms(plan, plan.knobs, false)
     let retire_dsym = plan.target.is_apple() && (!keep_syms || plan.debug_symbols)
     let sidecars = PublishSidecars {
         keep_syms,
         retire_dsym,
         dsym_stage: scratch.dsym_stage.clone(),
+        header: plan.header.clone(),
     }
     if plan.state_abi is .Some(hash) {
         let claim = HotStateAbiV3 { schema: "blood.hot_state_abi.v3", hash: compiler.state_abi_hex(hash, 32) }

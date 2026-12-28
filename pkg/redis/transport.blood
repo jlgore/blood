@@ -49,29 +49,14 @@ priv fn deadline_expired(deadline_ns: u64) -> bool needs { std.sys.Clock } {
     deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns
 }
 
-@derive(Copy, Eq)
-priv enum RemainingTimeout {
-    Unlimited,
-    Millis(u64),
-    Expired,
-}
-
-priv fn remaining_timeout_ms(deadline_ns: u64) -> RemainingTimeout needs { std.sys.Clock } {
-    if deadline_ns == std.u64.MAX {
-        return .Unlimited
-    }
+priv fn remaining_connect_timeout(
+    deadline_ns: u64,
+) -> Option<std.os.Timespec> needs { std.sys.Clock } fails { Error } {
+    if deadline_ns == std.u64.MAX { return .None }
     let now = std.sys.Clock.now()
-    if now >= deadline_ns {
-        return .Expired
-    }
-    let rem_ns = deadline_ns - now
-    .Millis((rem_ns - 1) / 1_000_000 + 1)
-}
-
-priv fn ms_to_timespec(ms: u64) -> std.os.Timespec {
-    let sec = (ms / 1000).to_i64()
-    let nsec = ((ms % 1000) * 1_000_000).to_i64()
-    std.os.Timespec { sec, nsec }
+    if now >= deadline_ns { fail Error.Timeout("connection timed out") }
+    let ms = (deadline_ns - now - 1) / 1_000_000 + 1
+    .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1_000_000).to_i64() })
 }
 
 priv fn close_poller_quiet(mut poll: std.sys.Poller) needs { std.sys.Poll } {
@@ -105,19 +90,31 @@ priv fn poll_set_interest(
     }
 }
 
+/// Fails immediately with `ECANCELED` when the calling native task scope is cancelled (without
+/// `std.sys.Net.Live`'s 20 ms grace). Masked inside `defer` via `std.tasks.scope_cancelled`.
+priv fn fail_if_scope_cancelled() fails { Error } {
+    if std.tasks.scope_cancelled() {
+        fail Error.Io(std.text.show(std.sys.io_of(std.os.ECANCELED, "poll")))
+    }
+}
+
 priv fn poll_wait_once(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
     timeout: Option<u64>,
 ) -> u64 needs { std.sys.Poll } fails { Error } {
     while true {
+        fail_if_scope_cancelled()?
         events.clear()
         let res: Option<u64> = try {
             .Some(std.sys.Poll.wait(mut poll, mut events, timeout)?)
         } catch {
             err => if err.is_interrupted() { .None } else { fail Error.Io(std.text.show(err)) }
         }
-        if res is .Some(ready) { return ready }
+        if res is .Some(ready) {
+            if ready == 0 { fail_if_scope_cancelled()? }
+            return ready
+        }
     }
     0
 }
@@ -130,6 +127,12 @@ priv struct ReadyFlags {
     priv error: bool,
 }
 
+/// Waits until `fd` reports at least one readiness flag for `want` or `deadline_ns` expires.
+/// Write-only waits fail immediately with `Error.Io` (`EIO` on `error`, `EPIPE` on `hangup`)
+/// when waking with hangup or error and no writability (such as Windows `WSAPoll` or a custom
+/// `Poll`), after checking `deadline_ns`, to avoid spinning on repeated `WouldBlock` sends.
+/// Writable wakeups still return so callers retry `send` and surface the socket's own error or
+/// progress; read-interested waits still return so `recv` can observe EOF or buffered data.
 priv fn poll_wait_flags(
     fd: std.os.BorrowedFd,
     mut poll: std.sys.Poller,
@@ -138,6 +141,7 @@ priv fn poll_wait_flags(
     deadline_ns: u64,
     timeout_msg: str,
 ) -> ReadyFlags needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    if deadline_expired(deadline_ns) { fail Error.Timeout(timeout_msg.clone()) }
     poll_set_interest(fd, mut poll, want)?
     while true {
         let timeout: Option<u64> = if deadline_ns == std.u64.MAX {
@@ -163,7 +167,13 @@ priv fn poll_wait_flags(
             if ev.error { e = true }
         }
         if r || w || h || e {
-            return ReadyFlags { readable: r, writable: w, hangup: h, error: e }
+            let flags = ReadyFlags { readable: r, writable: w, hangup: h, error: e }
+            if want.contains(.Writable) && !want.contains(.Readable) && !flags.writable && (flags.hangup || flags.error) {
+                if deadline_expired(deadline_ns) { fail Error.Timeout(timeout_msg.clone()) }
+                let code = if flags.error { std.os.EIO } else { std.os.EPIPE }
+                fail Error.Io(std.text.show(std.sys.io_of(code, "poll")))
+            }
+            return flags
         }
     }
     ReadyFlags { readable: false, writable: false, hangup: false, error: false }
@@ -246,6 +256,59 @@ priv fn leave_nonblocking<T>(fd: std.os.Fd, move res: Result<T, Error>) -> T nee
     }
 }
 
+@derive(Copy)
+priv enum SendStep {
+    Bytes(u64),
+    Interrupted,
+    WouldBlock,
+}
+
+priv fn tcp_send_nb_step(
+    fd: std.os.Fd,
+    chunk: [u8],
+) -> SendStep needs { std.sys.Net } fails { Error } {
+    let empty: [u8; 0] = []
+    let n = std.sys.Net.send_vectored2(fd, chunk, empty) catch {
+        err => {
+            if err.is_interrupted() { return .Interrupted }
+            if is_would_block(err) { return .WouldBlock }
+            fail Error.Io(std.text.show(err))
+        }
+    }
+    if n == 0 { fail Error.Io("socket write made no progress") }
+    .Bytes(n)
+}
+
+priv fn wait_pipeline_flush_ready(
+    fd: std.os.BorrowedFd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    rx_len: u64,
+    max_rx_bytes: u64,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at_cap = rx_len >= max_rx_bytes
+    let flags = poll_wait_flags(
+        fd,
+        mut poll,
+        mut events,
+        std.sys.Interest.of(.Readable).with(.Writable),
+        deadline_ns,
+        "pipeline write timed out",
+    )?
+    if deadline_expired(deadline_ns) { fail Error.Timeout("pipeline write timed out") }
+    if at_cap {
+        if flags.hangup || flags.error {
+            fail Error.Io("peer closed connection while pipeline receive buffer is full")
+        }
+        if !flags.writable {
+            fail Error.BufferLimit("pipeline receive buffer limit exceeded")
+        }
+        return false
+    }
+    flags.readable || flags.hangup || flags.error
+}
+
 priv fn tcp_write_all_deadline(
     t: TcpTransport,
     data: [u8],
@@ -262,27 +325,13 @@ priv fn tcp_write_all_deadline(
         let poll = open_poller_for(t.fd.borrow(), std.sys.Interest.of(.Writable))?
         defer close_poller_quiet(mut poll)
         let events: Vec<std.sys.PollEvent> = []
-        let empty: [u8; 0] = []
         let at: u64 = 0
         while at < data.len() {
             if deadline_expired(deadline_ns) { fail Error.Timeout("write timed out") }
-            let step: Option<i64> = try {
-                let n = std.sys.Net.send_vectored2(t.fd, data[at..], empty)?
-                .Some(n.to_i64())
-            } catch {
-                err => {
-                    if err.is_interrupted() { .Some(-1) }
-                    else if is_would_block(err) { .None }
-                    else { fail Error.Io(std.text.show(err)) }
-                }
-            }
-            match step {
-                .Some(v) => {
-                    if v < 0 { continue }
-                    if v == 0 { fail Error.Io("socket write made no progress") }
-                    at += v.to_u64()
-                }
-                .None => {
+            match tcp_send_nb_step(t.fd, data[at..])? {
+                .Interrupted => continue,
+                .Bytes(n) => { at += n }
+                .WouldBlock => {
                     let _ = poll_wait_flags(t.fd.borrow(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline_ns, "write timed out")?
                 }
             }
@@ -354,52 +403,24 @@ priv fn tcp_flush_interleaved(
         let poll = open_poller_for(t.fd.borrow(), std.sys.Interest.of(.Readable).with(.Writable))?
         defer close_poller_quiet(mut poll)
         let events: Vec<std.sys.PollEvent> = []
-        let empty: [u8; 0] = []
         let at: u64 = 0
         let total = data.len()
         while at < total {
             if deadline_expired(deadline_ns) { fail Error.Timeout("pipeline write timed out") }
-            let wrote_blocked = false
-            let step: Option<i64> = try {
-                let n = std.sys.Net.send_vectored2(t.fd, data[at..], empty)?
-                .Some(n.to_i64())
-            } catch {
-                err => {
-                    if err.is_interrupted() { .Some(-1) }
-                    else if is_would_block(err) { .None }
-                    else { fail Error.Io(std.text.show(err)) }
-                }
-            }
-            match step {
-                .Some(v) => {
-                    if v < 0 { continue }
-                    if v == 0 { fail Error.Io("socket write made no progress") }
-                    at += v.to_u64()
+            let wrote_blocked = match tcp_send_nb_step(t.fd, data[at..])? {
+                .Interrupted => continue,
+                .Bytes(n) => {
+                    at += n
                     if at == total { break }
+                    false
                 }
-                .None => { wrote_blocked = true }
+                .WouldBlock => true,
             }
             drain_tcp_nb_bounded(t.fd, mut rx, max_rx_bytes)?
-            if wrote_blocked {
-                let at_cap = rx.len() >= max_rx_bytes
-                let flags = poll_wait_flags(
-                    t.fd.borrow(),
-                    mut poll,
-                    mut events,
-                    std.sys.Interest.of(.Readable).with(.Writable),
-                    deadline_ns,
-                    "pipeline write timed out",
-                )?
-                if at_cap {
-                    if flags.hangup || flags.error {
-                        fail Error.Io("peer closed connection while pipeline receive buffer is full")
-                    }
-                    if !flags.writable {
-                        fail Error.BufferLimit("pipeline receive buffer limit exceeded")
-                    }
-                } else if flags.readable || flags.hangup || flags.error {
-                    drain_tcp_nb_bounded(t.fd, mut rx, max_rx_bytes)?
-                }
+            if wrote_blocked && wait_pipeline_flush_ready(
+                t.fd.borrow(), mut poll, mut events, rx.len(), max_rx_bytes, deadline_ns,
+            )? {
+                drain_tcp_nb_bounded(t.fd, mut rx, max_rx_bytes)?
             }
         }
         .Ok(())
@@ -617,26 +638,10 @@ priv fn tls_flush_interleaved(
         }
         if at == n_total && !t.stream.wants_write() { break }
         drain_tls_nb_bounded(mut t, mut rx, max_rx_bytes)?
-        if wrote_blocked {
-            let at_cap = rx.len() >= max_rx_bytes
-            let flags = poll_wait_flags(
-                t.stream.borrow_fd(),
-                mut t.poll,
-                mut t.events,
-                std.sys.Interest.of(.Readable).with(.Writable),
-                deadline_ns,
-                "pipeline write timed out",
-            )?
-            if at_cap {
-                if flags.hangup || flags.error {
-                    fail Error.Io("peer closed connection while pipeline receive buffer is full")
-                }
-                if !flags.writable {
-                    fail Error.BufferLimit("pipeline receive buffer limit exceeded")
-                }
-            } else if flags.readable || flags.hangup || flags.error {
-                drain_tls_nb_bounded(mut t, mut rx, max_rx_bytes)?
-            }
+        if wrote_blocked && wait_pipeline_flush_ready(
+            t.stream.borrow_fd(), mut t.poll, mut t.events, rx.len(), max_rx_bytes, deadline_ns,
+        )? {
+            drain_tls_nb_bounded(mut t, mut rx, max_rx_bytes)?
         }
     }
 }
@@ -742,11 +747,7 @@ priv fn map_connect_error(err: std.sys.IoError) -> Error {
 /// a single monotonic `deadline_ns` across all resolved addresses (`std.u64.MAX` = no timeout).
 priv fn dial_tcp_deadline(host: str, port: u16, deadline_ns: u64) -> TcpTransport needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
     if parse_ip_opt(host) is .Some(ip) {
-        let timeout: Option<std.os.Timespec> = match remaining_timeout_ms(deadline_ns) {
-            .Unlimited => .None,
-            .Millis(ms) => .Some(ms_to_timespec(ms)),
-            .Expired => fail Error.Timeout("connection timed out"),
-        }
+        let timeout = remaining_connect_timeout(deadline_ns)?
         let fd = try { std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), timeout)? } catch {
             err => fail map_connect_error(err)
         }
@@ -761,11 +762,7 @@ priv fn dial_tcp_deadline(host: str, port: u16, deadline_ns: u64) -> TcpTranspor
     let last_err: Error = Error.Io("DNS lookup yielded no connectable IP addresses")
     for i in 0..addrs.len() {
         if parse_ip_opt(addrs[i]) is .Some(ip) {
-            let timeout: Option<std.os.Timespec> = match remaining_timeout_ms(deadline_ns) {
-                .Unlimited => .None,
-                .Millis(ms) => .Some(ms_to_timespec(ms)),
-                .Expired => fail Error.Timeout("connection timed out"),
-            }
+            let timeout = remaining_connect_timeout(deadline_ns)?
             let dialed: Option<std.os.Fd> = try {
                 .Some(std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), timeout)?)
             } catch {

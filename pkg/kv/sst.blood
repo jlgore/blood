@@ -224,7 +224,18 @@ priv fn sst_load_block_parts(
     let row: BlockIndexRow = sst_read_row_parts(b, meta, idx, mut scratch)?
     let flen: u64 = row.block_len.to_u64()
     backing_read_exact(b, row.block_off, flen, mut scratch)?
-    verify_and_decode_block_bufs(mut scratch, flen, meta.checksum, mut dscratch, mut decoded)?
+    verify_and_decode_block_bufs(
+        mut scratch, flen, meta.checksum, meta.compression, mut dscratch, mut decoded,
+    )?
+}
+
+/// First block index that may contain `target` given its lower-bound `(p, p_eq)` result.
+/// Split-key tables step back to `p - 1` even on an exact fence match because newer versions
+/// of the same user key (sorted descending by `seq`) can begin in the preceding block.
+@inline(always)
+priv fn lower_start_block(lower: (u32, bool), meta: TableMeta) -> u32 {
+    let (p, p_eq) = lower
+    if p_eq && !meta.has_split_key { p } else if p > 0 { p - 1 } else { 0 }
 }
 
 priv fn locate_first_block_hashed(b: TableBacking, meta: TableMeta, key: [u8], key_hash: u64, target_be: u64, mut scratch: std.bytes.Bytes) -> Option<u32> needs { std.sys.Fs } fails { Error } {
@@ -234,8 +245,7 @@ priv fn locate_first_block_hashed(b: TableBacking, meta: TableMeta, key: [u8], k
     }
     let (p, p_eq) = sst_find_block_lower_eq(b, meta, key, target_be, mut scratch)?
     if p == 0u32 && !p_eq { return Option<u32>.None }
-    let bi: u32 = if p_eq && !meta.has_split_key { p } else if p > 0u32 { p - 1u32 } else { 0u32 }
-    Option<u32>.Some { value: bi }
+    .Some(lower_start_block((p, p_eq), meta))
 }
 
 priv fn has_next_split(b: TableBacking, meta: TableMeta, bi: u32, key: [u8], target_be: u64, mut scratch: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
@@ -302,7 +312,9 @@ priv fn sst_load_block_verified_bufs(
     } else {
         sst_frame_check(scratch.view_range(0u64, flen), bit_off + idx.to_u64(), mut bits, meta.checksum)?
     }
-    block_decode_tag_bufs(mut scratch, payload_len, tag, mut dscratch, mut decoded)?
+    block_decode_tag_bufs(
+        mut scratch, payload_len, tag, meta.compression, mut dscratch, mut decoded,
+    )?
 }
 
 /// Point lookup inside one uncompressed `Mapped`/`Mem` block read straight from the backing:
@@ -465,6 +477,77 @@ priv fn sst_get_into_parts(b: TableBacking, meta: TableMeta, key: [u8], snap_seq
     sst_get_into_hashed(b, meta, key, kh, tbe, snap_seq, mut scratch, mut out)?
 }
 
+@derive(Copy)
+priv enum CacheUse { Bypass, Use }
+
+/// Probes one data block at `(block_off, block_len)`: on a `.Use` cache hit, parses the cached
+/// slot directly in place with no copy into `scratch`; otherwise reads, checksum-verifies, and
+/// decodes the frame into `scratch` (inserting into `cache` only when `cache_use` is `.Use`).
+@inline
+priv fn sst_probe_block_into(
+    b: TableBacking, meta: TableMeta, mut cache: BlockCache, cache_use: CacheUse, table_id: u64,
+    block_off: u64, block_len: u32, key: [u8], snap_seq: u64,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) -> LookupHit needs { std.sys.Fs } fails { Error } {
+    if (cache_use is .Use) && (block_cache_find_slot(mut cache, table_id, block_off, block_len) is .Some((si, i))) {
+        return block_get_into(cache.stripes[si].slots[i].data.view_of(), key, snap_seq, mut out)?
+    }
+    let flen: u64 = block_len.to_u64()
+    backing_read_exact(b, block_off, flen, mut scratch)?
+    let dlen: u64 = verify_and_decode_block_bufs(
+        mut scratch, flen, meta.checksum, meta.compression,
+        mut cache.decode_scratch, mut cache.decode_out,
+    )?
+    if cache_use is .Use {
+        block_cache_put(mut cache, table_id, block_off, block_len, scratch.view_range(0, dlen))
+    }
+    block_get_into(scratch.view_range(0, dlen), key, snap_seq, mut out)?
+}
+
+priv fn has_next_split_in(
+    ms: [u8], rows_base: u64, fence_base: u64, end_off: u64,
+    meta: TableMeta, bi: u32, key: [u8], target_be: u64,
+) -> bool fails { Error } {
+    if !meta.has_split_key || meta.block_count == 0 || bi >= meta.block_count - 1 { return false }
+    let row_off: u64 = rows_base + (bi + 1).to_u64() * BLOCK_INDEX_ROW_LEN
+    if !fits_to(fence_base, row_off, BLOCK_INDEX_ROW_LEN) { fail .Corrupt }
+    if std.bytes.load_u64_le(ms, row_off) != target_be { return false }
+    let (_rp, fence) = checked_index_fence(ms[row_off..row_off + BLOCK_INDEX_ROW_LEN], ms[fence_base..end_off], meta.filter_off)?
+    std.bytes.eq(fence, key)
+}
+
+/// Point lookup on a `Pread` table whose verified `[filter_off .. footer_off)` tail is resident in
+/// `t.meta_bytes`: Bloom filter, index search, block span lookup, and split-key checks perform
+/// zero `pread` calls, and `.Use` cache hits touch no descriptor at all.
+priv fn sst_get_pread_meta_into(
+    t: OpenTable, mut cache: BlockCache, cache_use: CacheUse,
+    key: [u8], key_hash: u64, target_be: u64, snap_seq: u64,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) -> LookupHit needs { std.sys.Fs } fails { Error } {
+    out.clear()
+    let meta: TableMeta = t.meta
+    let bc: u64 = meta.block_count.to_u64()
+    if bc == 0 { return .Missing }
+    if backing_len(t.backing) != meta.file_len { fail .Corrupt }
+    let ms: [u8] = t.meta_bytes.view_of()
+    let (idx_off, rows_base, fence_base, end_off) = checked_index_layout_in(ms.len(), meta, bc, .Meta)?
+    if !bloom_may_contain_slice_hashed(ms[0..idx_off], 0, meta.filter_blocks, key_hash)? {
+        return .Missing
+    }
+    let idx_table: [u64] = t.idx_prefixes.view_of()
+    let (p, p_eq) = find_lower_table_in(ms, meta, .Meta, t.idx_pfx.view_of(), idx_table, bc, key, target_be)?
+    if p == 0 && !p_eq { return .Missing }
+    let bi: u32 = lower_start_block((p, p_eq), meta)
+    let tid: u64 = t.id.to_u64()
+    loop {
+        let (off, flen) = idx_block_span_at(ms, idx_off, meta.filter_off, idx_table, bc, bi.to_u64())?
+        let hit: LookupHit = sst_probe_block_into(t.backing, meta, mut cache, cache_use, tid, off, flen.to_u32(), key, snap_seq, mut scratch, mut out)?
+        if !(hit is .Missing) { return hit }
+        if !has_next_split_in(ms, rows_base, fence_base, end_off, meta, bi, key, target_be)? { return .Missing }
+        bi = bi + 1
+    }
+}
+
 priv fn sst_get_cached_into_hashed(b: TableBacking, meta: TableMeta, mut cache: BlockCache, table_id: u64, key: [u8], key_hash: u64, target_be: u64, snap_seq: u64, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) -> LookupHit needs { std.sys.Fs } fails { Error } {
     out.clear()
     if meta.compression is CompressionKind.None && !backing_is_pread(b) {
@@ -476,20 +559,7 @@ priv fn sst_get_cached_into_hashed(b: TableBacking, meta: TableMeta, mut cache: 
     let bi: u32 = start
     loop {
         let row: BlockIndexRow = sst_read_row_parts(b, meta, bi, mut scratch)?
-        let plen: u64 = if block_cache_get_into(mut cache, table_id, row.block_off, row.block_len, mut scratch) {
-            scratch.len()
-        } else {
-            let flen: u64 = row.block_len.to_u64()
-            backing_read_exact(b, row.block_off, flen, mut scratch)?
-            let dlen: u64 = if meta.compression is CompressionKind.None {
-                verify_and_decode_block(mut scratch, flen, meta.checksum)?
-            } else {
-                verify_and_decode_block_bufs(mut scratch, flen, meta.checksum, mut cache.decode_scratch, mut cache.decode_out)?
-            }
-            block_cache_put(mut cache, table_id, row.block_off, row.block_len, scratch.view_range(0u64, dlen))
-            dlen
-        }
-        let hit: LookupHit = block_get_into(scratch.view_range(0u64, plen), key, snap_seq, mut out)?
+        let hit: LookupHit = sst_probe_block_into(b, meta, mut cache, .Use, table_id, row.block_off, row.block_len, key, snap_seq, mut scratch, mut out)?
         if !(hit is LookupHit.Missing) { return hit }
         if !has_next_split(b, meta, bi, key, target_be, mut scratch)? { return LookupHit.Missing }
         bi = bi + 1u32

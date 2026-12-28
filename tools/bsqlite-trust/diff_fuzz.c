@@ -3715,6 +3715,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "diff_fuzz: --mode ref requires --ref PATH\n");
         return 2;
     }
+    if (seeds == 0) {
+        fprintf(stderr, "diff_fuzz: --seeds must be at least 1\n");
+        return 2;
+    }
+    if (steps == 0) {
+        fprintf(stderr, "diff_fuzz: --steps must be at least 1\n");
+        return 2;
+    }
+    if (max_failures == 0) {
+        fprintf(stderr, "diff_fuzz: --max-failures must be at least 1\n");
+        return 2;
+    }
 
     init_overflow_buffers();
 

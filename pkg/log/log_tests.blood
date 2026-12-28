@@ -55,6 +55,69 @@ test "Ring evicts oldest entries on wraparound and tracks dropped count" {
     assert zero.dropped() == 2
 }
 
+@budget(max_heap_allocs: 0)
+priv fn ring_emit_no_alloc(buf: Ring.Buffer, target: str, msg: str, fields: [std.log.Field]) {
+    let _ = ring_emit(buf, 1i64, .Info, target, .None, msg, fields)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ring_end_no_alloc(
+    buf: Ring.Buffer,
+    meta: SpanTracker.Meta,
+    fields: [std.log.Field],
+) -> bool {
+    ring_end(buf, 2i64, 2u64, meta, .Ok, fields)
+}
+
+priv fn ring_begin_allocs(
+    buf: Ring.Buffer,
+    target: str,
+    msg: str,
+    fields: [std.log.Field],
+) -> (Option<SpanTracker.Meta>, u64) {
+    let before = std.perf.heap_allocs()
+    let meta = ring_begin(buf, 1i64, 1u64, .Info, target, .None, .None, msg, fields)
+    let after = std.perf.heap_allocs()
+    (meta, after - before)
+}
+
+test "Ring zero-capacity drops events and spans without building owned records" {
+    let zero = Ring.Buffer.new(0)
+    defer zero.close()
+    let target = "pkg.log.zero_capacity_target_exceeding_sso"
+    let msg = "zero-capacity event message exceeding inline storage"
+    let fields: [std.log.Field] = [.Str("key_exceeding_inline_storage", msg), .Uint("n", 7)]
+    ring_emit_no_alloc(zero, target, msg, fields)
+    assert zero.len() == 0 && zero.dropped() == 1
+
+    let empty_fields: [std.log.Field] = []
+    let zero_empty = Ring.Buffer.new(0)
+    defer zero_empty.close()
+    let (empty_meta, base_allocs) = ring_begin_allocs(zero_empty, target, msg, empty_fields)
+    assert empty_meta is .Some
+
+    let (meta_opt, zero_allocs) = ring_begin_allocs(zero, target, msg, fields)
+    let .Some(meta) = meta_opt else {
+        std.test.fail_msg("expected span meta from zero-capacity ring_begin")
+        return
+    }
+    assert zero_allocs == base_allocs
+    assert zero.len() == 0 && zero.dropped() == 2
+    assert !ring_end_no_alloc(zero, meta, fields)
+    assert zero.len() == 0 && zero.dropped() == 3
+
+    // Positive control: a non-zero ring allocates for `fields` inside `span_begin_record`.
+    let one_empty = Ring.Buffer.new(1)
+    defer one_empty.close()
+    let one_full = Ring.Buffer.new(1)
+    defer one_full.close()
+    let (one_empty_meta, one_empty_allocs) = ring_begin_allocs(one_empty, target, msg, empty_fields)
+    let (one_full_meta, one_full_allocs) = ring_begin_allocs(one_full, target, msg, fields)
+    assert one_empty_meta is .Some
+    assert one_full_meta is .Some
+    assert one_full_allocs > one_empty_allocs
+}
+
 priv fn failing_child() needs { std.Log } fails { NotFound } {
     let child = std.Log.span("child", [.Uint("n", 1)])
     defer child.end()
@@ -400,82 +463,6 @@ test "active span tracker enforces 1024 cap without unmatched SpanBegin and reco
     assert low.len() == 0
 }
 
-test "hashed SpanId uses one process-wide seed, diverges across seeds, and skips parent collisions" {
-    let .Some(parent) = std.log.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") else {
-        assert false
-        return
-    }
-    let seed_a: u64 = 0x1111_2222_3333_4445u64
-    let seed_b: u64 = 0x5555_6666_7777_8889u64
-    let c_a = std.sync.Atomic.new<u64>(0u64)
-    let c_b = std.sync.Atomic.new<u64>(0u64)
-    let m_a = id_gen_mint_with(id_gen_with_seed(seed_a), .Some(parent), 10u64, || -> u64 {
-        c_a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
-    })
-    let m_b = id_gen_mint_with(id_gen_with_seed(seed_b), .Some(parent), 10u64, || -> u64 {
-        c_b.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
-    })
-    assert m_a.ctx.trace_id == parent.trace_id && m_b.ctx.trace_id == parent.trace_id
-    assert m_a.parent_id == .Some(parent.span_id) && m_b.parent_id == .Some(parent.span_id)
-    assert m_a.ctx.span_id != m_b.ctx.span_id
-    assert m_a.ctx.span_id != parent.span_id && m_b.ctx.span_id != parent.span_id
-    assert (m_a.ctx.span_id.as_u64() & HASHED_ID_BIT) != 0u64
-    assert (m_b.ctx.span_id.as_u64() & HASHED_ID_BIT) != 0u64
-
-    // Explicit parent matching the exact first hashed candidate forces a skip to the next counter.
-    let colliding = std.log.SpanContext {
-        trace_id: parent.trace_id,
-        span_id: std.log.SpanId.from_u64(mix63_seeded(1, seed_a)).get()?,
-        flags: 1u8,
-    }
-    let c_hit = std.sync.Atomic.new<u64>(0u64)
-    let m_skip = id_gen_mint_with(id_gen_with_seed(seed_a), .Some(colliding), 10u64, || -> u64 {
-        c_hit.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
-    })
-    assert m_skip.ctx.span_id != colliding.span_id
-    assert m_skip.ctx.span_id == std.log.SpanId.from_u64(mix63_seeded(2, seed_a)).get()?
-
-    // All hashed sinks in one process latch the exact same non-zero seed.
-    let g1 = id_gen_seeded(10u64, 20u64)
-    let g2 = id_gen_seeded(999_999u64, 777_777u64)
-    assert g1.seed != 0u64 && g1.seed == g2.seed
-}
-
-test "Ring skips colliding explicit parent span_id matching next monotonic ID" {
-    // Deterministic monotonic collision check.
-    let det_parent = std.log.SpanContext {
-        trace_id: std.log.TraceId.from_u64s(0, 42).get()?,
-        span_id: std.log.SpanId.from_u64(5).get()?,
-        flags: 1u8,
-    }
-    let ctr = std.sync.Atomic.new<u64>(4u64)
-    let det = id_gen_mint_with(id_gen_monotonic(), .Some(det_parent), 0u64, || -> u64 {
-        ctr.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
-    })
-    assert det.ctx.span_id == std.log.SpanId.from_u64(6).get()?
-
-    // End-to-end Ring check targeting the immediate next monotonic ID.
-    let buf = Ring.Buffer.new(8)
-    defer buf.close()
-    let prev = next_id_u63()
-    let next_expected = if prev == U63_MASK { 1u64 } else { prev + 1u64 }
-    let parent = std.log.SpanContext {
-        trace_id: std.log.TraceId.from_u64s(0, 99).get()?,
-        span_id: std.log.SpanId.from_u64(next_expected).get()?,
-        flags: 1u8,
-    }
-    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(buf) } {
-        let s = std.Log.span_at(.Info, "app", .Some(parent), "child", [])
-        let .Some(ctx) = s.context() else { assert false; s.end(); return }
-        assert ctx.trace_id == parent.trace_id
-        assert ctx.span_id != parent.span_id
-        s.end()
-    }
-    let recs = buf.drain()
-    assert recs.len() == 2
-    assert recs[0].parent_id == .Some(parent.span_id)
-}
-
 test "Warn-Info-Warn chain preserves explicit external traceparent across filtered Info span" {
     let low = Ring.Buffer.with_min_level(32, .Info)
     defer low.close()
@@ -672,31 +659,7 @@ test "Ring.Buffer clamps unbounded capacity without eager allocation" {
     assert huge.len() == 2u64 && huge.dropped() == 0u64
 }
 
-test "id_gen_mint_with skips zero raw values in monotonic mode and accepts zero in hashed mode" {
-    let seq: [u64; 4] = [0, 3, 0, 7]
-    let idx = std.sync.Atomic.new<u64>(0)
-    let mono = id_gen_mint_with(id_gen_monotonic(), .None, 1, { =>
-        let i = idx.fetch_add(1, .Relaxed)
-        seq[i]
-    })
-    assert mono.ctx.span_id == std.log.SpanId.from_u64(3).get()?
-    assert mono.ctx.trace_id == std.log.TraceId.from_u64s(0, 7).get()?
-    assert mono.parent_id is .None
-    assert mono.ctx.flags == 1
-
-    let seed: u64 = 0x1234_5679
-    let hashed = id_gen_mint_with(id_gen_with_seed(seed), .None, 1, { => 0 })
-    assert hashed.ctx.span_id == std.log.SpanId.from_u64(mix63_seeded(0, seed)).get()?
-    let want_tid = std.log.TraceId.from_u64s(
-        std.rand.splitmix_mix(seed),
-        mix63_seeded(0, seed),
-    ).get()?
-    assert hashed.ctx.trace_id == want_tid
-    assert hashed.parent_id is .None
-    assert hashed.ctx.flags == 1
-}
-
-test "resolve_span_meta keeps existing parent and inherits only matching-trace parent" {
+test "SpanTracker.IdGen.resolve keeps existing parent and inherits only matching-trace parent" {
     let same_trace = std.log.TraceId.from_u64s(0, 5).get()?
     let other_trace = std.log.TraceId.from_u64s(0, 9).get()?
     let existing = std.log.SpanId.from_u64(4).get()?
@@ -715,19 +678,37 @@ test "resolve_span_meta keeps existing parent and inherits only matching-trace p
         span_id: std.log.SpanId.from_u64(8).get()?,
         flags: 1,
     }
-    let kept_in = SpanMeta { ctx: inner_ctx, parent_id: .Some(existing), start_ns: 2 }
-    let (kept, kept_ds) = resolve_span_meta(id_gen_monotonic(), .Some(eff_same), .Some(kept_in), 2)
+    let kept_in = SpanTracker.Meta { ctx: inner_ctx, parent_id: .Some(existing), start_ns: 2 }
+    let (kept, kept_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_same), .Some(kept_in), 2)
     assert kept_ds
     assert kept.parent_id == .Some(existing)
 
-    let bare_in = SpanMeta { ctx: inner_ctx, parent_id: .None, start_ns: 2 }
-    let (same, same_ds) = resolve_span_meta(id_gen_monotonic(), .Some(eff_same), .Some(bare_in), 2)
+    let bare_in = SpanTracker.Meta { ctx: inner_ctx, parent_id: .None, start_ns: 2 }
+    let (same, same_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_same), .Some(bare_in), 2)
     assert same_ds
     assert same.parent_id == .Some(eff_same.span_id)
 
-    let (diff, diff_ds) = resolve_span_meta(id_gen_monotonic(), .Some(eff_other), .Some(bare_in), 2)
+    let (diff, diff_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_other), .Some(bare_in), 2)
     assert diff_ds
     assert diff.parent_id is .None
+    assert !diff.parent_is_remote
+
+    let eff_remote = std.log.SpanContext {
+        trace_id: same_trace,
+        span_id: eff_same.span_id,
+        flags: 1,
+        is_remote: true,
+    }
+    let (minted_r, minted_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .None, 3)
+    assert !minted_ds && minted_r.parent_is_remote && !minted_r.ctx.is_remote
+    let matched_in = SpanTracker.Meta { ctx: inner_ctx, parent_id: .Some(eff_remote.span_id), start_ns: 3 }
+    let (matched_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(matched_in), 3)
+    assert matched_r.parent_is_remote
+    let (inherited_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(bare_in), 3)
+    assert inherited_r.parent_is_remote
+    let (overridden_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(kept_in), 3)
+    assert !overridden_r.parent_is_remote
+    assert std.mem.size_of<SpanTracker.Meta>() <= 64u64
 }
 
 priv struct AppState {

@@ -30,8 +30,11 @@ priv fn k2_std_stage_archive_entry(
     defer std.os.DirFd.close_quiet(move key_fd)
     let src_fd = std.os.DirFd.open_dir_nofollow(built.dir)?
     defer std.os.DirFd.close_quiet(move src_fd)
-    k2_std_copy_file_mode_at(src_fd, key_fd, built.index.archive_name, MODE_PACK_STAGED)?
-    k2_std_copy_file_mode_at(src_fd, key_fd, blood.emit.STD_ARCHIVE_INDEX_NAME, MODE_PACK_STAGED)?
+    let copy_buf = std.bytes.Bytes.zeroed(65536)
+    let arc_name: [u8] = built.index.archive_name
+    let idx_name: [u8] = blood.emit.STD_ARCHIVE_INDEX_NAME
+    copy_fd_synced(src_fd, arc_name, key_fd, arc_name, .Some(MODE_PACK_STAGED), mut copy_buf)?
+    copy_fd_synced(src_fd, idx_name, key_fd, idx_name, .Some(MODE_PACK_STAGED), mut copy_buf)?
     std.os.DirFd.sync(key_fd)?
     std.os.DirFd.sync(target_fd)?
 }
@@ -40,9 +43,10 @@ priv fn k2_std_stage_archive_entry(
 /// deduplicated by `std_archive_key` when keys match, `lto = Off`, `pgo = Off`) against
 /// the pinned genesis in `bundle_fd`, copy each strictly into `bundle_fd/std-archive/<target>/<key>/`
 /// via `O_NOFOLLOW | O_CREAT | O_EXCL`, and verify the staged copy before sealing.
-/// Returns `K2StdCloseReuse.Unclosed` on unsupported targets (Windows/Wasm), `.Minimal` on minimal
-/// synthetic `std/` fixtures lacking the full `RT_HELPERS` set, and `.Closed` with a copy of the
-/// closed `std` bundle when the host also builds the Linux x64 Layer 1 dev runtime.
+/// Returns `K2StdCloseReuse.Minimal` on minimal synthetic `std/` fixtures lacking the full
+/// `RT_HELPERS` set, and `.Unclosed` otherwise (unsupported targets or a completed archive close;
+/// `std-archive` includes `K2_STD_ARCHIVE_EXTRA_NAMESPACES`, so Layer 1 closes its narrower
+/// `LAYER1_STD_PREFIXES` root set separately).
 priv fn k2_std_archive_at_fd(
     lib: QueryStd,
     bundle_fd: std.os.DirFd,
@@ -56,25 +60,15 @@ priv fn k2_std_archive_at_fd(
     let .Some(llvm_target) = compiler.target_from_triple(triple) else { return .Ok(.Unclosed) }
     if !blood.emit.std_archive_supported_target(llvm_target) { return .Ok(.Unclosed) }
     let .Some(os_bit) = k2_target_os_bit(llvm_target) else { return .Ok(.Unclosed) }
-    let closed = match k2_std_close_at_fd(lib, bundle_fd, work_root, base_request, runtime, triple, os_bit, true) {
+    let closed = match k2_std_close_at_fd(lib, bundle_fd, work_root, base_request, runtime, triple, os_bit, .StdArchive) {
         .Ok(.Some(c)) => c
         .Ok(.None) => return .Ok(.Minimal)
         .Err(why) => return .Err(why.clone())
-    }
-    let reuse = if blood.dev_x64.supported() && llvm_target is .X86_64Linux {
-        K2StdCloseReuse.Closed { bundle: closed.bundle.clone() }
-    } else {
-        K2StdCloseReuse.Unclosed
     }
     let parsed_target = try { blood.drive_core.Target.parse_or_host(triple)? } catch {
         blood.drive_core.TargetInvalid.Unrecognized { text } => return .Err(blood.drive_core.unrecognized_target_message(text))
     }
     let cc_path = blood.drive_core.cc_program_for(parsed_target)
-    let (prep_cc, _) = try {
-        blood.emit.std_archive_resolve_cc(cc_path, triple, K2_STD_ARCHIVE_SPECS[0].purpose, K2_STD_ARCHIVE_SPECS[0].opt)?
-    } catch {
-        e => return .Err("resolve compiler: ${k2_emit_fault_label(e)}")
-    }
     let .Some((slots_lo, slots_hi, rows_lo, rows_hi)) = std_sources_spans(sources_raw.view_of()) else {
         return .Err("invalid std.sources framing")
     }
@@ -95,15 +89,6 @@ priv fn k2_std_archive_at_fd(
         }
         if found is .Some(src) { trap_sources.insert(uid, src) }
     }
-    let prepared = try {
-        blood.emit.prepare_std_archive_ir(move closed.bundle, prep_cc, emitter, trap_sources, closed.nominal_labels, ingest_workers())?
-    } catch {
-        e => return .Err("prepare IR failed: ${k2_emit_fault_label(e)}")
-    }
-    if prepared.units.len() == 0u64 || prepared.modules.len() == 0u64 {
-        return .Ok(move reuse)
-    }
-
     let work_sa = try { std.os.temp_dir(work_root, "std-archive")? } catch {
         std.os.Errno { code } => return .Err("create scratch dir (errno $code)")
     }
@@ -111,41 +96,82 @@ priv fn k2_std_archive_at_fd(
 
     let seen_keys = Set.new<blood.Hash>()
     let built_entries: Vec<blood.emit.BuiltStdArchive> = Vec.with_capacity(K2_STD_ARCHIVE_SPECS.len())
+    let release_specs: Vec<K2StdArchiveSpec> = []
+    let dev_test_specs: Vec<K2StdArchiveSpec> = []
     for entry in K2_STD_ARCHIVE_SPECS {
-        let (_, opt_spec) = try {
-            blood.emit.std_archive_resolve_cc(cc_path, triple, entry.purpose, entry.opt)?
+        if blood.emit.std_archive_is_release(entry.purpose) {
+            release_specs.push(entry)
+        } else {
+            dev_test_specs.push(entry)
+        }
+    }
+    let groups: Vec<Vec<K2StdArchiveSpec>> = []
+    if !release_specs.is_empty() { groups.push(move release_specs) }
+    if !dev_test_specs.is_empty() { groups.push(move dev_test_specs) }
+    let held_bundle: Option<blood.query.ClosedBundle> = .Some(move closed.bundle)
+    let group_count = groups.len()
+    let group_idx: u64 = 0u64
+    let workers = ingest_workers()
+    for group in move groups {
+        let is_last = group_idx + 1u64 == group_count
+        group_idx += 1u64
+        let prep_spec = group[0]
+        let (prep_cc, _) = try {
+            blood.emit.std_archive_resolve_cc(cc_path, triple, prep_spec.purpose, prep_spec.opt)?
         } catch {
             e => return .Err("resolve compiler: ${k2_emit_fault_label(e)}")
         }
-        if !blood.emit.std_archive_target_ok(opt_spec.target) {
-            return .Err("unsafe host target '${opt_spec.target}'")
+        let group_prog = if is_last {
+            held_bundle.take() ?? return .Err("missing closed std bundle")
+        } else {
+            match held_bundle {
+                // prepare_std_archive_ir mutates and consumes the bundle; keep a copy for the later group.
+                .Some(b) => b.clone()
+                .None => return .Err("missing closed std bundle")
+            }
         }
-        let key = blood.emit.std_archive_key(lib.key, emitter, opt_spec)
-        if !seen_keys.insert(key) { continue }
-        let key_hex = key.hex()
-        if !k2_std_is_single_leaf(key_hex) {
-            return .Err("invalid archive key '$key_hex'")
-        }
-        let out_dir = "$work_sa/${opt_spec.target}-$key_hex"
-        let built = try {
-            blood.emit.build_prepared_std_archive_at(prepared, lib.key, out_dir, entry.purpose, entry.opt, cc_path)?
+        let prepared = try {
+            blood.emit.prepare_std_archive_ir(move group_prog, prep_spec.purpose, prep_cc, emitter, trap_sources, closed.nominal_labels, workers)?
         } catch {
-            e => return .Err("build failed: ${k2_emit_fault_label(e)}")
+            e => return .Err("prepare IR failed: ${k2_emit_fault_label(e)}")
         }
-        if built.index.key != key || built.index.row_key != lib.key || built.index.target != opt_spec.target {
-            return .Err("built archive index mismatch for key '$key_hex'")
+        if prepared.units.len() == 0u64 || prepared.modules.len() == 0u64 { continue }
+        for entry in group {
+            let (_, opt_spec) = try {
+                blood.emit.std_archive_resolve_cc(cc_path, triple, entry.purpose, entry.opt)?
+            } catch {
+                e => return .Err("resolve compiler: ${k2_emit_fault_label(e)}")
+            }
+            if !blood.emit.std_archive_target_ok(opt_spec.target) {
+                return .Err("unsafe host target '${opt_spec.target}'")
+            }
+            let key = blood.emit.std_archive_key(lib.key, emitter, opt_spec)
+            if !seen_keys.insert(key) { continue }
+            let key_hex = key.hex()
+            if !k2_std_is_single_leaf(key_hex) {
+                return .Err("invalid archive key '$key_hex'")
+            }
+            let out_dir = "$work_sa/${opt_spec.target}-$key_hex"
+            let built = try {
+                blood.emit.build_prepared_std_archive_at(prepared, lib.key, out_dir, entry.purpose, entry.opt, cc_path)?
+            } catch {
+                e => return .Err("build failed: ${k2_emit_fault_label(e)}")
+            }
+            if built.index.key != key || built.index.row_key != lib.key || built.index.target != opt_spec.target {
+                return .Err("built archive index mismatch for key '$key_hex'")
+            }
+            let aname = built.index.archive_name
+            if built.index.archive_digest == blood.zero_hash()
+                || !k2_std_is_single_leaf(aname)
+                || aname != blood.emit.std_archive_file_name(built.index.archive_digest)
+            {
+                return .Err("invalid archive file name '$aname'")
+            }
+            built_entries.push(built)
         }
-        let aname = built.index.archive_name
-        if built.index.archive_digest == blood.zero_hash()
-            || !k2_std_is_single_leaf(aname)
-            || aname != blood.emit.std_archive_file_name(built.index.archive_digest)
-        {
-            return .Err("invalid archive file name '$aname'")
-        }
-        built_entries.push(built)
     }
     if built_entries.len() == 0u64 {
-        return .Ok(move reuse)
+        return .Ok(.Unclosed)
     }
 
     let copy_err: Option<str> = try {
@@ -185,7 +211,7 @@ priv fn k2_std_archive_at_fd(
             return .Err("staged std-archive digest mismatch after copy")
         }
     }
-    .Ok(move reuse)
+    .Ok(.Unclosed)
 }
 
 /// Probe `k2-std/<row_key_hex>/std-archive` under `lib.dir` through pinned `open_dir_at_nofollow`

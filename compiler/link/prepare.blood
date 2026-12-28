@@ -25,7 +25,7 @@ pub fn quote_def_ref(h: blood.Hash) -> Option<DefRef> {
 }
 
 @derive(Eq, bind.Pack, Copy)
-pub enum UnitStepBudget { None, Limit { max_steps: u64 }, Excluded }
+pub enum UnitStepBudget { None, Limit { max_steps: u64 }, Excluded, UncountedBody }
 
 @derive(Eq, bind.Pack, Copy)
 pub enum IndirectCallUse { None, CallsClosures }
@@ -42,7 +42,8 @@ pub struct UnitRtBinding { name: str, id: UnitId }
 @derive(bind.Pack)
 pub struct CalleeAbi {
     id: UnitId, params: Vec<compiler.BirFnParam>, return_type: u32,
-    caller_site: bool, types: Vec<compiler.BirTypeNode>, defs: Vec<LayoutId>,
+    caller_site: bool, pub fork_role: compiler.ForkRole,
+    types: Vec<compiler.BirTypeNode>, defs: Vec<LayoutId>,
     /// `compiler.body_nocapture` of the callee's own body: it lets no pointer it was handed outlive
     /// the call, so a `ByPlace` borrow ends with it and the caller may hold the slot's storage.
     /// False where the body was not at hand, which captures every borrow.
@@ -84,6 +85,13 @@ pub struct UnitEdges {
     indirect_calls: IndirectCallUse, make_fn_targets: Vec<UnitId>,
 }
 
+/// Marks `edges` as `UncountedBody` when its budget is still `None`, preserving
+/// `Excluded > Limit > UncountedBody > None`. Shared by query staging and emit scan.
+@inline
+pub fn UnitEdges.mark_uncounted_body(mut edges: UnitEdges) {
+    if edges.step_budget is .None { edges.step_budget = .UncountedBody }
+}
+
 @derive(bind.Pack)
 pub struct UnitConstSlice {
     id: UnitId, ty: u32, types: Vec<compiler.BirTypeNode>, defs: Vec<LayoutId>,
@@ -98,6 +106,9 @@ pub struct DirectEmitEnv {
     nominal_by_id: Map<LayoutId, NominalLayout> = Map.new(), const_by_id: Map<UnitId, UnitConstSlice> = Map.new(),
     rt_by_name: Map<str, UnitId> = Map.new(), rt_index: Map<str, u64> = Map.new(),
     rt_type_deps: Vec<Vec<u64>> = [], label_by_id: Map<UnitId, str> = Map.new(),
+    /// Shared blame-symbol hashes ([[compiler.symbol_blame_hash]]) where they differ from a unit's
+    /// own link hash; absent units keep their own `SymbolHash`.
+    pub blame_by_id: Map<UnitId, compiler.SymbolHash> = Map.new(),
     nominal_label_by_id: Map<LayoutId, str> = Map.new(),
     /// Optional closed structural hashes derived from `nominal_by_id` once it is finalized
     /// ([[direct_env_build_nominal_hashes]]). Missing entries fall back per unit.
@@ -185,7 +196,15 @@ pub fn unit_edges_of(id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRe
                     }
                 }
                 compiler.BirOp.CallFn => { indirect_calls = IndirectCallUse.CallsClosures }
-                compiler.BirOp.MakeFn { code } | compiler.BirOp.MakeStackFn { code } => if bit128_insert(mut mlo, mut mhi, code) { push_unique_unit(mut make_fns, ref_unit_id(refs, code)?) }
+                compiler.BirOp.MakeFn { code } | compiler.BirOp.MakeStackFn { code }
+                | .Fork { step: .Open { cleanup: .Some(code), .. } } =>
+                    if bit128_insert(mut mlo, mut mhi, code) {
+                        push_unique_unit(mut make_fns, ref_unit_id(refs, code)?)
+                    }
+                .Fork { step: .Publish { cleanup: .Some(code), .. } } =>
+                    if bit128_insert(mut clo, mut chi, code) {
+                        push_unique_unit(mut callees, ref_unit_id(refs, code)?)
+                    }
                 _ => ()
             }
         }
@@ -193,106 +212,268 @@ pub fn unit_edges_of(id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRe
     UnitEdges { id, step_budget, callees, indirect_calls, make_fn_targets: make_fns }
 }
 
-pub fn step_cone_ids(edges: Map<UnitId, UnitEdges>) -> Set<UnitId> {
+/// Returns `(counted, visited)` for every `@budget(max_steps)` cone in `edges`. `Excluded` units
+/// stop traversal; `UncountedBody` units stay out of `counted` while entering `visited` so their
+/// direct callees and indirect `CallFn -> MakeFn` targets remain counted.
+pub fn step_cone_with_reach(edges: Map<UnitId, UnitEdges>) -> (Set<UnitId>, Set<UnitId>) {
     let vals = edges.values_view()
     let todo: Vec<UnitId> = []
     for i in 0..vals.len {
-        if vals[i].step_budget is UnitStepBudget.Limit { todo.push(vals[i].id) }
+        if vals[i].step_budget is .Limit { todo.push(vals[i].id) }
     }
-    if todo.len() == 0 { return Set.new<UnitId>() }
-    let seen = Set.with_capacity<UnitId>(todo.len() * 2); let indirect_expanded = false
+    if todo.len() == 0 { return (Set.new<UnitId>(), Set.new<UnitId>()) }
+    let visited = Set.with_capacity<UnitId>(todo.len() * 2)
+    let counted = Set.with_capacity<UnitId>(todo.len() * 2)
+    let indirect_expanded = false
     loop {
         let cur = todo.pop() ?? break
-        if edges.get_view(cur) is Option.Some(e) && e.step_budget is UnitStepBudget.Excluded { continue }
-        if seen.insert(cur) && edges.get_view(cur) is Option.Some(e) {
+        if edges.get_view(cur) is .Some(e) && e.step_budget is .Excluded { continue }
+        if !visited.insert(cur) { continue }
+        if edges.get_view(cur) is .Some(e) {
+            if !(e.step_budget is .UncountedBody) { let _ = counted.insert(cur) }
             for c in e.callees { todo.push(c) }
-            if !indirect_expanded && e.indirect_calls is IndirectCallUse.CallsClosures {
+            if !indirect_expanded && e.indirect_calls is .CallsClosures {
                 indirect_expanded = true
                 for i in 0..vals.len { for t in vals[i].make_fn_targets { todo.push(t) } }
             }
+        } else {
+            let _ = counted.insert(cur)
         }
         continue
     }
-    seen
+    (counted, visited)
 }
 
-/// Whether `ty` owns or drops storage that needs the export frame. Mirrors
-/// `export_ty_needs_frame` over the unit's own type table; a nominal row has no field table here,
-/// so any nominal stays conservatively in the frame cone.
-priv fn cone_type_owns_frame(types: [compiler.BirTypeNode], ty: u32) -> bool {
-    if ty.to_u64() >= types.len { return true }
-    let work: Vec<u32> = match types[ty.to_u64()] {
-        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. }
-        | compiler.BirTypeNode.Simd { .. } | compiler.BirTypeNode.View { .. } => return false,
-        compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf { .. } | compiler.BirTypeNode.Fn { .. }
-        | compiler.BirTypeNode.Closure { .. } | compiler.BirTypeNode.RuntimeCell { .. }
-        | compiler.BirTypeNode.Struct { .. } | compiler.BirTypeNode.Enum { .. } => return true,
-        compiler.BirTypeNode.Tuple { items } if items.len() == 0 => return false,
-        compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Slice { elem }
-        | compiler.BirTypeNode.Array { elem, .. } => [elem],
-        compiler.BirTypeNode.Tuple { items } => [t for t in items],
+pub fn step_cone_ids(edges: Map<UnitId, UnitEdges>) -> Set<UnitId> {
+    step_cone_with_reach(edges).0
+}
+
+priv const CONE_FRAME_TAG_MASK: u8 =
+    ALLOC_TAG_OWNS | ALLOC_TAG_UNKNOWN | ALLOC_TAG_INTERIOR_MUT
+
+@derive(Copy)
+priv enum ConeLeaf { Clean, Dirty, Recurse }
+
+/// Whether nominal ref `def` stays in the export-frame cone under scan-keyed `alloc_tags`.
+/// Owning, inline-interior-mutable, unknown, non-layout, and out-of-range refs fail closed.
+/// Nominals wrapping only `Fn`, `Closure`, `Mut`, `Slice`, or `View` have `tag == 0` when they
+/// own no inline storage; closure creation/calls set `arena = frame = true`, and mutable `Buf`
+/// static-guard projections flow in through `alloc.local_may_alloc` from `heap_alloc.blood`.
+@inline
+priv fn cone_nominal_owns_frame(
+    refs: [Option<DefRef>],
+    alloc_tags: [(u32, u8)],
+    def: u32,
+) -> bool {
+    let du = def.to_u64()
+    if du >= refs.len() || !(refs[du] is .Some(.Layout)) { return true }
+    (alloc_tag_lookup(alloc_tags, def) & CONE_FRAME_TAG_MASK) != 0
+}
+
+@inline
+priv fn cone_classify_leaf(
+    node: compiler.BirTypeNode,
+    refs: [Option<DefRef>],
+    alloc_tags: [(u32, u8)],
+) -> ConeLeaf {
+    match node {
+        .Unit | .Bool | .Scalar | .Simd | .View => .Clean
+        .Str | .Buf | .Fn | .Closure | .RuntimeCell => .Dirty
+        .Struct { def } | .Enum { def } =>
+            if cone_nominal_owns_frame(refs, alloc_tags, def) { .Dirty } else { .Clean }
+        .Tuple { items } if items.len() == 0 => .Clean
+        .Mut | .Slice | .Array | .Tuple => .Recurse
     }
-    let seen = Set.new<u32>()
-    let _ = seen.insert(ty)
+}
+
+/// Whether `DropSlot { slot }` is a whole-slot drop of a plain slot with no projections or reuse.
+/// Callers must check `!frame` first so every slot type is already outside the frame cone and
+/// owns no storage (making `glue_drop` / `drop_slot` a no-op or local `%full_` clear).
+priv fn cone_drop_slot_is_plain(
+    f: compiler.BirFunction,
+    inst: compiler.BirInst,
+    slot: u32,
+) -> bool {
+    let su = slot.to_u64()
+    if su >= f.slots.len() { return false }
+    match f.slots[su].ownership {
+        .Ordinary | .Lexical | .LendingTemp => ()
+        .CellDrop => return false
+    }
+    match inst.ownership {
+        .Some(.Drop { access: .Root { at }, reuse: .None, .. }) =>
+            at.root == slot && at.projections.len() == 0
+        _ => false
+    }
+}
+
+/// Frame-specific ownership checks beyond `compiler/codegen/heap_alloc.blood` (which owns `Fill`
+/// / `Replace` buffer-crossing and clone checks via `alloc.local_may_alloc`): a `Drop` row on a
+/// non-`DropSlot` op bypasses `cone_drop_slot_is_plain`, `DropValue` is not inspected by
+/// `inst_own_alloc_reason` so an out-of-range reg fails closed, and unsupported `ScopeEnd` /
+/// `BeginEdit` / `CommitEdit` rows fail closed.
+priv fn cone_inst_own_needs_frame(f: compiler.BirFunction, inst: compiler.BirInst) -> bool {
+    let .Some(own) = inst.ownership else { return false }
+    match own {
+        .Drop => !(inst.op is .DropSlot)
+        .DropValue { src } => compiler.operand_reg(src).to_u64() >= f.reg_types.len()
+        .ScopeEnd | .BeginEdit | .CommitEdit => true
+        .Fill | .Replace | .Read | .Take | .Copy | .CopyReg | .Lend | .LendValue | .End => false
+    }
+}
+
+/// Whether `ty` owns or drops storage that needs the export frame. Fast-paths flat nodes and
+/// 1-hop `Mut`/`Slice`/`Array` without allocating, and reuses a lazily sized `clean` memo plus
+/// `work` stack for nested composites and tuples. Callers must stop reusing `clean` once this
+/// returns `true`, because an early `true` exit leaves the in-flight component marked visited.
+priv fn cone_type_owns_frame(
+    types: [compiler.BirTypeNode],
+    refs: [Option<DefRef>],
+    alloc_tags: [(u32, u8)],
+    ty: u32,
+    mut clean: Vec<bool>,
+    mut work: Vec<u32>,
+) -> bool {
+    let tu = ty.to_u64()
+    if tu >= types.len() { return true }
+    if clean.len() > 0 && clean[tu] { return false }
+    match cone_classify_leaf(types[tu], refs, alloc_tags) {
+        .Clean => return false
+        .Dirty => return true
+        .Recurse => ()
+    }
+    match types[tu] {
+        .Mut { elem } | .Slice { elem } | .Array { elem, .. } => {
+            let eu = elem.to_u64()
+            if eu >= types.len() { return true }
+            if clean.len() > 0 && clean[eu] { return false }
+            match cone_classify_leaf(types[eu], refs, alloc_tags) {
+                .Clean => return false
+                .Dirty => return true
+                .Recurse => ()
+            }
+        }
+        _ => ()
+    }
+    if clean.len() == 0 { clean = Vec.filled(types.len(), false) }
+    work.clear()
+    work.push(ty)
     loop {
-        if work.len() == 0u64 { break false }
         let cur = work.pop() ?? break false
-        if cur.to_u64() >= types.len { return true }
-        if !seen.insert(cur) { continue }
-        match types[cur.to_u64()] {
-            compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. }
-            | compiler.BirTypeNode.Simd { .. } | compiler.BirTypeNode.View { .. } => ()
-            compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf { .. } | compiler.BirTypeNode.Fn { .. }
-            | compiler.BirTypeNode.Closure { .. } | compiler.BirTypeNode.RuntimeCell { .. } => return true
-            compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Slice { elem }
-            | compiler.BirTypeNode.Array { elem, .. } => work.push(elem)
-            compiler.BirTypeNode.Tuple { items } => for t in items { work.push(t) }
-            compiler.BirTypeNode.Struct { .. } | compiler.BirTypeNode.Enum { .. } => return true
+        let cu = cur.to_u64()
+        if cu >= types.len() { return true }
+        if clean[cu] { continue }
+        clean[cu] = true
+        match cone_classify_leaf(types[cu], refs, alloc_tags) {
+            .Clean => ()
+            .Dirty => return true
+            .Recurse => match types[cu] {
+                .Mut { elem } | .Slice { elem } | .Array { elem, .. } => work.push(elem)
+                .Tuple { items } => for t in items { work.push(t) }
+                _ => return true
+            }
         }
-        continue
     }
 }
 
-/// What a single decoded unit's own ops and types say about the export frame and the arena:
-/// `arena` is the transitive arena cone seed (arena alloc/enter/exit/state), and `frame` is the
-/// transitive export-frame cone seed (arena, budgets, owning return/param/slot/register storage,
-/// deferred drops, scopes/mutexes, atomic/cell state, recursive/string const and any
-/// indirect/extern/unknown call). Fails-returning enum construction and arithmetic stay outside
-/// both cones.
+/// Local arena and export-frame cone seeds for a single decoded unit.
 @derive(Copy)
 pub struct UnitCones { pub arena: bool, pub frame: bool }
 
-pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> UnitCones {
+/// What a single decoded unit's own ops and types say about the export frame and the arena:
+/// `arena` is the transitive arena cone seed (arena alloc/enter/exit/state), and `frame` is the
+/// transitive export-frame cone seed (arena, budgets, owning/interior-mutable/unknown
+/// return/param/slot/register storage, non-plain drops, scopes/mutexes, atomic/TLS state,
+/// recursive/string const, any indirect/extern/unknown call, and any heap-allocating or mutable
+/// `Buf` static-guard op reported via `alloc.local_may_alloc` from
+/// `compiler/codegen/heap_alloc.blood`). Plain struct/enum values, whole-slot drops of non-owning
+/// slots, plain `CellLoad`/`CellStore` accesses, fails-returning enum construction, and arithmetic
+/// stay outside both cones.
+///
+/// Precondition: `alloc_tags` must be strictly sorted ascending and deduplicated by `ref_index`
+/// (as produced by [[unit_refs_alloc_tags]] / [[unit_refs_alloc_tags_into]]), and `alloc` must
+/// have been computed by [[unit_local_alloc_facts]] for the same `(f, types, refs, alloc_tags)`.
+pub fn unit_local_cones(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<DefRef>],
+    alloc_tags: [(u32, u8)],
+    alloc: UnitAllocFacts,
+) -> UnitCones {
     let arena = f.uses_arena
-    let frame = arena || (f.budget is Option.Some)
-    if !frame && cone_type_owns_frame(types.view_of(), f.return_type) { frame = true }
+    let frame = arena || alloc.local_may_alloc || (f.budget is .Some)
+    let clean: Vec<bool> = []
+    let work: Vec<u32> = []
+    if !frame
+        && cone_type_owns_frame(types, refs, alloc_tags, f.return_type, mut clean, mut work)
+    {
+        frame = true
+    }
     if !frame {
         for pi in 0..f.params.len() {
-            if cone_type_owns_frame(types.view_of(), f.params[pi].ty) { frame = true; break }
+            if cone_type_owns_frame(
+                types, refs, alloc_tags, f.params[pi].ty, mut clean, mut work,
+            ) {
+                frame = true
+                break
+            }
         }
     }
     if !frame {
         for si in 0..f.slots.len() {
-            if cone_type_owns_frame(types.view_of(), f.slots[si].ty) { frame = true; break }
+            if cone_type_owns_frame(
+                types, refs, alloc_tags, f.slots[si].ty, mut clean, mut work,
+            ) {
+                frame = true
+                break
+            }
         }
     }
     if !frame {
         for ri in 0..f.reg_types.len() {
-            if cone_type_owns_frame(types.view_of(), f.reg_types[ri]) { frame = true; break }
+            if cone_type_owns_frame(
+                types, refs, alloc_tags, f.reg_types[ri], mut clean, mut work,
+            ) {
+                frame = true
+                break
+            }
         }
     }
+    let n_regs = f.reg_types.len()
     for bi in 0..f.blocks.len() {
-        if f.blocks[bi].term is compiler.BirTerminator.Interrupt { frame = true }
+        if f.blocks[bi].term is .Interrupt { frame = true }
         for ii in 0..f.blocks[bi].insts.len() {
-            match f.blocks[bi].insts[ii].op {
+            let inst = f.blocks[bi].insts[ii]
+            match inst.op {
                 compiler.BirOp.ArenaSave { .. } | compiler.BirOp.ArenaRestore { .. }
                 | compiler.BirOp.ArenaAllocSlice { .. } | compiler.BirOp.ArenaEmptySlice { .. }
                 | compiler.BirOp.RtStateGet { .. } | compiler.BirOp.RtStateSet { .. }
                 | compiler.BirOp.CallFn { .. } | compiler.BirOp.CCall { .. }
                 | compiler.BirOp.HostIo { .. } | compiler.BirOp.MakeFn { .. }
-                | compiler.BirOp.MakeStackFn { .. } => { arena = true; frame = true }
-                compiler.BirOp.UnwindBegin { .. } | compiler.BirOp.InterruptTake { .. } | compiler.BirOp.UnwindEnd { .. }
-                | compiler.BirOp.DropSlot { .. } | compiler.BirOp.PerfCounter { .. }
+                | compiler.BirOp.MakeStackFn { .. }
+                | compiler.BirOp.Fork { .. } => { arena = true; frame = true }
+                .DropSlot { slot } => {
+                    if !frame && !cone_drop_slot_is_plain(f, inst, slot) { frame = true }
+                }
+                .CellLoad { dst, addr } => {
+                    if !frame
+                        && (inst.ownership is .Some
+                            || dst.to_u64() >= n_regs
+                            || addr.to_u64() >= n_regs)
+                    {
+                        frame = true
+                    }
+                }
+                .CellStore { addr, val } => {
+                    if !frame
+                        && (inst.ownership is .Some
+                            || addr.to_u64() >= n_regs
+                            || val.to_u64() >= n_regs)
+                    {
+                        frame = true
+                    }
+                }
+                .UnwindBegin | .InterruptTake | .UnwindEnd | .PerfCounter
                 | compiler.BirOp.StrConcat { .. } | compiler.BirOp.StrPush { .. }
                 | compiler.BirOp.StrFromChar { .. } | compiler.BirOp.StrFromUtf8Unchecked { .. }
                 | compiler.BirOp.StrSlice { .. } | compiler.BirOp.LoadConstDef { .. }
@@ -306,7 +487,6 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
                 | compiler.BirOp.RtStrFromParts { .. } | compiler.BirOp.RtBufFromParts { .. }
                 | compiler.BirOp.RtAlloc { .. } | compiler.BirOp.RtFree { .. } | compiler.BirOp.RtFreeGuarded { .. }
                 | compiler.BirOp.RtJobParts { .. } | compiler.BirOp.Park { .. }
-                | compiler.BirOp.CellLoad { .. } | compiler.BirOp.CellStore { .. }
                 | compiler.BirOp.AtomicLoad { .. } | compiler.BirOp.AtomicStore { .. }
                 | compiler.BirOp.AtomicRmw { .. } | compiler.BirOp.AtomicCmpXchg { .. }
                 | compiler.BirOp.AtomicFence { .. } | compiler.BirOp.AtomicAddr { .. }
@@ -318,7 +498,7 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
                     compiler.RtCell.Tls => frame = true
                     compiler.RtCell.Root => ()
                 }
-                // Exhaustive non-cone / frame-free ops; adding any new `BirOp` must classify it here.
+                // Exhaustive non-cone / frame-free ops; adding any new `BirOp` must classify here.
                 compiler.BirOp.Const { .. } | compiler.BirOp.Copy { .. }
                 | compiler.BirOp.Unary { .. } | compiler.BirOp.Binary { .. }
                 | compiler.BirOp.Cast { .. } | compiler.BirOp.MathUnary { .. }
@@ -338,6 +518,7 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
                 | compiler.BirOp.TakeSlot { .. } | compiler.BirOp.SwapPlaces { .. }
                 | compiler.BirOp.LendPlace { .. } | compiler.BirOp.CheckBounds { .. }
                 | compiler.BirOp.VolatileZero { .. }
+                | .VolatileLoad | .VolatileStore
                 | compiler.BirOp.StrConst { .. } | compiler.BirOp.StrLen { .. }
                 | compiler.BirOp.StrEq { .. } | compiler.BirOp.StrByte { .. }
                 | compiler.BirOp.LoadLe { .. } | compiler.BirOp.SliceSub { .. }
@@ -352,6 +533,7 @@ pub fn unit_local_cones(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode
                 | compiler.BirOp.CryptoSha256Blocks { .. } | compiler.BirOp.CryptoSha512Blocks { .. }
                 | compiler.BirOp.CryptoAesCtrXor { .. } | compiler.BirOp.CryptoGhashBlocks { .. } => ()
             }
+            if !frame && cone_inst_own_needs_frame(f, inst) { frame = true }
         }
     }
     UnitCones { arena, frame }
@@ -436,7 +618,10 @@ pub fn callee_abi_from_sig(id: UnitId, row: u64, env: blood.Sigs) -> CalleeAbi f
         let rdef = cx_intern_layout(mut cx, layout_id_content(result_hash(env.defs[row]))); cx_intern_compact(mut cx, compiler.BirTypeNode.Enum { def: rdef })
     }
     let abi_params: Vec<compiler.BirFnParam> = [compiler.BirFnParam { ty: cx_sig_type(sig.types, p.ty, row, env, mut cx)?, convention: blood.binder_convention(p.binder) } for p in params]
-    CalleeAbi { id, params: abi_params, return_type, caller_site: has_requires, types: cx.types, defs: cx.layout_defs }
+    CalleeAbi {
+        id, params: abi_params, return_type, caller_site: has_requires, fork_role: .Unknown,
+        types: cx.types, defs: cx.layout_defs,
+    }
 }
 
 /// The row a failure's error lays out as: a refined alias (`type E = Err`) is stored as its
@@ -486,8 +671,16 @@ pub fn callee_abi_of(id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRe
     let memo: Vec<DbTyMemo> = []
     let return_type = db_ty_with(mut b, empty, types, drefs, f.return_type, TyWalk.Compact, 0u32, false, mut memo)?
     let params: Vec<compiler.BirFnParam> = [compiler.BirFnParam { ty: db_ty_with(mut b, empty, types, drefs, p.ty, TyWalk.Compact, 0u32, false, mut memo)?, convention: p.convention } for p in f.params]
+    let fork_role = if f.fork_role.payload_ty() is .Some(p) {
+        let pt = db_ty_with(mut b, empty, types, drefs, p, .Compact, 0u32, false, mut memo)?
+        f.fork_role.with_payload(pt)
+    } else { f.fork_role }
     let effect = compiler.body_effect_summary(f, types)
-    CalleeAbi { id, params, return_type, caller_site: compiler.checks_requires(f), types: b.layout.types, defs: db_compact_layouts(b)?, cold: f.cold, memory: effect.memory, willreturn: effect.willreturn }
+    CalleeAbi {
+        id, params, return_type, caller_site: compiler.checks_requires(f), fork_role,
+        types: b.layout.types, defs: db_compact_layouts(b)?, cold: f.cold,
+        memory: effect.memory, willreturn: effect.willreturn,
+    }
 }
 
 /// The name each error tag of a fallible definition carries, in tag order; names never enter the ABI or a key.
@@ -496,6 +689,72 @@ pub fn failure_error_names(row: u64, env: blood.Sigs) -> Vec<str> fails { blood.
     let sig = env.sig_view(row)
     let blood.SigNode.Fn { fails, .. } = sig.node else { return [] }
     [if at < env.names.len() { env.names[at].clone() } else { "" } for at in failure_err_rows(row, fails, env)?]
+}
+
+priv fn layout_ref_name(
+    refs: Vec<Option<blood.Hash>>,
+    lh: LayoutId,
+    sigs: blood.Sigs,
+    def_rows: Map<blood.Hash, u32>,
+) -> str {
+    for r in refs {
+        if r is .Some(h) && layout_id_content(h) == lh {
+            let .Some(row) = def_rows.lookup(h) else { return "" }
+            let at = row.to_u64()
+            return if at < sigs.names.len() { sigs.names[at].clone() } else { "" }
+        }
+    }
+    ""
+}
+
+/// The name each error tag of a test or fallible `main` carries, in tag order: the signature row's
+/// spelling when the unit has one, else the result enum's error type (a `test` signature carries
+/// no `fails` rows). `""` marks an unnamed tag, which callers render as `"unknown"`.
+pub fn resolve_error_names(
+    sig_row: Option<u64>,
+    refs: Vec<Option<blood.Hash>>,
+    fs: Option<FailureSet>,
+    sigs: blood.Sigs,
+    def_rows: Map<blood.Hash, u32>,
+) -> Vec<str> fails { blood.Unsupported } {
+    let spelled: Vec<str> = match sig_row {
+        .Some(row) => failure_error_names(row, sigs)?
+        .None => []
+    }
+    let named: Vec<str> = []
+    if fs is .Some(value) {
+        for ty in value.error_types {
+            let layout: Option<LayoutId> = if ty.to_u64() < value.types.len() {
+                match value.types[ty.to_u64()] {
+                    .Enum { def } | .Struct { def } =>
+                        if def.to_u64() < value.defs.len() {
+                            .Some(value.defs[def.to_u64()])
+                        } else {
+                            .None
+                        }
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+            named.push(match layout {
+                .Some(lh) => layout_ref_name(refs, lh, sigs, def_rows)
+                .None => ""
+            })
+        }
+    }
+    let count = if named.len() > spelled.len() { named.len() } else { spelled.len() }
+    let out: Vec<str> = Vec.with_capacity(count)
+    for i in 0..count {
+        if i < spelled.len() && spelled[i].len() != 0 {
+            out.push(spelled[i].clone())
+        } else if i < named.len() {
+            out.push(named[i].clone())
+        } else {
+            out.push("")
+        }
+    }
+    out
 }
 
 pub fn failure_set_of(f: compiler.BirFunction, refs: Vec<Option<DefRef>>, types: Vec<compiler.BirTypeNode>) -> Option<FailureSet> fails { compiler.BodyGap } {

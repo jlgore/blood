@@ -20,17 +20,13 @@ priv fn bump_pred(mut preds: buf<u8>, target: u32, nb: u64) -> bool {
     true
 }
 
-/// Groups blocks joined by unconditional single-predecessor `Jump` edges (such as
-/// `@inline` `block_expand` splits) into straight-line chains, storing each block's
-/// chain head and cumulative instruction offset so out-of-order block indices still
-/// compare in execution order. Entry block 0 stays a head; non-dense block ids,
-/// out-of-range targets, and isolated unreachable cycles stay single-block.
-priv fn linear_chains(f: BirFunction) -> BlockChains {
+/// Saturating (0/1/2) incoming-edge count per block, or `.None` when block ids are
+/// non-dense or any terminator names an out-of-range block.
+priv fn block_preds(f: BirFunction) -> Option<buf<u8>> {
     let nb = f.blocks.len()
-    if nb <= 1 { return single_block_chains(nb) }
     let preds = std.buf.filled<u8>(nb, 0u8)
     for b in 0..nb {
-        if f.blocks[b].id.to_u64() != b { return single_block_chains(nb) }
+        if f.blocks[b].id.to_u64() != b { return .None }
         let ok = match f.blocks[b].term {
             BirTerminator.Jump { target } => bump_pred(mut preds, target, nb)
             BirTerminator.Branch { then_bb, else_bb, .. } => bump_pred(mut preds, then_bb, nb) && bump_pred(mut preds, else_bb, nb)
@@ -41,8 +37,20 @@ priv fn linear_chains(f: BirFunction) -> BlockChains {
             }
             BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => true
         }
-        if !ok { return single_block_chains(nb) }
+        if !ok { return .None }
     }
+    .Some(preds)
+}
+
+/// Groups blocks joined by unconditional single-predecessor `Jump` edges (such as
+/// `@inline` `block_expand` splits) into straight-line chains, storing each block's
+/// chain head and cumulative instruction offset so out-of-order block indices still
+/// compare in execution order. Entry block 0 stays a head; non-dense block ids,
+/// out-of-range targets, and isolated unreachable cycles stay single-block.
+priv fn linear_chains(f: BirFunction) -> BlockChains {
+    let nb = f.blocks.len()
+    if nb <= 1 { return single_block_chains(nb) }
+    let .Some(preds) = block_preds(f) else { return single_block_chains(nb) }
     let next = std.buf.filled<u64>(nb, std.u64.MAX)
     let linked = std.buf.filled<bool>(nb, false)
     for b in 0..nb {
@@ -76,7 +84,50 @@ priv fn linear_chains(f: BirFunction) -> BlockChains {
 /// Ops that initialize a register's cell purely locally without exposing its
 /// address to another function (in particular excluding `sret` calls).
 priv fn local_init_op(op: BirOp) -> bool {
-    op is .MakeArrayRepeat | .MakeStruct | .MakeTuple | .MakeEnum | .LoadPlace | .TakeSlot | .Copy
+    op is .MakeArrayRepeat | .MakeStruct | .MakeTuple | .MakeEnum | .LoadPlace | .TakeSlot | .Copy | .BufNew | .StrConst | .ExtractField | .ExtractEnumField
+}
+
+priv fn call_ret_abi(m: BirModule, mut memo: AbiMemo, callee: u32) -> Option<RetAbi> {
+    let row = fn_row(memo.functions, callee) ?? return .None
+    .Some(callee_abi(m, mut memo, callee, m.functions[row].function).ret)
+}
+
+@derive(Copy)
+priv enum SretInit { Deny, Allow }
+
+@derive(Copy)
+priv enum MoveArgPolicy { Deny, Allow }
+
+/// Whether `op` initializes its destination register cell without letting a pointer to
+/// that cell outlive `op`: a local init (with [[plain_init_own]]), a direct Blood call
+/// returning in registers (`Scalar` or `Coerced`), or (when `sret` is `.Allow`, i.e.
+/// `ownership_full`, and `ty` is not `@interior_mut`) a direct Blood `sret` call (caller-
+/// owned return storage; `CCall` and `CallFn` are excluded).
+priv fn reg_init_ok(m: BirModule, mut memo: AbiMemo, op: BirOp, own: Option<OwnershipOp>, ty: u32, sret: SretInit) -> bool {
+    if local_init_op(op) { return plain_init_own(own) }
+    if own is .None && op is .Call { callee, .. } {
+        return match call_ret_abi(m, mut memo, callee) {
+            .Some(.Scalar { .. }) | .Some(.Coerced) => true
+            .Some(.Sret { .. }) => sret is .Allow && !interior_mut(m, mut memo, ty)
+            .None => false
+        }
+    }
+    false
+}
+
+/// Whether `c.ownership` carries a row for every instruction of every block, so
+/// `dead_on_entry` / `dead_uses` / `unused_def` account for every register drop.
+priv fn ownership_full(c: FnCtx) -> bool {
+    let nb = c.f.blocks.len()
+    if c.ownership.blocks.len() != nb { return false }
+    for b in 0..nb {
+        if c.ownership.blocks[b].insts.len() != c.f.blocks[b].insts.len() { return false }
+    }
+    true
+}
+
+priv fn reg_unborrowed_no_zero(c: FnCtx, r: u64) -> bool {
+    r < c.ownership.regs.len() && !c.ownership.regs[r].borrowed && !c.ownership.regs[r].needs_zero
 }
 
 priv fn plain_init_own(own: Option<OwnershipOp>) -> bool {
@@ -86,14 +137,13 @@ priv fn plain_init_own(own: Option<OwnershipOp>) -> bool {
 /// Byte size of `%areg_r` matching `reg_alloca_ty_align` (including the 16-byte
 /// `{ i64, i64 }` carrier used for compact `WordPair` enums).
 priv fn reg_alloca_bytes(m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
-    if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Enum { def } {
-        if enum_abi_kind(m, mut memo, def) is .Some(EnumAbiKind.WordPair { .. }) { return 16 }
-    }
+    if ty.to_u64() < m.types.len() && word_pair(m, mut memo, ty) is .Some { return 16 }
     type_size_align(m, mut memo, ty).size
 }
 
 /// Whether direct `Call` passes `reg` solely by value to parameter(s) proven
-/// `PtrEscape.Cannot` (`nocapture`).
+/// `PtrEscape.Cannot` (`nocapture`). Used by `escape.blood` for borrowed `LendPlace`
+/// pointers, which must not treat `Scalar` or `Move` as non-capturing.
 priv fn call_reg_nocapture(m: BirModule, mut memo: AbiMemo, callee: u32, args: Vec<BirCallArg>, reg: u32) -> bool {
     let row = fn_row(memo.functions, callee) ?? return false
     let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
@@ -105,6 +155,28 @@ priv fn call_reg_nocapture(m: BirModule, mut memo: AbiMemo, callee: u32, args: V
         matched = true
     }
     matched
+}
+
+/// Whether passing a caller-owned `ScratchAlloca` register by value at argument `i`
+/// of direct Blood `callee` cannot leave the caller's cell dereferenceable after
+/// the call returns. `Scalar` and `Coerced` load the value out of `%areg_r` before
+/// the call (`render_by_value_arg`), never passing its address. When `move_policy` is
+/// `.Allow` (`ownership_full`), a `Move` `AggregateByMovePtr` with `PtrAlias.NoAlias`
+/// transfers ownership to the callee's `ParamSink` slot (`LoanSource.MoveParamStorage`,
+/// rejected on escape by `compiler/own/check/refills.blood` and pinned by
+/// `compiler/own/param_storage_escape_tests.blood`), so the callee may move handles
+/// loaded from the cell without keeping the cell's own storage alive past return; LLVM
+/// `nocapture` stays off the signature so non-dereferenced address-to-int conversions
+/// remain valid.
+priv fn call_arg_cell_local(abi: FnAbi, callee_fn: BirFunction, i: u64, conv: ParamConvention, move_policy: MoveArgPolicy) -> bool {
+    if escape_at(abi, i) is PtrEscape.Cannot { return true }
+    if i >= abi.params.len() { return false }
+    match abi.params[i] {
+        .Scalar { .. } | .Coerced => true
+        .AggregateByMovePtr { alias: .NoAlias, .. } =>
+            move_policy is .Allow && conv is .Move && i < callee_fn.params.len() && callee_fn.params[i].convention is .Move
+        .AggregateByMovePtr { alias: .Shared, .. } | .UnpackedSlice { .. } | .RefPtr { .. } => false
+    }
 }
 
 /// Record the earliest and latest touch of `slot` within one straight-line block
@@ -130,43 +202,509 @@ priv fn slot_window(prev: SlotWindow, chain: u64, ord: u64, k: u64, op: BirOp, w
 
 /// Candidate windows for single-def, single-use, non-escaping `ScratchAlloca`
 /// aggregate call-argument temporaries (e.g. inline `move Box96 { ... }`).
-priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes, lf: LifetimeFacts) -> Vec<RegWindow> {
+/// Owning (`owns_buf`) cells qualify when `own_full` and `!needs_zero`: `cleanup_slots`
+/// never drops registers, `lf.uses` merges `dead_on_entry` / `dead_uses` / `unused_def`
+/// and terminator reads, and call-site drops plus `post_kills` run before `.End`.
+priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes, lf: LifetimeFacts, own_full: bool) -> Vec<RegWindow> {
     let f = c.f
     let nr = homes.regs.len()
     let rwin = Vec.filled(nr, RegWindow.Skip)
+    let sret_init = if own_full { SretInit.Allow } else { SretInit.Deny }
+    let move_policy = if own_full { MoveArgPolicy.Allow } else { MoveArgPolicy.Deny }
+    let cands: Vec<u64> = []
+    let call_sites: Vec<u64> = []
     for r in 0..nr {
         if !(homes.regs[r] is .ScratchAlloca) { continue }
         let ty = f.reg_types[r]
         if !uses_reg_cell(m, mut memo, ty) || !is_aggregate_ty(m, mut memo, ty)
-            || owns_buf(m, ty, mut memo) || interior_mut(m, mut memo, ty) { continue }
-        if r >= c.ownership.regs.len() || c.ownership.regs[r].borrowed || c.ownership.regs[r].needs_zero { continue }
-        if lf.val_escaped.get(r) { continue }
+            || interior_mut(m, mut memo, ty) { continue }
+        if !own_full && owns_buf(m, ty, mut memo) { continue }
+        if !reg_unborrowed_no_zero(c, r) || lf.val_escaped.get(r) { continue }
         let .One { site: k1 } = lf.defs[r] else { continue }
         let .One { site: k2 } = lf.uses[r] else { continue }
-        if !local_init_op(ops[k1]) { continue }
         let b1 = lf.blk.get(k1); let b2 = lf.blk.get(k2)
-        if !plain_init_own(f.blocks[b1].insts[k1 - lf.start.get(b1)].ownership) { continue }
         let ch = lf.chains.head.get(b1)
         if lf.chains.head.get(b2) != ch { continue }
         let o1 = chain_ord(lf.chains, lf.start, b1, k1)
         let o2 = chain_ord(lf.chains, lf.start, b2, k2)
         if o1 >= o2 { continue }
         if !(f.blocks[b2].insts[k2 - lf.start.get(b2)].ownership is .None) { continue }
-        let .Call { callee, args, .. } = ops[k2] else { continue }
-        if !call_reg_nocapture(m, mut memo, callee, args, r.to_u32()) { continue }
+        if !(ops[k2] is .Call { .. }) { continue }
         let bytes = reg_alloca_bytes(m, mut memo, ty)
-        if bytes == 0 { continue }
+        if bytes < LIFETIME_MIN_BYTES { continue }
+        if !reg_init_ok(m, mut memo, ops[k1], f.blocks[b1].insts[k1 - lf.start.get(b1)].ownership, ty, sret_init) { continue }
         rwin[r] = .Local { chain: ch, first_ord: o1, first_k: k1, last_k: k2, bytes }
+        cands.push(r)
+        call_sites.push(k2)
+    }
+    if cands.len() == 0 { return rwin }
+    // Validate each distinct consuming Call in one O(args.len()) pass and one callee_abi lookup.
+    call_sites.sort()
+    let matched = std.buf.filled<bool>(nr, false)
+    let sc_reads: Vec<u32> = []
+    let prev_k = std.u64.MAX
+    for k2 in call_sites {
+        if k2 == prev_k { continue }
+        prev_k = k2
+        let .Call { callee, args, .. } = ops[k2] else { continue }
+        let .Some(row) = fn_row(memo.functions, callee) else { continue }
+        let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
+        for i in 0..args.len() {
+            match args[i] {
+                .ByValue { reg, convention } => {
+                    let ru = reg.to_u64()
+                    if ru >= nr || !(rwin[ru] is .Local { last_k, .. } && last_k == k2) { continue }
+                    if call_arg_cell_local(abi, m.functions[row].function, i, convention, move_policy) {
+                        matched.set(ru, true)
+                    } else {
+                        rwin[ru] = .Skip
+                    }
+                }
+                .ByPlace { place, .. } => {
+                    if place.projections.len() == 0 { continue }
+                    sc_reads.clear()
+                    BirIds.push_reads(place, mut sc_reads)
+                    for r in sc_reads {
+                        let ru = r.to_u64()
+                        if ru < nr && rwin[ru] is .Local { last_k, .. } && last_k == k2 {
+                            rwin[ru] = .Skip
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for r in cands {
+        if !matched.get(r) { rwin[r] = .Skip }
     }
     rwin
 }
 
-/// Mark physical allocas only (`SlotHome.Own` and single-use `ScratchAlloca` call
-/// arguments). A join or a borrowed register can access a slot outside its explicit
-/// BIR uses. H2 (`DestPlace`) and H6 (`DestField`) write into their root's alloca
-/// before the consuming instruction: start at the earliest local-init definition,
-/// and skip the root if any homed def is not a local init (e.g. an `sret` call).
-priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes, lf: LifetimeFacts, mut windows: Vec<SlotWindow>) -> Vec<LifetimeMark> {
+/// Minimum alloca size ever bracketed with `llvm.lifetime`: smaller 1-2 word
+/// aggregates (including 16 B `WordPair` carriers) are register-sized and rarely
+/// survive as stack slots, while LLVM's ThinLTO summary counts every marker as
+/// an instruction.
+priv const LIFETIME_MIN_BYTES: u64 = 24
+/// Allocas of at least this size are always bracketed when eligible.
+priv const LIFETIME_ALWAYS_BYTES: u64 = 32
+/// Allocas in `LIFETIME_MIN_BYTES..LIFETIME_ALWAYS_BYTES` (notably 24 B `Result`
+/// `sret` cells) are bracketed only when their per-function `Start` sizes sum to
+/// at least this threshold, preserving stack coloring on sequential `?` chains
+/// without inflating ThinLTO summary `insts` in small functions.
+priv const LIFETIME_SMALL_FRAME_BYTES: u64 = 128
+/// Maximum BIR instruction distance to scan when deferring a `lifetime.end`
+/// past a same-block single-use `ExtractEnumField`/`ExtractField` scratch copy.
+priv const EXTRACT_DEFER_MAX_GAP: u64 = 16
+
+priv const SRET_MAX_ARMS: u64 = 32
+
+@derive(Copy)
+priv enum SretState { DefOnly, WithArms, Rejected }
+
+/// A plain non-owning slot whose final access `last_k` is a whole-slot read into a `ScratchAlloca`
+/// register. Deferring its `lifetime.end` past that copy's local reads (within the same block or
+/// its single-edge branch arms) avoids blocking LLVM `MemCpyOpt` forwarding across the copy while
+/// still closing the slot before leaving the arms (or falling back to `last_k` if rejected).
+@derive(Copy)
+priv struct DeferredSlot {
+    priv slot_id: u32
+    priv chain: u64
+    priv first_k: u64
+    priv last_k: u64
+    priv bytes: u64
+}
+
+@derive(Copy)
+priv enum SretEmit {
+    RegOnly
+    SlotOnly { slot: DeferredSlot }
+    RegAndSlot { slot: DeferredSlot }
+}
+
+priv struct SretCand {
+    priv reg: u32
+    priv b_def: u64
+    priv k_def: u64
+    priv def_last: u64
+    priv bytes: u64
+    priv arms: Vec<u64>
+    priv arm_last: Vec<u64>
+    priv state: SretState
+    priv emit: SretEmit
+}
+
+priv fn sret_active_cand(cands: Vec<SretCand>, cand_of: buf<u32>, r: u32) -> Option<u64> {
+    let ru = r.to_u64()
+    if ru >= cand_of.len() { return .None }
+    let ci = cand_of.get(ru)
+    if ci == std.u32.MAX { return .None }
+    let cu = ci.to_u64()
+    if cands[cu].state is .Rejected { .None } else { .Some(cu) }
+}
+
+priv fn sret_arm_ok(target: u32, b_def: u64, preds: buf<u8>) -> bool {
+    let t = target.to_u64()
+    t != 0 && t != b_def && t < preds.len() && preds.get(t) == 1u8
+}
+
+/// An empty, drop-free `Trap` block (such as a shared exhaustive-switch default):
+/// it never reads any register and never returns, so it needs no `lifetime.end`.
+priv fn sret_empty_trap_arm(c: FnCtx, target: u32) -> bool {
+    let t = target.to_u64()
+    t < c.f.blocks.len() && c.f.blocks[t].insts.len() == 0
+        && c.f.blocks[t].term is .Trap { .. }
+        && c.ownership.blocks[t].dead_on_entry.len() == 0
+}
+
+/// Distinct single-edge successor blocks of a `Branch` or `Switch` in `b_def`, or
+/// empty when any non-trap edge targets block 0, `b_def`, or a multi-edge block.
+/// Because `preds` counts every incoming edge, `preds[t] == 1` also ensures all
+/// returned targets are pairwise distinct and reachable solely from `b_def`.
+priv fn sret_branch_arms(c: FnCtx, term: BirTerminator, b_def: u64, preds: buf<u8>) -> Vec<u64> {
+    match term {
+        .Branch { then_bb, else_bb, .. } => {
+            if sret_arm_ok(then_bb, b_def, preds) && sret_arm_ok(else_bb, b_def, preds) {
+                [then_bb.to_u64(), else_bb.to_u64()]
+            } else { [] }
+        }
+        .Switch { cases, default_bb, .. } => {
+            if cases.len() + 1 > SRET_MAX_ARMS { return [] }
+            let out: Vec<u64> = Vec.with_capacity(cases.len() + 1)
+            if !sret_empty_trap_arm(c, default_bb) {
+                if !sret_arm_ok(default_bb, b_def, preds) { return [] }
+                out.push(default_bb.to_u64())
+            }
+            for sc in cases {
+                if sret_empty_trap_arm(c, sc.block) { continue }
+                if !sret_arm_ok(sc.block, b_def, preds) { return [] }
+                out.push(sc.block.to_u64())
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+priv fn sret_find_arm(arms: Vec<u64>, b: u64) -> Option<u64> {
+    for i in 0..arms.len() { if arms[i] == b { return .Some(i) } }
+    .None
+}
+
+priv fn sret_note_touch(mut cand: SretCand, b: u64, k: u64) {
+    if cand.state is .Rejected { return }
+    if b == cand.b_def {
+        if k <= cand.k_def { cand.state = .Rejected; return }
+        if k > cand.def_last { cand.def_last = k }
+        return
+    }
+    let .Some(ai) = sret_find_arm(cand.arms, b) else { cand.state = .Rejected; return }
+    cand.state = .WithArms
+    let cur = cand.arm_last[ai]
+    if cur == std.u64.MAX || k > cur { cand.arm_last[ai] = k }
+}
+
+priv fn sret_store_root_ok(homes: FrameHomes, place: BirPlace) -> bool {
+    let ru = place.root.to_u64()
+    ru < homes.slots.len() && !(homes.slots[ru] is .BorrowPtr)
+}
+
+priv fn local_sret_own_ok(homes: FrameHomes, own: Option<OwnershipOp>, r: u32) -> bool {
+    match own {
+        .Some(.DropValue { src }) => operand_reg(src) == r && !(src is .Inspect)
+        .Some(.CopyReg { src, .. }) => operand_reg(src) == r
+        .Some(.Fill { access, src }) | .Some(.Replace { access, src }) =>
+            operand_reg(src) == r && !(src is .Inspect) && sret_store_root_ok(homes, access_place(access))
+        _ => false
+    }
+}
+
+/// Whether a non-`Call` `op` (with optional solved `own`) reads `%areg_r` solely by value
+/// without letting any pointer into `%areg_r` outlive the instruction. Direct `Call` with
+/// `own is .None` is handled in one `O(args.len())` pass by [[sret_note_call_args]].
+priv fn local_sret_use_ok(homes: FrameHomes, op: BirOp, own: Option<OwnershipOp>, r: u32) -> bool {
+    if own is .Some { return local_sret_own_ok(homes, own, r) }
+    match op {
+        .ExtractEnumTag { .. } | .MakeStruct { .. } | .MakeTuple { .. } | .MakeEnum { .. } => true
+        .ExtractEnumField { dst, .. } | .ExtractField { dst, .. } =>
+            dst.to_u64() < homes.regs.len() && !(homes.regs[dst.to_u64()] is .InlinePlace { .. })
+        .StorePlace { place, src } => src == r && sret_store_root_ok(homes, place)
+        _ => false
+    }
+}
+
+/// Whether `op` (with solved `own`) consumes extracted scratch register `dst`
+/// by copying or packing its bytes, where delaying the source's `lifetime.end`
+/// past `op` lets LLVM `MemCpyOpt` forward directly from the source cell.
+priv fn sret_copy_consumer(op: BirOp, own: Option<OwnershipOp>, dst: u32) -> bool {
+    match own {
+        .None => match op {
+            .MakeStruct { .. } | .MakeTuple { .. } | .MakeEnum { .. }
+            | .Copy { .. } | .ExtractField { .. } | .ExtractEnumField { .. } => true
+            .StorePlace { src, .. } => src == dst
+            _ => false
+        }
+        .Some(.CopyReg { src, .. }) | .Some(.Fill { src, .. }) | .Some(.Replace { src, .. }) =>
+            operand_reg(src) == dst
+        _ => false
+    }
+}
+
+/// If `ops[k]` extracts a field into a single-def, single-use `ScratchAlloca`
+/// consumed by a nearby copy/pack op in the same block `b` with no intervening
+/// call, return that consumer's flat index so `lifetime.end` does not split the
+/// two `memcpy`s (e.g. `Err` re-wrapping in `?` arms). Otherwise return `k`.
+priv fn sret_extract_copy_end(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    ops: Vec<BirOp>,
+    homes: FrameHomes,
+    lf: LifetimeFacts,
+    b: u64,
+    k: u64,
+) -> u64 {
+    let dst: u32 = match ops[k] {
+        .ExtractEnumField { dst, .. } | .ExtractField { dst, .. } => dst
+        _ => return k
+    }
+    let du = dst.to_u64()
+    if du >= homes.regs.len() || !(homes.regs[du] is .ScratchAlloca) { return k }
+    if !uses_reg_cell(m, mut memo, f.reg_types[du]) { return k }
+    if !(lf.defs[du] is .One { site: dk } && dk == k) { return k }
+    let .One { site: uk } = lf.uses[du] else { return k }
+    if uk <= k || uk >= ops.len() || uk - k > EXTRACT_DEFER_MAX_GAP { return k }
+    if lf.blk.get(uk) != b { return k }
+    let uown = f.blocks[b].insts[uk - lf.start.get(b)].ownership
+    if !sret_copy_consumer(ops[uk], uown, dst) { return k }
+    for idx in (k + 1)..uk {
+        if ops[idx] is .Call | .CCall | .CallFn { return k }
+    }
+    uk
+}
+
+/// Check a direct `BirOp.Call` (with `ownership: .None`) in `O(args.len())`, fetching
+/// `callee_abi` lazily at most once on the first active `ByValue` candidate so a call
+/// taking `A` `sret` arguments never clones `FnAbi` or rescans `args` per argument.
+priv fn sret_note_call_args(
+    mut cands: Vec<SretCand>,
+    mut memo: AbiMemo,
+    mut sc_reads: Vec<u32>,
+    m: BirModule,
+    cand_of: buf<u32>,
+    callee: u32,
+    args: Vec<BirCallArg>,
+    b: u64,
+    k: u64,
+) {
+    let first_val = args.len()
+    for i in 0..args.len() {
+        match args[i] {
+            .ByValue { reg, .. } => {
+                if first_val == args.len() && sret_active_cand(cands, cand_of, reg) is .Some {
+                    first_val = i
+                }
+            }
+            .ByPlace { place, .. } => {
+                if place.projections.len() == 0 { continue }
+                sc_reads.clear()
+                BirIds.push_reads(place, mut sc_reads)
+                for r in sc_reads {
+                    if sret_active_cand(cands, cand_of, r) is .Some(cu) { cands[cu].state = .Rejected }
+                }
+            }
+        }
+    }
+    if first_val == args.len() { return }
+    let .Some(row) = fn_row(memo.functions, callee) else {
+        for i in first_val..args.len() {
+            if args[i] is .ByValue { reg, .. } && sret_active_cand(cands, cand_of, reg) is .Some(cu) {
+                cands[cu].state = .Rejected
+            }
+        }
+        return
+    }
+    let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
+    for i in first_val..args.len() {
+        let .ByValue { reg, convention } = args[i] else { continue }
+        let .Some(cu) = sret_active_cand(cands, cand_of, reg) else { continue }
+        // Caller `push_scratch_sret_marks` runs only when `ownership_full` holds.
+        if call_arg_cell_local(abi, m.functions[row].function, i, convention, .Allow) {
+            sret_note_touch(mut cands[cu], b, k)
+        } else {
+            cands[cu].state = .Rejected
+        }
+    }
+}
+
+/// Emit closing `lifetime.end` marks for `target` at `cand`'s defining-block end or across its
+/// single-edge `Branch` / `Switch` arms (using [[BlockLifetimeEnd]] for empty non-exiting arms).
+priv fn push_sret_ends(f: BirFunction, lf: LifetimeFacts, cand: SretCand, target: LifetimeTarget, bytes: u64, mut marks: Vec<LifetimeMark>, mut block_ends: Vec<BlockLifetimeEnd>) {
+    if cand.state is .DefOnly {
+        marks.push(LifetimeMark { inst: cand.def_last, edge: .End, target, bytes })
+        return
+    }
+    for i in 0..cand.arms.len() {
+        let a = cand.arms[i]
+        if cand.arm_last[i] != std.u64.MAX {
+            marks.push(LifetimeMark { inst: cand.arm_last[i], edge: .End, target, bytes })
+        } else if f.blocks[a].insts.len() > 0 {
+            // Runs after `dead_on_entry` and the arm's first instruction.
+            marks.push(LifetimeMark { inst: lf.start.get(a), edge: .End, target, bytes })
+        } else if !(f.blocks[a].term is .Return { .. } | .Trap { .. } | .Interrupt { .. }) {
+            // Empty arm (e.g. `None` branch of `if x is .Some(v)`): close after `dead_on_entry`.
+            block_ends.push(BlockLifetimeEnd { block: a, target, bytes })
+        }
+    }
+}
+
+/// Emit `lifetime.start`/`end` for locally initialized or direct-call `ScratchAlloca`
+/// registers ([[reg_init_ok]]) consumed strictly inside their defining block or its
+/// immediate single-edge `Branch` / `Switch` arms (including `?` and `match` unwraps
+/// of `sret` calls and `TakeSlot` / `LoadPlace` / extracted aggregates), and close any
+/// [[DeferredSlot]] copied into them. `CCall`, `CallFn`, and `InlinePlace` /
+/// `DestField`-aliased roots are excluded from register bracketing.
+priv fn push_scratch_sret_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes, lf: LifetimeFacts, blocked: buf<bool>, deferred_of: buf<u32>, deferred: Vec<DeferredSlot>, mut marks: Vec<LifetimeMark>, mut block_ends: Vec<BlockLifetimeEnd>) {
+    let f = c.f
+    let nr = homes.regs.len()
+    let nb = f.blocks.len()
+    let cand_of = std.buf.filled<u32>(nr, std.u32.MAX)
+    let cands: Vec<SretCand> = []
+    let preds_opt: Option<buf<u8>> = .None
+    let preds_done = false
+    for r in 0..nr {
+        if !(homes.regs[r] is .ScratchAlloca) { continue }
+        let dslot: Option<DeferredSlot> = if deferred_of.len() > 0 && deferred_of.get(r) != std.u32.MAX {
+            .Some(deferred[deferred_of.get(r).to_u64()])
+        } else { .None }
+        let .One { site: k_def } = lf.defs[r] else { continue }
+        let b_def = lf.blk.get(k_def)
+        let ty = f.reg_types[r]
+        let iown = f.blocks[b_def].insts[k_def - lf.start.get(b_def)].ownership
+        let bytes: u64 = if !blocked.get(r)
+            && uses_reg_cell(m, mut memo, ty) && is_aggregate_ty(m, mut memo, ty)
+            && !interior_mut(m, mut memo, ty)
+            && reg_unborrowed_no_zero(c, r) && !lf.val_escaped.get(r)
+        {
+            let sz = reg_alloca_bytes(m, mut memo, ty)
+            if sz >= LIFETIME_MIN_BYTES
+                && reg_init_ok(m, mut memo, ops[k_def], iown, ty, .Allow)
+                && !(own_def_reg(iown) is .Some(od) && od != r.to_u32())
+            { sz } else { 0 }
+        } else { 0 }
+        let emit: SretEmit = match (bytes > 0, dslot) {
+            (true, .None) => .RegOnly
+            (true, .Some(slot)) => .RegAndSlot { slot }
+            (false, .Some(slot)) => .SlotOnly { slot }
+            (false, .None) => continue
+        }
+        if !preds_done { preds_opt = block_preds(f); preds_done = true }
+        let arms: Vec<u64> = match preds_opt {
+            .Some(preds) => sret_branch_arms(c, f.blocks[b_def].term, b_def, preds)
+            .None => []
+        }
+        let arm_last = Vec.filled(arms.len(), std.u64.MAX)
+        cand_of.set(r, cands.len().to_u32())
+        cands.push(SretCand { reg: r.to_u32(), b_def, k_def, def_last: k_def, bytes, arms, arm_last, state: .DefOnly, emit })
+    }
+    if cands.len() == 0 { return }
+    let sc_reads: Vec<u32> = []
+    for b in 0..nb {
+        let bstart = lf.start.get(b)
+        let bo = c.ownership.blocks[b]
+        for r in bo.dead_on_entry {
+            if sret_active_cand(cands, cand_of, r) is .Some(cu) {
+                cands[cu].state = if sret_find_arm(cands[cu].arms, b) is .Some { .WithArms } else { .Rejected }
+            }
+        }
+        let ni = f.blocks[b].insts.len()
+        for j in 0..ni {
+            let k = bstart + j
+            let io = bo.insts[j]
+            for r in io.dead_uses {
+                if sret_active_cand(cands, cand_of, r) is .Some(cu) {
+                    sret_note_touch(mut cands[cu], b, k)
+                }
+            }
+            if io.unused_def is .Some(r) && sret_active_cand(cands, cand_of, r) is .Some(cu) {
+                if b != cands[cu].b_def || k != cands[cu].k_def { cands[cu].state = .Rejected }
+            }
+            let iown = f.blocks[b].insts[j].ownership
+            if iown is .None && ops[k] is .Call { callee, args, .. } {
+                sret_note_call_args(mut cands, mut memo, mut sc_reads, m, cand_of, callee, args, b, k)
+            } else {
+                sc_reads.clear()
+                BirIds.push_reads(ops[k], mut sc_reads)
+                for r in sc_reads {
+                    let .Some(cu) = sret_active_cand(cands, cand_of, r) else { continue }
+                    if !local_sret_use_ok(homes, ops[k], iown, r) {
+                        cands[cu].state = .Rejected
+                    } else {
+                        sret_note_touch(mut cands[cu], b, k)
+                        if iown is .None && !(cands[cu].state is .Rejected) {
+                            let end_k = sret_extract_copy_end(m, mut memo, f, ops, homes, lf, b, k)
+                            if end_k > k { sret_note_touch(mut cands[cu], b, end_k) }
+                        }
+                    }
+                }
+            }
+            if own_read_reg(iown) is .Some(r) && sret_active_cand(cands, cand_of, r) is .Some(cu) {
+                if !local_sret_own_ok(homes, iown, r) { cands[cu].state = .Rejected }
+                else { sret_note_touch(mut cands[cu], b, k) }
+            }
+        }
+        if term_read(f.blocks[b].term) is .Some(r) && sret_active_cand(cands, cand_of, r) is .Some(cu) {
+            cands[cu].state = .Rejected
+        }
+    }
+    for cand in cands {
+        let dslot: Option<DeferredSlot> = match cand.emit {
+            .RegOnly => .None
+            .SlotOnly { slot } | .RegAndSlot { slot } => .Some(slot)
+        }
+        if dslot is .Some(ds) {
+            let starget = LifetimeTarget.Slot { id: ds.slot_id }
+            marks.push(LifetimeMark { inst: ds.first_k, edge: .Start, target: starget, bytes: ds.bytes })
+            let arms_leave = !(cand.state is .WithArms) || (for a in cand.arms {
+                if lf.chains.head.get(a) == ds.chain { break false }
+            } else { true })
+            if cand.state is .Rejected || !arms_leave {
+                marks.push(LifetimeMark { inst: ds.last_k, edge: .End, target: starget, bytes: ds.bytes })
+            } else {
+                push_sret_ends(f, lf, cand, starget, ds.bytes, mut marks, mut block_ends)
+            }
+        }
+        if !(cand.state is .Rejected) && !(cand.emit is .SlotOnly { .. }) {
+            let rtarget = LifetimeTarget.Reg { id: cand.reg }
+            marks.push(LifetimeMark { inst: cand.k_def, edge: .Start, target: rtarget, bytes: cand.bytes })
+            push_sret_ends(f, lf, cand, rtarget, cand.bytes, mut marks, mut block_ends)
+        }
+    }
+}
+
+/// Drop `LIFETIME_MIN_BYTES..LIFETIME_ALWAYS_BYTES` brackets when their total
+/// per-function `Start` size is below `LIFETIME_SMALL_FRAME_BYTES`. Every
+/// `Start`, `End`, and `BlockLifetimeEnd` for one target carries the same
+/// `bytes`, so filtering by `bytes` keeps all remaining brackets balanced.
+priv fn drop_small_frame_marks(mut marks: Vec<LifetimeMark>, mut block_ends: Vec<BlockLifetimeEnd>) {
+    let small_bytes: u64 = 0
+    for mk in marks {
+        if mk.edge is .Start && mk.bytes < LIFETIME_ALWAYS_BYTES {
+            small_bytes += mk.bytes
+            if small_bytes >= LIFETIME_SMALL_FRAME_BYTES { return }
+        }
+    }
+    if small_bytes == 0 { return }
+    marks.retain { mk => mk.bytes >= LIFETIME_ALWAYS_BYTES }
+    block_ends.retain { be => be.bytes >= LIFETIME_ALWAYS_BYTES }
+}
+
+/// Mark physical allocas only (`SlotHome.Own`, single-use `ScratchAlloca` call
+/// arguments, and locally consumed `ScratchAlloca` registers). A join or a
+/// borrowed register can access a slot outside its explicit BIR uses. H2 (`DestPlace`)
+/// and H6 (`DestField`) write into their root's alloca before the consuming
+/// instruction: start at the earliest qualifying definition (local init or direct
+/// Blood call, including `sret` when `ownership_full` and not `@interior_mut`).
+priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes, lf: LifetimeFacts, mut windows: Vec<SlotWindow>) -> (Vec<LifetimeMark>, Vec<BlockLifetimeEnd>) {
     let f = c.f
     let nr = homes.regs.len()
     for w in mut windows {
@@ -175,14 +713,17 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
     for h in homes.slots {
         if h is .Join { root } { windows[root.to_u64()] = .Skip }
     }
-    let rwin = scratch_call_windows(m, mut memo, c, ops, homes, lf)
+    let own_full = ownership_full(c)
+    let sret_init = if own_full { SretInit.Allow } else { SretInit.Deny }
+    let rwin = scratch_call_windows(m, mut memo, c, ops, homes, lf, own_full)
+    let sret_blocked = std.buf.filled<bool>(nr, false)
     for r in 0..nr {
         match homes.regs[r] {
             .ScratchAlloca | .Dead | .DestSret | .DestField { .. } | .DestBuf { .. } => ()
             .BorrowedPtr { slot } => windows[slot.to_u64()] = .Skip
             .BorrowPlace { .. } => {
-                let .One { site: k } = lf.defs[r] else { return [] }
-                let .LoadPlace { place, .. } = ops[k] else { return [] }
+                let .One { site: k } = lf.defs[r] else { return ([], []) }
+                let .LoadPlace { place, .. } = ops[k] else { return ([], []) }
                 windows[place.root.to_u64()] = .Skip
             }
             .InlinePlace => {
@@ -190,6 +731,7 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
                     .Slot { id } => windows[id.to_u64()] = .Skip
                     .Reg { id } => {
                         let ru = id.to_u64()
+                        sret_blocked.set(ru, true)
                         if rwin[ru] is .Local { chain, first_ord, first_k, last_k, bytes } {
                             match lf.uses[r] {
                                 .None => ()
@@ -201,21 +743,26 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
                                         rwin[ru] = .Local { chain, first_ord, first_k, last_k: ek, bytes }
                                     }
                                 }
-                                .Many => return []
+                                .Many => rwin[ru] = .Skip
                             }
                         }
                     }
                     .Sret => ()
-                    .Invalid => return []
+                    .Invalid => return ([], [])
                 }
             }
             .DestPlace { slot, elide_def } => {
                 let s = slot.to_u64()
                 let .Local { chain, first_ord, first_k, first_is_write, last_ord, last_k } = windows[s] else { continue }
-                let .One { site: k } = lf.defs[r] else { return [] }
+                let .One { site: k } = lf.defs[r] else { return ([], []) }
                 let b = lf.blk.get(k)
                 let ord = chain_ord(lf.chains, lf.start, b, k)
-                if elide_def || !local_init_op(ops[k]) || lf.chains.head.get(b) != chain {
+                let iown = f.blocks[b].insts[k - lf.start.get(b)].ownership
+                let init_ok = (local_init_op(ops[k]) && plain_init_own(iown))
+                    || (reg_unborrowed_no_zero(c, r) && !lf.val_escaped.get(r) && !lf.move_args.get(r)
+                        && !interior_mut(m, mut memo, f.slots[s].ty)
+                        && reg_init_ok(m, mut memo, ops[k], iown, f.reg_types[r], sret_init))
+                if elide_def || !init_ok || lf.chains.head.get(b) != chain {
                     windows[s] = .Skip
                 } else if ord < first_ord {
                     windows[s] = .Local { chain, first_ord: ord, first_k: k, first_is_write, last_ord, last_k }
@@ -226,14 +773,18 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
     for r in 0..nr {
         if !(homes.regs[r] is .DestField { .. }) { continue }
         let root = lf.h6_root_reg.get(r)
-        if root == std.u32.MAX || root.to_u64() >= nr { return [] }
+        if root == std.u32.MAX || root.to_u64() >= nr { return ([], []) }
         let ru = root.to_u64()
+        sret_blocked.set(ru, true)
         let (dok, db, dk, dord): (bool, u64, u64, u64) = match lf.defs[r] {
             .One { site } => {
                 let b = lf.blk.get(site)
-                let ok = local_init_op(ops[site]) && !lf.val_escaped.get(r) && !lf.move_args.get(r)
-                    && !owns_buf(m, f.reg_types[r], mut memo)
-                    && plain_init_own(f.blocks[b].insts[site - lf.start.get(b)].ownership)
+                let own_ok = !owns_buf(m, f.reg_types[r], mut memo)
+                    || (own_full && homes.regs[ru] is .ScratchAlloca && reg_unborrowed_no_zero(c, r) && !(lf.uses[r] is .Many))
+                let iown = f.blocks[b].insts[site - lf.start.get(b)].ownership
+                let ok = reg_init_ok(m, mut memo, ops[site], iown, f.reg_types[r], sret_init)
+                    && (local_init_op(ops[site]) || reg_unborrowed_no_zero(c, r))
+                    && !lf.val_escaped.get(r) && !lf.move_args.get(r) && own_ok
                 (ok, b, site, chain_ord(lf.chains, lf.start, b, site))
             }
             _ => (false, 0, 0, 0)
@@ -258,28 +809,62 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
                     }
                 }
             }
-            .DestField { .. } => return []
+            .DestField { .. } => return ([], [])
             _ => ()
         }
     }
     let marks: Vec<LifetimeMark> = []
+    let block_ends: Vec<BlockLifetimeEnd> = []
+    let deferred: Vec<DeferredSlot> = []
+    let deferred_of: buf<u32> = std.buf.new()
     for s in 0..windows.len() {
-        let .Local { first_k, last_k, .. } = windows[s] else { continue }
+        let .Local { chain, first_k, last_ord, last_k, .. } = windows[s] else { continue }
         let slot = f.slots[s]
         if !(homes.slots[s] is .Own) || !plain_slot(c, lf.escaped, s) || !(slot.ownership is .Ordinary)
             || s >= c.ownership.slots.len() || c.ownership.slots[s].borrowed || staged_def(c, slot.id) is .Some { continue }
         // Owners can have implicit zeroing and drops at block entry or return.
         if !is_aggregate_ty(m, mut memo, slot.ty) || owns_buf(m, slot.ty, mut memo) { continue }
         let bytes = type_size_align(m, mut memo, slot.ty).size
-        if bytes == 0 { continue }
+        if bytes < LIFETIME_MIN_BYTES { continue }
+        let end_k = last_k
+        let b_last = lf.blk.get(last_k)
+        let inst_last = f.blocks[b_last].insts[last_k - lf.start.get(b_last)]
+        if whole_read(m, mut memo, c, inst_last, ops[last_k]) is .Some(rd)
+            && rd.slot == slot.id && rd.dst.to_u64() < nr
+        {
+            let du = rd.dst.to_u64()
+            if homes.regs[du] is .ScratchAlloca
+                && uses_reg_cell(m, mut memo, f.reg_types[du])
+                && lf.defs[du] is .One { site: dk } && dk == last_k
+            {
+                if rwin[du] is .Local { chain: rc, last_k: r_last, .. } {
+                    if rc == chain && chain_ord(lf.chains, lf.start, lf.blk.get(r_last), r_last) > last_ord {
+                        end_k = r_last
+                    }
+                } else if own_full {
+                    if deferred_of.len() == 0 { deferred_of = std.buf.filled<u32>(nr, std.u32.MAX) }
+                    if deferred_of.get(du) == std.u32.MAX {
+                        deferred_of.set(du, deferred.len().to_u32())
+                        deferred.push(DeferredSlot { slot_id: slot.id, chain, first_k, last_k, bytes })
+                        continue
+                    }
+                }
+            }
+        }
         marks.push(LifetimeMark { inst: first_k, edge: .Start, target: .Slot { id: slot.id }, bytes })
-        marks.push(LifetimeMark { inst: last_k, edge: .End, target: .Slot { id: slot.id }, bytes })
+        marks.push(LifetimeMark { inst: end_k, edge: .End, target: .Slot { id: slot.id }, bytes })
     }
     for r in 0..nr {
         let .Local { first_k, last_k, bytes, .. } = rwin[r] else { continue }
+        sret_blocked.set(r, true)
         marks.push(LifetimeMark { inst: first_k, edge: .Start, target: .Reg { id: r.to_u32() }, bytes })
         marks.push(LifetimeMark { inst: last_k, edge: .End, target: .Reg { id: r.to_u32() }, bytes })
     }
+    if own_full {
+        push_scratch_sret_marks(m, mut memo, c, ops, homes, lf, sret_blocked, deferred_of, deferred, mut marks, mut block_ends)
+    }
+    drop_small_frame_marks(mut marks, mut block_ends)
     marks.sort()
-    marks
+    block_ends.sort()
+    (marks, block_ends)
 }

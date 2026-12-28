@@ -116,6 +116,7 @@ priv fn binding_bytes(value: OwnedVal) -> u64 {
     match value { .Text(b) | .Blob(b) => b.len(), _ => 0 }
 }
 
+@inline
 pub fn Statement.bind(mut st: Statement, index: u32, value: OwnedVal) fails { Error } {
     let binding: Binding = match value {
         .Null => Binding.Null, .Int(x) => .Int(x), .Real(x) => .Real(x),
@@ -129,6 +130,7 @@ pub fn Statement.bind(mut st: Statement, index: u32, value: OwnedVal) fails { Er
 @derive(Copy)
 priv enum Binding { Null, Int(i64), Real(f64), Text([u8]), Blob([u8]) }
 
+@cold
 priv fn write_binding_int64_slow(mut st: Statement, slot: u32, value: i64) {
     let old = binding_bytes(st.values[slot])
     if old != 0 { st.retained -= old }
@@ -145,7 +147,7 @@ priv fn clear_owned_val(mut slot: OwnedVal) {
     if !(slot is .Null) { slot = .Null }
 }
 
-@inline
+@inline(always)
 priv fn write_binding_int64(mut st: Statement, slot: u32, value: i64) {
     if st.values[slot] is .Text | .Blob {
         write_binding_int64_slow(mut st, slot, value)
@@ -158,14 +160,15 @@ priv fn write_binding_int64(mut st: Statement, slot: u32, value: i64) {
 priv fn set_binding(mut st: Statement, index: u32, value: Binding) fails { Error } {
     live_statement(st)?
     if !(st.state is .Ready) || index == 0 || index > st.parameter_count() { fail Error.Usage }
+    let slot = index - 1
+    if value is .Int(i) { write_binding_int64(mut st, slot, i); return }
     let n = match value { .Text(b) | .Blob(b) => b.len, _ => 0u64 }
     if n > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
-    let slot = index - 1
     let bytes = st.retained - binding_bytes(st.values[slot])
     charge(mut bytes, n)?
     match value {
         .Null => st.values[slot] = .Null,
-        .Int(i) => st.values[slot] = .Int(i),
+        .Int(_) => {},
         .Real(x) => st.values[slot] = if std.f64.is_nan(x) { .Null } else { .Real(x) },
         .Text(t) => write_binding_bytes_slot(mut st.values[slot], t, true),
         .Blob(b) => write_binding_bytes_slot(mut st.values[slot], b, false),
@@ -211,7 +214,7 @@ priv fn plan_is_writer(plan: PreparedSql) -> bool {
 
 priv fn plan_allowed_while_active(plan: PreparedSql, access: ActiveAccess) -> bool {
     match plan.body {
-        .Single(_) | .Point(_) | .Select(_) | .Join(_) => true,
+        .Single | .Point | .Select | .Join | .Bound => true,
         .Schema(_) => access is .Idle,
         .Command(op) => control_allowed_while_active(op, access),
         .Data(prog) => if prog.view().body is .Select { true } else { !(access is .Writer) },
@@ -283,6 +286,16 @@ priv fn start_stmt_join(mut s: Session, mut st: Statement) needs { std.sys.Fs } 
     if plans.len() != 1 { fail Error.Corrupt }
     errdefer st.reading.clear()
     start_join(mut s, mut plans[0], st.values.view_of(), mut st.reading)?
+}
+
+priv fn start_stmt_bound(mut s: Session, mut st: Statement) needs { std.sys.Fs } fails { Error } {
+    if st.reading.len() != 0 || !(st.plan.body is .Bound) { fail Error.Corrupt }
+    let prev = std.mem.replace(mut st.plan.body, .Bound([]))
+    let .Bound(plans) = move prev else { fail Error.Corrupt }
+    defer { st.plan.body = .Bound(move plans) }
+    if plans.len() != 1 { fail Error.Corrupt }
+    errdefer st.reading.clear()
+    start_bound_select(mut s, mut plans[0], st.values.view_of(), mut st.reading)?
 }
 
 priv fn start_stmt_plan(mut s: Session, mut st: Statement) -> u32 fails { Error } {
@@ -571,6 +584,10 @@ priv fn retire_statement(mut family: Option<StatementFamily>) {
     }
 }
 
+priv fn schema_plan_writes(plan: PreparedSql) -> bool {
+    plan.body is .Schema(edit) && !(edit.view() is .NoChange)
+}
+
 priv fn rebind(mut s: Session, mut st: Statement, form: ReadForm) needs { std.sys.Fs } fails { Error } {
     let saved_clock = save_sql_clock(s.pager)
     defer restore_sql_clock(mut s.pager, saved_clock)
@@ -600,7 +617,8 @@ priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, skip
             let root = start_stmt_plan(mut s, mut st)?
             plan_rules(mut s, root)?
         }
-        .Join(_) => start_stmt_join(mut s, mut st)?,
+        .Join => start_stmt_join(mut s, mut st)?,
+        .Bound => start_stmt_bound(mut s, mut st)?,
         .Schema(edit) => { run_schema_edit(mut s, edit.view())?; return .Done }
         .Command(op) => {
             if op is .Pragma(.SetTrustedSchema(_)) {
@@ -717,9 +735,11 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
         // A prepared write outside a transaction takes the write lock before
         // refreshing and recompiling, so a schema change that won the wait is
         // observed and the plan is rebound against it.
+        let optional_schema = st.plan.body is .Schema && ddl_is_optional(st.plan.source)
         if !in_transaction(s.pager) {
-            let eager_rb = st.plan.writes || (st.plan.body is .Command(op) && control_needs_exclusive_start(op))
-            if st.plan.writes && s.pager.lease.access is .SharedWriter {
+            let eager_rb = (st.plan.writes && !optional_schema) ||
+                (st.plan.body is .Command(op) && control_needs_exclusive_start(op))
+            if st.plan.writes && !optional_schema && s.pager.lease.access is .SharedWriter {
                 acquire_wal_write_lock(mut s.pager)?
                 pre_locked = true
             } else if eager_rb && is_rollback_dynamic(s.pager) && writer_access(s.pager.lease.access) && s.pager.files.main is .Some {
@@ -740,6 +760,39 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
             rebind(mut s, mut st, form)?
             skip_fast_dml = false
             if st.plan.uses_clock { s.pager.real_clock = saved_real_clock }
+        }
+        if !in_transaction(s.pager) && !pre_locked && optional_schema &&
+            schema_plan_writes(st.plan) {
+            let wal = s.pager.lease.access is .SharedWriter
+            let rb = !wal && is_rollback_dynamic(s.pager) &&
+                writer_access(s.pager.lease.access) && s.pager.files.main is .Some
+            if wal || rb {
+                // Drop the read lock before waiting on a write lock to avoid
+                // WAL READ_LOCK -> WRITE_LOCK inversion against checkpoints and
+                // rollback .Shared -> .Exclusive upgrades.
+                release_read_lock(mut s.pager)
+                if s.pager.phase is .Poisoned { fail Error.Io }
+            }
+            if wal {
+                if !(s.pager.lease.scope is .PrivateVolume) &&
+                    !try_wal_write_lock(mut s.pager)? {
+                    verify_writer_names(s.pager)?
+                }
+                acquire_wal_write_lock(mut s.pager)?
+                pre_locked = true
+            } else if rb {
+                ensure_rollback_write_in(mut s, maps)?
+                pre_locked = true
+            }
+            if pre_locked {
+                ensure_fresh_session_in(mut s, maps)?
+                if st.plan.stamp != schema_stamp(s) {
+                    let form = if s.pager.fast_paths { ReadForm.Compact } else { ReadForm.Framed }
+                    rebind(mut s, mut st, form)?
+                    skip_fast_dml = false
+                    if st.plan.uses_clock { s.pager.real_clock = saved_real_clock }
+                }
+            }
         }
         fresh_catalog(mut s)?
         if !(st.plan.body is .Command) && !st.plan.writes { fts_flush(mut s)? }
@@ -779,7 +832,21 @@ pub fn Statement.step(mut st: Statement, mut db: Database) -> StepResult needs {
 
 @inline
 priv fn step_statement(mut st: Statement, mut db: Database) -> StepResult needs { std.sys.Fs } fails { Error } {
-    if !statement_owner(st, db) { clear_pager_err(mut db.session.pager); fail Error.Usage }
+    // `db` is a live linear value, so `retire_family` has not run; `leased_owner`
+    // matches `statement_owner` without the atomic `family_tag` acquire load.
+    if !leased_owner(st, db) { clear_pager_err(mut db.session.pager); fail Error.Usage }
+    if db.session.pager.fast_paths {
+        if st.rb_len != 0 && try_pop_range_buf_db(db, mut st) {
+            clear_pager_err(mut db.session.pager)
+            return .Row
+        }
+        match try_step_owned_fast(mut db, mut st) {
+            .RangeRow | .Row => return .Row,
+            .Done(_) => return .Done,
+            .Failed(e) => fail e,
+            .Slow { skip_fast_dml } => return step_owned_in(mut st, mut db, skip_fast_dml)?,
+        }
+    }
     step_owned(mut st, mut db)?
 }
 
@@ -892,8 +959,9 @@ pub fn Statement.reset(mut st: Statement, mut db: Database) needs { std.sys.Fs }
 
 @inline
 priv fn reset_statement(mut st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
-    if !statement_owner(st, db) { clear_pager_err(mut db.session.pager); fail Error.Usage }
+    if !leased_owner(st, db) { clear_pager_err(mut db.session.pager); fail Error.Usage }
     if st.state is .Done && !(db.session.pager.phase is .Poisoned) { clear_pager_err(mut db.session.pager); st.clock = .None; st.eager_done = false; st.state = .Ready; return }
+    if reset_row_inline_db(mut db, mut st) { clear_pager_err(mut db.session.pager); return }
     reset_on_owner(mut st, mut db)?
 }
 

@@ -57,7 +57,7 @@ With no `FILE`, or when `FILE` is `-`, standard input is read.
 | `-T`, `--temporary-directory=DIR` | Directory for temporaries, not `TMPDIR` or `/tmp` |
 | `-u`, `--unique` | Output only the first of each equal run |
 | `-z`, `--zero-terminated` | NUL line delimiter, not newline |
-| `--parallel=N` | Request up to `N` workers (automatic: at most 8, explicit: at most 32) |
+| `--parallel=N` | Request up to `N` workers (bounded by task pool width, up to 64) |
 | `--batch-size=N` | Merge at most `N` inputs at once |
 | `--help` / `--version` | Help and version |
 
@@ -82,8 +82,15 @@ A key with no local modifier inherits every global ordering flag; a key with any
   occurrence even when equal records arrive through different runs. Workers gather output
   in bounded tiles. One writer drains those tiles in key order.
 - **Spill before the index gets too large.** The run budget accounts for data and metadata.
-  Without `-S` the working window is capped at 512 MiB. An explicit `-S` uses GNU's larger
-  per-line allowance and the same window ceiling. The setting is a buffer target, not an
+  Both default runs and explicit `-S` charge the two 16-byte index planes (32 bytes per
+  line). Without `-S` the working window stays capped at 512 MiB, shrinking to half of
+  host-reported available RAM (a quarter when only total RAM is reported) down to 8 MiB on
+  low-memory hosts once worst-case charged work exceeds 8 MiB; Linux cgroup limits are not
+  yet read. An explicit `-S` is honored up to three quarters of host-reported RAM (with an
+  8 MiB cap floor) and at most 4 GiB minus 64 KiB so offsets stay in 32 bits; when host RAM
+  is unknown, default uses 512 MiB and `-S` uses the 4 GiB minus 64 KiB ceiling. Buffered
+  streaming runs round the RAM cap down to a power of two (at most 2 GiB) so buffer
+  doubling stays within it. The setting is a buffer target, not an
   RSS limit: runtime, I/O buffers and unusually long records also need space. A record
   larger than the window can pass through as its own run. With the default budget a
   read-only map can also hold one oversized record and its neighbors: the other data

@@ -45,17 +45,26 @@ priv fn hc_retire_dir_in(root: std.os.DirFd, name: str) -> Option<str> needs { s
 
 /// Best-effort rollback of a retired `k2-std` directory back to `name` when a post-rename check
 /// or recursive removal fails, skipping the rename if `name` was already recreated concurrently.
-priv fn hc_restore_retired_posix(root: std.os.DirFd, trash_name: str, name: str) needs { std.os.Libc } {
+priv fn restore_retired_posix_to(
+    src_dir: std.os.DirFd,
+    trash_name: str,
+    dst_dir: std.os.DirFd,
+    name: str,
+) needs { std.os.Libc } {
     let dst = std.bytes.of_str(name)
     let dst_code: i32 = try {
-        let _ = root.fstatat_bytes(dst.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+        let _ = dst_dir.fstatat_bytes(dst.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
         0i32
     } catch {
         std.os.Errno { code } => code
     }
     if dst_code != std.os.ENOENT { return }
     let src = std.bytes.of_str(trash_name)
-    let _ = try std.os.DirFd.rename_at_bytes(root, src.view_of(), root, dst.view_of())
+    std.os.DirFd.rename_at_bytes(src_dir, src.view_of(), dst_dir, dst.view_of()) ?? ()
+}
+
+priv fn hc_restore_retired_posix(root: std.os.DirFd, trash_name: str, name: str) needs { std.os.Libc } {
+    restore_retired_posix_to(root, trash_name, root, name)
 }
 
 /// Best-effort rollback on Windows when post-rename identity confirmation fails (before any
@@ -124,7 +133,12 @@ priv fn hc_stat_matches_dir_win(root: std.os.DirFd, name: str, id: std.sys.FileI
     }
 }
 
-priv fn hc_lock_existing_dir(root: std.os.DirFd, name: str, check_k2_locks: bool, mut held: Vec<HcLockedFile>) -> bool needs { std.os.Libc } {
+priv fn hc_lock_existing_dir(
+    root: std.os.DirFd,
+    name: str,
+    check_k2_locks: bool,
+    mut held: Vec<HcLockedFile>,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
     let dir = try { root.open_dir_at_nofollow(name)? } catch { std.os.Errno { .. } => return false }
     defer std.os.DirFd.close_quiet(move dir)
     let st = try { dir.borrow().fstat()? } catch { std.os.Errno { .. } => return false }
@@ -160,7 +174,7 @@ priv fn hc_prepare_k2_std(
     name: str,
     restore_on_fail: bool,
     mut held: Vec<HcLockedFile>,
-) -> Option<str> needs { std.os.Libc } {
+) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
     let dir = try { root.open_dir_at_nofollow(name)? } catch { std.os.Errno { .. } => return Option<str>.None }
     let st = try { Option<std.sys.CStat>.Some(dir.borrow().fstat()?) } catch {
         std.os.Errno { .. } => Option<std.sys.CStat>.None
@@ -255,7 +269,11 @@ priv fn hc_remove_prepared_dir(root: std.os.DirFd, name: str, target: str, resto
     true
 }
 
-priv fn hc_remove_k2_std(root: std.os.DirFd, name: str, restore_on_fail: bool) -> bool needs { std.os.Libc } {
+priv fn hc_remove_k2_std(
+    root: std.os.DirFd,
+    name: str,
+    restore_on_fail: bool,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
     let held: Vec<HcLockedFile> = []
     defer hc_close_locked_files(mut held)
     let .Some(target) = hc_prepare_k2_std(root, name, restore_on_fail, mut held) else { return false }
@@ -323,67 +341,89 @@ priv fn hc_remove_pkg_tree(root: std.os.DirFd, name: str) -> bool needs { std.os
     hc_remove_prepared_dir(root, name, target, false)
 }
 
+/// Acquire a non-blocking exclusive advisory lock on an already-opened POSIX directory descriptor
+/// via [[hc_fs_lock]] (no lock file on disk), confirming `root/<name>` still names `(dev, ino)`
+/// while keeping the descriptor open against inode reuse.
+priv fn hc_lock_dir_inode_nb(
+    root: std.os.DirFd, name: str, move dir: std.os.DirFd, dev: u64, ino: u64,
+) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Fs } {
+    let lock_fd = std.os.from_raw(std.os.DirFd.into_raw(move dir))
+    if (try hc_fs_lock(lock_fd, .ExclusiveNonBlocking)).is_err() {
+        std.os.close_quiet(move lock_fd)
+        return .None
+    }
+    if !hc_stat_matches_dir(root, name, dev, ino) {
+        unlock_and_close_raw(std.os.into_raw(move lock_fd))
+        return .None
+    }
+    .Some(move lock_fd)
+}
+
+/// Lock an already-opened POSIX `v1/run/<key>` directory descriptor via [[hc_lock_dir_inode_nb]]
+/// and retire `root/<name>` to a sibling `.prune-trash-*` directory with post-rename `(dev, ino)`
+/// confirmation. Returns the locked descriptor and trash leaf; the caller finishes publishing or
+/// removing before calling [[unlock_and_close_raw]].
+priv fn hc_retire_locked_run_dir(
+    root: std.os.DirFd, name: str, move dir: std.os.DirFd, dev: u64, ino: u64,
+) -> Option<(std.os.Fd, str)> needs { std.os.Libc, std.sys.Fs } {
+    let .Some(lock_fd) = hc_lock_dir_inode_nb(root, name, move dir, dev, ino) else { return .None }
+    let .Some(trash) = hc_retire_dir_in(root, name) else {
+        unlock_and_close_raw(std.os.into_raw(move lock_fd))
+        return .None
+    }
+    if !hc_stat_matches_dir(root, trash, dev, ino) {
+        hc_restore_retired_posix(root, trash, name)
+        unlock_and_close_raw(std.os.into_raw(move lock_fd))
+        return .None
+    }
+    .Some((move lock_fd, trash))
+}
+
+priv fn hc_open_owned_run_dir(
+    root: std.os.DirFd, name: str,
+) -> Option<(std.os.DirFd, u64, u64)> needs { std.os.Libc } {
+    let .Ok(dir) = (try root.open_dir_at_nofollow(name)) else { return .None }
+    let .Ok(st) = (try hc_dir_fd_stat_owned_by(dir, blood.drive_core.dir_cache_euid())) else {
+        std.os.DirFd.close_quiet(move dir)
+        return .None
+    }
+    .Some((move dir, std.sys.stat_dev(st), std.sys.stat_ino(st)))
+}
+
+/// Remove one `v1/run/<key>` entry, sharing the POSIX directory-inode lock with
+/// [[run_replace_invalid_dsym_entry]] so explicit pruning cannot retire a stale directory out from
+/// under an active `.dSYM` repair.
+priv fn hc_remove_run_cache_dir(root: std.os.DirFd, name: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if std.os.target() is .Windows | .Wasm { return hc_remove_pkg_tree(root, name) }
+    let .Some((dir, dev, ino)) = hc_open_owned_run_dir(root, name) else { return false }
+    let .Some((lock_fd, trash)) = hc_retire_locked_run_dir(root, name, move dir, dev, ino) else { return false }
+    defer unlock_and_close_raw(std.os.into_raw(move lock_fd))
+    hc_remove_prepared_dir(root, name, trash, false)
+}
+
 /// Opens `lock_name` under `root` (never unlinking it, so blocking `flock` waiters are
 /// not raced), verifies it is an `euid`-owned regular file with a stable full identity across
 /// the open descriptor and the path, and acquires a non-blocking exclusive `flock` on it.
 /// Returns `None` without creating a stray lock on WASM, and closes `lock_fd` on every
 /// failure path.
-priv fn hc_acquire_sibling_lock_nb(root: std.os.DirFd, lock_name: str) -> Option<std.os.Fd> needs { std.os.Libc } {
-    if std.os.target() is .Wasm { return Option<std.os.Fd>.None }
-    let lock_raw = std.bytes.of_str(lock_name)
-    let lock_fd = try { hc_open_lock_file(root.raw_fd(), lock_raw.view_of())? } catch {
-        std.os.Errno { .. } => return Option<std.os.Fd>.None
+priv fn hc_acquire_sibling_lock_nb(
+    root: std.os.DirFd,
+    lock_name: str,
+) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Fs } {
+    match acquire_dir_lock(root, lock_name, .ReadWriteCreate, .OwnerOnly, .ExclusiveNonBlocking) {
+        .Acquired(fd) => Option<std.os.Fd>.Some(move fd)
+        .Busy | .Missing | .Unavailable => Option<std.os.Fd>.None
     }
-    let lst_opt = try { Option<std.sys.CStat>.Some(lock_fd.borrow().fstat()?) } catch {
-        std.os.Errno { .. } => Option<std.sys.CStat>.None
-    }
-    let .Some(lst) = lst_opt else {
-        std.os.close_quiet(move lock_fd)
-        return Option<std.os.Fd>.None
-    }
-    if !(std.sys.stat_meta(lst).kind is std.sys.FileKind.File) || !hc_owned_by_euid(lst) {
-        std.os.close_quiet(move lock_fd)
-        return Option<std.os.Fd>.None
-    }
-    let .Some(lid) = hc_dir_id_from_stat(lst) else {
-        std.os.close_quiet(move lock_fd)
-        return Option<std.os.Fd>.None
-    }
-    let locked: bool = try { std.os.flock(lock_fd, std.os.FlockMode.ExclusiveNonBlocking)?; true } catch {
-        std.os.Errno { .. } => false
-    }
-    if !locked {
-        std.os.close_quiet(move lock_fd)
-        return Option<std.os.Fd>.None
-    }
-    let pst = try {
-        Option<std.sys.CStat>.Some(root.fstatat_bytes(lock_raw.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?)
-    } catch {
-        std.os.Errno { .. } => Option<std.sys.CStat>.None
-    }
-    let .Some(ps) = pst else {
-        std.os.close_quiet(move lock_fd)
-        return Option<std.os.Fd>.None
-    }
-    if !(std.sys.stat_meta(ps).kind is std.sys.FileKind.File) {
-        std.os.close_quiet(move lock_fd)
-        return Option<std.os.Fd>.None
-    }
-    let .Some(fid) = hc_dir_id_from_stat(ps) else {
-        std.os.close_quiet(move lock_fd)
-        return Option<std.os.Fd>.None
-    }
-    if !hc_win_file_id_eq(fid, lid) {
-        std.os.close_quiet(move lock_fd)
-        return Option<std.os.Fd>.None
-    }
-    Option<std.os.Fd>.Some(move lock_fd)
 }
 
 /// Removes one owned directory `name` while holding a non-blocking exclusive `flock` on its
 /// sibling `lock_name` file (never unlinked, so blocking `flock` waiters are not raced).
 /// Refuses symlinks, non-regular locks, and locked directories cleanly.
-priv fn hc_remove_locked_dir(root: std.os.DirFd, name: str, lock_name: str) -> bool needs { std.os.Libc } {
+priv fn hc_remove_locked_dir(
+    root: std.os.DirFd,
+    name: str,
+    lock_name: str,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
     let pre = try { root.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => return false }
     if !(std.sys.stat_meta(pre).kind is std.sys.FileKind.Dir) || !hc_owned_by_euid(pre) { return false }
     let .Some(lock_fd) = hc_acquire_sibling_lock_nb(root, lock_name) else { return false }
@@ -396,7 +436,7 @@ priv fn hc_remove_locked_dir(root: std.os.DirFd, name: str, lock_name: str) -> b
 /// exclusive `flock` on its sibling `<64hex>.lock` (matching `pkg_git_lock_acquire`). Refuses
 /// symlinks, non-regular locks, and locked mirrors cleanly. Never unlinks `<64hex>.lock`
 /// because `pkg_git_lock_acquire` blocks on `flock` without an inode-recheck loop.
-priv fn hc_remove_pkg_git(root: std.os.DirFd, name: str) -> bool needs { std.os.Libc } {
+priv fn hc_remove_pkg_git(root: std.os.DirFd, name: str) -> bool needs { std.os.Libc, std.sys.Fs } {
     if !host_cache_pkg_git_entry_ok(name) { return false }
     hc_remove_locked_dir(root, name, "${name[0u64..64u64]}.lock")
 }
@@ -405,12 +445,67 @@ priv fn hc_remove_pkg_git(root: std.os.DirFd, name: str) -> bool needs { std.os.
 /// holding a non-blocking exclusive `flock` on its sibling `<name>.lock`, which stays on
 /// disk: one sibling `<name>.lock` per partition form (`<16hex>.lock` for `<16hex>`,
 /// `<16hex>-tlsdesc.lock` for `<16hex>-tlsdesc`).
-priv fn hc_remove_thinlto_partition(root: std.os.DirFd, name: str) -> bool needs { std.os.Libc } {
+priv fn hc_remove_thinlto_partition(
+    root: std.os.DirFd,
+    name: str,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
     if !host_cache_thinlto_entry_ok(name) { return false }
     hc_remove_locked_dir(root, name, "${name}.lock")
 }
 
-priv fn hc_remove_retired_dir(root: std.os.DirFd, name: str, check_k2_locks: bool) needs { std.os.Libc } {
+priv fn remove_owned_file(root: std.os.DirFd, name: str) -> bool needs { std.os.Libc } {
+    let st = try { root.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => return false }
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) || !hc_owned_by_euid(st) { return false }
+    try { root.unlink_at(name, 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Unlinks one owned regular file while holding a non-blocking exclusive `flock` on sibling
+/// `lock_name` (kept on disk). Pre-checks `name` so absent or non-file entries create no lock.
+priv fn remove_locked_file(
+    root: std.os.DirFd,
+    name: str,
+    lock_name: str,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let pre = try { root.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => return false }
+    if !(std.sys.stat_meta(pre).kind is std.sys.FileKind.File) || !hc_owned_by_euid(pre) { return false }
+    let .Some(lock_fd) = hc_acquire_sibling_lock_nb(root, lock_name) else { return false }
+    defer std.os.close_quiet(move lock_fd)
+    remove_owned_file(root, name)
+}
+
+/// Pre-checks that `name` is an owned directory and acquires non-blocking exclusive `flock`s on
+/// both sibling `<64hex>.lock` (provisioning) and `<64hex>.jobs.lock` (worker dispatch).
+priv fn acquire_dev_provider_locks_nb(
+    root: std.os.DirFd,
+    name: str,
+) -> Option<(std.os.Fd, std.os.Fd)> needs { std.os.Libc, std.sys.Fs } {
+    if !host_cache_pkgs_entry_ok(name) { return .None }
+    let pre = try { root.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => return .None }
+    if !(std.sys.stat_meta(pre).kind is std.sys.FileKind.Dir) || !hc_owned_by_euid(pre) { return .None }
+    let .Some(prov_lock) = hc_acquire_sibling_lock_nb(root, "${name}${blood.dev_arm64.PROVIDER_LOCK_SUFFIX}") else { return .None }
+    let .Some(jobs_lock) = hc_acquire_sibling_lock_nb(root, "${name}${blood.dev_arm64.PROVIDER_JOBS_LOCK_SUFFIX}") else {
+        std.os.close_quiet(move prov_lock)
+        return .None
+    }
+    .Some((move prov_lock, move jobs_lock))
+}
+
+/// Removes one `dev-provider/<64hex>` directory while holding both sibling provider locks.
+priv fn remove_dev_provider_dir(
+    root: std.os.DirFd,
+    name: str,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let .Some((prov_lock, jobs_lock)) = acquire_dev_provider_locks_nb(root, name) else { return false }
+    defer std.os.close_quiet(move prov_lock)
+    defer std.os.close_quiet(move jobs_lock)
+    hc_remove_pkg_tree(root, name)
+}
+
+priv fn hc_remove_retired_dir(
+    root: std.os.DirFd,
+    name: str,
+    check_k2_locks: bool,
+) needs { std.os.Libc, std.sys.Fs } {
     if std.os.target() is .Wasm { return }
     let held: Vec<HcLockedFile> = []
     defer hc_close_locked_files(mut held)
@@ -428,7 +523,7 @@ priv fn hc_remove_retired_dir(root: std.os.DirFd, name: str, check_k2_locks: boo
 /// Removes one entry already classified by `hc_classify_entry_name` under the pinned `root`
 /// descriptor, avoiding per-entry root re-opens and redundant `k2-std` digest re-parsing.
 /// `restore_k2_on_fail` must be `false` when the root allows or aliases `pkgs` (including an
-/// excluded `BLOOD_PKG_CACHE` override or matching physical directory identity) or `thinlto`
+/// excluded package cache root or matching physical directory identity) or `thinlto`
 /// (including an excluded `<BLOOD_OBJ_CACHE>/thinlto` override or matching physical identity) so a
 /// 64-hex entry retires aside on Windows and is never renamed back under its live name if removal
 /// fails partway. `lock_thinlto_if_match` must be `true` when the root allows or overlaps
@@ -441,17 +536,24 @@ priv fn hc_remove_item_in(
     kind: HostCacheEntryKind,
     restore_k2_on_fail: bool,
     lock_thinlto_if_match: bool,
-) -> bool needs { std.os.Libc } {
+) -> bool needs { std.os.Libc, std.sys.Fs } {
     match kind {
-        HostCacheEntryKind.Objs
-        | HostCacheEntryKind.K2ObjsMeta
-        | HostCacheEntryKind.ObjReceipts
-        | HostCacheEntryKind.Presentations => {
-            let st = try { root.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => return false }
-            if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) || !hc_owned_by_euid(st) { return false }
-            try { root.unlink_at(name, 0)?; true } catch { std.os.Errno { .. } => false }
+        .Objs
+        | .K2ObjsMeta
+        | .ObjReceipts
+        | .Presentations
+        | .Finished
+        | .DevProviderObjs
+        | .BinId
+        | .ToolchainPgo
+        | .ToolchainK2Cc
+        | .ToolchainDerived => remove_owned_file(root, name)
+        .DevX64Provider => remove_locked_file(root, name, blood.dev_x64.PROVIDER_LOCK_LEAF)
+        .DevStreams => {
+            if !dev_stream_entry_ok(name) { return false }
+            remove_locked_file(root, name, "${name[0u64..64u64]}${blood.emit.DEV_STREAM_LOCK_SUFFIX}")
         }
-        HostCacheEntryKind.K2Std => {
+        .K2Std => {
             if lock_thinlto_if_match && host_cache_thinlto_entry_ok(name) {
                 let pre = try { root.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => return false }
                 if !(std.sys.stat_meta(pre).kind is std.sys.FileKind.Dir) || !hc_owned_by_euid(pre) { return false }
@@ -462,9 +564,11 @@ priv fn hc_remove_item_in(
                 hc_remove_k2_std(root, name, restore_k2_on_fail)
             }
         }
-        HostCacheEntryKind.Pkgs => hc_remove_pkg_tree(root, name)
-        HostCacheEntryKind.PkgGit => hc_remove_pkg_git(root, name)
-        HostCacheEntryKind.ThinLto => hc_remove_thinlto_partition(root, name)
+        .DevProvider => remove_dev_provider_dir(root, name)
+        .RunCache => hc_remove_run_cache_dir(root, name)
+        .Pkgs | .StaleTmp => hc_remove_pkg_tree(root, name)
+        .PkgGit => hc_remove_pkg_git(root, name)
+        .ThinLto => hc_remove_thinlto_partition(root, name)
     }
 }
 
@@ -554,7 +658,8 @@ priv fn hc_dir_id_from_raw(raw: i32) -> Option<std.sys.FileId> needs { std.os.Li
 }
 
 /// Opens `path` read-only with `O_DIRECTORY` (never creating it and ignoring errors) to read its
-/// physical directory identity for overlap detection against an excluded `BLOOD_PKG_CACHE` or `thinlto` root.
+/// physical directory identity for overlap detection against an excluded 64-hex cache root
+/// (package cache, `dev-provider`, or `v1/run`) or `<BLOOD_OBJ_CACHE>/thinlto` child.
 priv fn hc_probe_dir_id(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
     if path == "" || hc_has_nul(path) { return Option<std.sys.FileId>.None }
     let dir = try { std.os.DirFd.open_dir(path)? } catch {
@@ -630,6 +735,18 @@ priv fn hc_merge_physical_roots(
                 specs[j].allow_obj_receipts = specs[j].allow_obj_receipts || specs[i].allow_obj_receipts
                 specs[j].allow_thinlto = specs[j].allow_thinlto || specs[i].allow_thinlto
                 specs[j].allow_presentations = specs[j].allow_presentations || specs[i].allow_presentations
+                specs[j].allow_finished = specs[j].allow_finished || specs[i].allow_finished
+                specs[j].allow_dev_provider = specs[j].allow_dev_provider || specs[i].allow_dev_provider
+                specs[j].allow_dev_provider_objs = specs[j].allow_dev_provider_objs || specs[i].allow_dev_provider_objs
+                specs[j].allow_dev_x64_provider = specs[j].allow_dev_x64_provider || specs[i].allow_dev_x64_provider
+                specs[j].allow_dev_streams = specs[j].allow_dev_streams || specs[i].allow_dev_streams
+                specs[j].allow_run = specs[j].allow_run || specs[i].allow_run
+                specs[j].allow_bin_id = specs[j].allow_bin_id || specs[i].allow_bin_id
+                specs[j].allow_stale_tmp = specs[j].allow_stale_tmp || specs[i].allow_stale_tmp
+                specs[j].allow_toolchain_pgo = specs[j].allow_toolchain_pgo || specs[i].allow_toolchain_pgo
+                specs[j].allow_toolchain_k2_cc = specs[j].allow_toolchain_k2_cc || specs[i].allow_toolchain_k2_cc
+                specs[j].allow_toolchain_derived = specs[j].allow_toolchain_derived || specs[i].allow_toolchain_derived
+                specs[j].objs_lease = merge_objs_lease_role(specs[j].objs_lease, specs[i].objs_lease)
                 ov_pkgs[j] = ov_pkgs[j] || ov_pkgs[i]
                 ov_thinlto[j] = ov_thinlto[j] || ov_thinlto[i]
                 ov_k2[j] = ov_k2[j] || ov_k2[i]
@@ -641,10 +758,12 @@ priv fn hc_merge_physical_roots(
 }
 
 priv fn hc_allow_trash_for_target(os: std.os.Os, spec: HostCacheRoot, overlaps_pkgs: bool, overlaps_thinlto: bool) -> bool {
+    let retiring = spec.allow_pkgs || spec.allow_pkg_git || spec.allow_thinlto
+        || spec.allow_dev_provider || spec.allow_run || spec.allow_stale_tmp
     if os is .Linux | .MacOs {
-        spec.allow_k2_std || spec.allow_pkgs || spec.allow_pkg_git || spec.allow_thinlto
+        retiring || spec.allow_k2_std
     } else if os is .Windows {
-        spec.allow_pkgs || (spec.allow_k2_std && (overlaps_pkgs || overlaps_thinlto)) || spec.allow_pkg_git || spec.allow_thinlto
+        retiring || (spec.allow_k2_std && (overlaps_pkgs || overlaps_thinlto))
     } else {
         false
     }
@@ -668,11 +787,19 @@ priv fn hc_is_excluded_dir_stat(st: std.sys.CStat, ancestor_guard: view HcAncest
 
 priv fn hc_kind_is_recursive_dir(kind: HostCacheEntryKind) -> bool {
     match kind {
-        HostCacheEntryKind.K2Std | HostCacheEntryKind.Pkgs | HostCacheEntryKind.PkgGit | HostCacheEntryKind.ThinLto => true,
-        HostCacheEntryKind.Objs
-        | HostCacheEntryKind.K2ObjsMeta
-        | HostCacheEntryKind.ObjReceipts
-        | HostCacheEntryKind.Presentations => false,
+        .K2Std | .DevProvider | .RunCache | .StaleTmp | .Pkgs | .PkgGit | .ThinLto => true
+        .Objs
+        | .K2ObjsMeta
+        | .ObjReceipts
+        | .DevProviderObjs
+        | .DevX64Provider
+        | .DevStreams
+        | .Presentations
+        | .Finished
+        | .BinId
+        | .ToolchainPgo
+        | .ToolchainK2Cc
+        | .ToolchainDerived => false
     }
 }
 
@@ -689,13 +816,14 @@ priv fn hc_scan_root(
     mut report: HostCachePruneReport,
     mut items: Vec<HostCacheItem>,
     mut trash: Vec<HcTrashItem>,
-) needs { std.os.Libc } fails { HostCacheError } {
+) -> u64 needs { std.os.Libc } fails { HostCacheError } {
     let entries = try { root.list_dir()? } catch {
         std.os.Errno { code } => {
-            if code == std.os.ENOENT { return }
+            if code == std.os.ENOENT { return 0u64 }
             fail hc_root_errno(spec.path, code)
         }
     }
+    let leased_bytes: u64 = 0u64
     let allow_trash = hc_allow_trash_for_target(std.os.target(), spec, overlaps_pkgs, overlaps_thinlto)
     for e in entries {
         if e.name == "." || e.name == ".." { continue }
@@ -714,29 +842,38 @@ priv fn hc_scan_root(
         let is_file = meta.kind is std.sys.FileKind.File
         if !is_dir && !is_file { continue }
         let .Some(kind) = hc_classify_entry_name_kind(spec, e.name, is_dir) else { continue }
-        if hc_kind_is_recursive_dir(kind) && hc_is_excluded_dir_stat(st, ancestor_guard) { continue }
-        let measured: Option<(u64, i64)> = match kind {
-            HostCacheEntryKind.Objs
-            | HostCacheEntryKind.K2ObjsMeta
-            | HostCacheEntryKind.ObjReceipts
-            | HostCacheEntryKind.Presentations => {
-                if !hc_owned_by_euid(st) { Option<(u64, i64)>.None }
-                else { Option<(u64, i64)>.Some((meta.len, hc_last_used_ns(st))) }
-            }
-            HostCacheEntryKind.K2Std | HostCacheEntryKind.Pkgs | HostCacheEntryKind.PkgGit | HostCacheEntryKind.ThinLto => {
-                if !hc_owned_by_euid(st) { Option<(u64, i64)>.None }
-                // Use dir mtime so scanning (readdir) does not refresh dir atime under relatime.
-                else { Option<(u64, i64)>.Some(hc_measure_dir(root, e.name, hc_mtime_ns(st), 0u64)) }
-            }
+        // When a 64-hex dir root (`k2-std`, `v1/run`, `dev-provider`) overlaps an excluded package
+        // cache root (`!spec.allow_pkgs`, as under `.Auto`), skip 64-hex entries matching sealed
+        // package-tree grammar before counting or selecting candidates.
+        if (kind is .K2Std | .RunCache | .DevProvider) && overlaps_pkgs && !spec.allow_pkgs && host_cache_pkgs_entry_ok(e.name) { continue }
+        let recursive = hc_kind_is_recursive_dir(kind)
+        if recursive && hc_is_excluded_dir_stat(st, ancestor_guard) { continue }
+        if !hc_owned_by_euid(st) { continue }
+        let (size, last_ns) = if recursive {
+            // Use dir mtime so scanning (readdir) does not refresh dir atime under relatime.
+            let m = hc_mtime_ns(st)
+            // `rename` into `v1/tmp/stale-*` keeps the directory's old mtime; include ctime so a
+            // freshly retired slot still honors the grace window.
+            let base_ns = if kind is .StaleTmp {
+                let ct = std.sys.stat_ctime(st)
+                let c = hc_timespec_ns_clamped(ct.sec, ct.nsec)
+                if c > m { c } else { m }
+            } else { m }
+            hc_measure_dir(root, e.name, base_ns, 0u64)
+        } else {
+            (meta.len, hc_last_used_ns(st))
         }
-        let .Some((size, last_ns)) = measured else { continue }
         report.total_before = hc_sat_add_u64(report.total_before, size)
+        if item_needs_objs_lease(spec, kind, e.name) {
+            leased_bytes = hc_sat_add_u64(leased_bytes, size)
+        }
         report.scanned_entries = report.scanned_entries + 1u64
         let eligible = if grace_ns <= 0i64 { true } else { last_ns <= cutoff && last_ns < std.i64.MAX }
         if eligible {
             items.push(HostCacheItem { root_idx: ri, name: e.name.clone(), kind, size, last_ns })
         }
     }
+    leased_bytes
 }
 
 priv fn hc_scan_root_raw(
@@ -752,7 +889,7 @@ priv fn hc_scan_root_raw(
     mut report: HostCachePruneReport,
     mut items: Vec<HostCacheItem>,
     mut trash: Vec<HcTrashItem>,
-) needs { std.os.Libc } fails { HostCacheError } {
+) -> u64 needs { std.os.Libc } fails { HostCacheError } {
     let root = std.os.DirFd.from_raw(raw)
     defer { let _: i32 = std.os.DirFd.into_raw(move root) }
     hc_scan_root(spec, ri, root, overlaps_pkgs, overlaps_thinlto, overlaps_k2, grace_ns, cutoff, ancestor_guard, mut report, mut items, mut trash)?
@@ -764,14 +901,16 @@ priv fn hc_prune_roots_unlocked(
     ldir_raw: i32,
     overlaps_pkgs: view Vec<bool>,
     overlaps_thinlto: view Vec<bool>,
-    excluded_pkg_id: Option<std.sys.FileId>,
+    excluded_hex64_ids: view Vec<std.sys.FileId>,
     excluded_thinlto_id: Option<std.sys.FileId>,
     ancestor_guard: view HcAncestorGuard,
     max_bytes: u64,
     grace_ns: i64,
     now_ns: i64,
     dry_run: bool,
-) -> HostCachePruneReport needs { std.os.Libc } fails { HostCacheError } {
+    objs_busy_since: Option<i64>,
+    mut ws: WsPruneInput,
+) -> PrunePassOutcome needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
     let report = HostCachePruneReport {}
     let items: Vec<HostCacheItem> = []
     let trash: Vec<HcTrashItem> = []
@@ -784,6 +923,7 @@ priv fn hc_prune_roots_unlocked(
     let skipped: Vec<bool> = Vec.filled<bool>(n, false)
     let open_count: u64 = 0u64
     let has_open_k2 = false
+    let has_open_hex64 = false
     for ri in 0u64..n {
         eff_specs.push(hc_copy_spec(roots[ri]))
         let is_pkg = roots[ri].allow_pkgs || (ri < overlaps_pkgs.len() && overlaps_pkgs[ri])
@@ -794,9 +934,13 @@ priv fn hc_prune_roots_unlocked(
         if hc_slot_raw_fd(open_fds[ri], ldir_raw) >= 0i32 {
             open_count = open_count + 1u64
             if roots[ri].allow_k2_std { has_open_k2 = true }
+            if root_allows_hex64_dir(roots[ri]) { has_open_hex64 = true }
         }
     }
-    if open_count >= 2u64 || (!dry_run && has_open_k2 && (excluded_pkg_id is .Some(_) || excluded_thinlto_id is .Some(_))) {
+    if open_count >= 2u64
+        || (has_open_hex64 && excluded_hex64_ids.len() > 0)
+        || (has_open_k2 && !dry_run && excluded_thinlto_id is .Some)
+    {
         let dir_ids: Vec<Option<std.sys.FileId>> = Vec.filled<Option<std.sys.FileId>>(n, Option<std.sys.FileId>.None)
         for ri in 0u64..n {
             let raw = hc_slot_raw_fd(open_fds[ri], ldir_raw)
@@ -804,20 +948,42 @@ priv fn hc_prune_roots_unlocked(
                 dir_ids[ri] = hc_dir_id_from_raw(raw)
             }
         }
-        let excl_pkg = if dry_run { Option<std.sys.FileId>.None } else { excluded_pkg_id }
         let excl_thin = if dry_run { Option<std.sys.FileId>.None } else { excluded_thinlto_id }
-        hc_mark_physical_pkg_overlaps(dir_ids, excl_pkg, mut eff_overlaps_pkgs)
+        if excluded_hex64_ids.len() == 0 {
+            hc_mark_physical_pkg_overlaps(dir_ids, Option<std.sys.FileId>.None, mut eff_overlaps_pkgs)
+        } else {
+            for ei in 0u64..excluded_hex64_ids.len() {
+                hc_mark_physical_pkg_overlaps(dir_ids, Option<std.sys.FileId>.Some(excluded_hex64_ids[ei]), mut eff_overlaps_pkgs)
+            }
+        }
         hc_mark_physical_pkg_overlaps(dir_ids, excl_thin, mut eff_overlaps_thinlto)
         hc_mark_physical_pkg_overlaps(dir_ids, Option<std.sys.FileId>.None, mut eff_overlaps_k2)
         if open_count >= 2u64 {
             hc_merge_physical_roots(dir_ids, mut eff_specs, mut eff_overlaps_pkgs, mut eff_overlaps_thinlto, mut eff_overlaps_k2, mut skipped)
         }
     }
+    let objs_owner_raw: i32 = HC_FD_NONE
+    let objs_bytes: u64 = 0u64
     for ri in 0u64..n {
         if skipped[ri] { continue }
         let raw = hc_slot_raw_fd(open_fds[ri], ldir_raw)
         if raw < 0i32 { continue }
-        hc_scan_root_raw(eff_specs[ri], ri, raw, eff_overlaps_pkgs[ri], eff_overlaps_thinlto[ri], eff_overlaps_k2[ri], grace_ns, cutoff, ancestor_guard, mut report, mut items, mut trash)?
+        if eff_specs[ri].objs_lease is .Owner && objs_owner_raw < 0i32 {
+            objs_owner_raw = raw
+        }
+        let root_objs = hc_scan_root_raw(eff_specs[ri], ri, raw, eff_overlaps_pkgs[ri], eff_overlaps_thinlto[ri], eff_overlaps_k2[ri], grace_ns, cutoff, ancestor_guard, mut report, mut items, mut trash)?
+        objs_bytes = hc_sat_add_u64(objs_bytes, root_objs)
+    }
+    let has_ws = ws_input_has_ws(ws)
+    let sweep_locks = !dry_run && (ws.locks_raw >= 0 || (has_ws && ws_can_sweep_locks(ws)))
+    let ws_opts_opt: Option<WsScanOpts> = if has_ws || sweep_locks {
+        .Some(ws_collect_scan_opts(open_fds, ldir_raw, excluded_hex64_ids, ws, ancestor_guard, grace_ns, cutoff))
+    } else {
+        .None
+    }
+    let ws_scan = match ws_opts_opt {
+        .Some(ws_opts) => if has_ws { ws_scan_all(ws, ws_opts, mut report)? } else { WsScan {} }
+        .None => WsScan {}
     }
     if !dry_run {
         for t in trash.view_of() {
@@ -828,30 +994,177 @@ priv fn hc_prune_roots_unlocked(
                 let _: i32 = std.os.DirFd.into_raw(move root)
             }
         }
+        ws_sweep_trash(mut ws, ws_scan)
     }
     report.remaining_bytes = report.total_before
-    if report.remaining_bytes <= max_bytes { return report }
-    items.sort_by(|a: HostCacheItem, b: HostCacheItem| -> Ordering { hc_item_order(a, b) })
+    let mode: CacheEvictMode = if dry_run { .DryRun } else { .Apply }
+    let objs_skipped_busy = false
+    // Tier 0: always reclaim retired `v1/tmp/stale-*` directories past grace before checking cap.
     for item in items.view_of() {
-        if report.remaining_bytes <= max_bytes { break }
-        if dry_run {
-            report.removed_entries = report.removed_entries + 1u64
-            report.freed_bytes = hc_sat_add_u64(report.freed_bytes, item.size)
-            report.remaining_bytes = hc_sat_sub_u64(report.remaining_bytes, item.size)
-        } else {
-            let raw = hc_slot_raw_fd(open_fds[item.root_idx], ldir_raw)
-            if raw >= 0i32 {
-                let root = std.os.DirFd.from_raw(raw)
-                let thinlto = eff_specs[item.root_idx].allow_thinlto || eff_overlaps_thinlto[item.root_idx]
-                let removed = hc_remove_item_in(root, item.name, item.kind, !eff_overlaps_pkgs[item.root_idx] && !thinlto, thinlto)
-                let _: i32 = std.os.DirFd.into_raw(move root)
-                if removed {
-                    report.removed_entries = report.removed_entries + 1u64
-                    report.freed_bytes = hc_sat_add_u64(report.freed_bytes, item.size)
-                    report.remaining_bytes = hc_sat_sub_u64(report.remaining_bytes, item.size)
+        if item.kind is .StaleTmp {
+            evict_cache_item(item, eff_specs, open_fds, ldir_raw, eff_overlaps_pkgs, eff_overlaps_thinlto, mode, mut report)
+        }
+    }
+    // Tier 1a: even under cap, reclaim proven-deleted worktrees (> 1 h) and old formats (> 7 d).
+    if ws_scan.slots.len() > 0 {
+        ws_evict_tier1_deleted(mut ws, mut ws_scan, now_ns, WS_DELETED_GRACE_NS, mode, mut report)
+        ws_evict_tier1_old_formats(mut ws, mut ws_scan, now_ns, .UnderCap, mode, mut report)
+    }
+    if report.remaining_bytes > max_bytes {
+        // Tier 1b: over cap, reclaim fresher proven-deleted worktrees (past `grace_ns`) and
+        // tighten superseded-format TTL to 24 h before LRU eviction of live caches.
+        if ws_scan.slots.len() > 0 && grace_ns < WS_DELETED_GRACE_NS {
+            ws_evict_tier1_deleted(mut ws, mut ws_scan, now_ns, grace_ns, mode, mut report)
+        }
+        if report.remaining_bytes > max_bytes && ws_scan.fmts.len() > 0 {
+            ws_evict_tier1_old_formats(mut ws, mut ws_scan, now_ns, .OverCap, mode, mut report)
+        }
+        if report.remaining_bytes > max_bytes {
+            let target_bytes = cache_low_water_bytes(max_bytes)
+            // Tier 2: unified LRU across host roots and unlocked `v1/ws` disposable caches.
+            items.sort_by(|a: HostCacheItem, b: HostCacheItem| -> Ordering { hc_item_order(a, b) })
+            ws_scan.items.sort_by(|a: WsTier2Item, b: WsTier2Item| -> Ordering { ws_tier2_order(a, b) })
+            let held = WsHeldFmt {}
+            let objs_lease = ObjsPruneLease {
+                owner_raw: objs_owner_raw,
+                objs_bytes,
+                busy_since_ns: objs_busy_since,
+            }
+            let deferred_objs_bytes: u64 = 0u64
+            let hi: u64 = 0
+            let wi: u64 = 0
+            let hlen = items.len()
+            let wlen = ws_scan.items.len()
+            while report.remaining_bytes > target_bytes && (hi < hlen || wi < wlen) {
+                if hi < hlen && (items[hi].kind is .StaleTmp) {
+                    hi += 1
+                    continue
                 }
+                let take_ws = if wi >= wlen {
+                    false
+                } else if hi >= hlen {
+                    true
+                } else {
+                    ws_tier2_before_host(ws_scan.items[wi], items[hi])
+                }
+                if take_ws {
+                    let witem = WsTier2Item {
+                        fmt_idx: ws_scan.items[wi].fmt_idx,
+                        name: ws_scan.items[wi].name.clone(),
+                        target: ws_scan.items[wi].target,
+                        size: ws_scan.items[wi].size,
+                        last_ns: ws_scan.items[wi].last_ns,
+                    }
+                    wi += 1
+                    ws_evict_tier2_item(mut ws, mut ws_scan, mut held, witem, mode, mut report)
+                } else {
+                    let hitem = items[hi]
+                    let needs_objs_lease = (mode is .Apply)
+                        && item_needs_objs_lease(eff_specs[hitem.root_idx], hitem.kind, hitem.name)
+                    if !needs_objs_lease || ensure_objs_prune_lease(mut objs_lease, mut held, max_bytes, report.remaining_bytes, now_ns, mut report) {
+                        evict_cache_item(hitem, eff_specs, open_fds, ldir_raw, eff_overlaps_pkgs, eff_overlaps_thinlto, mode, mut report)
+                    } else if objs_lease.state is .Busy {
+                        deferred_objs_bytes = hc_sat_add_u64(deferred_objs_bytes, hitem.size)
+                    }
+                    hi += 1
+                }
+            }
+            objs_skipped_busy = objs_lease.state is .Busy
+            // Release Tier 2 locks before Tier 3 whole-store retirement and unmanaged scanning.
+            // Interleaved `ws_evict_tier2_item` calls above probe `v1/ws` strictly non-blocking.
+            release_objs_prune_lease(move objs_lease)
+            ws_held_close(mut held)
+            // Tier 3: retire whole unlocked `f<N>` stores (`N <= CACHE_FORMAT` first).
+            // Reserve eligible `objs/` bytes deferred while `.lease.lock` was busy so live
+            // workspace stores are not retired instead of waiting for `objs/` to drain.
+            let tier3_target = hc_sat_add_u64(target_bytes, deferred_objs_bytes)
+            if report.remaining_bytes > tier3_target && ws_scan.fmts.len() > 0 {
+                ws_evict_tier3(mut ws, mut ws_scan, tier3_target, grace_ns, cutoff, mode, mut report)
             }
         }
     }
-    report
+    if sweep_locks && ws_opts_opt is .Some(ws_opts) {
+        ws_sweep_orphan_locks(mut ws, ws_opts)
+    }
+    if ws.unmanaged is .Measure {
+        let tracked_ids: Vec<std.sys.FileId> = []
+        for id in ws.extra_tracked_ids.view_of() {
+            ws_push_unique_id(mut tracked_ids, id)
+        }
+        for ri in 0u64..open_fds.len() {
+            let raw = hc_slot_raw_fd(open_fds[ri], ldir_raw)
+            if raw >= 0 && hc_dir_id_from_raw(raw) is .Some(id) {
+                ws_push_unique_id(mut tracked_ids, id)
+            }
+        }
+        if ws.tmp_raw >= 0 && hc_dir_id_from_raw(ws.tmp_raw) is .Some(tid) {
+            ws_push_unique_id(mut tracked_ids, tid)
+        }
+        report.unmanaged_bytes = ws_measure_unmanaged(ws, tracked_ids, ws_scan.tracked_fmt_ids)
+    }
+    PrunePassOutcome { report, objs_skipped_busy }
+}
+
+@derive(Copy, std.Eq)
+priv enum CacheEvictMode { DryRun, Apply }
+
+@derive(Copy)
+priv struct RootOverlap { priv pkg: bool, priv thinlto: bool }
+
+priv fn remove_item_for_spec(
+    root: std.os.DirFd,
+    spec: HostCacheRoot,
+    item: HostCacheItem,
+    overlap: RootOverlap,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let thinlto = spec.allow_thinlto || overlap.thinlto
+    let restore = !overlap.pkg && !thinlto && !spec.allow_dev_provider && !spec.allow_run
+    let run_lock_raw: i32 = if spec.allow_run
+        && !(std.os.target() is .Windows | .Wasm)
+        && (item.kind is .K2Std | .DevProvider | .Pkgs)
+        && host_cache_pkgs_entry_ok(item.name)
+    {
+        let .Some((dir, dev, ino)) = hc_open_owned_run_dir(root, item.name) else { return false }
+        let .Some(fd) = hc_lock_dir_inode_nb(root, item.name, move dir, dev, ino) else { return false }
+        std.os.into_raw(move fd)
+    } else {
+        HC_FD_NONE
+    }
+    defer unlock_and_close_raw(run_lock_raw)
+    if item.kind is .K2Std && spec.allow_dev_provider && host_cache_pkgs_entry_ok(item.name) {
+        let .Some((prov_lock, jobs_lock)) = acquire_dev_provider_locks_nb(root, item.name) else { return false }
+        defer std.os.close_quiet(move prov_lock)
+        defer std.os.close_quiet(move jobs_lock)
+        return hc_remove_item_in(root, item.name, item.kind, false, thinlto)
+    }
+    hc_remove_item_in(root, item.name, item.kind, restore, thinlto)
+}
+
+priv fn evict_cache_item(
+    item: HostCacheItem,
+    specs: view Vec<HostCacheRoot>,
+    open_fds: view Vec<i32>,
+    ldir_raw: i32,
+    overlaps_pkgs: view Vec<bool>,
+    overlaps_thinlto: view Vec<bool>,
+    mode: CacheEvictMode,
+    mut report: HostCachePruneReport,
+) needs { std.os.Libc, std.sys.Fs } {
+    let removed = match mode {
+        .DryRun => true
+        .Apply => {
+            let raw = hc_slot_raw_fd(open_fds[item.root_idx], ldir_raw)
+            if raw < 0i32 { return }
+            let root = std.os.DirFd.from_raw(raw)
+            let overlap = RootOverlap { pkg: overlaps_pkgs[item.root_idx], thinlto: overlaps_thinlto[item.root_idx] }
+            let ok = remove_item_for_spec(root, specs[item.root_idx], item, overlap)
+            let _: i32 = std.os.DirFd.into_raw(move root)
+            ok
+        }
+    }
+    if removed {
+        report.removed_entries = report.removed_entries + 1u64
+        report.freed_bytes = hc_sat_add_u64(report.freed_bytes, item.size)
+        report.remaining_bytes = hc_sat_sub_u64(report.remaining_bytes, item.size)
+    }
 }

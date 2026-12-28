@@ -90,7 +90,8 @@ priv struct SchemaStamp { priv layout: Epoch, priv semantics: Epoch }
 // the tag directly and borrow only the selected payload. A read the
 // frame can serve is bound once as a `Select`; others rebind per execution.
 priv enum PreparedBody {
-    Single(FastSelect), Point(Box<FastPoint>), Select(Box<SelectPlan>), Join(Vec<JoinPlan>), Data(Box<Program>), Command(Control), Schema(Box<SchemaEdit>),
+    Single(FastSelect), Point(Box<FastPoint>), Select(Box<SelectPlan>), Join(Vec<JoinPlan>),
+    Bound(Vec<BoundSelect>), Data(Box<Program>), Command(Control), Schema(Box<SchemaEdit>),
 }
 priv const EXPIRED_EPOCH: Epoch = Epoch { raw: 0 }
 priv const EXPIRED_STAMP: SchemaStamp = SchemaStamp { layout: EXPIRED_EPOCH, semantics: EXPIRED_EPOCH }
@@ -461,10 +462,9 @@ priv fn bind_point_syntax(pages: u64, cat: Catalog, b: [u8], syn: PointSyntax) -
         let ci = idxs[k]
         if ci == ROWID_COL || table.rowid_alias == .Some(ci) {
             if ci != ROWID_COL && table.cols[ci].coll is .Unknown { return .None }
-            let coll = if ci == ROWID_COL { Collation.Binary } else { table.cols[ci].coll }
-            let spec = result_column(point_col_label(table, ci), .Integer, coll, k)
+            let spec = result_column(point_col_label(table, ci), .Integer, .Binary, k)
             spec.decl = point_col_decl(table, ci)
-            spec.has_coll = ci != ROWID_COL
+            spec.has_coll = false
             columns.push(move spec)
         } else {
             let col = table.cols[ci]
@@ -575,7 +575,7 @@ priv fn prepare_sql_next(mut s: Session, text: str, form: ReadForm) -> PreparedN
 priv fn has_fast_plan(plan: PreparedSql) -> bool {
     if plan.fast is .Some || plan.range_sum.root != 0 { return true }
     match plan.body {
-        .Single(_) | .Point(_) | .Join(_) => true,
+        .Single | .Point | .Join | .Bound => true,
         .Select(rp) => rp.view().range.count != 0,
         _ => false,
     }
@@ -651,16 +651,29 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
                     .Some(jp) => .Join([move jp]),
                     .None => select_program_body(cat.epoch, arity, parse_read(sql, [], .Some(slots))?),
                 }
-            } else {
-                if s.pager.fast_paths && form is .Compact && q.agg_args.len() == 1 && q.cols.len() == 1 && q.sources.len() == 1 {
-                    let bq = q.clone()
-                    columns = describe_bound_read(mut s.pager, cat.schema, mut bq, slots.uses, true, mut fragments)?
-                    if fragments.len() == 0 {
-                        range_sum = range_sum_projection(bq, cat.schema)
-                    }
-                } else {
-                    columns = describe_read_with(mut s.pager, cat.schema, q, slots.uses, true, mut fragments)?
+            } else if s.pager.fast_paths && may_bound_select(q, cat.schema) {
+                let want_rs = form is .Compact && q.agg_args.len() == 1 && q.cols.len() == 1
+                columns = describe_bound_read(
+                    mut s.pager, cat.schema, mut q, slots.uses, false, mut fragments,
+                )?
+                if !uses_clock { uses_clock = fragments_use_clock(fragments.view_of()) }
+                if want_rs && fragments.len() == 0 {
+                    range_sum = range_sum_projection(q, cat.schema)
                 }
+                let pull: BoundPull = if q.stream { .Stream } else { .Eager }
+                let built: Option<BoundSelect> = if fragments.len() == 0 {
+                    finish_bound_select(s.pager, cat.schema, move q, pull)?
+                } else { .None }
+                match move built {
+                    .Some(bp) => .Bound([move bp]),
+                    .None => select_program_body(
+                        cat.epoch, arity, parse_read(sql, [], .Some(slots))?,
+                    ),
+                }
+            } else {
+                columns = describe_read_with(
+                    mut s.pager, cat.schema, q, slots.uses, true, mut fragments,
+                )?
                 if !uses_clock { uses_clock = fragments_use_clock(fragments.view_of()) }
                 select_program_body(cat.epoch, arity, move q)
             }
@@ -686,7 +699,21 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
                         }))
                     }
                 }
-                .None => select_program_body(cat.epoch, arity, parse_read(sql, [], .Some(slots))?),
+                .None => {
+                    let built: Option<BoundSelect> = if s.pager.fast_paths &&
+                        fragments.len() == 0 && may_bound_select(q, cat.schema) {
+                        if q.order.len() > 0 || q.row_order is .Some {
+                            let pull: BoundPull = if q.stream { .Stream } else { .Eager }
+                            finish_bound_select(s.pager, cat.schema, move q, pull)?
+                        } else { .None }
+                    } else { .None }
+                    match move built {
+                        .Some(bp) => .Bound([move bp]),
+                        .None => select_program_body(
+                            cat.epoch, arity, parse_read(sql, [], .Some(slots))?,
+                        ),
+                    }
+                }
             }
         }
         // The compact projection exposes a name and decltype, not a full schema column.
@@ -722,15 +749,19 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
         if s.pager.fast_paths { fast = fast_dml_plan(cat, prog, s.rules.cache.units.view_of()) }
         .Data(Box.new(move prog))
     } else if tok_is(sql, first, "CREATE") || tok_is(sql, first, "DROP") || tok_is(sql, first, "ALTER") {
-        require_writer(mut s)?
+        // The schema plan owns its replacement SQL, not a slice of text.
+        let text_ddl = text[0..extent.end].clone()
+        let optional = ddl_is_optional(text_ddl)
+        if !optional { require_writer(mut s)? }
         if params.count != 0 { fail Error.Usage }
         page_access = true
         writes = true
         uses_clock = true
-        // The schema plan owns its replacement SQL, not a slice of text.
-        let text_ddl = text[0..extent.end].clone()
-        let edit = try { schema_edit(cat, s.layout, text_ddl)? } catch {
-            e => { if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }; fail e }
+        let edit = plan_schema_edit(mut s, text_ddl)?
+        if optional && !(edit is .NoChange) { require_writer(mut s)? }
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        if edit is .Drop(names, _) {
+            validate_stat_drop(cat, s.rules, names.view_of())?
         }
         if edit is .Delta(delta) && delta.alter is .Some(rule) {
             if rule.reference_default && s.rules.foreign_keys {
@@ -754,7 +785,7 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
             if request is .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList {
                 prepare_foreign_report(mut s, request)?
             } else if request is .TrustedSchema {
-                trusted_snapshot = s.trusted_schema
+                trusted_snapshot = s.pager.trusted_schema
             }
             columns = pragma_columns(request)
         }
@@ -877,7 +908,7 @@ priv fn statement_trusted_schema(st: Statement) -> Option<bool> {
 }
 
 priv fn apply_prepared_trusted_schema(mut s: Session, plan: PreparedSql) {
-    if prepared_trusted_schema(plan) is .Some(on) { s.trusted_schema = on }
+    if prepared_trusted_schema(plan) is .Some(on) { s.pager.trusted_schema = on }
 }
 
 priv fn prepare_owned(mut db: Database, move sql: str) -> Statement needs { std.sys.Fs } fails { Error } {

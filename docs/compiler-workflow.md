@@ -11,12 +11,11 @@ Work in a Git worktree with its own store, and record its files once:
 blood load --stage-only .
 ```
 
-- `--stage-only` skips checking, so it's quick. `blood load .` checks the whole workspace.
-- The store is in `.blood/`; `--db DIR` puts it somewhere else. Keep it between runs: a warm store is
-  what makes the next check fast.
-- In this repository, Blood uses the `std/` you're editing, not the copy that ships with your compiler.
-- Every command picks up your edits. `--frozen` turns that off, and refuses if a file has changed.
-- `blood --version` names the compiler you are running.
+- `--stage-only` skips checking; `blood load .` checks the whole workspace.
+- The store lives in [the cache](#the-cache) (`--db DIR` overrides it). Keep it warm between runs.
+- Here, Blood uses the `std/` you're editing, not the compiler's bundled copy.
+- Commands pick up edits automatically; `--read-only-store` disables that and refuses changed files.
+- `blood --version` prints the active compiler.
 
 ## The loop
 
@@ -28,12 +27,12 @@ blood load --stage-only .
    ```
 
 2. Run `blood check PATH` and `blood lint PATH` on what you changed. `blood lint --fix --dry-run`
-   shows the fixes it can make for you, and `tools/lint-ratchet.sh` compares findings with a base
-   commit.
-3. If you touched the driver, code generation, linking or the runtime, build the compiler and try it:
+   previews fixes; `blood-dev ci ratchet-diff --base REF --ratchet lint` compares against the merge
+   base of `REF`.
+3. After driver, codegen, linker or runtime edits, build and try the compiler:
 
    ```sh
-   blood build --dev blood.drive.main -o /tmp/blood-dev
+   blood build --dev blood.drive.main -o /tmp/blood-new
    ```
 
 4. Stage only the files you changed.
@@ -47,15 +46,12 @@ blood load --stage-only .
 
 ## Rules that catch people out
 
-- **New files need a batch.** `compiler/package.blood` lists every file in batches, in the order they
-  load. Add a new file to its area's batch in the same commit.
+- **File names pick the batch.** `compiler/` infers `blood` and `tests` batches from file names
+  (`is_test_file_path`); new files need no manifest entry.
 - **New syntax waits for a release.** `std/` and `compiler/` must build with the older compiler pinned
   in `.github/release/seed.json`, so a feature you add today can't be used there until the next
   release is pinned.
-- **Compile-time code** runs in the interpreter by default. On Linux x86-64, macOS arm64 and Windows
-  x86-64, `BLOOD_COMPTIME_NATIVE=1` runs supported code natively (reusing or building a cached
-  library), `BLOOD_COMPTIME_NATIVE=0` (or any value other than `1`) interprets, and
-  `BLOOD_COMPTIME_DIFF=1` (which wins) runs supported code both ways and rejects mismatched outcomes.
+- **Compile-time code** runs on the BIR VM (both `const` initializers and `@derive` expansion).
 - **Numbers need context.** Give the compiler version and the machine with every measurement.
 - **Something annoyed you?** File a GitHub issue labelled `pain` before you work around it.
 
@@ -81,7 +77,7 @@ blood load --stage-only .
 | `--lto`, `--pgo` | Tune a release build |
 | `--asan`, `--tsan`, `--ubsan` | One sanitizer at a time. `--ubsan` covers only C and Objective-C sources; Blood checks its own arithmetic and bounds |
 | `--symbols` | Keep symbols. ELF and Mach-O builds include source lines, arguments, locals and struct fields where available. ELF builds get a build ID. On a Mac, programs and dynamic libraries for Apple systems also get `OUT.dSYM` if `dsymutil` works |
-| `--emit cdylib`, `--emit staticlib` | A library for C. `--emit-header PATH` writes its header, `--rt-prefix NAME` renames the runtime's own exports |
+| `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` renames runtime hooks and hides `staticlib` internals |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
 | `--target TRIPLE` | Build for another platform ([supported targets](targets.md)) |
@@ -103,15 +99,40 @@ tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in the simulator), or newer.
 
 [`compiler/README.md`](../compiler/README.md) maps each compiler stage to its directory, and
 [`compiler/prove/README.md`](../compiler/prove/README.md) covers the prover.
-[`blood-style.md`](blood-style.md) covers naming, folders and house style.
+[`style.md`](style.md) covers naming, folders and house style.
 
 ## Measure
 
-`blood profile ENTRY` shows where a program spends its time, and `blood bench` times every public
-`bench_*` function; [`perf.md`](guide/perf.md) explains both. To time the compiler itself, add
-`--self-profile` to a command that uses the store, such as `check`, `test` or `build`.
+`blood profile ENTRY` profiles a program; `blood bench` times public `bench_*` functions (see
+[`perf.md`](guide/perf.md)). Add `--self-profile` to `check`, `test` or `build` to time the compiler.
 
-To try a `std/` change in another project, build it into an empty folder with
-`blood build --std-store DIR`, then run that same `blood` there with `BLOOD_STD_STORE=DIR`.
+To test a `std/` edit elsewhere, run `blood build --std-store DIR` (empty folder), then run that
+same `blood` there with `BLOOD_STD_STORE=DIR`.
 
-`blood cache prune --max-gb N` trims the shared cache and the parts of this store that can be rebuilt.
+## The cache
+
+Since v0.0.23, Blood's cache lives outside the checkout in `~/.cache/blood` (`$XDG_CACHE_HOME/blood`;
+Windows `%LOCALAPPDATA%\blood\cache`). `BLOOD_CACHE_DIR` overrides it (absolute, no `..`, outside
+the checkout).
+
+- `v1/ws/<key>/f<format>/` holds one checkout's store (results and compiled code).
+- Auto-pruning trims to 85% once over 10 GiB (`BLOOD_CACHE_MAX_GB`, whole number; `0`, `off` or
+  `none` disables), oldest first. It covers default `objs/` (with `object_receipt`, `thinlto`),
+  `k2-std/`, `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`, and unlocked `v1/ws/` stores (deleted
+  worktrees, superseded `f<N>`, disposable caches, and whole stores when still over 85%). It skips
+  `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`, external overrides, and `--db` stores.
+
+`blood cache prune [--max-gb N] [--dry-run]` also prunes `objs/dev-*` providers, `v1/run/`,
+`toolchain/pgo/`, `v1/pkgs/` and `v1/pkgs/git/` (keeping `.git-*` receipts), `BLOOD_OBJ_CACHE` and
+`BLOOD_PKG_CACHE` overrides, and rebuildable caches in the active store. `--max-gb 0` clears all
+eligible entries; `--dry-run` only reports.
+
+To clear a store now, delete its `<key>/` folder (or `v1/ws/`); `rm -rf .blood` no longer does it,
+and old `.blood/store*` folders are unused. List stores on Linux/macOS:
+
+```sh
+grep -oH '"physical_path":"[^"]*"' ~/.cache/blood/v1/ws/*/origin
+```
+
+In CI, cache `BLOOD_CACHE_DIR` to restore `objs/` and `v1/pkgs/`; a fresh clone starts with an empty
+store. For now, set `BLOOD_DB` outside the checkout (and restore it) to keep a store across clones.

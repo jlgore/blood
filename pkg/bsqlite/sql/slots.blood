@@ -33,11 +33,15 @@ priv fn try_slot_number(b: [u8], t: Token, count: u32) -> Option<(u32, u64)> {
     .Some((n, at))
 }
 
-/// Parse `:AAA`, `@AAA`, or `$AAA` (with optional leading/repeated `::`
+@derive(Copy)
+priv enum NamedSpan { Valid(u64), Invalid(u64) }
+
+/// Scan `:AAA`, `@AAA`, or `$AAA` (with optional leading/repeated `::`
 /// namespace separators and, for `$`, a Tcl-style `(...)` suffix without
 /// whitespace/quotes; requires at least one identifier or digit segment).
-/// Returns the byte offset immediately after the parameter token, or `.None`.
-priv fn try_named_end(b: [u8], t: Token) -> Option<u64> {
+/// Returns `.Valid(end)` past the token or `.Invalid(scanned)` at the furthest
+/// byte examined so callers avoid rescanning malformed runs.
+priv fn scan_named_end(b: [u8], t: Token) -> NamedSpan {
     let sigil = b[t.off]
     let at = tok_after(t)
     let has_name = false
@@ -53,27 +57,29 @@ priv fn try_named_end(b: [u8], t: Token) -> Option<u64> {
         } else if is_digit(b[at]) {
             at += 1
             while at < b.len && is_digit(b[at]) { at += 1 }
-            if at < b.len && (is_ident(b[at]) || b[at] == '.') { return .None }
+            if at < b.len() && (is_ident(b[at]) || b[at] == '.') { return .Invalid(at) }
             has_name = true
         } else {
             break
         }
     }
-    if !has_name { return .None }
+    if !has_name { return .Invalid(at) }
     if sigil == '$' && at < b.len && b[at] == '(' {
         let j = at + 1
         let depth = 1u32
         while j < b.len && depth > 0 {
             let ch = b[j]
-            if is_space(ch) || ch == 0 || ch == '\'' || ch == '"' || ch == ';' { return .None }
+            if is_space(ch) || ch == 0 || ch == '\'' || ch == '"' || ch == ';' {
+                return .Invalid(j)
+            }
             if ch == '(' { depth += 1 }
             else if ch == ')' { depth -= 1 }
             j += 1
         }
-        if depth != 0 { return .None }
+        if depth != 0 { return .Invalid(j) }
         at = j
     }
-    .Some(at)
+    .Valid(at)
 }
 
 /// Stack-backed index for up to 16 distinct named parameters; promotes lazily
@@ -168,7 +174,7 @@ priv fn resolve_param_token(b: [u8], t: Token, uses: [SlotUse], count: u32, idx:
         let .Some((n, at)) = try_slot_number(b, t, count) else { fail Error.Usage }
         return (n, at, false)
     }
-    let .Some(at) = try_named_end(b, t) else { fail Error.Usage }
+    let .Valid(at) = scan_named_end(b, t) else { fail Error.Usage }
     let name = b[t.off..at]
     let existing: Option<u32> = if idx.buckets.len() > 0 {
         find_named_indexed(b, uses, idx.buckets.view_of(), name, idx.hash_key)
@@ -309,14 +315,33 @@ priv fn fragment_base(p: Parser, off: u64) -> Option<u64> {
     .None
 }
 
-priv fn slot_at(uses: [SlotUse], at: u64) -> SlotUse fails { Error } {
+priv fn slot_lower_bound(uses: [SlotUse], at: u64) -> u64 {
     let lo = 0u64
-    let hi = uses.len
+    let hi = uses.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
         if uses[mid].at < at { lo = mid + 1 } else { hi = mid }
     }
-    if lo == uses.len || uses[lo].at != at { fail Error.Usage }
+    lo
+}
+
+/// Copy only the sorted `SlotUse` entries starting within `[base, base + len)`.
+priv fn fragment_slots(slots: Option<SlotSource>, base: Option<u64>, len: u64) -> Vec<SlotUse> {
+    let .Some(src) = slots else { return [] }
+    let .Some(from) = base else { return [] }
+    let end = std.u64.saturating_add(from, len)
+    let lo = slot_lower_bound(src.uses, from)
+    let out: Vec<SlotUse> = []
+    while lo < src.uses.len() && src.uses[lo].at < end {
+        out.push(src.uses[lo])
+        lo += 1
+    }
+    out
+}
+
+priv fn slot_at(uses: [SlotUse], at: u64) -> SlotUse fails { Error } {
+    let lo = slot_lower_bound(uses, at)
+    if lo == uses.len() || uses[lo].at != at { fail Error.Usage }
     uses[lo]
 }
 
@@ -350,9 +375,52 @@ priv fn parse_operand(mut p: Parser, mut q: Query, t: Token) -> ExprId fails { E
     push_node(mut q, .Lit(value))
 }
 
-/// The arena belongs to this execution. Never cache one of these values,
-/// nor reuse a CmpCol containing a previous operand on the next reset.
-priv fn resolve_operands(mut q: Query, values: [OwnedVal]) fails { Error } {
+/// True when `node` carries no collation, affinity, or outer-reference metadata
+/// that would be lost by folding an enclosing unary minus.
+@inline
+priv fn neg_fold_eligible(node: ExprNode) -> bool {
+    node.collate is .None && !node.from_outer &&
+        node.register_coll is .None && node.affinity is .None
+}
+
+/// Fold unary minus over a plain, non-`i64.MIN` integer literal node.
+@inline
+priv fn fold_neg_int(node: ExprNode) -> Option<i64> {
+    if !neg_fold_eligible(node) { return .None }
+    if node.kind is .Lit(.Int(n)) && n != std.i64.MIN { return .Some(0 - n) }
+    .None
+}
+
+/// Fold unary minus over plain non-`i64.MIN` integer operands bottom-up on a
+/// freshly resolved private `Query`, keeping outer `collate` and advancing
+/// `q.operands` node provenance for `build_operand_mask`.
+priv fn fold_neg_int_lits(mut q: Query) {
+    if q.operands.len() == 0 { return }
+    let op_of: Vec<u32> = []
+    for i in 0..q.exprs.len() {
+        let .Neg(inner) = q.exprs[i].kind else { continue }
+        let j = inner.raw.to_u64()
+        if j >= q.exprs.len() { continue }
+        let .Some(neg) = fold_neg_int(q.exprs[j]) else { continue }
+        if op_of.len() == 0 {
+            op_of = Vec.filled(q.exprs.len(), std.u32.MAX)
+            for k in 0..q.operands.len() {
+                let r = q.operands[k].node.raw.to_u64()
+                if r < op_of.len() { op_of[r] = k.to_u32() }
+            }
+        }
+        let k = op_of[j]
+        if k != std.u32.MAX {
+            q.exprs[i].kind = .Lit(.Int(neg))
+            q.operands[k.to_u64()].node = expr_id(i)
+            op_of[i] = k
+        }
+    }
+}
+
+/// Substitute bound operands without folding enclosing `.Neg` nodes or moving
+/// `q.operands` node IDs, for cached arenas restored by `restore_query_operands`.
+priv fn resolve_operands_unfolded(mut q: Query, values: [OwnedVal]) fails { Error } {
     // The same large value can occur many times in a predicate. Keep
     // only one literal per slot, without a table for the common lone site.
     let offsets: Vec<u64> = []
@@ -373,6 +441,15 @@ priv fn resolve_operands(mut q: Query, values: [OwnedVal]) fails { Error } {
     if q.bounds.len() > 0 {
         apply_limit_plan(mut q, q.bounds[0], values)?
     }
+}
+
+/// The arena belongs to this execution. Never cache one of these values,
+/// nor reuse a CmpCol containing a previous operand on the next reset.
+/// Folds unary minus over plain non-`i64.MIN` integer operands to match
+/// parse-time folding; cached arenas must call `resolve_operands_unfolded`.
+priv fn resolve_operands(mut q: Query, values: [OwnedVal]) fails { Error } {
+    resolve_operands_unfolded(mut q, values)?
+    fold_neg_int_lits(mut q)
 }
 
 /// LIMIT has a constant-expression scope of its own. Retain just the
@@ -416,8 +493,22 @@ priv struct ReadFragment { priv base: Option<u64>, priv sql: str, priv query: Qu
 priv enum ReadPass { Direct, Describe([SlotUse]), Execute([ReadFragment]) }
 
 priv fn child_query(mut env: Scope, sql: str, base: Option<u64>) -> Query fails { Error } {
+    let defer_untrusted = env.schema_trust is .Untrusted && view_trust_gated(env.trust_check, env.view_stack.len())
     match env.pass {
-        .Direct => if env.view_stack.len() > 0 { parse_bound(sql, [])? } else { parse_bound(sql, env.params)? },
+        .Direct => if env.view_stack.len() > 0 {
+            if defer_untrusted {
+                // Defer untrusted LIMIT/OFFSET evaluation until run_query checks
+                // q.has_untrusted and sets env.trust_rejected.
+                let q = parse_read(sql, [], .Some(SlotSource { uses: [], base: .None }))?
+                if q.bounds.len() > 0 && !q.has_untrusted {
+                    apply_limit_plan(mut q, q.bounds[0], [])?
+                    q.bounds.clear()
+                }
+                q
+            } else {
+                parse_bound(sql, [])?
+            }
+        } else { parse_bound(sql, env.params)? },
         .Describe(uses) => {
             // A referenced view is a different definition (base=None).
             // Bind it normally but do not attribute its tokens to this view.
@@ -436,7 +527,9 @@ priv fn child_query(mut env: Scope, sql: str, base: Option<u64>) -> Query fails 
             for fragment in fragments {
                 if fragment.base == base && fragment.sql == sql {
                     let q = fragment.query.clone()
-                    resolve_operands(mut q, env.params)?
+                    if !(defer_untrusted && q.has_untrusted) {
+                        resolve_operands(mut q, env.params)?
+                    }
                     return q
                 }
             }
@@ -488,9 +581,19 @@ priv fn compile_read(mut p: Pager, schema: Schema, mut q: Query, slots: [SlotUse
     let cols = std.mem.replace(mut rel.cols, [])
     let plan: Option<BoundPlan> = if fragments.len() == 0 {
         let storage = std.mem.replace(mut rel.storage, [])
+        let base_exprs = q.exprs.len()
         match select_plan(mut q, pull, storage.view_of(), schema)? {
             .Some(head) => .Some(BoundPlan { head, storage: move storage }),
-            .None => .None,
+            .None => {
+                // Undo speculative `rebuild_and` nodes and restore `q.stream`
+                // cleared by `can_pull` so callers can reuse `q` without re-parsing.
+                if q.exprs.len() != base_exprs {
+                    q.exprs.truncate(base_exprs)
+                    q.facts.truncate(base_exprs)
+                }
+                if pull is .Some { q.stream = true }
+                .None
+            }
         }
     } else { .None }
     CompiledRead { columns: move cols, plan: move plan }

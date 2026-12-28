@@ -31,18 +31,18 @@ public final class EditorPosition extends FrameLayout {
         editor.setShowSoftInputOnFocus(false);
         editor.setCursorVisible(false);
         addView(editor);
-        editor.sync(state(4000), 1, null);
-        postDelayed(() -> editor.sync(state(300), 1, null), 1500);
+        editor.sync(state(4000), 1, null, null);
+        postDelayed(() -> editor.sync(state(300), 1, null, null), 1500);
     }
 
     private static byte[] state(int y) {
         byte[] text = "Moving editor".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        ByteBuffer b = ByteBuffer.allocate(80 + text.length).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer b = ByteBuffer.allocate(96 + text.length).order(ByteOrder.LITTLE_ENDIAN);
         b.putLong(1).putLong(1).putInt(0).putInt(0);
         for (int i = 0; i < 2; i++) { // field and clip
             b.putFloat(100).putFloat(y).putFloat(600).putFloat(80);
         }
-        b.putFloat(42).putFloat(56).putInt(Color.BLACK).putInt(0).putInt(0).putInt(0);
+        b.putFloat(42).putFloat(56).putInt(Color.BLACK).putInt(0).putInt(0).putInt(0).putInt(0).putInt(0).putInt(0).putInt(0);
         return b.put(text).array();
     }
 }

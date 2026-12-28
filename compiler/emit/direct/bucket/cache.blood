@@ -420,6 +420,11 @@ priv fn emit_buf_facts_try_load_scoped_in(
         BufFactsLoad.Miss => Option.None
         BufFactsLoad.Hit { facts } => Option.Some(facts)
         BufFactsLoad.Patch { pending } => {
+            if emit_buf_lowered_in_multi_cycle(
+                graph.all, graph.rt_by_name, pending.facts, pending.moved_units, maps,
+            ) {
+                return .None
+            }
             let Option.Some(shrunk) = emit_buf_shrunk_seed_candidates(graph, table, id_order, pending.units, pending.ns_map, maps) else {
                 return Option.None
             }
@@ -479,8 +484,106 @@ priv struct MovedBufUnit {
     priv dec: blood.link.DecodedClosed
 }
 
+/// Whether `mu` may lie in a multi-node cycle of the decoded ref graph, checked without decoding
+/// untouched bodies. Because `rt_rewrite_op` can append an edge from any untouched unit to a
+/// target in `rt_by_name`, every runtime target is also seeded once `mu` reaches another
+/// unit. Sole `clean` cycle gate (covering lowered cyclic units and `ParamBorrow` seed growth) so
+/// `LeafBufFacts.sensitive` does not depend on runtime-marker edges absent from `fu.refs`.
+priv fn emit_buf_may_be_in_multi_cycle(
+    all: [DirectFnUnit],
+    rt_by_name: Map<str, blood.link.UnitId>,
+    idx_of_id: Map<blood.link.UnitId, u64>,
+    mu: MovedBufUnit,
+) -> bool {
+    let work = std.Worklist.with_capacity(all.len())
+    let any_other = false
+    for r in mu.dec.refs {
+        if r is .Some(.Unit { id }) && id != mu.id {
+            if idx_of_id.get_cloned(id) is .Some(ni) {
+                let _ = work.push(ni)
+                any_other = true
+            }
+        }
+    }
+    if !any_other { return false }
+    let rt_vals = rt_by_name.values_view()
+    for i in 0..rt_vals.len() {
+        let rt_id = rt_vals[i]
+        if rt_id == mu.id { return true }
+        if idx_of_id.get_cloned(rt_id) is .Some(ri) { let _ = work.push(ri) }
+    }
+    while work.pop() is .Some(cur) {
+        for r in all[cur].refs {
+            if r is .Some(.Unit { id }) {
+                if id == mu.id { return true }
+                if idx_of_id.get_cloned(id) is .Some(ni) { let _ = work.push(ni) }
+            }
+        }
+    }
+    false
+}
+
+/// Whether any moved unit with `old_clean != seed` may lie in a multi-node ref-graph cycle.
+/// Full-mask moved units (`old_clean == seed`) stay eligible even inside a cycle because they
+/// cannot rise above their seed.
+priv fn emit_buf_lowered_in_multi_cycle(
+    all: [DirectFnUnit],
+    rt_by_name: Map<str, blood.link.UnitId>,
+    bf: LeafBufFacts,
+    moved: Vec<MovedBufUnit>,
+    maps: BufFactsNodeMaps,
+) -> bool {
+    let lowered: Vec<u64> = []
+    for i in 0..moved.len() {
+        let mu = moved[i]
+        let old_clean: u64 = for (id, mask) in bf.clean {
+            if id == mu.id { break mask }
+        } else { 0 }
+        if old_clean != compiler.buf_clean_seed(mu.dec.function) { lowered.push(i) }
+    }
+    if lowered.is_empty() { return false }
+    if maps.has_maps {
+        for i in lowered {
+            if emit_buf_may_be_in_multi_cycle(all, rt_by_name, maps.idx_of_id, moved[i]) {
+                return true
+            }
+        }
+        return false
+    }
+    let local_idx = Map.with_capacity<blood.link.UnitId, u64>(all.len())
+    for k in 0..all.len() { local_idx.insert(all[k].id, k) }
+    for i in lowered {
+        if emit_buf_may_be_in_multi_cycle(all, rt_by_name, local_idx, moved[i]) { return true }
+    }
+    false
+}
+
+/// Whether a moved unit's greatest fixed-point clean mask still equals `old_clean` against settled
+/// masks for every other unit in `clean_map`. Seeds `self_id` at its new seed and iterates
+/// [[emit_direct_clean_drop]] until stable, leaving `clean_map[self_id] == old_clean` on `true` so
+/// self-recursive edits cannot stay stuck low and later moved units still see the settled mask.
+priv fn emit_buf_patch_clean_matches(
+    self_id: blood.link.UnitId,
+    dec: blood.link.DecodedClosed,
+    no_buf: [bool],
+    old_clean: u64,
+    mut clean_map: Map<blood.link.UnitId, u64>,
+) -> bool {
+    let seed = compiler.buf_clean_seed(dec.function)
+    if (old_clean & seed) != old_clean { return false }
+    if seed == 0 { return true }
+    clean_map.insert(self_id, seed)
+    while emit_direct_clean_drop(
+        mut clean_map, self_id, dec.function, dec.types.view_of(), no_buf, dec.refs,
+    ) {
+        if ((clean_map.get_cloned(self_id) ?? 0) & old_clean) != old_clean { return false }
+    }
+    (clean_map.get_cloned(self_id) ?? 0) == old_clean
+}
+
 /// Verify every `moved` unit leaves the sealed closed-world `LeafBufFacts` fixed point identical
-/// to a cold full build. The caller must have already rejected any moved memo in `bf.sensitive`,
+/// to a cold full build. The caller must have already rejected any moved memo in `bf.sensitive`
+/// (and any moved unit with `old_clean != seed` that may lie in a multi-node ref-graph cycle),
 /// populated `moved_memos` with the exact memos of `moved`, built `ns_map` from
 /// `bf.never_static`, and built `shrunk_seeds` via [[emit_buf_shrunk_seed_candidates]].
 priv fn patch_check_buf_facts(
@@ -500,11 +603,10 @@ priv fn patch_check_buf_facts(
     for mu in moved {
         let dec = mu.dec
         let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
-        let seed = compiler.buf_clean_seed(dec.function)
-        let old_clean = clean_map.get_cloned(mu.id) ?? 0u64
-        if old_clean != seed { return false }
-        let new_clean = compiler.buf_clean_param_mask(dec.function, dec.types.view_of(), no_buf.view_of(), emit_direct_ref_masks(dec.refs, clean_map))
-        if new_clean != old_clean { return false }
+        let old_clean = clean_map.get_cloned(mu.id) ?? 0
+        if !emit_buf_patch_clean_matches(mu.id, dec, no_buf.view_of(), old_clean, mut clean_map) {
+            return false
+        }
         let own_ns = ns_map.get_cloned(mu.id) ?? 0u64
         if own_ns != 0u64 && !emit_buf_unit_seedable(dec, mu.counted, own_ns) {
             return false

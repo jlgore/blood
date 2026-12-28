@@ -13,7 +13,7 @@
 # <blood-bin> at -O3, strips local symbols (`strip -x`), ad-hoc signs the result
 # (`codesign --force --sign -`) and verifies the signature, packs a flat 0/0 tarball named
 # <tool>-<version>-macos-arm64.tar.gz with COPYFILE_DISABLE=1 and no xattrs, gates it with
-# tools/check-release-tarball.sh --strict (otool must see nothing but libSystem), and writes
+# blood-dev release-check --strict (must link nothing but libSystem), and writes
 # <out-dir>/SHA256SUMS-macos.txt. The tarball's README.md comes from tools/release-readme.sh (the
 # public `about` column of tools/win-release-targets.tsv, and where the release's checksums are
 # published).
@@ -36,8 +36,6 @@ rt_args "$@"
 rt_need tar "install tar"
 rt_need strip "install the Xcode command line tools"
 rt_need codesign "install the Xcode command line tools"
-rt_need otool "install the Xcode command line tools (--strict inspects Mach-O dependencies)"
-rt_need file "install file"
 rt_need shasum "install the Xcode command line tools"
 
 rt_outdir

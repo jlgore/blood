@@ -239,6 +239,38 @@ priv fn query_reads_col(q: Query, ci: u32) -> bool {
     false
 }
 
+/// Splits a bound `col = expr` or `expr = col` comparison into the column id,
+/// column affinity, effective comparison collation, and opposite operand.
+priv fn eq_col_operand(q: Query, bn: ExprBin) -> Option<(u32, Affinity, Collation, ExprId)> {
+    if bn.op != CMP_EQ { return .None }
+    if bn.lhs.raw.to_u64() >= q.facts.len() || bn.rhs.raw.to_u64() >= q.facts.len() { return .None }
+    let (col_e, other_e) = if q.exprs[bn.lhs.raw].kind is .Col | .Rowid {
+        (bn.lhs, bn.rhs)
+    } else {
+        (bn.rhs, bn.lhs)
+    }
+    let ci = match q.exprs[col_e.raw].kind {
+        .Col(c) => c
+        .Rowid => ROWID_COL
+        _ => return .None
+    }
+    .Some((ci, q.facts[col_e.raw].aff, comparison_coll(q, bn.lhs, bn.rhs), other_e))
+}
+
+/// Evaluates a deterministic, column-free, subquery-free equality operand with
+/// no intrinsic affinity so DML can seek on computed keys. Fails closed to
+/// `.None` on `NULL`, evaluation errors, function calls, and unbound parameters.
+priv fn eval_const_key(q: Query, e: ExprId) -> Option<OwnedVal> {
+    if e.raw.to_u64() >= q.facts.len() || !(q.facts[e.raw].aff is .None) { return .None }
+    if !is_const_frame_offset(q, e, 0) { return .None }
+    let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
+    let empty = RowView { table: tab, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], missing: true, sql: q.sql }
+    let tmp = std.bytes.Bytes.new()
+    let .Ok(v) = (try eval_expr(q, empty, e, mut tmp)) else { return .None }
+    if v is .Null { return .None }
+    .Some(owned_of(v, Buf { row: b"", lits: q.lits.view_of(), agg: tmp.view_of() }))
+}
+
 // Only narrow a clustered scan when the AND terms pin every PK field
 // under the same collation. Re-evaluate the entire filter on the hit.
 priv fn mu_pk_term(q: Query, expr: ExprId, column: ColumnId, coll: Collation) -> Option<(OwnedVal, ExprId)> {
@@ -248,14 +280,24 @@ priv fn mu_pk_term(q: Query, expr: ExprId, column: ColumnId, coll: Collation) ->
         if left is .Some { return left }
         return mu_pk_term(q, b, column, coll)
     }
-    let .CmpCol(c) = kind else { return .None }
-    if c.op != CMP_EQ || c.col != column.raw || c.coll != coll { return .None }
-    // Avoid a lossy numeric conversion, e.g. through REAL affinity.
-    if c.lit is .Int(n) && c.aff is .Integer | .Numeric { return .Some((.Int(n), expr)) }
-    if c.aff is .Text && is_text(c.lit) {
-        return .Some((owned_of(c.lit, Buf { row: b"", lits: q.lits.view_of(), agg: b"" }), expr))
+    if kind is .CmpCol(c) {
+        if c.op != CMP_EQ || c.col != column.raw || c.coll != coll { return .None }
+        // Avoid a lossy numeric conversion, e.g. through REAL affinity.
+        if c.lit is .Int(n) && c.aff is .Integer | .Numeric { return .Some((.Int(n), expr)) }
+        if c.aff is .Text && is_text(c.lit) {
+            return .Some((owned_of(c.lit, Buf { row: b"", lits: q.lits.view_of(), agg: b"" }), expr))
+        }
+        return .None
     }
-    .None
+    let .Bin(bn) = kind else { return .None }
+    let .Some((col, aff, cmp_coll, other)) = eq_col_operand(q, bn) else { return .None }
+    if col != column.raw || cmp_coll != coll || !(aff is .Integer | .Numeric | .Text) { return .None }
+    let .Some(val) = eval_const_key(q, other) else { return .None }
+    match move val {
+        .Int(n) if aff is .Integer | .Numeric => .Some((.Int(n), expr))
+        .Text(bytes) if aff is .Text => .Some((.Text(move bytes), expr))
+        _ => .None
+    }
 }
 
 priv fn mu_pk_prefix(primary: TreeSpec, q: Query, expr: ExprId) -> Option<(Vec<OwnedVal>, Vec<ExprId>)> fails { Error } {
@@ -496,12 +538,22 @@ priv fn mu_drain_sorted(mut p: Pager, cat: Catalog, mut e: ExecScratch, mut work
 
 priv fn mu_eq_cmp(tref: TableRef, q: Query) -> Option<CmpCol> {
     let .Some(expr) = q.filter else { return .None }
-    let .CmpCol(cmp) = q.exprs[expr.raw].kind else { return .None }
-    if cmp.op == CMP_EQ && cmp.aff is .Integer && cmp.coll is .Binary && cmp.lit is .Int(_) &&
-        !is_rowid_col(tref, cmp.col) {
-        return .Some(cmp)
+    match q.exprs[expr.raw].kind {
+        .CmpCol(cmp) => {
+            if cmp.op == CMP_EQ && cmp.aff is .Integer && cmp.coll is .Binary && cmp.lit is .Int(_) &&
+                !is_rowid_col(tref, cmp.col) {
+                return .Some(cmp)
+            }
+            .None
+        }
+        .Bin(bn) => {
+            let .Some((col, aff, coll, other)) = eq_col_operand(q, bn) else { return .None }
+            if !(aff is .Integer) || !(coll is .Binary) || is_rowid_col(tref, col) { return .None }
+            let .Some(.Int(n)) = eval_const_key(q, other) else { return .None }
+            .Some(CmpCol { col, op: CMP_EQ, lit: .Int(n), aff, coll })
+        }
+        _ => .None
     }
-    .None
 }
 
 priv fn mu_range_empty(r: MuRange) -> bool {
@@ -620,18 +672,33 @@ priv fn mu_pick_range(cat: Catalog, p: Pager, table: TableId, q: Query, facts: E
     .Some((best_tree, best_range))
 }
 
+@inline
+priv fn coverage_matches(c: Coverage, epoch: Epoch, revision: Epoch) -> bool {
+    match c {
+        .Exact(e, r) | .Pending(e, r) => e == epoch && r == revision,
+        .Unknown => false,
+    }
+}
+
 priv fn mu_coverage_exact(cat: Catalog, p: Pager, facts: Evidence, ix: TreeSpec) -> bool {
     let .Secondary(id) = ix.kind else { return false }
-    id.raw.to_u64() < facts.coverage.len() && facts.coverage[id.raw] == .Exact(cat.epoch, p.mutation)
+    id.raw.to_u64() < facts.coverage.len() && coverage_matches(facts.coverage[id.raw], cat.epoch, p.mutation)
 }
 
 priv fn mu_certify_index(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     let .Secondary(id) = ix.kind else { fail Error.Corrupt }
-    let stamp = Coverage.Exact(cat.epoch, p.mutation)
     while facts.coverage.len() <= id.raw.to_u64() { facts.coverage.push(.Unknown) }
-    if facts.coverage[id.raw] != stamp {
+    if !coverage_matches(facts.coverage[id.raw], cat.epoch, p.mutation) {
         mu_certify(mut p, cat, table, ix, mut tmp)?
-        facts.coverage[id.raw] = stamp
+        let was_committed = match facts.coverage[id.raw] {
+            .Exact(e, _) => e == cat.epoch,
+            _ => false,
+        }
+        facts.coverage[id.raw] = if p.phase is .Snapshot || was_committed {
+            .Exact(cat.epoch, p.mutation)
+        } else {
+            .Pending(cat.epoch, p.mutation)
+        }
     }
 }
 
@@ -759,7 +826,7 @@ priv fn mu_expr_only_prefix_ints(q: Query, tref: TableRef, ix: TreeSpec, vals: [
 
 /// Tight upper bound from `class_bound` across all `vals.len` leading integer
 /// `BINARY` equality columns of `ix` when `expr` has no residual predicates and
-/// every leading column's `ClassCounts` is `.Ready` (no non-integer serial types).
+/// every leading column's `ClassCounts` is `.Zero` or `.Ready` (no non-integer serial types).
 priv fn mu_exact_prefix_bound(tref: TableRef, q: Query, expr: ExprId, ix: TreeSpec, vals: [OwnedVal], facts: Evidence, table: TableId) -> Option<u64> {
     if vals.len == 0 || vals.len > ix.order.len() || vals.len > ix.slots.len() { return .None }
     let min_b = std.u64.MAX

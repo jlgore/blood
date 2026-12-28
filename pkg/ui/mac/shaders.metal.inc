@@ -11,7 +11,8 @@
 // - Instanced 64-byte ImageInst: an uploaded RGBA8 texture or an external texture slot stretched over
 //   a rect, clipped and tinted.
 // - Frosted backdrop: a 9-tap separable Gaussian ping-pong at half-point resolution, laid inside the
-//   rounded rect of each QUAD_FROST overlay quad, bent toward its centre at the rim and lit along it.
+//   rounded rect of each QUAD_FROST overlay quad, bent toward its centre at the rim, adding no
+//   light of its own.
 // QuadInst, GlyphInst, StrokeInst, ImageInst, FrameUniforms and FrostUniforms, with their layout asserts,
 // are ui_types.metal.inc, derived from libs/ui/gpu_abi.blood with the same layouts as ui_types.h.
 #ifndef UI_TYPES_METAL
@@ -101,6 +102,7 @@ struct GlyphVOut {
     // How far right of and below the pixel grid the glyph sits, 0..1 pixels: zero for text at rest.
     float2 frac      [[flat]];
     float2 size      [[flat]];
+    float4 uv_rect   [[flat]];
 };
 
 
@@ -332,10 +334,11 @@ fragment QuadFOut quad_fs(
             hi_tint = unpre / mx;
         }
 
-        float ny = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f);
         float4 out_col = float4(q.fill) * fill_cov;
         if (wash > 0.0005f) {
-            float sheen = exp(-ny * 5.2f) * wash * fill_cov;
+            // Cap the e-fold in points so a tall sheet is lit no deeper than a button.
+            float wash_span = min(max(q.rect.w, 1.0f) / 5.2f, 6.0f);
+            float sheen = exp(-max(pt.y - q.rect.y, 0.0f) / wash_span) * wash * fill_cov;
             out_col.rgb += hi_tint * sheen;
             out_col.a = clamp(out_col.a + sheen * 0.4f, 0.0f, 1.0f);
         }
@@ -392,11 +395,11 @@ fragment QuadFOut quad_fs(
         return quad_over(out_col);
     }
 
-    // 1. Wallace analytical Gaussian box shadow (drawn outside/behind box).
+    // 1. Wallace analytical Gaussian box shadow (exterior only; box covers its own shadow).
     float4 out_col = float4(0.0f);
     float blur = float(q.shadow.x);
     float sh_alpha = float(q.shadow.w);
-    bool has_shadow = blur > 0.01f && sh_alpha > 0.001f;
+    bool has_shadow = blur > 0.01f && sh_alpha > 0.001f && fill_cov < 1.0f;
     if (has_shadow) {
         float2 sp = p - float2(0.0f, float(q.shadow.y));
         float sh = shadow_rounded_box(sp, half_sz, shadow_corner_radius(sp, q.radii, blur), blur, max_rad <= 0.01f) * sh_alpha;
@@ -404,8 +407,8 @@ fragment QuadFOut quad_fs(
         out_col = float4(0.0f, 0.0f, 0.0f, sh);
     }
 
-    // 2. Partition the shared outer SDF coverage between inner border ring and interior fill
-    //    so outer AA is never double-counted, then composite once over the shadow.
+    // 2. Partition the shared outer SDF coverage between border ring, interior fill, and exterior
+    //    shadow so outer AA is never double-counted and translucent fills stay unshadowed.
     float4 bc = float4(0.0f);
     float bw = float(q.border.x);
     if (bw > 0.01f && float(q.second_ink.w) > 0.001f) {
@@ -415,12 +418,12 @@ fragment QuadFOut quad_fs(
         bc = float4(q.second_ink) * ring;
     }
     float4 quad_col = bc + float4(q.fill) * max(fill_cov - bc.a, 0.0f);
-    out_col = quad_col + out_col * (1.0f - clamp(quad_col.a, 0.0f, 1.0f));
+    out_col = quad_col + out_col * (1.0f - fill_cov);
 
     out_col *= clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();
     // A constant fill has no ramp to band; dither only where the shadow ramp is visible.
-    if (has_shadow && quad_col.a < 1.0f) {
+    if (has_shadow) {
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
     }
     return quad_over(out_col);
@@ -490,7 +493,8 @@ vertex GlyphVOut glyph_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
     device const GlyphInst *glyphs [[buffer(0)]],
-    constant FrameUniforms &u      [[buffer(1)]]
+    constant FrameUniforms &u      [[buffer(1)]],
+    constant float2 &proj_px       [[buffer(4)]]
 ) {
     device const GlyphInst &g = glyphs[iid];
     // Text at rest and every icon sit on whole pixels, where px0 is g.pos and frac and grow are
@@ -510,16 +514,20 @@ vertex GlyphVOut glyph_vs(
     float2 o = offs[vid];
     float2 px = px0 + o * sz + o * grow;
     float2 pt = px / max(u.scale, 1e-4f);
-    float2 ndc = to_ndc_pt(pt, u.viewport_pt);
+    // Project pixel-snapped glyph and icon quads against proj_px (target_px across ordinary
+    // rounding mismatches, or viewport_pt * scale on capped/divergent axes) so nearest-sampled
+    // glyph texels stay 1:1 and icons avoid 1-2 px rounding stretch.
+    float2 ndc = to_ndc_pt(px, proj_px);
     GlyphVOut out;
     out.pos = float4(ndc, 0.0f, 1.0f);
-    out.uv = uv0 + o * uvs + o * grow * (uvs / max(sz, float2(1.0f)));
+    out.uv = uv0 + o * uvs + o * grow * (uvs / max(sz, float2(1e-4f)));
     out.pt = pt;
     out.cell = o * sz + o * grow;
     out.color = g.color;
     out.clip_ix = g.clip_ix;
     out.frac = frac;
     out.size = sz;
+    out.uv_rect = float4(uv0, uvs);
     return out;
 }
 
@@ -553,6 +561,30 @@ static inline float txb_text_coverage(float cov, float luminance, uint pol) {
     return mix(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94f), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06f), t);
 }
 
+// Sample a glyph strictly inside its own [uv0, uv0 + uvs) texel rectangle, including fractional
+// motion taps when presentation scaling makes one screen pixel span multiple atlas texels.
+static inline float4 sample_glyph_atlas(texture2d<float> tex, GlyphVOut in) {
+    constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+    float2 half_texel = 0.5f / float2(tex.get_width(), tex.get_height());
+    float2 uv_min = in.uv_rect.xy + half_texel;
+    float2 uv_max = max(uv_min, in.uv_rect.xy + in.uv_rect.zw - half_texel);
+    if (in.frac.x <= 0.0f && in.frac.y <= 0.0f) {
+        return tex.sample(s, clamp(in.uv, uv_min, uv_max));
+    }
+    float2 uv_step = in.uv_rect.zw / max(in.size, float2(1e-4f));
+    float2 here = float2(in.cell < in.size);
+    float2 back = step(float2(1.0f), in.cell);
+    float4 c00 = (here.x * here.y > 0.0f)
+        ? tex.sample(s, clamp(in.uv, uv_min, uv_max)) : float4(0.0f);
+    float4 c10 = (in.frac.x > 0.0f && back.x * here.y > 0.0f)
+        ? tex.sample(s, clamp(in.uv - float2(uv_step.x, 0.0f), uv_min, uv_max)) : float4(0.0f);
+    float4 c01 = (in.frac.y > 0.0f && here.x * back.y > 0.0f)
+        ? tex.sample(s, clamp(in.uv - float2(0.0f, uv_step.y), uv_min, uv_max)) : float4(0.0f);
+    float4 c11 = (in.frac.x > 0.0f && in.frac.y > 0.0f && back.x * back.y > 0.0f)
+        ? tex.sample(s, clamp(in.uv - uv_step, uv_min, uv_max)) : float4(0.0f);
+    return mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+}
+
 fragment float4 glyph_fs(
     GlyphVOut in                  [[stage_in]],
     constant FrameUniforms &u     [[buffer(1)]],
@@ -579,22 +611,7 @@ fragment float4 glyph_fs(
             coverage_scale *= saturate(edge * (64.0f / float(feather)));
         }
     }
-    constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
-    float cov = atlas.sample(s, in.uv).r;
-    if (in.frac.x > 0.0f || in.frac.y > 0.0f) {
-        // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
-        // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
-        // fraction of a pixel. A texel outside the glyph's own bitmap counts as empty, whatever
-        // the atlas holds there.
-        float2 texel = 1.0f / float2(atlas.get_width(), atlas.get_height());
-        float2 here = step(in.cell, in.size);
-        float2 back = step(float2(1.0f), in.cell);
-        float c00 = cov * here.x * here.y;
-        float c10 = atlas.sample(s, in.uv - float2(texel.x, 0.0f)).r * back.x * here.y;
-        float c01 = atlas.sample(s, in.uv - float2(0.0f, texel.y)).r * here.x * back.y;
-        float c11 = atlas.sample(s, in.uv - texel).r * back.x * back.y;
-        cov = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
-    }
+    float cov = sample_glyph_atlas(atlas, in).r;
     if (cov <= 0.002f) discard_fragment();
     // Unpremultiply the linear run colour to judge polarity, then apply polarity-aware coverage.
     float4 lin = float4(in.color);
@@ -633,18 +650,7 @@ fragment float4 color_glyph_fs(
             if (clip_cov <= 0.0005f) discard_fragment();
         }
     }
-    constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
-    float4 tex = color_atlas.sample(s, in.uv);
-    if (in.frac.x > 0.0f || in.frac.y > 0.0f) {
-        float2 texel = 1.0f / float2(color_atlas.get_width(), color_atlas.get_height());
-        float2 here = step(in.cell, in.size);
-        float2 back = step(float2(1.0f), in.cell);
-        float4 c00 = tex * (here.x * here.y);
-        float4 c10 = color_atlas.sample(s, in.uv - float2(texel.x, 0.0f)) * (back.x * here.y);
-        float4 c01 = color_atlas.sample(s, in.uv - float2(0.0f, texel.y)) * (here.x * back.y);
-        float4 c11 = color_atlas.sample(s, in.uv - texel) * (back.x * back.y);
-        tex = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
-    }
+    float4 tex = sample_glyph_atlas(color_atlas, in);
     if (tex.a <= 0.002f) discard_fragment();
     float alpha = saturate(float(in.color.a));
     float scale = alpha * clip_cov;
@@ -1035,8 +1041,8 @@ vertex FrostedVOut vs_frosted(
 }
 
 // The blur under the panel, bent toward its centre within a few points of the rim the way a thick
-// pane refracts, its chroma scattered a little, with a soft frost lift toward the top and a thin
-// specular rim lit from above.
+// pane refracts. It adds no light or desaturation of its own: the quad's fill and rim own
+// brightness while the blurred backdrop keeps its chroma.
 fragment FrostedFOut fs_frosted(
     FrostedVOut in               [[stage_in]],
     constant FrostUniforms &f    [[buffer(0)]],
@@ -1074,15 +1080,8 @@ fragment FrostedFOut fs_frosted(
     float2 bent = pt - across * (edge * 3.0f);
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 b = blurred.sample(s, bent / max(f.viewport_pt, float2(1.0f)));
-    // Linear sRGB / ITU-R BT.709 luminance weights (matches kCGColorSpaceSRGB render target).
-    float lum = dot(b.rgb, float3(0.2126390f, 0.7151687f, 0.0721923f));
-    float3 scattered = mix(b.rgb, float3(lum), 0.28f);
-    float top_t = clamp(1.0f - (pt.y - f.rect.y) / max(f.rect.w, 1.0f), 0.0f, 1.0f);
-    float frost_lift = (0.008f + 0.012f * top_t * top_t) * b.a;
-    float spec = edge * edge * (0.25f + 0.75f * clamp(-across.y, 0.0f, 1.0f)) * 0.06f;
-    float3 frosted = scattered + float3(frost_lift + spec);
     FrostedFOut out;
-    out.color = float4(frosted * k, k);
+    out.color = float4(b.rgb * k, k);
     out.source = float4(0.0f, 0.0f, 0.0f, b.a);
     return out;
 }
