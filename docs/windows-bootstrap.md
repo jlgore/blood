@@ -7,7 +7,7 @@ program: no MinGW, no POSIX layer, no C shims.
 |---|---|
 | Compiler, `std` and command line | On 22 December 2026, CI built the compiler on Windows until two stages matched byte for byte, installed the packaged archive, and built, tested and ran a new program. |
 | Desktop apps with `pkg/ui`, the full test suites, the C ABI proofs | Passed on an earlier compiler. Not run again since its store was rewritten. |
-| Windows on ARM64 | Cross-compiles and passes the ABI checks. Never run on real hardware. |
+| Windows on ARM64 | Cross-compiles. On one laptop, 0.0.22 [passed the ABI checks and built Blood](https://github.com/anomalyco/blood/issues/3610). Not run in CI. |
 
 If the [latest release](https://github.com/anomalyco/blood/releases/latest) has a
 `blood-<version>-windows-x86_64.zip`, [install it from a release](#install-it). Otherwise, build
@@ -33,26 +33,26 @@ Blood yourself.
 
 The first compiler comes from a machine that already runs Blood.
 
-1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout. That machine needs Clang 16
-   or newer too, on `PATH` or named in `BLOOD_CC`:
+1. On macOS, Linux or WSL2, write the compiler's LLVM IR from a checkout. No Clang is needed there;
+   `bootstrap.ps1` runs it on Windows:
 
    ```sh
-   blood load .
+   blood load --stage-only .
    blood build blood.drive.main --emit-ir --target x86_64-pc-windows-msvc -o ir-win
    ```
 
-2. Copy `ir-win` to Windows. In a Developer PowerShell for Visual Studio, build the first compiler.
-   This step needs only Clang and the libraries above:
+2. Copy `ir-win` to Windows. Open Visual Studio's x64 Native Tools prompt (its plain developer prompts
+   target 32-bit x86), start `powershell`, and build the first compiler:
 
    ```powershell
    powershell -File ir-win\bootstrap.ps1
    $seed = (Resolve-Path .\ir-win\blood0.exe).Path
    ```
 
-3. In a checkout on Windows, use it to build the real compiler, `bdev`, and its standard library:
+3. In a Windows checkout, build the real compiler, `bdev`, and its standard library:
 
    ```powershell
-   & $seed load .
+   & $seed load --stage-only .
    & $seed build blood.drive.main -o .\blood.exe
    .\blood.exe build --std-store .\std-store
    $env:BLOOD_STD_STORE = (Resolve-Path .\std-store).Path
@@ -70,8 +70,8 @@ To check that the compiler reproduces itself, run three more stages. The last tw
 
 ## Install it
 
-If a release includes `blood-<version>-windows-x86_64.zip`, download, inspect, and run
-`https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` without cloning
+For a release, download, inspect and run
+`https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1`
 (`pwsh -File install.ps1 -Version latest`, or `-Version X.Y.Z`).
 
 From a local build, package it and install the archive:
@@ -111,7 +111,7 @@ blood build my_lib --emit cdylib --emit-header my_lib.h -o my_lib.dll
 - **ABI:** `std/os/sys_abi_tests.blood` compares the struct layouts and constants in `std` with the
   Windows 11 SDK headers, for x86-64 and ARM64.
 - **Runtime and C calls:** `tools/verify/windows-abi/` builds a program and a DLL, then exercises output,
-  clocks, threads, allocation, traps and C calls. Its README explains the results.
+  clocks, threads, allocation, traps and C calls.
 
   ```powershell
   pwsh -File tools/verify/windows-abi/run_proof_windows.ps1 -BloodExe C:\path\to\blood.exe

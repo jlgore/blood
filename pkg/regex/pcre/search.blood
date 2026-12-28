@@ -205,6 +205,12 @@ priv fn pcre_run_linear(
 /// admit the next atom would need proof that no capture or lookbehind can depend on where inside
 /// the run the match started, so that stays a budget problem and never a guess.
 priv fn pcre_search_linear(m: PcreMatcher, hay: [u8], from: u64) -> LinearSearch {
+    let ist: PcreInnerState = pcre_inner_state_new()
+    pcre_search_linear_state(m, hay, from, mut ist)
+}
+
+/// Same as `pcre_search_linear`, reusing `ist` across non-decreasing `from` on one `hay`.
+priv fn pcre_search_linear_state(m: PcreMatcher, hay: [u8], from: u64, mut ist: PcreInnerState) -> LinearSearch {
     if hay.len < m.plan.min_line_bytes { return .Miss }
     let pos = pcre_first_pos(m, hay, from)
     if pos > hay.len { return .Miss }
@@ -237,11 +243,23 @@ priv fn pcre_search_linear(m: PcreMatcher, hay: [u8], from: u64) -> LinearSearch
     }
     let min_m: u64 = m.plan.min_match_bytes
     let smask: ByteMask = m.plan.start_mask
+    let pforbid: ByteMask = m.plan.prev_forbid
+    let has_pforbid: bool = !mask_is_empty(pforbid)
     let pm: PcrePosMasks = m.plan.pos_masks
     let covers: bool = m.lit_covers_masks
     let skip_pc: u32 = m.lit_skip_pc
     let skip_b: u64 = m.lit_skip_bytes
+    let (use_inner, in_min, in_max): (bool, u64, u64) = pcre_inner_gate(m.plan)
+    let alt_first: u64 = 0
     loop {
+        if use_inner {
+            match pcre_inner_advance(m, hay, pos, from, in_min, in_max, mut ist, mut work, limit, mut alt_first) {
+                .Hit { end } => pos = end,
+                .Miss => return .Miss,
+                .OverBudget => return .OverBudget,
+            }
+        }
+        let pos_before: u64 = pos
         match m.plan.start_scan {
             .Lit { lit, behind_shift } => {
                 if pos < behind_shift { pos = behind_shift }
@@ -264,8 +282,11 @@ priv fn pcre_search_linear(m: PcreMatcher, hay: [u8], from: u64) -> LinearSearch
                 if hit >= hay.len { return .Miss }
                 pos = hit
             },
-            .None => (),
+            .None => {
+                if has_pforbid { pos = pcre_skip_prev_forbid(hay, pos, smask, pforbid) }
+            },
         }
+        if use_inner && pos > pos_before && (pos > ist.req_hit || ist.req_hit - pos < in_min) { continue }
         if hay.len - pos < min_m { return .Miss }
         let quick_ok: bool = covers
         if !quick_ok {
@@ -276,6 +297,7 @@ priv fn pcre_search_linear(m: PcreMatcher, hay: [u8], from: u64) -> LinearSearch
                 quick_ok = false
             }
         }
+        if quick_ok && pos > 0 && pforbid.allows(hay[pos - 1]) { quick_ok = false }
         if quick_ok {
             let out: ScanStep = pcre_run_linear(
                 ops, sets, lits, hay, skip_pc, pos + skip_b, from, mut work, limit,
@@ -303,9 +325,437 @@ priv fn pcre_charge_work(mut work: u64, limit: u64, cost: u64) -> bool {
     true
 }
 
+@inline
+priv fn pcre_skip_prev_forbid(hay: [u8], from: u64, smask: ByteMask, pforbid: ByteMask) -> u64 {
+    let p: u64 = from
+    let n: u64 = hay.len()
+    while p < n && hay[p] < 128u8 && (!smask.allows(hay[p]) || (p > 0 && pforbid.allows(hay[p - 1]))) {
+        p += 1
+    }
+    p
+}
+
+/// Returns `(active, min_before, max_before)` for gating candidate starts with `plan.buf_pf`.
+priv fn pcre_inner_gate(plan: PcrePlan) -> (bool, u64, u64) {
+    if plan.start_scan is .Lit { lit, .. } {
+        if lit.bytes.len() >= 4 { return (false, 0, std.u64.MAX) }
+        if plan.buf_pf is .Lit1 { req, .. } | .Lit2 { req1: req, .. } {
+            if req.bytes.len() <= lit.bytes.len() && req.score >= lit.score {
+                return (false, 0, std.u64.MAX)
+            }
+        }
+    }
+    match plan.buf_pf {
+        .Lit1 { req, .. } | .Lit2 { req1: req, .. } => {
+            let ok: bool = req.bytes.len() >= 2
+            if req.from_behind { (ok, 0, std.u64.MAX) } else { (ok, req.min_before, req.max_before) }
+        },
+        .AltLits { lits, .. } => {
+            if lits.len() == 0 { return (false, 0, std.u64.MAX) }
+            let mn: u64 = std.u64.MAX
+            let mx: u64 = 0
+            for i in 0..lits.len() {
+                if lits[i].from_behind || lits[i].bytes.len() < 2 { return (false, 0, std.u64.MAX) }
+                if lits[i].min_before < mn { mn = lits[i].min_before }
+                if lits[i].max_before > mx { mx = lits[i].max_before }
+            }
+            (true, mn, mx)
+        },
+        .None | .StartSkip => (false, 0, std.u64.MAX),
+    }
+}
+
+/// Optional inner-gate window and disarm thresholds (1/4 of `PCRE_SEARCH_INSN_PER_BYTE`; each
+/// single-literal probe gets half so `Lit2` stays `<= 16/B` combined, plus its own
+/// `PCRE_GATE_MIN_WORK` floor and one window of up to `PCRE_GATE_WIN * m` work per probe).
+priv const PCRE_GATE_WIN: u64 = 4096
+priv const PCRE_GATE_MIN_WORK: u64 = 1u64 << 20
+priv const PCRE_GATE_PER_BYTE: u64 = PCRE_SEARCH_INSN_PER_BYTE / 4
+priv const PCRE_GATE_LIT_PER_BYTE: u64 = PCRE_GATE_PER_BYTE / 2
+
+/// Monotonic fold-twin scan cursors indexed by `LongS` (0), `Kelvin` (1), `Both` (2).
+/// For non-decreasing outer starts `from`, no twin of slot `i` starts in `from..clean_to[i]`,
+/// and bit `i` of `has_mask` marks a twin starting at `clean_to[i]`. Kept at 32 B so
+/// `PcreInnerState` fits in 64 B.
+@derive(Copy)
+priv struct PcreTwinCursors {
+    priv clean_to: [u64; 3],
+    priv has_mask: u8,
+}
+
+@inline
+priv fn pcre_twin_init() -> PcreTwinCursors {
+    PcreTwinCursors { clean_to: [0, 0, 0], has_mask: 0u8 }
+}
+
+@derive(Copy)
+priv struct PcreInnerState {
+    priv req_hit: u64,
+    priv gate_work: u64,
+    priv gate_base: u64,
+    priv tw: PcreTwinCursors,
+    priv has_hit: bool,
+}
+
+@derive(Copy)
+priv enum PcreWinScan {
+    /// Earliest possible literal start `pos` (exact hit, twin floor, or conservative stop when
+    /// `dense`), plus `hold` (the matched offset or twin offset so callers do not rescan before it).
+    Hit { pos: u64, hold: u64, dense: bool },
+    Miss,
+    OverBudget,
+}
+
+@inline
+priv fn pcre_inner_state_new() -> PcreInnerState {
+    PcreInnerState { req_hit: 0, gate_work: 0, gate_base: 0, tw: pcre_twin_init(), has_hit: false }
+}
+
+@inline
+priv fn pcre_gate_dense(gate_work: u64, base: u64, end: u64, per_byte: u64) -> bool {
+    let span: u64 = if end > base { end - base } else { 0 }
+    gate_work >= PCRE_GATE_MIN_WORK && gate_work > pat_saturating_mul(span, per_byte)
+}
+
+@inline
+priv fn pcre_inner_floor(hay: [u8], pos: u64, hit: u64, in_max: u64, unicode: bool) -> u64 {
+    if in_max < std.u64.MAX && hit > in_max && hit - in_max > pos {
+        let floor: u64 = hit - in_max
+        if unicode { align_utf8_floor(hay, pos, floor) } else { floor }
+    } else {
+        pos
+    }
+}
+
+@inline
+priv fn pcre_twin_slot(twins: AcFoldTwins) -> u64 {
+    match twins {
+        .AsciiOnly | .LongS => 0,
+        .Kelvin => 1,
+        .Both => 2,
+    }
+}
+
+/// Probe the earliest twin of `twins` starting in `cur..tw_to`, advancing `tc` monotonically so
+/// each byte of `d` is scanned at most once per slot and clamping budgeted scans to `limit - work`.
+priv fn pcre_twin_probe(
+    d: [u8], cur: u64, tw_to: u64, twins: AcFoldTwins, mut tc: PcreTwinCursors,
+    mode: PcreTwinMode, mut work: u64, limit: u64,
+) -> ScanStep {
+    if twins is .AsciiOnly { return .Miss }
+    let budgeted: bool = mode is .Budgeted
+    let ti: u64 = pcre_twin_slot(twins)
+    let bit: u8 = 1u8 << ti.to_u8()
+    let clean: u64 = tc.clean_to[ti]
+    let has_end: bool = (tc.has_mask & bit) != 0u8
+    if clean < cur {
+        clean = cur
+        has_end = false
+        tc.clean_to[ti] = cur
+        tc.has_mask = tc.has_mask & ~bit
+    }
+    if has_end {
+        return if clean < tw_to { .Hit { end: clean } } else { .Miss }
+    }
+    if clean >= tw_to { return .Miss }
+    let cap: u64 = if budgeted {
+        if work >= limit { return .OverBudget }
+        let rem: u64 = limit - work
+        if tw_to - clean > rem { clean + rem } else { tw_to }
+    } else {
+        tw_to
+    }
+    let tw: u64 = pcre_first_twin(d, clean, cap, twins)
+    if tw < cap {
+        if budgeted && !pcre_charge_work(mut work, limit, tw - clean + 1) { return .OverBudget }
+        tc.clean_to[ti] = tw
+        tc.has_mask = tc.has_mask | bit
+        return .Hit { end: tw }
+    }
+    if budgeted {
+        if cap < tw_to {
+            tc.clean_to[ti] = cap
+            work = limit
+            return .OverBudget
+        }
+        if !pcre_charge_work(mut work, limit, tw_to - clean) { return .OverBudget }
+    }
+    tc.clean_to[ti] = tw_to
+    .Miss
+}
+
+/// Doubling-window scan for literals with Unicode `s`/`k` fold twins over starts in
+/// `from..start_stop` (reading trailing bytes/continuations from `d`). Probes twins before ASCII,
+/// clamps ASCII starts to the twin floor, and sets `hold` to the twin offset (or ASCII hit) so
+/// callers never rescan bytes before a twin.
+priv fn pcre_lit_find_twin(
+    lit: PcreLitSpec, d: [u8], from: u64, start_stop: u64,
+    mut hold: u64, mut tc: PcreTwinCursors,
+    mode: PcreTwinMode, mut work: u64, limit: u64,
+) -> ScanStep {
+    let budgeted: bool = mode is .Budgeted
+    let bv: [u8] = lit.bytes.view_of()
+    let m: u64 = bv.len()
+    let n: u64 = d.len()
+    if m == 0 || from >= n || n - from < m || from >= start_stop { return .Miss }
+    let max_start: u64 = n - m + 1
+    let end_start: u64 = if start_stop < max_start { start_stop } else { max_start }
+    let max_w: u64 = m + lit.twin_extra.to_u64()
+    let cur: u64 = from
+    // Continue at full gate-window size once a prior window warmed this cursor and budget allows.
+    let clean0: u64 = tc.clean_to[pcre_twin_slot(lit.twins)]
+    let warm: bool = clean0 > from && clean0 >= PCRE_GATE_WIN
+        && (!budgeted || (limit > work && limit - work >= PCRE_GATE_WIN + max_w))
+    let step: u64 = if warm { PCRE_GATE_WIN } else { AC_TWIN_CHUNK_MIN }
+    while cur < end_start {
+        if budgeted && work >= limit { return .OverBudget }
+        let stop: u64 = if end_start - cur > step { cur + step } else { end_start }
+        let tw_to: u64 = if n - stop < max_w { n } else { stop + (max_w - 1) }
+        let has_cand: bool = false
+        let tw_pos: u64 = 0
+        let ascii_stop: u64 = stop
+        match pcre_twin_probe(d, cur, tw_to, lit.twins, mut tc, mode, mut work, limit) {
+            .Hit { end: tw } => {
+                let cand: u64 = pcre_twin_floor(lit, d, cur, tw, stop, mode)
+                if cand < stop {
+                    if cand == cur {
+                        hold = tw
+                        return .Hit { end: cur }
+                    }
+                    has_cand = true
+                    tw_pos = tw
+                    ascii_stop = cand
+                }
+            },
+            .Miss => (),
+            .OverBudget => return .OverBudget,
+        }
+        let fold_end: u64 = ascii_stop + (m - 1)
+        let hit: u64 = if budgeted {
+            match pcre_lit_find_budgeted_ascii(lit, d[0..fold_end], cur, mut work, limit) {
+                .Hit { end } => if end < ascii_stop { end } else { ascii_stop },
+                .Miss => ascii_stop,
+                .OverBudget => return .OverBudget,
+            }
+        } else {
+            let raw: u64 = lead_fold_next(d[0..fold_end], cur, bv, lit.o1, lit.c1, lit.m1, lit.o2, lit.c2, lit.m2, lit.fmask)
+            if raw < ascii_stop { raw } else { ascii_stop }
+        }
+        if hit < ascii_stop {
+            hold = hit
+            return .Hit { end: hit }
+        }
+        if has_cand {
+            hold = tw_pos
+            return .Hit { end: ascii_stop }
+        }
+        cur = stop
+        if step < AC_TWIN_CHUNK_MAX { step = step * 2 }
+    }
+    .Miss
+}
+
+/// Budgeted search for `lit` over starts in `from..start_stop`, clamping each scan to `limit - work`.
+priv fn pcre_lit_find_budgeted_until(
+    lit: PcreLitSpec, d: [u8], from: u64, start_stop: u64,
+    mut hold: u64, mut tc: PcreTwinCursors, mut work: u64, limit: u64,
+) -> ScanStep {
+    if !(lit.twins is .AsciiOnly) {
+        return pcre_lit_find_twin(lit, d, from, start_stop, mut hold, mut tc, .Budgeted, mut work, limit)
+    }
+    let m: u64 = lit.bytes.len()
+    let n: u64 = d.len()
+    if m == 0 || from >= n || n - from < m || from >= start_stop { return .Miss }
+    let max_start: u64 = n - m + 1
+    let es: u64 = if start_stop < max_start { start_stop } else { max_start }
+    if work >= limit { return .OverBudget }
+    let rem: u64 = limit - work
+    let cs: u64 = if es - from > rem { from + rem } else { es }
+    let fold_end: u64 = cs + (m - 1)
+    match pcre_lit_find_budgeted_ascii(lit, d[0..fold_end], from, mut work, limit) {
+        .Hit { end } => {
+            hold = end
+            .Hit { end }
+        },
+        .Miss => if cs < es {
+            work = limit
+            .OverBudget
+        } else {
+            .Miss
+        },
+        .OverBudget => .OverBudget,
+    }
+}
+
+/// Windowed budgeted literal scan shared by `from_behind`, `req`, and `req2`. Stops conservatively
+/// with `dense: true` once cumulative `gate_work` exceeds `PCRE_GATE_LIT_PER_BYTE` past `PCRE_GATE_MIN_WORK`.
+priv fn pcre_lit_find_windowed(
+    lit: PcreLitSpec, d: [u8], from: u64, base: u64,
+    mut gate_work: u64, mut tc: PcreTwinCursors, mut work: u64, limit: u64,
+) -> PcreWinScan {
+    let m: u64 = lit.bytes.len()
+    let n: u64 = d.len()
+    if m == 0 || from >= n || n - from < m { return .Miss }
+    let max_start: u64 = n - m + 1
+    let cur: u64 = from
+    while cur < max_start {
+        let stop: u64 = if max_start - cur > PCRE_GATE_WIN { cur + PCRE_GATE_WIN } else { max_start }
+        let w0: u64 = work
+        let hold: u64 = 0
+        let step: ScanStep = pcre_lit_find_budgeted_until(lit, d, cur, stop, mut hold, mut tc, mut work, limit)
+        gate_work = pat_saturating_add(gate_work, work - w0)
+        match step {
+            .Hit { end } => {
+                return .Hit { pos: end, hold, dense: pcre_gate_dense(gate_work, base, end, PCRE_GATE_LIT_PER_BYTE) }
+            },
+            .Miss => {
+                if stop < max_start && pcre_gate_dense(gate_work, base, stop, PCRE_GATE_LIT_PER_BYTE) {
+                    return .Hit { pos: stop, hold: n, dense: true }
+                }
+            },
+            .OverBudget => return .OverBudget,
+        }
+        cur = stop
+    }
+    .Miss
+}
+
+/// Budgeted windowed `AltLits` scan: caps each arm's starts at `best`, shares monotonic twin
+/// cursors across arms and calls, clamps each window to `limit - work`, and returns `dense: true`
+/// to disarm back to `start_scan` + VM when probe-dense.
+priv fn pcre_alt_lits_next_budgeted(
+    lits: Vec<PcreLitSpec>, data: [u8], from: u64,
+    mut alt_first: u64, mut st: PcreInnerState, mut work: u64, limit: u64,
+) -> PcreWinScan {
+    let n: u64 = data.len()
+    let first: u64 = if alt_first < lits.len() { alt_first } else { 0 }
+    let cur: u64 = from
+    while cur < n {
+        if work >= limit { return .OverBudget }
+        let rem: u64 = limit - work
+        let win: u64 = if rem < PCRE_GATE_WIN { rem } else { PCRE_GATE_WIN }
+        let stop: u64 = if n - cur > win { cur + win } else { n }
+        let best: u64 = stop
+        let best_hold: u64 = stop
+        for j in 0..lits.len() {
+            let i: u64 = if j == 0 { first } else if j == first { 0 } else { j }
+            let arm_hold: u64 = 0
+            let w0: u64 = work
+            match pcre_lit_find_budgeted_until(lits[i], data, cur, best, mut arm_hold, mut st.tw, mut work, limit) {
+                .Hit { end: hit } => {
+                    if hit < best {
+                        alt_first = i
+                        best = hit
+                        best_hold = arm_hold
+                    }
+                },
+                .Miss => (),
+                .OverBudget => return .OverBudget,
+            }
+            st.gate_work = pat_saturating_add(st.gate_work, work - w0)
+            if best == cur { break }
+            if j + 1 < lits.len() && pcre_gate_dense(st.gate_work, st.gate_base, best, PCRE_GATE_PER_BYTE) {
+                return .Hit { pos: cur, hold: n, dense: true }
+            }
+        }
+        if best < stop {
+            return .Hit { pos: best, hold: best_hold, dense: pcre_gate_dense(st.gate_work, st.gate_base, best, PCRE_GATE_PER_BYTE) }
+        }
+        if stop < n && pcre_gate_dense(st.gate_work, st.gate_base, stop, PCRE_GATE_PER_BYTE) {
+            return .Hit { pos: stop, hold: n, dense: true }
+        }
+        cur = stop
+    }
+    .Miss
+}
+
+/// Advance `pos` using `m.plan.buf_pf`, holding `st.req_hit` through any matched literal or twin
+/// offset (or `hay.len()` once a probe-dense primary gate disarms). A dense one-shot `req2` stops
+/// early without disarming `req1`, and uses fresh twin cursors because `r2_from` may precede `scan_from`.
+priv fn pcre_inner_advance(
+    m: PcreMatcher, hay: [u8], pos: u64, from: u64, in_min: u64, in_max: u64,
+    mut st: PcreInnerState, mut work: u64, limit: u64, mut alt_first: u64,
+) -> ScanStep {
+    if st.has_hit && pos <= st.req_hit && st.req_hit - pos >= in_min { return .Hit { end: pos } }
+    let n: u64 = hay.len()
+    let jump_hit: u64 = 0
+    match m.plan.buf_pf {
+        .Lit1 { req, .. } | .Lit2 { req1: req, .. } => {
+            if req.from_behind {
+                st.has_hit = true
+                st.req_hit = n
+                if from == 0 {
+                    let fb_work: u64 = 0
+                    let fb_tw: PcreTwinCursors = pcre_twin_init()
+                    match pcre_lit_find_windowed(req, hay, 0, 0, mut fb_work, mut fb_tw, mut work, limit) {
+                        .Hit => (),
+                        .Miss => return .Miss,
+                        .OverBudget => return .OverBudget,
+                    }
+                }
+                return .Hit { end: pos }
+            }
+            if pos > n || n - pos < in_min { return .Miss }
+            let scan_from: u64 = pos + in_min
+            if !st.has_hit && st.gate_work == 0 { st.gate_base = scan_from }
+            let (hit, raw_hold, dense): (u64, u64, bool) = match pcre_lit_find_windowed(req, hay, scan_from, st.gate_base, mut st.gate_work, mut st.tw, mut work, limit) {
+                .Hit { pos: h, hold: hd, dense: d } => (h, hd, d),
+                .Miss => return .Miss,
+                .OverBudget => return .OverBudget,
+            }
+            let hold: u64 = if dense { n } else { raw_hold }
+            if !st.has_hit && hold < n {
+                if m.plan.buf_pf is .Lit2 { req2, .. } {
+                    if !req2.from_behind && req2.bytes.len() >= 2 {
+                        let r2_pos: u64 = pcre_inner_floor(hay, pos, hit, in_max, m.unicode)
+                        if n - r2_pos < req2.min_before || n - r2_pos - req2.min_before < req2.bytes.len() { return .Miss }
+                        let r2_from: u64 = r2_pos + req2.min_before
+                        let r2_work: u64 = 0
+                        let r2_tw: PcreTwinCursors = pcre_twin_init()
+                        match pcre_lit_find_windowed(req2, hay, r2_from, r2_from, mut r2_work, mut r2_tw, mut work, limit) {
+                            .Hit => (),
+                            .Miss => return .Miss,
+                            .OverBudget => return .OverBudget,
+                        }
+                    }
+                }
+            }
+            st.has_hit = true
+            st.req_hit = hold
+            jump_hit = hit
+        },
+        .AltLits { lits, .. } => {
+            if pos > n || n - pos < in_min { return .Miss }
+            let scan_from: u64 = pos + in_min
+            if !st.has_hit && st.gate_work == 0 { st.gate_base = scan_from }
+            let (hit, raw_hold, dense): (u64, u64, bool) = match pcre_alt_lits_next_budgeted(lits, hay, scan_from, mut alt_first, mut st, mut work, limit) {
+                .Hit { pos: h, hold: hd, dense: d } => (h, hd, d),
+                .Miss => return .Miss,
+                .OverBudget => return .OverBudget,
+            }
+            st.has_hit = true
+            st.req_hit = if dense { n } else { raw_hold }
+            jump_hit = hit
+        },
+        .None | .StartSkip => return .Hit { end: pos },
+    }
+    .Hit { end: pcre_inner_floor(hay, pos, jump_hit, in_max, m.unicode) }
+}
+
 /// Earliest occurrence `>= from` of `lit` in `d`, charging scanned probe bytes and each literal
 /// comparison against `work` / `limit` with zero allocations.
 priv fn pcre_lit_find_budgeted(
+    lit: PcreLitSpec, d: [u8], from: u64, mut work: u64, limit: u64,
+) -> ScanStep {
+    if lit.twins is .AsciiOnly {
+        return pcre_lit_find_budgeted_ascii(lit, d, from, mut work, limit)
+    }
+    let hold: u64 = 0
+    let tw: PcreTwinCursors = pcre_twin_init()
+    pcre_lit_find_twin(lit, d, from, d.len(), mut hold, mut tw, .Budgeted, mut work, limit)
+}
+
+priv fn pcre_lit_find_budgeted_ascii(
     lit: PcreLitSpec, d: [u8], from: u64, mut work: u64, limit: u64,
 ) -> ScanStep {
     let bv: [u8] = lit.bytes.view_of()
@@ -328,6 +778,29 @@ priv fn pcre_lit_find_budgeted(
     if lit.any_fold {
         let m1: u8 = if lit.o1 < m { lit.m1 } else if (lit.fmask & 1u64) != 0 { 32u8 } else { 0u8 }
         let m2: u8 = if lit.o2 < m { lit.m2 } else { m1 }
+        if o1 != o2 {
+            let starts: u64 = d.len() - from - m + 1
+            let a: [u8] = d[from + o1..from + o1 + starts]
+            let b: [u8] = d[from + o2..from + o2 + starts]
+            let at: u64 = 0
+            while at < starts {
+                if work >= limit { return .OverBudget }
+                let rem: u64 = limit - work
+                let stop: u64 = if rem < starts - at { at + rem } else { starts }
+                let hit: u64 = pcre_next_pair128_masked(a[0..stop], b[0..stop], at, c1, m1, c2, m2)
+                if hit >= stop {
+                    if stop < starts {
+                        let _ = pcre_charge_work(mut work, limit, rem)
+                        return .OverBudget
+                    }
+                    return if pcre_charge_work(mut work, limit, starts - at) { .Miss } else { .OverBudget }
+                }
+                if !pcre_charge_work(mut work, limit, (hit - at) + m) { return .OverBudget }
+                if eq_fold_lit(d, from + hit, bv, lit.fmask) { return .Hit { end: from + hit } }
+                at = hit + 1
+            }
+            return .Miss
+        }
         let f1: bool = m1 != 0u8
         let last: u64 = d.len - m + o1 + 1
         let scan: u64 = from + o1
@@ -511,12 +984,18 @@ priv fn pcre_search_into_scratch(m: PcreMatcher, hay: [u8], from: u64, mut sc: P
 
 /// Same as `pcre_search_into_scratch` without resetting the caller's cumulative budget.
 priv fn pcre_search_with_budget(m: PcreMatcher, hay: [u8], from: u64, mut sc: PcreScratch) -> bool {
-    pcre_ensure_slots(m, mut sc)
+    let ist: PcreInnerState = pcre_inner_state_new()
+    pcre_search_with_budget_state(m, hay, from, mut sc, mut ist)
+}
+
+/// Same as `pcre_search_with_budget`, reusing `ist` across non-decreasing `from` on one `hay`.
+priv fn pcre_search_with_budget_state(
+    m: PcreMatcher, hay: [u8], from: u64, mut sc: PcreScratch, mut ist: PcreInnerState,
+) -> bool {
     sc.search_start = from
     sc.trail.clear()
     sc.choices.clear()
     let has_state: bool = m.active_captures > 0 || m.loop_slots > 0
-    if has_state { pcre_reset_slots(mut sc); }
     if hay.len < m.plan.min_line_bytes { return false }
     let pos = pcre_first_pos(m, hay, from)
     if pos > hay.len { return false }
@@ -524,6 +1003,8 @@ priv fn pcre_search_with_budget(m: PcreMatcher, hay: [u8], from: u64, mut sc: Pc
         if pos > 0 || hay.len < m.plan.min_match_bytes { return false }
         if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return false }
         if !pcre_pos_masks_ok(m.plan.pos_masks, hay, 0) { return false }
+        pcre_ensure_slots(m, mut sc)
+        if has_state { pcre_reset_slots(mut sc) }
         let out: ExecOutcome = pcre_run_sub_scratch(m, hay, 0u32, 0, 0, .None, mut sc, 0)
         if out is .BudgetExceeded {
             sc.trail.clear()
@@ -537,6 +1018,8 @@ priv fn pcre_search_with_budget(m: PcreMatcher, hay: [u8], from: u64, mut sc: Pc
         if pos != from || hay.len - pos < m.plan.min_match_bytes { return false }
         if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return false }
         if !pcre_pos_masks_ok(m.plan.pos_masks, hay, pos) { return false }
+        pcre_ensure_slots(m, mut sc)
+        if has_state { pcre_reset_slots(mut sc) }
         let out: ExecOutcome = pcre_run_sub_scratch(m, hay, 0u32, pos, pos, .None, mut sc, 0)
         if out is .BudgetExceeded {
             sc.trail.clear()
@@ -547,16 +1030,39 @@ priv fn pcre_search_with_budget(m: PcreMatcher, hay: [u8], from: u64, mut sc: Pc
         return out is .Matched
     }
     if m.plan.anchor.ok && m.plan.anchor.use_lit {
+        pcre_ensure_slots(m, mut sc)
+        if has_state { pcre_reset_slots(mut sc) }
         return pcre_search_anchor(m, hay, pos, mut sc)
     }
     let min_m: u64 = m.plan.min_match_bytes
     let smask: ByteMask = m.plan.start_mask
+    let pforbid: ByteMask = m.plan.prev_forbid
+    let has_pforbid: bool = !mask_is_empty(pforbid)
     let pm: PcrePosMasks = m.plan.pos_masks
     let covers: bool = m.lit_covers_masks
     let skip_pc: u32 = m.lit_skip_pc
     let skip_b: u64 = m.lit_skip_bytes
     let skip_checked: u64 = 0
+    let (use_inner, in_min, in_max): (bool, u64, u64) = pcre_inner_gate(m.plan)
+    let slots_ready: bool = false
     loop {
+        if use_inner {
+            let limit: u64 = sc.insn_ceiling
+            let alt_first: u64 = sc.alt_first
+            let step: ScanStep = pcre_inner_advance(m, hay, pos, from, in_min, in_max, mut ist, mut sc.total_insns, limit, mut alt_first)
+            sc.alt_first = alt_first
+            match step {
+                .Hit { end } => pos = end,
+                .Miss => return false,
+                .OverBudget => {
+                    sc.budget_hit = true
+                    sc.trail.clear()
+                    if has_state { pcre_reset_slots(mut sc) }
+                    return false
+                },
+            }
+        }
+        let pos_before: u64 = pos
         match m.plan.start_scan {
             .Lit { lit, behind_shift } => {
                 if pos < behind_shift { pos = behind_shift }
@@ -583,8 +1089,11 @@ priv fn pcre_search_with_budget(m: PcreMatcher, hay: [u8], from: u64, mut sc: Pc
                 if hit >= hay.len { return false }
                 pos = hit
             },
-            .None => (),
+            .None => {
+                if has_pforbid { pos = pcre_skip_prev_forbid(hay, pos, smask, pforbid) }
+            },
         }
+        if use_inner && pos > pos_before && (pos > ist.req_hit || ist.req_hit - pos < in_min) { continue }
         if hay.len - pos < min_m { return false }
         let quick_ok: bool = covers
         if !quick_ok {
@@ -595,7 +1104,13 @@ priv fn pcre_search_with_budget(m: PcreMatcher, hay: [u8], from: u64, mut sc: Pc
                 quick_ok = false
             }
         }
+        if quick_ok && pos > 0 && pforbid.allows(hay[pos - 1]) { quick_ok = false }
         if quick_ok {
+            if !slots_ready {
+                pcre_ensure_slots(m, mut sc)
+                if has_state { pcre_reset_slots(mut sc) }
+                slots_ready = true
+            }
             let out: ExecOutcome = pcre_run_sub_scratch(
                 m, hay, skip_pc, pos + skip_b, pos, .None, mut sc, 0,
             )

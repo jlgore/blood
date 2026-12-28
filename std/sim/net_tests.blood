@@ -780,6 +780,188 @@ test "SimNet close across an active network partition does not deliver instant E
     }
 }
 
+@derive(Copy)
+priv enum ClosePartition { Open, Both, CloserToPeer, PeerToCloser }
+
+priv fn send_errno(fd: std.os.Fd, payload: [u8]) -> i32 needs { std.sys.Net } {
+    try { std.sys.Net.send(fd, payload)?; 0 } catch { e => net_errno(e) }
+}
+
+/// Returns `0` on EOF, `-2` on unexpected non-empty data, or `net_errno` on error.
+priv fn recv_errno(fd: std.os.Fd) -> i32 needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    try { if std.sys.Net.recv(fd, mut buf)? == 0 { 0 } else { -2 } } catch { e => net_errno(e) }
+}
+
+priv fn close_peer_under(mode: ClosePartition) -> (std.os.Fd, Endpoint, Endpoint, i32)
+    needs { NetCtrl, std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let (client, server) = SimNet.pair()?
+    errdefer net_close_quiet(move server)
+    let (ec, es, raw) = {
+        let c = move client
+        defer net_close_quiet(move c)
+        let a = Endpoint.loopback(std.sys.Net.local_port(c)?)
+        let b = Endpoint.loopback(std.sys.Net.local_port(server)?)
+        match mode {
+            .Open => (),
+            .Both => NetCtrl.partition_both(a, b),
+            .CloserToPeer => NetCtrl.partition(a, b),
+            .PeerToCloser => NetCtrl.partition(b, a),
+        }
+        (a, b, c.raw)
+    }
+    (move server, ec, es, raw)
+}
+
+priv fn partitioned_close_trace() -> (u64, i32, i32)
+    needs { NetCtrl, TapeCtrl, std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let (server, ep_c, ep_s, _) = close_peer_under(.Both)?
+    defer net_close_quiet(move server)
+    NetCtrl.set_faults(NetFaults { short_io: true, base_delay_ns: 1_000_000, max_jitter_ns: 500_000 })
+    let during = send_errno(server, b"during-partition")
+    let steps: u64 = 0
+    while tape_partition_step(ep_c, ep_s, 2) && steps < 32 {
+        steps += 1
+        let rc = send_errno(server, b"still-blocked")
+        if during == 0 { during = rc }
+    }
+    (steps, during, send_errno(server, b"after-heal"))
+}
+
+test "SimNet close across a partition hides peer close until a healed send probes it" {
+    let cases: [(ClosePartition, bool, bool); 4] = [
+        (.Open, true, false),
+        (.Both, false, true),
+        (.CloserToPeer, false, true),
+        (.PeerToCloser, true, true),
+    ]
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        for (mode, want_eof, want_writable) in cases {
+            let (server, ep_c, ep_s, closed_raw) = close_peer_under(mode)?
+            defer net_close_quiet(move server)
+            // Reuse the closed client's fd slot so stale peer sends cannot leak into it.
+            let (c2, s2) = SimNet.pair()?
+            defer net_close_quiet(move c2)
+            defer net_close_quiet(move s2)
+            assert c2.raw == closed_raw || s2.raw == closed_raw
+
+            let ev = sim_wait_writable_v6(server.raw, 0)?
+            assert (ev is .Some(e) && e.writable) == want_writable
+            assert (ev is .Some(e) && e.hangup) == want_eof
+            assert recv_errno(server) == (if want_eof { 0 } else { std.os.EAGAIN })
+
+            NetCtrl.set_faults(NetFaults { base_delay_ns: 10_000_000 })
+            assert send_errno(server, b"during") == (if want_writable { 0 } else { std.os.EPIPE })
+            assert NetCtrl.in_flight_count() == 0
+            assert std.sys.Net.readable(c2)? == 0
+            assert std.sys.Net.readable(s2)? == 0
+            NetCtrl.set_faults(NetFaults.none())
+
+            if mode is .Both {
+                NetCtrl.heal(ep_c, ep_s)
+                assert send_errno(server, b"half-healed") == 0
+                assert sim_wait_writable_v6(server.raw, 0)? is .Some(e) && e.writable
+            }
+            NetCtrl.heal_all()
+            if want_writable { assert sim_wait_writable_v6(server.raw, 0)? is .Some(e) && e.writable }
+            assert send_errno(server, b"after") == std.os.EPIPE
+            assert !(sim_wait_writable_v6(server.raw, 0)? is .Some(e) && e.writable)
+            // Once observed, the detach persists across a later partition.
+            NetCtrl.partition_both(ep_c, ep_s)
+            assert send_errno(server, b"repartitioned") == std.os.EPIPE
+            NetCtrl.heal_all()
+        }
+
+        // Delayed shutdown_write and close toward a stale partitioned peer strand no chunks.
+        for do_shutdown in [true, false] {
+            let (server, _, _, _) = close_peer_under(.CloserToPeer)?
+            {
+                let s = move server
+                defer net_close_quiet(move s)
+                NetCtrl.set_faults(NetFaults { base_delay_ns: 10_000_000 })
+                assert send_errno(s, b"bump-tx") == 0
+                if do_shutdown { std.sys.Net.shutdown_write(s)? }
+            }
+            assert NetCtrl.in_flight_count() == 0
+            NetCtrl.set_faults(NetFaults.none())
+            NetCtrl.heal_all()
+        }
+
+        // Listener close suppresses the pending-socket RST only while server -> client is blocked.
+        for block_srv_to_cli in [true, false] {
+            let cli = {
+                let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+                defer net_close_quiet(move l)
+                let port = std.sys.Net.local_port(l)?
+                let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                errdefer net_close_quiet(move c)
+                let (ec, es) = (Endpoint.loopback(std.sys.Net.local_port(c)?), Endpoint.loopback(port))
+                if block_srv_to_cli { NetCtrl.partition(es, ec) } else { NetCtrl.partition(ec, es) }
+                move c
+            }
+            defer net_close_quiet(move cli)
+            if block_srv_to_cli {
+                let ev = sim_wait_writable_v6(cli.raw, 0)?
+                assert ev is .Some(e) && e.writable
+                assert !(ev is .Some(e) && e.error)
+                assert recv_errno(cli) == std.os.EAGAIN
+                assert send_errno(cli, b"during") == 0
+                NetCtrl.heal_all()
+                assert send_errno(cli, b"after") == std.os.EPIPE
+            } else {
+                assert recv_errno(cli) == std.os.ECONNRESET
+                NetCtrl.heal_all()
+            }
+        }
+
+        // IPv4 partitions do not defer IPv6 TCP close or pending-listener RST.
+        {
+            NetCtrl.partition_both(Endpoint.any(), Endpoint.any())
+            let (v6_srv, v6_pending) = {
+                let l = std.sys.Net.listen(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0), std.sys.ListenOptions { backlog: 2 })?
+                defer net_close_quiet(move l)
+                let addr = std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, std.sys.Net.local_port(l)?)
+                std.sys.Net.close(std.sys.Net.connect(addr, .None)?)?
+                let s = std.sys.Net.accept(l)?
+                errdefer net_close_quiet(move s)
+                (move s, std.sys.Net.connect(addr, .None)?)
+            }
+            defer net_close_quiet(move v6_srv)
+            defer net_close_quiet(move v6_pending)
+            assert !(sim_wait_writable_v6(v6_srv.raw, 0)? is .Some(e) && e.writable)
+            assert send_errno(v6_srv, b"v6") == std.os.EPIPE
+            assert recv_errno(v6_pending) == std.os.ECONNRESET
+            NetCtrl.heal_all()
+        }
+        assert NetCtrl.open_socket_count() == 0
+        assert NetCtrl.in_flight_count() == 0
+    }
+
+    // Seeded tape-driven close/send/heal replays identically.
+    let draws: Vec<u64> = []
+    let r1 = provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        TapeCtrl.seed(2026)
+        let out = partitioned_close_trace()?
+        draws = TapeCtrl.draws()
+        out
+    }
+    assert r1.0 > 0
+    assert r1.0 < 32
+    assert r1.1 == 0
+    assert r1.2 == std.os.EPIPE
+    let r2 = provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        TapeCtrl.load_strict(draws)
+        let out = partitioned_close_trace()?
+        assert TapeCtrl.check_exact() is .None
+        out
+    }
+    assert r2 == r1
+}
+
 test "SimPoll tracks InterestFlag.Edge notifications independently per Poller without stealing or wiping" {
     provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9420), std.sys.ListenOptions { backlog: 4 })?;
@@ -2161,6 +2343,53 @@ test "SimNet IPv6 connect_start covers immediate, delayed, refused, scope_id, wi
     }
 }
 
+test "SimNet delayed IPv4 connect_start fails TimedOut if partitioned at delivery" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let lst: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer net_close_quiet(move lst)
+        let port: u16 = std.sys.Net.local_port(lst)?
+        let srv: Endpoint = Endpoint.loopback(port)
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+        NetCtrl.set_faults(NetFaults { base_delay_ns: 10_000_000u64 })
+
+        // Forward and reverse partitions installed before delivery both fail TimedOut.
+        for reverse in [false, true] {
+            let (c, in_prog): (std.os.Fd, bool) = match move std.sys.Net.connect_start(addr)? {
+                .InProgress { fd } => (move fd, true),
+                .Connected { fd } => (move fd, false),
+            }
+            defer net_close_quiet(move c)
+            assert in_prog
+            let cli: Endpoint = Endpoint.loopback(std.sys.Net.local_port(c)?)
+            if reverse { NetCtrl.partition(srv, cli) } else { NetCtrl.partition(cli, srv) }
+            let ev: Option<std.sys.PollEvent> = sim_wait_writable_v6(c.raw, 20_000_000u64)?
+            assert ev is .Some
+            if ev is .Some(e) { assert e.writable && e.error }
+            assert sim_finish_kind_v6(c) == .Some(std.sys.IoKind.TimedOut)
+            assert std.sys.Net.readable(lst)? == 0u64
+            NetCtrl.heal_all()
+        }
+
+        // A partition installed and healed before delivery still connects cleanly.
+        let (ok, ok_ip): (std.os.Fd, bool) = match move std.sys.Net.connect_start(addr)? {
+            .InProgress { fd } => (move fd, true),
+            .Connected { fd } => (move fd, false),
+        }
+        defer net_close_quiet(move ok)
+        assert ok_ip
+        NetCtrl.partition_both(Endpoint.loopback(std.sys.Net.local_port(ok)?), srv)
+        NetCtrl.heal_all()
+        let ev_ok: Option<std.sys.PollEvent> = sim_wait_writable_v6(ok.raw, 20_000_000u64)?
+        assert ev_ok is .Some
+        if ev_ok is .Some(e) { assert e.writable && !e.error }
+        std.sys.Net.connect_finish(ok)?
+        net_close_quiet(std.sys.Net.accept(lst)?)
+    }
+}
+
 test "SimNet simnet_draw_delay handles max_jitter_ns == u64.MAX without overflow" {
     provide { SimTapeStore } {
         TapeCtrl.seed(7)
@@ -2681,5 +2910,139 @@ test "SimNet pins per-family backlog-full ephemeral port order and clamps non-po
     provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
         assert_backlog_clamps_to_128(std.sys.SocketAddr.localhost(9903u16), 0)?
         assert_backlog_clamps_to_128(std.sys.SocketAddr.localhost_v6(9904u16), -5)?
+    }
+}
+
+priv fn edge_test_pair(port: u16) -> (std.os.Fd, std.os.Fd)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+    defer net_close_quiet(move listener)
+    let client = std.sys.Net.connect(addr, .None)?
+    errdefer net_close_quiet(move client)
+    let server = std.sys.Net.accept(listener)?
+    errdefer net_close_quiet(move server)
+    std.sys.Net.set_nonblocking(server, true)?
+    (move client, move server)
+}
+
+test "SimPoll edge mode ignores partial drains and cross-direction arrivals" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let edge_r = std.sys.Interest.of(.Readable).with(.Edge)
+        let edge_w = std.sys.Interest.of(.Writable).with(.Edge)
+        let edge_rw = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+        let evs: Vec<std.sys.PollEvent> = []
+
+        // TCP partial read and local shutdown_write must not re-fire Readable|Edge.
+        let (c1, s1) = edge_test_pair(9911)?
+        defer net_close_quiet(move c1)
+        defer net_close_quiet(move s1)
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let t1 = std.sys.Token { raw: 1 }
+        std.sys.Poll.register(mut p, s1.raw, t1, edge_r)?
+        std.sys.Net.send(c1, [65, 66, 67, 68])?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        let buf = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(s1, mut buf, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Net.shutdown_write(s1)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Net.send(c1, [69])?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        std.sys.Poll.modify(mut p, s1.raw, t1, edge_r)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        std.sys.Poll.deregister(mut p, s1.raw)?
+
+        // Peer data must not re-fire Writable|Edge, while peer EOF still delivers Hangup.
+        let (c2, s2) = edge_test_pair(9912)?
+        defer net_close_quiet(move c2)
+        defer net_close_quiet(move s2)
+        let t2 = std.sys.Token { raw: 2 }
+        std.sys.Poll.register(mut p, s2.raw, t2, edge_w)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        assert evs[0].writable
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Net.send(c2, [65, 66])?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Net.shutdown_write(c2)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        assert evs[0].hangup
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Poll.deregister(mut p, s2.raw)?
+
+        // Dropping one ready flag under RW|Edge must not spuriously re-fire the remaining flag.
+        let (c3, s3) = edge_test_pair(9913)?
+        defer net_close_quiet(move c3)
+        defer net_close_quiet(move s3)
+        let t3 = std.sys.Token { raw: 3 }
+        std.sys.Poll.register(mut p, s3.raw, t3, edge_rw)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        std.sys.Net.send(c3, [65, 66])?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        assert evs[0].readable
+        buf.clear()
+        assert std.sys.Net.recv_upto(s3, mut buf, 2)? == 2
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Net.send(c3, [67])?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        std.sys.Net.shutdown_write(s3)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Poll.deregister(mut p, s3.raw)?
+
+        // Repeated send on an already-reset socket must not spuriously re-fire edge readiness.
+        let (c4, s4) = edge_test_pair(9914)?
+        defer net_close_quiet(move c4)
+        defer net_close_quiet(move s4)
+        let t4 = std.sys.Token { raw: 4 }
+        std.sys.Poll.register(mut p, s4.raw, t4, edge_r)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        NetCtrl.reset_socket(s4.raw)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        assert evs[0].error
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        let _ = try std.sys.Net.send(s4, [1])
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Poll.deregister(mut p, s4.raw)?
+
+        // Partial accept drain must not re-fire Readable|Edge; a new arrival still wakes.
+        let laddr = std.sys.SocketAddr.localhost(9915)
+        let lst = std.sys.Net.listen(laddr, std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move lst)
+        let lc1 = std.sys.Net.connect(laddr, .None)?
+        defer net_close_quiet(move lc1)
+        let lc2 = std.sys.Net.connect(laddr, .None)?
+        defer net_close_quiet(move lc2)
+        std.sys.Poll.register(mut p, lst.raw, std.sys.Token { raw: 5 }, edge_r)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        let la1 = std.sys.Net.accept(lst)?
+        defer net_close_quiet(move la1)
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        let lc3 = std.sys.Net.connect(laddr, .None)?
+        defer net_close_quiet(move lc3)
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        std.sys.Poll.deregister(mut p, lst.raw)?
+
+        // Datagram partial drain and cross-direction arrival under separate pollers.
+        let uaddr = std.sys.SocketAddr.localhost(9916)
+        let usrv = std.sys.bind_udp(uaddr)?
+        defer net_close_quiet(move usrv)
+        let ucli = std.sys.Net.socket(.V4, .Datagram)?
+        defer net_close_quiet(move ucli)
+        let pw = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut pw) }
+        std.sys.Poll.register(mut p, usrv.raw, std.sys.Token { raw: 6 }, edge_r)?
+        std.sys.Poll.register(mut pw, usrv.raw, std.sys.Token { raw: 7 }, edge_w)?
+        assert std.sys.Poll.wait(mut pw, mut evs, .Some(0))? == 1
+        assert std.sys.Net.send_to(ucli, uaddr, b"aa")? == 2
+        assert std.sys.Net.send_to(ucli, uaddr, b"bb")? == 2
+        assert std.sys.Poll.wait(mut pw, mut evs, .Some(0))? == 0
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        buf.clear()
+        assert std.sys.Net.recv_from(usrv, mut buf, 16)?.len == 2
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        assert std.sys.Net.send_to(ucli, uaddr, b"cc")? == 2
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
     }
 }

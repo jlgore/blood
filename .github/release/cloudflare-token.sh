@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Mints a short-lived Cloudflare token for the current release job from the token issuer
-# (anomalyco/secrets). Run after aws-actions/configure-aws-credentials has assumed
-# arn:aws:iam::604439173067:role/github/blood-<stage>: the Lambda identifies the role from the
+# Mints a short-lived Cloudflare token for the current release job from the token issuer.
+# Run after aws-actions/configure-aws-credentials has assumed the stage's GitHub OIDC
+# role: the Lambda identifies the role from the
 # SigV4 signature and mints only that stage's token. No repo, stage, permission or TTL
 # is sent in the request, and the token is pinned to the runner's IP for 30 minutes.
 #
@@ -10,16 +10,8 @@
 set -euo pipefail
 set +x
 
-url=${CLOUDFLARE_TOKEN_URL:-https://kjivkui2evldapbok5fhrrl6oy0fctkp.lambda-url.us-east-1.on.aws/}
+url='https://kjivkui2evldapbok5fhrrl6oy0fctkp.lambda-url.us-east-1.on.aws/'
 account=${CLOUDFLARE_ACCOUNT_ID:-15d29c8639fd3733b1b5486a2acfd968}
-
-# One argv value, never a line in curl's config: a newline in an override must not be able to
-# inject curl options or move the AWS credentials into Basic auth.
-url_pattern='^https://[a-z0-9]+\.lambda-url\.us-east-1\.on\.aws/$'
-if ! [[ "$url" =~ $url_pattern ]]; then
-  echo "::error::CLOUDFLARE_TOKEN_URL is not the token issuer's function URL." >&2
-  exit 1
-fi
 case "$account" in
   *[!0-9a-f]*|"")
     echo "::error::CLOUDFLARE_ACCOUNT_ID must be a 32-character lowercase hex id." >&2
@@ -28,6 +20,10 @@ case "$account" in
 esac
 if [ ${#account} -ne 32 ]; then
   echo "::error::CLOUDFLARE_ACCOUNT_ID must be a 32-character lowercase hex id." >&2
+  exit 1
+fi
+if [ -z "${GITHUB_OUTPUT:-}" ]; then
+  echo "::error::GITHUB_OUTPUT is required; refusing to export CLOUDFLARE_API_TOKEN to the job environment." >&2
   exit 1
 fi
 for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
@@ -83,14 +79,10 @@ fi
 # error messages. This is the first output that contains it.
 printf '::add-mask::%s\n' "$token"
 
-if [ -n "${GITHUB_OUTPUT:-}" ]; then
-  {
-    printf 'token=%s\n' "$token"
-    printf 'expires_on=%s\n' "$expires"
-  } >> "$GITHUB_OUTPUT"
-elif [ -n "${GITHUB_ENV:-}" ]; then
-  printf 'CLOUDFLARE_API_TOKEN=%s\n' "$token" >> "$GITHUB_ENV"
-fi
+{
+  printf 'token=%s\n' "$token"
+  printf 'expires_on=%s\n' "$expires"
+} >> "$GITHUB_OUTPUT"
 
 # Verify immediately, with the token on curl's stdin rather than argv. A runner whose Cloudflare
 # egress address differs from the address Lambda saw (IPv4 vs IPv6, or a different NAT address)

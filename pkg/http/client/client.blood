@@ -85,21 +85,32 @@ priv fn authority_has_at(url: str) -> bool {
     }
 }
 
+@derive(Copy)
+priv enum UrlFamily {
+    Http,
+    Ws,
+}
+
 @cold
-priv fn parse_url_slow(url: str) -> http.Url fails { http.BadUrl } {
+priv fn parse_url_with(url: str, family: UrlFamily) -> http.Url fails { http.BadUrl } {
     let u: std.url.View = try {
         std.url.parse_view(url)?
     } catch {
-        std.Malformed { at: _ } => fail http.BadUrl { url: url.clone() },
+        std.Malformed { .. } => fail http.BadUrl { url: url.clone() },
     }
-    let scheme: Scheme = if std.text.eq_ignore_ascii_case(u.scheme, "https") {
+    let (plain, secure): (str, str) = match family {
+        .Http => ("http", "https"),
+        .Ws => ("ws", "wss"),
+    }
+    let scheme: Scheme = if std.text.eq_ignore_ascii_case(u.scheme, secure) {
         Scheme.Https
-    } else if std.text.eq_ignore_ascii_case(u.scheme, "http") {
+    } else if std.text.eq_ignore_ascii_case(u.scheme, plain) {
         Scheme.Http
     } else {
         fail http.BadUrl { url: url.clone() }
     }
-    if u.host.len == 0 || u.host == "[]" || u.userinfo.len > 0 || authority_has_at(url) {
+    let bad_frag: bool = family is .Ws && u.fragment is .Some(_)
+    if u.host.len() == 0 || u.host == "[]" || u.userinfo.len() > 0 || authority_has_at(url) || bad_frag {
         fail http.BadUrl { url: url.clone() }
     }
     let port: u16 = match u.port {
@@ -114,7 +125,11 @@ priv fn parse_url_slow(url: str) -> http.Url fails { http.BadUrl } {
         .Some(q) => "${u.path}?$q",
         .None => "${u.path}",
     }
-    if !host_ok(host) || !request_line_ok(target) {
+    let target_ok: bool = match family {
+        .Http => request_line_ok(target),
+        .Ws => request_target_ok(Method.Get, target),
+    }
+    if !host_ok(host) || !target_ok {
         fail http.BadUrl { url: url.clone() }
     }
     http.Url { scheme, host, port, target }
@@ -197,7 +212,7 @@ pub fn http.parse_url(url: str) -> http.Url fails { http.BadUrl } {
             }
         }
     }
-    parse_url_slow(url)?
+    parse_url_with(url, .Http)?
 }
 
 /// The port a URL with none means: `443` for `https`, `80` for `http`. `parse_url` fills it in
@@ -493,10 +508,89 @@ pub struct http.ReplyHead { pub status: u16, pub minor: u8 = 1, pub headers: str
 @derive(Copy)
 pub struct http.ReplyHeadSpan { pub status: u16, pub minor: u8 = 1, pub head_start: u64, pub head_end: u64, pub framing: http.BodyFraming, pub body_start: u64 }
 
+/// Whether `at` starts an HTTP/1.x continuation line (`SP` or `HTAB` immediately after `\r\n`)
+/// within `rx[0..limit]`.
+priv fn is_obs_fold_at(rx: [u8], at: u64, limit: u64) -> bool requires limit <= rx.len() {
+    at >= 2 && at < limit && rx[at - 2] == '\r' && rx[at - 1] == '\n' && http.is_ows(rx[at])
+}
+
+/// Whether `BadReply { at }` from `parse_reply_head_span` landed either on a continuation line
+/// itself or on a header line immediately followed by one (for example `Content-Length:\r\n 2`,
+/// which `parse_reply_head_span` validates before advancing to the next line).
+priv fn is_obs_fold_failure(rx: [u8], at: u64, limit: u64) -> bool requires limit <= rx.len() {
+    if at >= limit { return false }
+    if is_obs_fold_at(rx, at, limit) { return true }
+    let cr = http.line_end_of(rx, at, limit)
+    cr < limit && limit - cr >= 3 && is_obs_fold_at(rx, cr + 2, limit)
+}
+
+/// Collapses RFC 9112 section 5.2 `obs-fold` (`OWS CRLF RWS`) sequences in the HTTP/1.x response
+/// head `buf[0..limit]` to a single `SP` in place, shifting any trailing bytes past `limit` left
+/// and zeroizing the vacated tail. Returns the shortened head length, or `None` when no fold was
+/// found. Leading whitespace on the first line after the status line (no preceding header field)
+/// is left untouched, and scanning stops at the first blank line or malformed line so the follow-up
+/// parse still rejects it with its original boundary intact.
+@cold
+priv fn unfold_reply_head_in_place(mut buf: std.bytes.Bytes, limit: u64) -> Option<u64>
+    requires limit <= buf.len() {
+    let status_end = http.line_end_of(buf.view_of(), 0, limit)
+    if status_end >= limit || limit - status_end < 2 { return .None }
+    if buf.byte(status_end) != '\r' || buf.byte(status_end + 1) != '\n' { return .None }
+    let head_start = status_end + 2
+    let r = head_start
+    let w = head_start
+    let changed = false
+    let seen_header = false
+    loop {
+        if r >= limit { break }
+        let cr = http.line_end_of(buf.view_of(), r, limit)
+        if cr >= limit || limit - cr < 2 || cr == r { break }
+        if buf.byte(cr) != '\r' || buf.byte(cr + 1) != '\n' { break }
+        let next = cr + 2
+        if seen_header && http.is_ows(buf.byte(r)) {
+            if scan_field_value_inner(buf.view_of(), r, cr) != cr { break }
+            // Drop the previous line's CRLF and trailing OWS, then emit one SP.
+            // `w <= r` before this step, so `w` stays strictly below `r` and `s`.
+            w -= 2
+            while w > head_start && http.is_ows(buf.byte(w - 1)) {
+                w -= 1
+            }
+            buf.set(w, ' ')
+            w += 1
+            let s = r
+            while s < cr && http.is_ows(buf.byte(s)) {
+                s += 1
+            }
+            let keep = next - s
+            buf.copy_within(w, s, keep)
+            w += keep
+            r = next
+            changed = true
+        } else {
+            let tok = http.token_end(buf.view_of(), r, cr)
+            if tok == r || tok >= cr || buf.byte(tok) != ':' { break }
+            if scan_field_value_inner(buf.view_of(), tok + 1, cr) != cr { break }
+            seen_header = true
+            let keep = next - r
+            if changed { buf.copy_within(w, r, keep) }
+            w += keep
+            r = next
+        }
+    }
+    if !changed { return .None }
+    let new_limit = w + (limit - r)
+    let tail = buf.len() - r
+    if tail > 0 { buf.copy_within(w, r, tail) }
+    buf.truncate_zeroize(w + tail)
+    .Some(new_limit)
+}
+
 /// Reads a response head and its framing headers (`Transfer-Encoding`, `Content-Length`) in one
 /// pass without copying. `rx` must hold all of it, including the blank line that ends it; anything
-/// less fails `BadReply`. The status is any three digits from `100` to `999`, reported unchanged;
-/// RFC 9110 §15 has a client treat one above `599` as a server error.
+/// less fails `BadReply`. Rejects `obs-fold` continuation lines because `rx` is borrowed in place;
+/// call [[http.parse_reply_head]] or [[http.parse_reply]] to unfold them. The status is any three
+/// digits from `100` to `999`, reported unchanged; RFC 9110 §15 has a client treat one above `599`
+/// as a server error.
 @overflow(wrap)
 pub fn http.parse_reply_head_span(rx: [u8], head_only: bool) -> http.ReplyHeadSpan fails { http.BadReply } {
     let capped: bool = rx.len > http.MAX_REPLY_HEAD + 2u64
@@ -596,10 +690,69 @@ pub fn http.parse_reply_head_span(rx: [u8], head_only: bool) -> http.ReplyHeadSp
     http.ReplyHeadSpan { status, minor, head_start, head_end, framing, body_start: head_end + 2u64 }
 }
 
+/// Shared cold fallback when [[http.parse_reply_head_span]] stops at an `obs-fold` continuation
+/// line. Enforces `MAX_REPLY_HEAD` on the wire bytes before copying into `tmp` (which the caller
+/// must zeroize), unfolds in place, and returns `(span, wire_end)` where `wire_end` is the original
+/// `body_start` offset in `rx`.
+@cold
+priv fn unfold_reply_head_span(
+    rx: [u8],
+    head_only: bool,
+    first_at: u64,
+    mut tmp: std.bytes.Bytes,
+) -> (http.ReplyHeadSpan, u64) fails { http.BadReply } {
+    let capped = rx.len() > http.MAX_REPLY_HEAD + 2
+    let limit = if capped { http.MAX_REPLY_HEAD + 2 } else { rx.len() }
+    if first_at < 2 || first_at >= limit { fail http.BadReply { at: first_at } }
+    let status_end = http.line_end_of(rx, 0, limit)
+    if status_end >= limit || limit - status_end < 2 || first_at <= status_end + 2 {
+        fail http.BadReply { at: first_at }
+    }
+    if !is_obs_fold_failure(rx, first_at, limit) { fail http.BadReply { at: first_at } }
+    let scan: u64 = 0
+    let wire_end = http.scan_head(rx[0..limit], mut scan) catch {
+        std.NotFound => fail http.BadReply {
+            at: if capped { http.MAX_REPLY_HEAD } else { first_at },
+        },
+    }
+    tmp.clear()
+    tmp.reserve(wire_end)
+    tmp.push_bytes(rx[0..wire_end])
+    let .Some(unfolded_end) = unfold_reply_head_in_place(mut tmp, wire_end) else {
+        fail http.BadReply { at: first_at }
+    }
+    let sp = http.parse_reply_head_span(tmp.view_of()[0..unfolded_end], head_only)?
+    (sp, wire_end)
+}
+
+/// Cold fallback for [[http.parse_reply_head]] delegating to [[unfold_reply_head_span]] over a
+/// zeroized scratch buffer while preserving `body_start` as the original offset in `rx`.
+@cold
+priv fn parse_reply_head_folded(rx: [u8], head_only: bool, first_at: u64) -> http.ReplyHead
+    fails { http.BadReply } {
+    let tmp = std.bytes.Bytes.new()
+    defer tmp.zeroize()
+    let (sp, wire_end) = unfold_reply_head_span(rx, head_only, first_at, mut tmp)?
+    let head = reply_head_at(tmp.view_of(), sp)
+    http.ReplyHead {
+        status: head.status,
+        minor: head.minor,
+        headers: move head.headers,
+        framing: head.framing,
+        body_start: wire_end,
+    }
+}
+
 /// [[http.parse_reply_head_span]] with the header block copied into an owned `str`, where bytes that
-/// are not UTF-8 become `U+FFFD`.
+/// are not UTF-8 become `U+FFFD`. Collapses RFC 9112 section 5.2 `obs-fold` continuation lines to a
+/// single `SP` while keeping `body_start` at the original offset in `rx` and enforcing
+/// `MAX_REPLY_HEAD` against the wire bytes (if a malformed line follows a fold, `BadReply.at`
+/// points into the unfolded head).
 pub fn http.parse_reply_head(rx: [u8], head_only: bool) -> http.ReplyHead fails { http.BadReply } {
-    reply_head_at(rx, http.parse_reply_head_span(rx, head_only)?)
+    let sp = http.parse_reply_head_span(rx, head_only) catch {
+        http.BadReply { at } => return parse_reply_head_folded(rx, head_only, at)?,
+    }
+    reply_head_at(rx, sp)
 }
 
 /// The owned head for `sp`, which was parsed from `rx`.

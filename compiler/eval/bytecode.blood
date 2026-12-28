@@ -77,9 +77,6 @@ priv const BC_STR_BYTE: u64 = 51
 priv const BC_STR_CONST: u64 = 52
 priv const BC_META_HOST: u64 = 53
 priv const BC_LEAF_BIT: u64 = 1u64 << 63
-/// Special hook symbols whose callee must never take the `BC_LEAF_BIT` fast path: the
-/// `std.tasks.fiber_*`, `std.Tape`/`std.tape`, and `std.rt` tables live in `vm_fibers.blood` (SSOT).
-priv const BC_SPECIAL_SYMS: [compiler.SymbolHash; 22] = [FIBER_SYMS[0], FIBER_SYMS[1], FIBER_SYMS[2], FIBER_SYMS[3], FIBER_SYMS[4], FIBER_SYMS[5], FIBER_SYMS[6], TAPE_PICK_SYM, TAPE_UINT_SPAN_SYM, TAPE_INT_SPAN_SYM, TAPE_PICK_ANY_SYM, TAPE_PICK_ANY_MOD_SYM, TAPE_REJECT_SYM, TAPE_MARK_SYM, FFI_CSTR_STATIC_SYM, FFI_CSTR_LEN_SYM, FFI_CSTR_TO_STR_SYM, RT_ALLOC_SYM, RT_FREE_SYM, SLICE_EQ_U8_SYM, STR_WITH_CAPACITY_SYM, STR_RESERVE_SYM]
 /// Terminators: jump to a, branch on dst to a or b, return a, switch on dst, else `eval_branch` on `BirTerminator`.
 priv const BC_JUMP: u64 = 56
 priv const BC_BRANCH: u64 = 57
@@ -89,6 +86,11 @@ priv const BC_TERM: u64 = 60
 priv const BC_FIELD: u64 = 65535
 priv const BC_NONE: u64 = std.u64.MAX
 priv const BC_DEF_NONE: u32 = std.u32.MAX
+/// High bit set on a `bc_def_index_put` entry when multiple rows share the same `def`.
+/// `BC_DEF_NONE` also sets this bit, so `bc_def_lookup_unique` rejects missing and duplicate
+/// defs in one check while `bc_def_lookup` masks it off (first row wins).
+priv const BC_DEF_DUP_BIT: u32 = 1u32 << 31
+priv const BC_DEF_ROW_MASK: u32 = BC_DEF_DUP_BIT - 1u32
 
 /// The lowered functions of one module: `block_off[funcs[f] + bb]` is block `bb`'s first word, and its
 /// terminator sits `insts.len()` words on. `funcs[f]` is `BC_NONE` until `f` is first entered, so runs
@@ -114,12 +116,14 @@ pub struct ByteCode {
     priv fiber_ops: Vec<Option<FiberOp>> = [],
     priv tape_pick: Option<u32> = .None,
     priv cstr_ops: VmCStrOps = VmCStrOps {},
+    priv vec_caps: Vec<u32> = [],
     priv fibers_ready: bool = false,
     priv ty_clone_masks: Vec<u8> = [],
     priv struct_by_def: Vec<u32> = [],
     priv enum_by_def: Vec<u32> = [],
     priv struct_by_def_map: Map<u32, u32> = Map.new<u32, u32>(),
     priv enum_by_def_map: Map<u32, u32> = Map.new<u32, u32>(),
+    priv struct_index_ready: bool = false,
     priv ty_masks_ready: bool = false,
     priv unknown_clone_mask: Option<u8> = Option<u8>.None,
     priv abi_memo: Option<compiler.AbiMemo> = Option<compiler.AbiMemo>.None,
@@ -192,7 +196,7 @@ priv fn bc_func(mut bc: ByteCode, m: compiler.BirModule, index: Vec<Option<u32>>
     if bc.funcs[at] != BC_NONE { return bc.funcs[at] & (BC_LEAF_BIT - 1) }
     let base = bc.block_off.len(); let nr = fn_.reg_types.len(); let ns = fn_.slots.len(); let nb = fn_.blocks.len()
     let leaf = nb > 0 && at < m.functions.len() && fn_.budget is Option.None && nr <= 32 && ns <= 16 && bc.gaps.len() == 0
-    if leaf && m.functions[at].def.to_u64() < m.refs.len() && m.refs[m.functions[at].def.to_u64()] is compiler.BirRef.Callee { sym } { for s in BC_SPECIAL_SYMS { if s == sym { leaf = false; break } } }
+    if leaf && m.functions[at].def.to_u64() < m.refs.len() && m.refs[m.functions[at].def.to_u64()] is compiler.BirRef.Callee { sym } && vm_hook_for_sym(sym) is .Some { leaf = false }
     if leaf {
         let seen_param_slots: u64 = 0u64
         for p in fn_.params {
@@ -205,6 +209,10 @@ priv fn bc_func(mut bc: ByteCode, m: compiler.BirModule, index: Vec<Option<u32>>
         for ip in 0..b.insts.len() { let inst = b.insts[ip]; let w = bc_inst(mut bc, m, fn_, index, hosts, bb, ip, inst.op, inst.ownership, nr, ns); let op = w & 255; if !((op >= BC_CONST && op <= BC_SCALAR_MAX) || op == BC_DROP) { leaf = false }; bc.words.push(w) }
         let tw = bc_term(b.term, nr, nb); let top = tw & 255; if top == BC_TERM || top == BC_SWITCH { leaf = false }; bc.words.push(tw)
     }
+    if leaf {
+        bc_cache_fibers(m, mut bc)
+        if u32_sorted_contains(bc.vec_caps, func) { leaf = false }
+    }
     bc.funcs[at] = if leaf { base | BC_LEAF_BIT } else { base }; base
 }
 
@@ -212,6 +220,7 @@ priv const BC_CLONE_STR: u8 = 1u8
 priv const BC_CLONE_U8_BUF: u8 = 2u8
 priv const BC_CLONE_CELL: u8 = 4u8
 priv const BC_CLONE_TAPE: u8 = 8u8
+priv const BC_CLONE_BOX: u8 = 16u8
 /// Fail-closed clone mask for an unknown, missing, or out-of-bounds type: copies may hold both
 /// `Str` and `std.Tape` values.
 priv const BC_CLONE_UNKNOWN: u8 = BC_CLONE_STR | BC_CLONE_TAPE
@@ -222,14 +231,22 @@ priv const BC_CLONE_UNKNOWN: u8 = BC_CLONE_STR | BC_CLONE_TAPE
 }
 
 @inline
-priv fn bc_def_lookup(dense: Vec<u32>, sparse: Map<u32, u32>, def: u32) -> Option<u32> {
+priv fn bc_def_raw(dense: Vec<u32>, sparse: Map<u32, u32>, def: u32) -> u32 {
     let d = def.to_u64()
-    if d < dense.len() {
-        let row = dense[d]
-        if row != BC_DEF_NONE { Option.Some(row) } else { Option<u32>.None }
-    } else {
-        sparse.get_cloned(def)
-    }
+    if d < dense.len() { dense[d] } else { sparse.get_cloned(def) ?? BC_DEF_NONE }
+}
+
+@inline
+priv fn bc_def_lookup(dense: Vec<u32>, sparse: Map<u32, u32>, def: u32) -> Option<u32> {
+    let raw = bc_def_raw(dense, sparse, def)
+    if raw != BC_DEF_NONE { Option.Some(raw & BC_DEF_ROW_MASK) } else { Option<u32>.None }
+}
+
+/// Like [[bc_def_lookup]], but returns `.None` when `def` is missing or appears on multiple rows.
+@inline
+priv fn bc_def_lookup_unique(dense: Vec<u32>, sparse: Map<u32, u32>, def: u32) -> Option<u32> {
+    let raw = bc_def_raw(dense, sparse, def)
+    if (raw & BC_DEF_DUP_BIT) == 0u32 { Option.Some(raw) } else { Option<u32>.None }
 }
 
 @inline
@@ -268,6 +285,14 @@ priv fn bc_abi_memo_put(mut bc: ByteCode, move memo: compiler.AbiMemo) {
 priv fn bc_type_layout(mut bc: ByteCode, m: compiler.BirModule, ty: u32, ptr: compiler.PtrWidth) -> Option<compiler.TypeLayout> {
     let memo = bc_abi_memo_take(mut bc, m, ptr)
     let ans = compiler.type_layout(m, mut memo, ty)
+    bc_abi_memo_put(mut bc, move memo)
+    ans
+}
+
+/// Evaluates `query` for `ty` at `ptr` using `bc`'s shared `AbiMemo` cache, always restoring the memo.
+priv fn cached_layout_query(mut bc: ByteCode, m: compiler.BirModule, ty: u32, query: compiler.LayoutQuery, ptr: compiler.PtrWidth) -> Option<u64> {
+    let memo = bc_abi_memo_take(mut bc, m, ptr)
+    let ans = compiler.layout_query(m, mut memo, ty, query)
     bc_abi_memo_put(mut bc, move memo)
     ans
 }
@@ -326,34 +351,60 @@ priv fn bc_unknown_mask(mut bc: ByteCode, m: compiler.BirModule) -> u8 {
 @inline
 priv fn bc_def_index_limit(rows: u64) -> u64 { rows * 16u64 }
 
-/// Indexes one def row: dense slot when in range, else the sparse map; first row wins.
+/// Indexes one def row: dense slot when in range, else the sparse map. First row wins for
+/// [[bc_def_lookup]], and any later duplicate sets [[BC_DEF_DUP_BIT]] so [[bc_def_lookup_unique]]
+/// rejects ambiguous definitions. Rows are kept strictly below [[BC_DEF_ROW_MASK]] so setting
+/// [[BC_DEF_DUP_BIT]] can never collide with [[BC_DEF_NONE]].
 priv fn bc_def_index_put(mut dense: Vec<u32>, mut sparse: Map<u32, u32>, def: u32, row: u32) {
     let d = def.to_u64()
     if d < dense.len() {
-        if dense[d] == BC_DEF_NONE { dense[d] = row }
-    } else if !sparse.contains(def) {
+        let prev = dense[d]
+        if prev == BC_DEF_NONE {
+            if row < BC_DEF_ROW_MASK { dense[d] = row }
+        } else {
+            dense[d] = prev | BC_DEF_DUP_BIT
+        }
+    } else if sparse.get_cloned(def) is .Some(prev) {
+        sparse.insert(def, prev | BC_DEF_DUP_BIT)
+    } else if row < BC_DEF_ROW_MASK {
         sparse.insert(def, row)
     }
 }
 
-/// Indexes `m.structs` and `m.enums` by their first `def` row and computes the exact 4-bit
-/// bitmask (`BC_CLONE_STR | BC_CLONE_U8_BUF | BC_CLONE_CELL | BC_CLONE_TAPE`, full `15`) clone
-/// masks in `O(|types| + |fields|)` via reverse-BFS from `Str`, `Buf<u8>`, `is_cell` enum
-/// variants, authenticated `std.Tape`/`std.rand.Rng` structs, `Fn`/`Closure` when `std.Tape`
+/// Builds the dense/sparse `def -> row` index for `structs` in one pass, keeping first-row-wins
+/// and marking duplicate `def` rows with [[BC_DEF_DUP_BIT]].
+priv fn bc_build_struct_index(structs: Vec<compiler.BirStructDef>) -> (Vec<u32>, Map<u32, u32>) {
+    let ns = structs.len()
+    let limit = bc_def_index_limit(ns)
+    let top = 0u64
+    let sparse_n = 0u64
+    for i in 0..ns {
+        let d = structs[i].def.to_u64()
+        if d < limit { if d + 1u64 > top { top = d + 1u64 } } else { sparse_n = sparse_n + 1u64 }
+    }
+    let dense: Vec<u32> = if top > 0u64 { Vec.filled(top, BC_DEF_NONE) } else { [] }
+    let map: Map<u32, u32> = if sparse_n > 0u64 { Map.with_capacity<u32, u32>(sparse_n) } else { Map.new<u32, u32>() }
+    for i in 0..ns { bc_def_index_put(mut dense, mut map, structs[i].def, i.to_u32()) }
+    (dense, map)
+}
+
+@inline
+priv fn bc_ensure_struct_index(mut bc: ByteCode, m: compiler.BirModule) {
+    if bc.struct_index_ready { return }
+    let (dense, map) = bc_build_struct_index(m.structs)
+    bc.struct_by_def = dense
+    bc.struct_by_def_map = map
+    bc.struct_index_ready = true
+}
+
+/// Indexes `m.structs` and `m.enums` by their first `def` row and computes the exact 5-bit
+/// bitmask (`BC_CLONE_STR | BC_CLONE_U8_BUF | BC_CLONE_CELL | BC_CLONE_TAPE | BC_CLONE_BOX`, full
+/// `31`) clone masks in `O(|types| + |fields|)` via reverse-BFS from `Str`, `Buf<u8>`, `is_cell`
+/// enum variants, authenticated `std.Box<T>` and `std.Tape`/`std.rand.Rng` structs, `Fn`/`Closure` when `std.Tape`
 /// is present, and missing defs and out-of-bounds type ids (which fail closed with
 /// `BC_CLONE_UNKNOWN` when `std.Tape` is present and `BC_CLONE_STR` otherwise).
 priv fn bc_build_type_cache(mut bc: ByteCode, m: compiler.BirModule) {
-    let ns = m.structs.len()
-    let s_limit = bc_def_index_limit(ns)
-    let s_top = 0u64
-    let s_sparse_n = 0u64
-    for i in 0..ns {
-        let d = m.structs[i].def.to_u64()
-        if d < s_limit { if d + 1u64 > s_top { s_top = d + 1u64 } } else { s_sparse_n = s_sparse_n + 1u64 }
-    }
-    let s_dense: Vec<u32> = if s_top > 0u64 { Vec.filled(s_top, BC_DEF_NONE) } else { [] }
-    let s_map: Map<u32, u32> = if s_sparse_n > 0u64 { Map.with_capacity<u32, u32>(s_sparse_n) } else { Map.new<u32, u32>() }
-    for i in 0..ns { bc_def_index_put(mut s_dense, mut s_map, m.structs[i].def, i.to_u32()) }
+    bc_ensure_struct_index(mut bc, m)
 
     let ne = m.enums.len()
     let e_limit = bc_def_index_limit(ne)
@@ -391,11 +442,14 @@ priv fn bc_build_type_cache(mut bc: ByteCode, m: compiler.BirModule) {
                 compiler.BirTypeNode.Tuple { items } => {
                     for t in items { bc_add_rev_edge(u, t, n, unknown, mut masks, mut head, mut edge_parent, mut edge_next) }
                 }
-                compiler.BirTypeNode.Struct { def } => match bc_def_lookup(s_dense, s_map, def) {
+                compiler.BirTypeNode.Struct { def } => match bc_def_lookup(bc.struct_by_def, bc.struct_by_def_map, def) {
                     Option.Some(row) => {
                         let s = m.structs[row.to_u64()]
                         if !(s.repr is compiler.BirRepr.Union) {
                             for f in s.fields { bc_add_rev_edge(u, f.ty, n, unknown, mut masks, mut head, mut edge_parent, mut edge_next) }
+                            if compiler.is_std_box_struct(s.fields, s.field_ranges, m.types) {
+                                masks[u] = masks[u] | BC_CLONE_BOX
+                            }
                         }
                         if tape_def is Option.Some(td) && def == td {
                             masks[u] = masks[u] | BC_CLONE_TAPE
@@ -445,9 +499,7 @@ priv fn bc_build_type_cache(mut bc: ByteCode, m: compiler.BirModule) {
     }
 
     bc.ty_clone_masks = masks
-    bc.struct_by_def = s_dense
     bc.enum_by_def = e_dense
-    bc.struct_by_def_map = s_map
     bc.enum_by_def_map = e_map
     bc.unknown_clone_mask = Option<u8>.Some(unknown)
     bc.ty_masks_ready = true

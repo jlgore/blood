@@ -7,7 +7,7 @@ blood test pkg/terminal/tty_tests.blood pkg/terminal/encode_tests.blood
 ```
 
 ## Landing and traps
-- **One host:** `terminal.Host` owns entry, input, resize and teardown. Callers supply `terminal.HostSys`, `std.os.Libc` and `std.os.ExitCleanup`. `terminal.run_options()` reads the step clock switch through `std.sys.Env`.
+- **One host:** `terminal.Host` owns entry, input, resize and teardown. Callers supply `terminal.HostSys`, `std.os.Libc` and `std.os.ExitCleanup`, plus `std.sys.Env` at entry (`Host.open`, `Host.open_options`, `host_open_fds`) to guard startup probes inside GNU screen. `terminal.run_options()` also reads the step clock switch through `std.sys.Env`.
 - **Modes:** Pair each VT write with its inverse in `host_step` calls (`host_enter_modes` at entry, `Host.apply` after probes). POSIX publishes inverses before writing for signal/crash cleanup; Windows replays its undo stack on close.
 - **Ratchet:** Edit files on disk and run `blood check pkg/terminal/` (zero new refusals). For signature or trait changes, inspect `blood show --callers SYM` and run the affected tests.
 - **Drive in memory first:** prove input, focus, timer, and diff changes through `terminal.Screen.new` (`pkg/terminal/host_modes_tests.blood`, `pkg/terminal/inline_tests.blood`) before running a PTY.

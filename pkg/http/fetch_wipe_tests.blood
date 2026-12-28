@@ -1,16 +1,199 @@
-/// Behavioral and helper regression tests for `fetch_once` and `fetch_attempt` zeroization parity
-/// with `pool_exchange_once` and `pool_reply_zeroize` (raw freed-memory and slot-byte probes are
-/// sealed outside `std`, so byte-level zeroing is verified inside `std`):
-/// - `pool_reply_zeroize` clears headers, body, and trailers across empty, inline SSO, static, and
+/// Zeroization and pre-byte retry regression tests for `fetch_once`, `fetch_attempt`, and
+/// `reply_zeroize` (raw freed-memory and slot-byte probes are sealed outside `std`, so byte-level
+/// zeroing is verified inside `std`):
+/// - `reply_zeroize` clears headers, body, and trailers across empty, inline SSO, static, and
 ///   heap replies without allocating.
 /// - Zeroizing `Reader.plain` and `Reader.body` after `Reader.reply()` preserves returned reply
 ///   bytes across sized, chunked (with trailers), until-close, empty 204, and HEAD responses.
-/// - `fetch_once` matches `Pool.send` output, retries once on pre-byte drops, and never retries
+/// - `fetch_once` preserves sized and chunked replies, retries once on pre-byte `ECONNRESET`/`ECONNABORTED`
+///   drops, and never retries
 ///   after partial body bytes or an interim 100 head (the retry check runs before
 ///   `reader.plain` is wiped).
 /// - `fetch_attempt` and `fetch_once` return `FetchError.Cancelled` on post-reply cancellation
 ///   (while `socket_close_before` closes the socket) without leaking or double-closing sockets.
 namespace http;
+
+priv const SCRIPTED_FD_BASE: i32 = 1001
+priv const SCRIPTED_OK_R2: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nr2"
+priv const SCRIPTED_HEAD_OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n"
+
+priv enum ScriptedRecv { Data { text: str }, Eof, Reset, Aborted }
+
+priv struct ScriptedConn {
+    priv recvs: Vec<ScriptedRecv> = [],
+    priv recv_at: u64 = 0,
+    priv closed: bool = false,
+}
+
+@derive(Copy)
+priv struct ScriptedStats {
+    priv opened: u64 = 0,
+    priv closed: u64 = 0,
+    priv double_closes: u64 = 0,
+}
+
+priv struct ScriptedState {
+    priv conns: Vec<ScriptedConn> = [],
+    priv next_dial: u64 = 0,
+    priv opened: u64 = 0,
+    priv closed: u64 = 0,
+    priv double_closes: u64 = 0,
+}
+
+priv shareable service ScriptedNet {
+    fn reset()
+    fn push(move conn: ScriptedConn)
+    fn stats() -> ScriptedStats
+    fn on_connect() -> i32 fails { std.sys.IoError }
+    fn on_recv(raw: i32) -> ScriptedRecv
+    fn on_close(raw: i32)
+}
+
+priv fn scripted_slot(raw: i32) -> Option<u64> {
+    if raw < SCRIPTED_FD_BASE { .None } else { .Some((raw - SCRIPTED_FD_BASE).to_u64()) }
+}
+
+priv layer ScriptedNet.Memory(): ScriptedNet {
+    let state: std.sync.Shared<std.sync.Mutex<ScriptedState>> = std.sync.Shared.new_mutex<ScriptedState>(ScriptedState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<ScriptedState, ()>(state, { mut st =>
+            st.conns.clear()
+            st.next_dial = 0
+            st.opened = 0
+            st.closed = 0
+            st.double_closes = 0
+        })
+    }
+    fn push(move conn: ScriptedConn) {
+        std.sync.Shared.with_mutex<ScriptedState, ()>(state, { mut st =>
+            st.conns.push(move conn)
+        })
+    }
+    fn stats() -> ScriptedStats {
+        std.sync.Shared.with_mutex<ScriptedState, ScriptedStats>(state, { mut st =>
+            ScriptedStats { opened: st.opened, closed: st.closed, double_closes: st.double_closes }
+        })
+    }
+    fn on_connect() -> i32 fails { std.sys.IoError } {
+        let res = std.sync.Shared.with_mutex<ScriptedState, Option<i32>>(state, { mut st =>
+            if st.next_dial >= st.conns.len() {
+                .None
+            } else {
+                let slot = st.next_dial
+                st.next_dial += 1
+                st.opened += 1
+                .Some(SCRIPTED_FD_BASE + slot.to_i32())
+            }
+        })
+        match res {
+            .None => fail std.sys.io_of(std.os.ECONNREFUSED, "no scripted conn"),
+            .Some(raw) => raw,
+        }
+    }
+    fn on_recv(raw: i32) -> ScriptedRecv {
+        std.sync.Shared.with_mutex<ScriptedState, ScriptedRecv>(state, { mut st =>
+            match scripted_slot(raw) {
+                .None => .Eof,
+                .Some(slot) => if slot >= st.conns.len() {
+                    .Eof
+                } else {
+                    let idx = st.conns[slot].recv_at
+                    st.conns[slot].recv_at += 1
+                    if idx >= st.conns[slot].recvs.len() {
+                        .Eof
+                    } else {
+                        match st.conns[slot].recvs[idx] {
+                            .Data { text } => .Data { text: text.clone() },
+                            .Eof => .Eof,
+                            .Reset => .Reset,
+                            .Aborted => .Aborted,
+                        }
+                    }
+                },
+            }
+        })
+    }
+    fn on_close(raw: i32) {
+        std.sync.Shared.with_mutex<ScriptedState, ()>(state, { mut st =>
+            if scripted_slot(raw) is .Some(slot) && slot < st.conns.len() {
+                if st.conns[slot].closed {
+                    st.double_closes += 1
+                } else {
+                    st.conns[slot].closed = true
+                    st.closed += 1
+                }
+            }
+        })
+    }
+}
+
+priv layer ScriptedMockNet: std.sys.Net needs { ScriptedNet } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(ScriptedNet.on_connect()?)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {}
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { tx.len() - from }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, _spare: u64) -> u64 fails { std.sys.IoError } {
+        match ScriptedNet.on_recv(fd.borrow().raw_fd()) {
+            .Data { text } => {
+                into.reserve(text.len())
+                into.push_str(text)
+                text.len()
+            },
+            .Eof => 0,
+            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
+            .Aborted => fail std.sys.io_of(std.os.ECONNABORTED, "mock connaborted"),
+        }
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0), len: 0 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        ScriptedNet.on_close(std.os.into_raw(move fd))
+    }
+}
+
+priv layer ScriptedMockPoll: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        1
+    }
+    ..
+}
+
+priv layer ScriptedLookup: HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { FetchError } {
+        if host.eq_ignore_ascii_case("api.example.test") { ["93.184.216.34"] }
+        else { fail .NoAddress { host: host.clone() } }
+    }
+}
+
+priv fn scripted_push_replies(replies: [str]) needs { ScriptedNet } {
+    let recvs: Vec<ScriptedRecv> = []
+    for r in replies { recvs.push(.Data { text: r.clone() }) }
+    ScriptedNet.push(ScriptedConn { recvs })
+}
+
+priv fn scripted_assert_no_leaks() needs { ScriptedNet } {
+    let st = ScriptedNet.stats()
+    assert st.double_closes == 0
+    assert st.closed == st.opened
+}
 
 priv const FW_SIZED_HDR: str = "Content-Length: 32\r\nX-Header-Value: 0123456789abcdef0123456789ab\r\n"
 priv const FW_SIZED_BODY: str = "payload-0123456789abcdef01234567"
@@ -189,62 +372,18 @@ priv layer FwCancelGateMem(): FwCancelGate {
     }
 }
 
-priv layer FwCancelOnCloseNet: std.sys.Net needs { PtNetCtrl, FwCancelGate } {
-    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
-    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
-    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
-    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
-    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
-        std.os.from_raw(PtNetCtrl.on_connect()?)
-    }
-    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
-    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
-    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
-    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
-    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        let recorded = if bytes.len() > 0u64 { std.bytes.to_str(bytes) ?? "<binary>" } else { "" }
-        PtNetCtrl.on_send(fd.borrow().raw_fd(), recorded)?
-    }
-    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
-        let recorded = if from == 0u64 { std.bytes.to_str(tx.view_of()) ?? "<binary>" } else { "" }
-        PtNetCtrl.on_send(fd.borrow().raw_fd(), recorded)?
-        tx.len() - from
-    }
-    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
-    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
-    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
-    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
-        let _ = spare
-        match PtNetCtrl.on_recv(fd.borrow().raw_fd()) {
-            .Data { text } => {
-                into.reserve(text.len())
-                into.push_str(text)
-                text.len()
-            },
-            .Eof => 0u64,
-            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock reset"),
-            .Aborted => fail std.sys.io_of(std.os.ECONNABORTED, "mock connaborted"),
-        }
-    }
-    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
-        PtNetCtrl.on_readable(fd.borrow().raw_fd())
-    }
-    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
-    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
-    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
-    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
-        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
-    }
+priv layer FwCancelOnCloseNet: std.sys.Net needs { std.sys.Net, FwCancelGate } {
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
         FwCancelGate.fire()
-        PtNetCtrl.on_close(std.os.into_raw(move fd))
+        std.sys.Net.close(move fd)?
     }
+    ..
 }
 
-test "pool_reply_zeroize clears headers, body, and trailers without allocating" {
+test "reply_zeroize clears headers, body, and trailers without allocating" {
     let empty: Reply = Reply { status: 204u16, headers: "", body: Vec.new<u8>(), trailers: "" }
     let a0: u64 = std.perf.heap_allocs()
-    pool_reply_zeroize(mut empty)
+    reply_zeroize(mut empty)
     assert std.perf.heap_allocs() == a0
     assert empty.status == 204u16 && empty.headers.len() == 0u64 && empty.body.len() == 0u64 && empty.trailers.len() == 0u64
 
@@ -255,7 +394,7 @@ test "pool_reply_zeroize clears headers, body, and trailers without allocating" 
         trailers: std.text.repeat("t", 48u64),
     }
     let a1: u64 = std.perf.heap_allocs()
-    pool_reply_zeroize(mut heap_r)
+    reply_zeroize(mut heap_r)
     assert std.perf.heap_allocs() == a1
     assert heap_r.status == 200u16 && heap_r.headers.len() == 0u64 && heap_r.body.len() == 0u64 && heap_r.trailers.len() == 0u64
 
@@ -270,7 +409,7 @@ test "pool_reply_zeroize clears headers, body, and trailers without allocating" 
         trailers: inline_trl,
     }
     let a2: u64 = std.perf.heap_allocs()
-    pool_reply_zeroize(mut inline_r)
+    reply_zeroize(mut inline_r)
     assert std.perf.heap_allocs() == a2
     assert inline_r.status == 201u16 && inline_r.headers.len() == 0u64 && inline_r.body.len() == 0u64 && inline_r.trailers.len() == 0u64
 
@@ -281,7 +420,7 @@ test "pool_reply_zeroize clears headers, body, and trailers without allocating" 
         trailers: "X-Static-Trailer: fedcba9876543210fedcba9876\r\n",
     }
     let a3: u64 = std.perf.heap_allocs()
-    pool_reply_zeroize(mut static_r)
+    reply_zeroize(mut static_r)
     assert std.perf.heap_allocs() == a3
     assert static_r.headers.len() == 0u64 && static_r.body.len() == 0u64 && static_r.trailers.len() == 0u64
 }
@@ -298,7 +437,7 @@ test "Reader plain and body zeroize after reply preserves sized, chunked, until-
     rs.body.zeroize()
     assert std.perf.heap_allocs() == a0
     assert rs.plain.len() == 0u64 && rs.body.len() == 0u64
-    assert rep_s.status == 200u16 && rep_s.headers == FW_SIZED_HDR && pt_body_eq(rep_s.body, FW_SIZED_BODY) && rep_s.trailers == ""
+    assert rep_s.status == 200u16 && rep_s.headers == FW_SIZED_HDR && body_text(rep_s)? == FW_SIZED_BODY && rep_s.trailers == ""
 
     let rc: Reader = Reader.new(1024u64, false)
     rc.plain.push_str(FW_CHUNK_WIRE)
@@ -311,7 +450,7 @@ test "Reader plain and body zeroize after reply preserves sized, chunked, until-
     rc.body.zeroize()
     assert std.perf.heap_allocs() == a1
     assert rc.plain.len() == 0u64 && rc.body.len() == 0u64
-    assert rep_c.status == 200u16 && rep_c.headers == FW_CHUNK_HDR && pt_body_eq(rep_c.body, FW_CHUNK_BODY) && rep_c.trailers == FW_CHUNK_TRL
+    assert rep_c.status == 200u16 && rep_c.headers == FW_CHUNK_HDR && body_text(rep_c)? == FW_CHUNK_BODY && rep_c.trailers == FW_CHUNK_TRL
 
     let ru: Reader = Reader.new(1024u64, false)
     ru.plain.push_str(FW_UC_WIRE)
@@ -322,7 +461,7 @@ test "Reader plain and body zeroize after reply preserves sized, chunked, until-
     ru.plain.zeroize()
     ru.body.zeroize()
     assert ru.plain.len() == 0u64 && ru.body.len() == 0u64
-    assert rep_u.status == 200u16 && rep_u.headers == FW_UC_HDR && pt_body_eq(rep_u.body, FW_UC_BODY) && rep_u.trailers == ""
+    assert rep_u.status == 200u16 && rep_u.headers == FW_UC_HDR && body_text(rep_u)? == FW_UC_BODY && rep_u.trailers == ""
 
     let re: Reader = Reader.new(1024u64, false)
     re.plain.push_str("HTTP/1.1 204 No Content\r\nX-Header-Value: 0123456789abcdef0123456789ab\r\n\r\n")
@@ -335,7 +474,7 @@ test "Reader plain and body zeroize after reply preserves sized, chunked, until-
     assert rep_e.status == 204u16 && rep_e.body.len() == 0u64 && rep_e.trailers == ""
 
     let rh: Reader = Reader.new(1024u64, true)
-    rh.plain.push_str(PT_HEAD_OK)
+    rh.plain.push_str(SCRIPTED_HEAD_OK)
     rh.process()?
     assert rh.whole()
     let rep_h: Reply = rh.reply()?
@@ -345,87 +484,79 @@ test "Reader plain and body zeroize after reply preserves sized, chunked, until-
     assert rep_h.status == 200u16 && rep_h.body.len() == 0u64
 }
 
-test "fetch_once preserves replies on parity with Pool.send and checks retry before deferred reader wipe" {
-    provide { PtNetCtrlMem, std.sys.Clock.Test } {
-        provide { PtMockNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+test "fetch_once preserves replies and checks retry before deferred reader wipe" {
+    provide { ScriptedNet.Memory, std.sys.Clock.Test, std.sys.Poll.Test } {
+        provide { ScriptedMockNet, ScriptedMockPoll, ScriptedLookup, std.sys.Random.Live } {
             std.sys.Clock.Test.reset()
             std.sys.Clock.Test.set_step(std.time.nanos(0u64))
             let roots: tls.TrustStore = tls.TrustStore.new()
             let u: Url = parse_url("http://api.example.test/parity")?
 
-            // 1. Sized reply parity between fetch_once and Pool.send.
-            let _ = pt_push_replies([FW_SIZED_WIRE])
-            let _ = pt_push_replies([FW_SIZED_WIRE])
+            // 1. Sized reply preserved across deferred reader wipe.
+            scripted_push_replies([FW_SIZED_WIRE])
             let fs: Reply = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
-            {
-                let p: Pool = Pool.new(0u64, 0u64)
-                defer p.close()
-                let ps: FetchReply = p.send(FetchRequest { url: "http://api.example.test/parity", allow_http: true }, roots)?
-                assert fs.status == ps.status && fs.headers == ps.headers && fs.body == ps.body && fs.trailers == ps.trailers
-                assert fs.status == 200u16 && fs.headers == FW_SIZED_HDR && pt_body_eq(fs.body, FW_SIZED_BODY)
-            }
-            pt_assert_no_leaks()
+            assert fs.status == 200u16
+            assert fs.headers == FW_SIZED_HDR
+            assert body_text(fs)? == FW_SIZED_BODY
+            assert fs.trailers == ""
+            scripted_assert_no_leaks()
 
-            // 2. Chunked reply with trailers parity between fetch_once and Pool.send.
-            PtNetCtrl.reset()
-            let _ = pt_push_replies([FW_CHUNK_WIRE])
-            let _ = pt_push_replies([FW_CHUNK_WIRE])
+            // 2. Chunked reply with trailers preserved across deferred reader wipe.
+            ScriptedNet.reset()
+            scripted_push_replies([FW_CHUNK_WIRE])
             let fc: Reply = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
-            {
-                let p: Pool = Pool.new(0u64, 0u64)
-                defer p.close()
-                let pc: FetchReply = p.send(FetchRequest { url: "http://api.example.test/parity", allow_http: true }, roots)?
-                assert fc.status == pc.status && fc.headers == pc.headers && fc.body == pc.body && fc.trailers == pc.trailers
-                assert fc.status == 200u16 && fc.headers == FW_CHUNK_HDR && pt_body_eq(fc.body, FW_CHUNK_BODY) && fc.trailers == FW_CHUNK_TRL
-            }
-            pt_assert_no_leaks()
+            assert fc.status == 200u16
+            assert fc.headers == FW_CHUNK_HDR
+            assert body_text(fc)? == FW_CHUNK_BODY
+            assert fc.trailers == FW_CHUNK_TRL
+            scripted_assert_no_leaks()
 
             // 3. Pre-byte ECONNRESET on GET retries once (`reader.plain` is wiped, then reused).
-            PtNetCtrl.reset()
-            let _ = PtNetCtrl.push(PtConn { recvs: [.Reset] })
-            let _ = pt_push_replies([FW_CHUNK_WIRE])
+            ScriptedNet.reset()
+            ScriptedNet.push(ScriptedConn { recvs: [.Reset] })
+            scripted_push_replies([FW_CHUNK_WIRE])
             let fr: Reply = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
-            assert fr.status == 200u16 && pt_body_eq(fr.body, FW_CHUNK_BODY) && fr.trailers == FW_CHUNK_TRL
-            assert PtNetCtrl.stats().opened == 2u64
-            pt_assert_no_leaks()
+            assert fr.status == 200u16 && body_text(fr)? == FW_CHUNK_BODY && fr.trailers == FW_CHUNK_TRL
+            assert ScriptedNet.stats().opened == 2u64
+            scripted_assert_no_leaks()
 
             // 4. Partial bytes before ECONNRESET must not retry (`reader.plain` is not empty).
-            PtNetCtrl.reset()
-            let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\npart" }, .Reset] })
-            let _ = pt_push_replies([FW_SIZED_WIRE])
+            ScriptedNet.reset()
+            ScriptedNet.push(ScriptedConn { recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\npart" }, .Reset] })
+            scripted_push_replies([FW_SIZED_WIRE])
             let partial_failed: bool = try {
                 let _ = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
                 false
             } catch {
                 err => err is FetchError.Network { .. },
             }
-            assert partial_failed && PtNetCtrl.stats().opened == 1u64
-            pt_assert_no_leaks()
+            assert partial_failed && ScriptedNet.stats().opened == 1u64
+            scripted_assert_no_leaks()
 
             // 5. Interim 100 Continue before ECONNRESET must not retry (reader.interim preserved).
-            PtNetCtrl.reset()
-            let _ = PtNetCtrl.push(PtConn { recvs: [.Data { text: "HTTP/1.1 100 Continue\r\n\r\n" }, .Reset] })
-            let _ = pt_push_replies([FW_SIZED_WIRE])
+            ScriptedNet.reset()
+            ScriptedNet.push(ScriptedConn { recvs: [.Data { text: "HTTP/1.1 100 Continue\r\n\r\n" }, .Reset] })
+            scripted_push_replies([FW_SIZED_WIRE])
             let interim_failed: bool = try {
                 let _ = fetch_once(u, Method.Get, "", ClientBody.Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
                 false
             } catch {
                 err => err is FetchError.Network { .. },
             }
-            assert interim_failed && PtNetCtrl.stats().opened == 1u64
-            pt_assert_no_leaks()
+            assert interim_failed && ScriptedNet.stats().opened == 1u64
+            scripted_assert_no_leaks()
 
             // 6. Oversized chunked reply fails TooLarge cleanly without leaking sockets.
-            PtNetCtrl.reset()
-            let _ = pt_push_replies([FW_CHUNK_WIRE])
+            ScriptedNet.reset()
+            scripted_push_replies([FW_CHUNK_WIRE])
             let too_large: bool = try {
                 let _ = fetch_once(u, Method.Get, "", ClientBody.Empty, 8u64, 30_000u64, true, false, roots)?
                 false
             } catch {
                 err => err is FetchError.TooLarge { .. },
             }
-            assert too_large && PtNetCtrl.stats().opened == 1u64
-            pt_assert_no_leaks()
+            assert too_large && ScriptedNet.stats().opened == 1u64
+            scripted_assert_no_leaks()
         }
     }
 }
@@ -433,8 +564,9 @@ test "fetch_once preserves replies on parity with Pool.send and checks retry bef
 test "fetch_attempt and fetch_once fail Cancelled when cancelled during post-reply socket close" {
     // Native-only: scope_cancelled() is false under the BIR VM.
     if std.perf.steps() != 0u64 { return }
-    provide { PtNetCtrlMem, FwCancelGateMem, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { FwCancelOnCloseNet, PtMockPoll, PtMockLookup, std.sys.Random.Live } {
+    provide { ScriptedNet.Memory, FwCancelGateMem, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { ScriptedMockNet, ScriptedMockPoll, ScriptedLookup, std.sys.Random.Live } {
+        provide { FwCancelOnCloseNet } {
             std.sys.Clock.Test.reset()
             std.sys.Clock.Test.set_step(std.time.nanos(0u64))
             let roots: tls.TrustStore = tls.TrustStore.new()
@@ -445,7 +577,7 @@ test "fetch_attempt and fetch_once fail Cancelled when cancelled during post-rep
             // 1. Direct fetch_attempt: cancel fires inside socket_close_before after fetch_over
             //    returns a full chunked reply with headers, body, and trailers.
             FwCancelGate.reset(true)
-            let _ = pt_push_replies([FW_CHUNK_WIRE])
+            scripted_push_replies([FW_CHUNK_WIRE])
             let reader: Reader = Reader.new(FETCH_MAX_BYTES, false)
             let (att_cancelled, att_fired): (bool, bool) = scope {
                 let tok: std.tasks.CancelToken = std.tasks.scope_token()
@@ -474,14 +606,14 @@ test "fetch_attempt and fetch_once fail Cancelled when cancelled during post-rep
             reader.plain.zeroize()
             reader.body.zeroize()
             assert reader.plain.len() == 0u64 && reader.body.len() == 0u64
-            assert PtNetCtrl.stats().opened == 1u64
-            pt_assert_no_leaks()
+            assert ScriptedNet.stats().opened == 1u64
+            scripted_assert_no_leaks()
 
             // 2. Through fetch_once: returns Cancelled without retrying and closes once.
-            PtNetCtrl.reset()
+            ScriptedNet.reset()
             FwCancelGate.reset(true)
-            let _ = pt_push_replies([FW_CHUNK_WIRE])
-            let _ = pt_push_replies([FW_SIZED_WIRE])
+            scripted_push_replies([FW_CHUNK_WIRE])
+            scripted_push_replies([FW_SIZED_WIRE])
             let (once_cancelled, once_fired): (bool, bool) = scope {
                 let tok: std.tasks.CancelToken = std.tasks.scope_token()
                 let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -501,8 +633,38 @@ test "fetch_attempt and fetch_once fail Cancelled when cancelled during post-rep
                 let _ = std.tasks.Task.join_ok<()>(move canceler)
                 (got, fired)
             }
-            assert once_cancelled && once_fired && PtNetCtrl.stats().opened == 1u64
-            pt_assert_no_leaks()
+            assert once_cancelled && once_fired && ScriptedNet.stats().opened == 1u64
+            scripted_assert_no_leaks()
+        }
+        }
+    }
+}
+
+test "fetch_once retries ECONNABORTED on pre-byte drop and never retries after partial bytes" {
+    provide { ScriptedNet.Memory, std.sys.Clock.Test, std.sys.Poll.Test } {
+        provide { ScriptedMockNet, ScriptedMockPoll, ScriptedLookup, std.sys.Random.Live } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(0))
+            let roots = tls.TrustStore.new()
+            let u: Url = parse_url("http://api.example.test/aborted")?
+
+            ScriptedNet.push(ScriptedConn { recvs: [.Aborted] })
+            scripted_push_replies([SCRIPTED_OK_R2])
+            let fr: Reply = fetch_once(u, .Get, "", .Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)?
+            assert fr.status == 200u16
+            assert body_text(fr)? == "r2"
+            assert ScriptedNet.stats().opened == 2u64
+            scripted_assert_no_leaks()
+
+            ScriptedNet.reset()
+            ScriptedNet.push(ScriptedConn {
+                recvs: [.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi" }, .Aborted],
+            })
+            scripted_push_replies([SCRIPTED_OK_R2])
+            let partial = try fetch_once(u, .Get, "", .Empty, FETCH_MAX_BYTES, 30_000u64, true, false, roots)
+            assert partial is .Err(.Network { err: io }) && fetch_is_errno(io, std.os.ECONNABORTED)
+            assert ScriptedNet.stats().opened == 1u64
+            scripted_assert_no_leaks()
         }
     }
 }

@@ -10,12 +10,17 @@ pub struct WaveRecorder {
     // instead of a round's horizon; 0 otherwise.
     priv dag: u64 = 0
     priv follow_budget: u64 = 0
+    priv follow_target_mask: u8 = 255
     priv joint_offer: bool = false
     priv joint_accepted: bool = false
     // Enabled solely by `close_link_cached` on its non-lent recorder so `FrontReads.{signature,
     // layout,fields}` move full row payloads out of `memo` without cloning (leaving shelled
     // nominal headers intact) and `FrontReads.binding` memoizes sealed overflow inputs.
     priv take_sig: bool = false
+    /// When `true`, `Access` and `Instance` producers sample sub-phase `monotonic_ns` clocks.
+    profile: bool = false
+    access: blood.drive_core.AccessPhaseStats = blood.drive_core.AccessPhaseStats {}
+    bir_verify_ns: u64 = 0
     settled: Map<blood_core.Product, Vec<blood_core.Output>> = Map.new()
     pinned: Map<blood_core.InputKey, Vec<u8>> = Map.new()
     programs: Vec<Vec<compiler.BirFunctionEntry>> = []
@@ -59,6 +64,7 @@ pub fn WaveRecorder.retry(mut r: WaveRecorder) {
     if r.demands.len() > SCRATCH_LIMIT { r.demands = [] } else { r.demands.clear() }
     r.hints.clear()
     r.follow_budget = 0
+    r.follow_target_mask = 255u8
 }
 
 priv const PEER_SET_THRESHOLD: u64 = 16
@@ -160,11 +166,9 @@ impl blood_core.Reads for WaveRecorder {
                 }
                 if r.lent() { return observe_settled(mut r, selector)? }
                 if r.settled.get_view(key.provider) is .Some(rows) {
-                    for out in rows.view_of() {
-                        if refused(out.answer) is .Some(_) {
-                            r.demands.push(selector)
-                            fail blood_core.ReadFault.Need(key.provider)
-                        }
+                    if outputs_refused(rows.view_of()) {
+                        r.demands.push(selector)
+                        fail blood_core.ReadFault.Need(key.provider)
                     }
                     for out in rows.view_of() {
                         if out.facet != key.facet { continue }
@@ -181,7 +185,9 @@ impl blood_core.Reads for WaveRecorder {
                     r.reads.push(blood_core.Read { selector, seen: .Absent })
                     return .None
                 }
-                if r.memo.front.len() != 0 && std_summary(r.memo.front, key) is .Some(row) {
+                if (r.memo.front_raw != 0u64 || r.memo.front.len() != 0) &&
+                    std_front_summary(r.memo.front_raw, r.memo.front, r.at, key) is .Some(row)
+                {
                     r.reads.push(blood_core.Read { selector, seen: row.seen })
                     return row.answer
                 }
@@ -249,20 +255,28 @@ pub trait FrontReads {
     /// producer's first reads (`await_contract`, `await_access`, `lookahead`);
     /// no solver ever runs one jointly. Generic stages iterate their own answers.
     fn joint(mut ctx: Self) -> bool
-    /// Request the transitive Calls projection (up to `budget` newly followed callees), never a
-    /// unit layout or step mode. The Link producer still observes every facet itself.
-    fn follow_calls(mut ctx: Self, budget: u64)
+    /// Request the transitive Calls projection (up to `budget` newly followed callees) restricted
+    /// to edges live on `target_mask` (`blood.TARGET_OS_WORDS` bits; `255` follows all OSes), never
+    /// a unit layout or step mode. The Link producer still observes every facet itself.
+    fn follow_calls(mut ctx: Self, budget: u64, target_mask: u8)
     fn direct_unit(mut ctx: Self, id: blood.link.UnitId, dec: blood.link.DecodedClosed, steps: compiler.StepCount, opts: blood.link.UnitDirectOptions, move env: blood.link.DirectEmitEnv) -> compiler.UnitInput from {} fails { std.Malformed, compiler.BodyGap }
     fn derive(mut ctx: Self, id: blood_core.DefId, world: blood.eval.World, move seal: blood.eval.Sealed) -> Option<blood.eval.DerivedBatch> from {} fails { blood_core.ReadFault, blood.eval.Gap, blood.eval.Trap, blood.eval.Refused }
     fn signature(mut ctx: Self, id: blood_core.DefId) -> Option<SigShellRow> from {} fails { blood_core.ReadFault }
     fn layout(mut ctx: Self, id: blood_core.DefId) -> Option<FrontSigRow> from {} fails { blood_core.ReadFault }
     /// Like `layout`, preserving `SigShellRow` derive-provenance flags for unshared rows without a
-    /// second `signature` read (shelled nominals return their `Fields` row with default flags).
+    /// second `signature` read (shelled nominals return their `Fields` row with `derived_primary` and `is_private`).
     fn layout_shell(mut ctx: Self, id: blood_core.DefId) -> Option<SigShellRow> from {} fails { blood_core.ReadFault } {
-        match FrontReads.layout(mut ctx, id)? {
-            .Some(row) => .Some(SigShellRow { row })
-            .None => .None
+        let .Some(shell) = FrontReads.signature(mut ctx, id)? else { return .None }
+        if shell.facts is .None { return .Some(shell) }
+        let derived_primary = shell.derived_primary
+        let is_private = shell.is_private
+        // Trait `Self` is `?Discard`, while `LayoutHeader.load` requires `Discard`.
+        let row = FrontReads.fields(mut ctx, id)?
+        if !LayoutHeader.of(shell.row).matches(row) {
+            FrontReads.poison(mut ctx)
+            fail blood_core.ReadFault.Inconsistent
         }
+        .Some(SigShellRow { row, derived_primary, is_private })
     }
     fn fields(mut ctx: Self, id: blood_core.DefId) -> FrontSigRow from {} fails { blood_core.ReadFault }
     /// The row `signature` (`.Signature`) or `layout` (`.Layout`) would return for `id`, with its
@@ -286,6 +300,10 @@ pub trait FrontReads {
     fn blocked(mut ctx: Self) -> bool
     /// Callers call this on an unrecoverable `Inconsistent` metadata mismatch so cached observations are never installed.
     fn poison(mut ctx: Self)
+    /// Whether detailed producer sub-phase clocks are enabled for this attempt. Never a read.
+    fn profile_on(mut ctx: Self) -> bool { false }
+    /// Fold `Access` sub-phase timings (and any `Instance` `bir_verify_ns`) into this attempt. Never a read.
+    fn note_access(mut ctx: Self, stats: blood.drive_core.AccessPhaseStats, bir_verify_ns: u64) {}
 }
 
 /// Which read a `FrontReads.shared_row` stands in for.
@@ -321,18 +339,13 @@ enum LoanRow {
     Ready(Option<blood.FactsSig>)
 }
 
-/// The VM tables and native state of a settled deriver program, prepared once per cached
-/// lane program (the same preparation `DecodedProgram` shares across a wave). The lane cache
-/// releases a `Cold` native state's module once its derive runs (`cache_lane_tables`).
+/// The VM tables of a settled deriver program, prepared once per cached lane program (the same
+/// preparation `DecodedProgram` shares across a wave).
 priv struct HotProgramTables {
     callees: Vec<Option<u32>>
     hosts: blood.eval.MetaHostTable
     vm_derive: Option<blood.eval.PreparedVmDerive> = .None
     quotes: blood.eval.QuoteHandles
-    native: blood.comptime.PreparedDeriveState = .Unprepared
-    target: Option<blood.comptime.Target>
-    mode: blood.comptime.Mode = .Vm
-    build_on_miss: bool = false
 }
 
 /// The function frames of a deriver dominate decoding cost. Reuse them
@@ -342,7 +355,6 @@ struct HotProgram {
     read: blood_core.Read
     wire: Vec<u8>
     index: u64
-    std_syms: Vec<compiler.SymbolHash>
     tables: Option<HotProgramTables> = .None
 }
 
@@ -354,8 +366,6 @@ struct DecodedProgram {
     hosts: blood.eval.MetaHostTable
     vm_derive: Option<blood.eval.PreparedVmDerive> = .None
     quotes: blood.eval.QuoteHandles
-    std_syms: Vec<compiler.SymbolHash>
-    native: blood.comptime.PreparedDeriveState = .Unprepared
 }
 
 struct DecodedProgramStore {
@@ -388,23 +398,21 @@ struct HotLoan { read: blood_core.Read, sig: Option<blood.FactsSig>, verified: u
 struct HotPkgMeta { read: blood_core.Read, meta: blood.PkgMeta }
 
 priv struct HotReflection {
-    at: blood_core.SnapshotId
-    read: blood_core.Read
-    raw: Vec<u8>
-    name: str
-    def: blood.Def
-    names: Vec<u8>
+    priv at: blood_core.SnapshotId
+    priv read: blood_core.Read
+    priv raw: Vec<u8>
+    priv entry: DecodedReflection
 }
 
 priv enum ReflectionLookup {
     Hit
-    Miss { raw: Vec<u8>, name: str, def: blood.Def, names: Vec<u8> }
+    Miss { raw: Vec<u8>, entry: DecodedReflection }
 }
 
 priv fn reflect_decode_miss(bytes: [u8], keep_raw: bool) -> Option<ReflectionLookup> from {} {
-    let (name, def, names) = (try reflect_decode_bytes(bytes)).ok()?
+    let entry = (try reflect_decode_bytes(bytes)).ok()?
     let raw = if keep_raw { bytes.to_vec() } else { [] }
-    .Some(.Miss { raw: move raw, name: move name, def: move def, names: move names })
+    .Some(.Miss { raw: move raw, entry: move entry })
 }
 
 priv fn horizon_reflect_checked(raw: u64, dag: u64, at: blood_core.SnapshotId, key: blood_core.OutputKey, want_raw: [u8]) -> HorizonDecode<ReflectionLookup> from {} {
@@ -427,17 +435,14 @@ priv fn store_reflection_into(
     mut world: blood.eval.World,
     read: blood_core.Read,
     move raw: Vec<u8>,
-    move name: str,
-    move def: blood.Def,
-    move names: Vec<u8>,
+    move entry: DecodedReflection,
 ) from {} {
     if r.memo.reflections.len() < WARM_REFLECT_LIMIT || r.memo.reflections.contains(id) {
         r.memo.reflections.insert(id, HotReflection {
-            at: r.at, read, raw: move raw
-            name: name.clone(), def: def.clone(), names: names.clone()
+            at: r.at, read, raw: move raw, entry: entry.clone()
         })
     }
-    reflect_insert(mut world, h, move name, move def, move names)
+    reflect_insert(mut world, h, move entry)
 }
 
 /// Owned by one wave. A producer borrows this table for a single attempt;
@@ -445,6 +450,7 @@ priv fn store_reflection_into(
 struct FrontMemo {
     epoch: u64 = 0
     front: Vec<u8> = []
+    front_raw: u64 = 0
     rt_table: Vec<compiler.UnitRtDecl> = []
     rt_index: Map<str, u64> = Map.new()
     rt_type_deps: Vec<Vec<u64>> = []
@@ -504,58 +510,69 @@ fn pool_sig(mut pool: Vec<blood.Sig>, sig: blood.Sig) -> Option<u32> {
     .Some(at)
 }
 
-/// Move a lane's rows verified this round into `dst`, up to each table's limit. A row `dst`
-/// already holds is a duplicate and is dropped; a stale row or one past the limit stays in `memo`.
-/// The `DefId` tables are walked from the tail and emptied in place: `Map.remove` moves the last
-/// entry into the hole, so no unvisited entry moves, and the lane keeps each table's capacity for
-/// the next round instead of regrowing it from empty. Each lane's rows reach `dst` newest first.
+priv fn record_pooled_sig(
+    mut pool: Vec<blood.Sig>, mut index: Map<blood_core.DefId, u32>,
+    id: blood_core.DefId, sig: blood.Sig,
+) {
+    match pool_sig(mut pool, sig) {
+        .Some(at) => index.insert(id, at)
+        .None => { let _ = index.remove(id) }
+    }
+}
+
+/// Walk `src` from the tail and move eligible rows into `dst` up to `limit`, dropping duplicates
+/// `dst` already holds and keeping ineligible or overflow rows in `src`. `Map.remove` swaps the
+/// last entry into the hole so no unvisited entry moves; clearing an emptied table drops
+/// tombstones while keeping its slots.
+priv fn promote_def_map<S, D>(
+    mut dst: Map<blood_core.DefId, D>, mut src: Map<blood_core.DefId, S>, limit: u64,
+    ready: S -> bool, take: |blood_core.DefId, move S| -> D,
+) {
+    if dst.len() >= limit || src.len() == 0 { return }
+    let i = src.len()
+    while i > 0 {
+        i -= 1
+        let id = src.keys_view()[i]
+        if dst.contains(id) { let _ = src.remove(id); continue }
+        if dst.len() >= limit || !ready(src.values_view()[i]) { continue }
+        let .Some(hit) = src.remove(id) else { continue }
+        dst.insert(id, take(id, move hit))
+    }
+    if src.len() == 0 { src.clear() }
+}
+
+/// Move a lane's rows verified this round into `dst`, up to each table's limit, newest first.
 priv fn promote_shared_front(mut dst: SharedFrontCache, mut memo: FrontMemo) {
     let ep = memo.epoch
-    if dst.signatures.len() < SHARED_SIG_LIMIT && memo.signatures.len() != 0 {
-        let i = memo.signatures.len()
-        while i > 0 {
-            i -= 1
-            let id = memo.signatures.keys_view()[i]
-            if dst.signatures.contains(id) { let _ = memo.signatures.remove(id); continue }
-            if dst.signatures.len() >= SHARED_SIG_LIMIT || memo.signatures.values_view()[i].verified != ep { continue }
-            let .Some(hit) = memo.signatures.remove(id) else { continue }
-            match pool_sig(mut dst.sig_pool, hit.row.row.sig) {
-                .Some(at) => dst.sig_pool_idx.insert(id, at)
-                .None => { let _ = dst.sig_pool_idx.remove(id) }
-            }
-            dst.signatures.insert(id, (hit.read, move hit.row))
-        }
-        // An emptied table drops its tombstones but keeps its slots.
-        if memo.signatures.len() == 0 { memo.signatures.clear() }
-    }
-    if dst.fields.len() < SHARED_FIELDS_LIMIT && memo.fields.len() != 0 {
-        let i = memo.fields.len()
-        while i > 0 {
-            i -= 1
-            let id = memo.fields.keys_view()[i]
-            if dst.fields.contains(id) { let _ = memo.fields.remove(id); continue }
-            if dst.fields.len() >= SHARED_FIELDS_LIMIT || memo.fields.values_view()[i].verified != ep { continue }
-            let .Some(hit) = memo.fields.remove(id) else { continue }
-            match pool_sig(mut dst.sig_pool, hit.row.sig) {
-                .Some(at) => dst.field_pool_idx.insert(id, at)
-                .None => { let _ = dst.field_pool_idx.remove(id) }
-            }
-            dst.fields.insert(id, (hit.read, move hit.row))
-        }
-        if memo.fields.len() == 0 { memo.fields.clear() }
-    }
-    if dst.loans.len() < SHARED_LOANS_LIMIT && memo.loans.len() != 0 {
-        let i = memo.loans.len()
-        while i > 0 {
-            i -= 1
-            let id = memo.loans.keys_view()[i]
-            if dst.loans.contains(id) { let _ = memo.loans.remove(id); continue }
-            if dst.loans.len() >= SHARED_LOANS_LIMIT || memo.loans.values_view()[i].verified != ep { continue }
-            let .Some(hit) = memo.loans.remove(id) else { continue }
-            dst.loans.insert(id, (hit.read, move hit.sig))
-        }
-        if memo.loans.len() == 0 { memo.loans.clear() }
-    }
+    let pool = std.mem.take(mut dst.sig_pool)
+    let sig_idx = std.mem.take(mut dst.sig_pool_idx)
+    promote_def_map(
+        mut dst.signatures, mut memo.signatures, SHARED_SIG_LIMIT,
+        { hit => hit.verified == ep },
+        |id: blood_core.DefId, move hit: HotSignature| -> (blood_core.Read, SigShellRow) {
+            record_pooled_sig(mut pool, mut sig_idx, id, hit.row.row.sig)
+            (hit.read, move hit.row)
+        },
+    )
+    dst.sig_pool_idx = move sig_idx
+    let field_idx = std.mem.take(mut dst.field_pool_idx)
+    promote_def_map(
+        mut dst.fields, mut memo.fields, SHARED_FIELDS_LIMIT,
+        { hit => hit.verified == ep },
+        |id: blood_core.DefId, move hit: HotFields| -> (blood_core.Read, FrontSigRow) {
+            record_pooled_sig(mut pool, mut field_idx, id, hit.row.sig)
+            (hit.read, move hit.row)
+        },
+    )
+    dst.field_pool_idx = move field_idx
+    dst.sig_pool = move pool
+    promote_def_map(
+        mut dst.loans, mut memo.loans, SHARED_LOANS_LIMIT,
+        { hit => hit.verified == ep },
+        |_id: blood_core.DefId, move hit: HotLoan| -> (blood_core.Read, Option<blood.FactsSig>) {
+            (hit.read, move hit.sig)
+        },
+    )
     // A bucket key owns its strings, so moving one out needs the whole entry.
     if dst.buckets.len() < SHARED_BUCKETS_LIMIT && memo.buckets.len() != 0 {
         let local = move memo.buckets
@@ -567,62 +584,69 @@ priv fn promote_shared_front(mut dst: SharedFrontCache, mut memo: FrontMemo) {
             else { memo.buckets.insert(move bucket, move hit) }
         }
     }
-    if dst.bindings.len() < SHARED_BINDINGS_LIMIT && memo.bindings.len() != 0 {
-        let i = memo.bindings.len()
-        while i > 0 {
-            i -= 1
-            let id = memo.bindings.keys_view()[i]
-            if dst.bindings.contains(id) { let _ = memo.bindings.remove(id); continue }
-            if dst.bindings.len() >= SHARED_BINDINGS_LIMIT { continue }
-            let .Some(hit) = memo.bindings.remove(id) else { continue }
-            dst.bindings.insert(id, move hit)
-        }
-        if memo.bindings.len() == 0 { memo.bindings.clear() }
-    }
+    promote_def_map(
+        mut dst.bindings, mut memo.bindings, SHARED_BINDINGS_LIMIT,
+        { _ => true },
+        |_id: blood_core.DefId, move hit: HotBinding| -> HotBinding { move hit },
+    )
 }
 
-/// L2 lookups on the round's shared `Horizon`, or on a DAG packet's epoch: one uncounted borrow,
+/// L2 lookup on the round's shared `Horizon`, or on a DAG packet's epoch: one uncounted borrow,
 /// no atomic RMW per hit.
-priv fn horizon_signature(raw: u64, dag: u64, id: blood_core.DefId) -> Option<(blood_core.Read, SigShellRow)> {
-    if dag != 0 { return ebr_with<blood_core.DefId, (blood_core.Read, SigShellRow), (blood_core.Read, SigShellRow)>(dag_table(dag, .Signatures), id, |row: (blood_core.Read, SigShellRow)| -> (blood_core.Read, SigShellRow) { row.clone() }) }
-    let result: Option<(blood_core.Read, SigShellRow)> = .None
-    std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
-        if h.shared_front.signatures.len() != 0 { result = h.shared_front.signatures.get_cloned(id) }
-    })
+priv fn horizon_with<
+    K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable, R: std.Storable,
+>(
+    raw: u64, dag: u64, table: DagTable, key: K,
+    from_dag: V -> R from {}, from_front: SharedFrontCache -> Option<R> from {},
+) -> Option<R> {
+    if dag != 0 { return ebr_with<K, V, R>(dag_table(dag, table), key, from_dag) }
+    let result: Option<R> = .None
+    std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| { result = from_front(h.shared_front) })
     result
+}
+
+priv fn horizon_signature(
+    raw: u64, dag: u64, id: blood_core.DefId,
+) -> Option<(blood_core.Read, SigShellRow)> {
+    horizon_with(
+        raw, dag, .Signatures, id,
+        |r: DagPooled<(blood_core.Read, SigShellRow)>| { r.entry.clone() }, { f => f.signatures.get_cloned(id) },
+    )
+}
+
+priv struct HorizonLayoutEntry {
+    priv read: blood_core.Read
+    priv inline: Option<SigShellRow>
+    priv header: LayoutHeader
+    priv derived_primary: Option<blood_core.DefId>
+    priv is_private: bool
 }
 
 /// Extract a `LayoutHeader` in place from `shared_front.signatures` when the row needs its
 /// separate `Fields` facet, avoiding cloning the full `SigShellRow` just to discard it.
-priv fn horizon_layout(raw: u64, dag: u64, id: blood_core.DefId) -> Option<(blood_core.Read, Option<SigShellRow>, LayoutHeader)> {
-    if dag != 0 {
-        return ebr_with<blood_core.DefId, (blood_core.Read, SigShellRow), (blood_core.Read, Option<SigShellRow>, LayoutHeader)>(dag_table(dag, .Signatures), id, |entry: (blood_core.Read, SigShellRow)| -> (blood_core.Read, Option<SigShellRow>, LayoutHeader) {
-            layout_entry(entry)
-        })
-    }
-    let result: Option<(blood_core.Read, Option<SigShellRow>, LayoutHeader)> = .None
-    std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
-        if h.shared_front.signatures.len() != 0 && h.shared_front.signatures.get_view(id) is .Some(entry) {
-            result = .Some(layout_entry(entry))
-        }
-    })
-    result
+priv fn horizon_layout(
+    raw: u64, dag: u64, id: blood_core.DefId,
+) -> Option<HorizonLayoutEntry> {
+    horizon_with(
+        raw, dag, .Signatures, id, |e: DagPooled<(blood_core.Read, SigShellRow)>| { layout_entry(e.entry) },
+        { f => if f.signatures.get_view(id) is .Some(e) { .Some(layout_entry(e)) } else { .None } },
+    )
 }
 
 /// A signature row's layout header, and its shell row when it carries no separate `Fields` facet.
-priv fn layout_entry(entry: (blood_core.Read, SigShellRow)) -> (blood_core.Read, Option<SigShellRow>, LayoutHeader) {
+priv fn layout_entry(entry: (blood_core.Read, SigShellRow)) -> HorizonLayoutEntry {
     let header = LayoutHeader.of(entry.1.row)
     let inline: Option<SigShellRow> = if entry.1.facts is .None { .Some(entry.1.clone()) } else { .None }
-    (entry.0, move inline, header)
+    HorizonLayoutEntry { read: entry.0, inline: move inline, header, derived_primary: entry.1.derived_primary, is_private: entry.1.is_private }
 }
 
-priv fn horizon_fields(raw: u64, dag: u64, id: blood_core.DefId) -> Option<(blood_core.Read, FrontSigRow)> {
-    if dag != 0 { return ebr_with<blood_core.DefId, (blood_core.Read, FrontSigRow), (blood_core.Read, FrontSigRow)>(dag_table(dag, .Fields), id, |row: (blood_core.Read, FrontSigRow)| -> (blood_core.Read, FrontSigRow) { row.clone() }) }
-    let result: Option<(blood_core.Read, FrontSigRow)> = .None
-    std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
-        if h.shared_front.fields.len() != 0 { result = h.shared_front.fields.get_cloned(id) }
-    })
-    result
+priv fn horizon_fields(
+    raw: u64, dag: u64, id: blood_core.DefId,
+) -> Option<(blood_core.Read, FrontSigRow)> {
+    horizon_with(
+        raw, dag, .Fields, id,
+        |r: DagPooled<(blood_core.Read, FrontSigRow)>| { r.entry.clone() }, { f => f.fields.get_cloned(id) },
+    )
 }
 
 /// The pooled row `want` reads for `id`, its signature left in `sig_pool`: the signature entry's
@@ -651,6 +675,7 @@ priv fn horizon_shared_row(raw: u64, id: blood_core.DefId, want: SharedRowUse) -
                 if header.matches(row) {
                     result = .Some((entry.0, .Some(fentry.0), SharedSigRow {
                         lin: row.lin, def_hash: row.def_hash, is_struct: header.is_struct
+                        derived_primary: entry.1.derived_primary,
                         is_private: entry.1.is_private,
                         pool_idx: at, pool, edges: row.edges.clone()
                     }))
@@ -661,31 +686,28 @@ priv fn horizon_shared_row(raw: u64, id: blood_core.DefId, want: SharedRowUse) -
     result
 }
 
-priv fn horizon_loan(raw: u64, dag: u64, id: blood_core.DefId) -> Option<(blood_core.Read, Option<blood.FactsSig>)> {
-    if dag != 0 { return ebr_with<blood_core.DefId, (blood_core.Read, Option<blood.FactsSig>), (blood_core.Read, Option<blood.FactsSig>)>(dag_table(dag, .Loans), id, |row: (blood_core.Read, Option<blood.FactsSig>)| -> (blood_core.Read, Option<blood.FactsSig>) { row.clone() }) }
-    let result: Option<(blood_core.Read, Option<blood.FactsSig>)> = .None
-    std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
-        if h.shared_front.loans.len() != 0 { result = h.shared_front.loans.get_cloned(id) }
-    })
-    result
+priv fn horizon_loan(
+    raw: u64, dag: u64, id: blood_core.DefId,
+) -> Option<(blood_core.Read, Option<blood.FactsSig>)> {
+    horizon_with(
+        raw, dag, .Loans, id,
+        |r: (blood_core.Read, Option<blood.FactsSig>)| { r.clone() },
+        { f => f.loans.get_cloned(id) },
+    )
 }
 
 priv fn horizon_candidates(raw: u64, dag: u64, bucket: CandidateBucket) -> Option<HotCandidates> {
-    if dag != 0 { return ebr_with<CandidateBucket, HotCandidates, HotCandidates>(dag_table(dag, .Buckets), bucket, |row: HotCandidates| -> HotCandidates { row.clone() }) }
-    let result: Option<HotCandidates> = .None
-    std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
-        if h.shared_front.buckets.len() != 0 { result = h.shared_front.buckets.get_cloned(bucket) }
-    })
-    result
+    horizon_with(
+        raw, dag, .Buckets, bucket,
+        |r: HotCandidates| { r.clone() }, { f => f.buckets.get_cloned(bucket) },
+    )
 }
 
 priv fn horizon_binding(raw: u64, dag: u64, id: blood_core.DefId) -> Option<HotBinding> {
-    if dag != 0 { return ebr_with<blood_core.DefId, HotBinding, HotBinding>(dag_table(dag, .Bindings), id, |row: HotBinding| -> HotBinding { row.clone() }) }
-    let result: Option<HotBinding> = .None
-    std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
-        if h.shared_front.bindings.len() != 0 { result = h.shared_front.bindings.get_cloned(id) }
-    })
-    result
+    horizon_with(
+        raw, dag, .Bindings, id,
+        |r: HotBinding| { r.clone() }, { f => f.bindings.get_cloned(id) },
+    )
 }
 
 /// The row an answer names. Only a clean `.Ready` payload whose lineage is `id` itself is a
@@ -730,39 +752,33 @@ fn mark_loan_verified(mut m: Map<blood_core.DefId, HotLoan>, idx: u64, ep: u64) 
     m.with_value_mut<blood_core.DefId, HotLoan>(idx, |mut hit: HotLoan| -> () { hit.verified = ep })
 }
 
-/// Locate `key`'s entry in a `std.front` table without copying or hashing its payload, matching
-/// `std_summary` (`std_proofs.blood`): `.None` for missing, `.Some(.None)` for the `EmbeddedBody`
-/// absence sentinel (`pos == 1 && col == 4`), or `.Some(.Some((pos, end)))` for a ready slice.
-fn std_summary_span(table: [u8], key: blood_core.OutputKey) -> Option<Option<(u64, u64)>> from {} {
-    let .Member(id) = key.provider.subject else { return .None }
-    if table.len < 8 || id.hi != LIBRARY_WRITER || key.provider.specialization is .Some(_) { return .None }
+/// Locate `key`'s ready entry in a `std.front` table without copying or hashing its payload,
+/// matching `std_summary` (`std_proofs.blood`): `.None` when missing, or `.Some((pos, end))`.
+priv fn std_summary_span(table: [u8], key: blood_core.OutputKey) -> Option<(u64, u64)> from {} {
+    if table.len < 8 { return .None }
     let count = std.bytes.load_u64_le(table, 0)
-    if count > (table.len - 8) / (FRONT_COLUMNS * 8) || id.lo == 0 || id.lo > count { return .None }
-    let col = front_column(key.provider.phase, key.facet) ?? return .None
-    let slot = 8 + ((id.lo - 1) * FRONT_COLUMNS + col) * 8
-    let pos = std.bytes.load_u32_le(table, slot).to_u64()
-    let end = pos + std.bytes.load_u32_le(table, slot + 4).to_u64()
-    if pos == 1 && col == 4 { return .Some(.None) }
-    if pos < 8 || end > table.len { return .None }
-    .Some(.Some((pos, end)))
+    if count > (table.len - 8) / (FRONT_COLUMNS * 8) { return .None }
+    let (lo, col) = std_front_key_slot(key, count)?
+    std_front_decode_span(table, std_front_slot_off(lo, col))
 }
 
 /// The digest of a clean `Ready` output on `h`, without cloning its payload.
 fn settled_output_digest(h: Horizon, at: blood_core.SnapshotId, key: blood_core.OutputKey) -> Option<blood_core.ContentDigest> from {} {
-    output_digest_in(h.computed, h.saved, h.digests, h.store, at, key)
+    output_digest_in(h.computed, h.saved, h.digests, h.store, h.front_raw, at, key)
 }
 
 /// `settled_output_digest` over the settled tables themselves, wherever they are held.
 fn output_digest_in(
     computed: Map<blood_core.Product, Vec<blood_core.Output>>, saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>,
-    digests: Map<blood_core.OutputKey, blood_core.ContentDigest>, store: blood.store_v2.Store, at: blood_core.SnapshotId, key: blood_core.OutputKey,
+    digests: Map<blood_core.OutputKey, blood_core.ContentDigest>, store: blood.store_v2.Store,
+    front_raw: u64, at: blood_core.SnapshotId, key: blood_core.OutputKey,
 ) -> Option<blood_core.ContentDigest> from {} {
     let .Some(rows) = computed.get_view(key.provider) else {
         if saved.get_view(key) is .Some(slot) {
             if !(slot is .Some(.Ready(_))) { return .None }
             return digests.get_cloned(key)
         }
-        return genesis_digest(store.genesis_table(at), key)
+        return genesis_digest(front_raw, store.genesis_table(at), at, key)
     }
     rows_digest(rows.view_of(), digests.get_cloned(key), key)
 }
@@ -781,9 +797,15 @@ fn rows_digest(rows: [blood_core.Output], digest: Option<blood_core.ContentDiges
     .None
 }
 
-/// The digest of `key`'s ready row in a `std.front` table (`std_summary_span`).
-fn genesis_digest(table: [u8], key: blood_core.OutputKey) -> Option<blood_core.ContentDigest> {
-    let .Some(.Some((pos, end))) = std_summary_span(table, key) else { return .None }
+/// The digest of `key`'s ready row in a mapped (`front_raw != 0`) or owned `std.front` table.
+fn genesis_digest(
+    front_raw: u64, table: [u8], at: blood_core.SnapshotId, key: blood_core.OutputKey,
+) -> Option<blood_core.ContentDigest> {
+    if front_raw != 0u64 {
+        let bytes = std_front_copy_row(front_raw, at, key)?
+        return .Some(blood_core.ready_digest(key.facet, bytes.view_of()))
+    }
+    let (pos, end) = std_summary_span(table, key)?
     .Some(blood_core.ready_digest(key.facet, table[pos..end]))
 }
 
@@ -813,10 +835,9 @@ fn local_output_matches(r: WaveRecorder, key: blood_core.OutputKey, expected: bl
         }
         return false
     }
-    if r.memo.front.len() != 0 {
-        let front = r.memo.front.view_of()
-        if std_summary_span(front, key) is .Some(span) {
-            return span is .Some((pos, end)) && blood_core.ready_digest(key.facet, front[pos..end]) == expected
+    if r.memo.front_raw != 0u64 || r.memo.front.len() != 0 {
+        if genesis_digest(r.memo.front_raw, r.memo.front.view_of(), r.at, key) is .Some(got) {
+            return got == expected
         }
     }
     if r.outputs.get_view(key) is .Some(slot) {
@@ -909,8 +930,8 @@ priv fn hot_take_fields(mut r: WaveRecorder, id: blood_core.DefId, stale: Option
 
 /// Shared hot-memo ladder for signature, layout, and fields reads, ending in the owned
 /// observation when no cached row answers.
-priv fn hot_layout_fields(move row: FrontSigRow, want_shell: bool) -> HotFetch {
-    if want_shell { .Sig(SigShellRow { row }) } else { .Front(row) }
+priv fn hot_layout_fields(move row: FrontSigRow, want_shell: bool, derived_primary: Option<blood_core.DefId>, is_private: bool) -> HotFetch {
+    if want_shell { .Sig(SigShellRow { row, derived_primary, is_private }) } else { .Front(row) }
 }
 
 priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> HotFetch fails { blood_core.ReadFault } {
@@ -930,7 +951,9 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
                 } else if want_layout && hit.row.facts is .Some(_) {
                     r.reads.push(hit.read)
                     let header = LayoutHeader.of(hit.row.row)
-                    return hot_layout_fields(header.load(mut r, id)?, want_shell)
+                    let derived_primary = hit.row.derived_primary
+                    let is_private = hit.row.is_private
+                    return hot_layout_fields(header.load(mut r, id)?, want_shell, derived_primary, is_private)
                 } else if !take {
                     r.reads.push(hit.read)
                     if kind is .Layout { return .Front(hit.row.row.clone()) }
@@ -965,11 +988,11 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
                 r.reads.push(read)
                 return .Sig(row)
             }
-            .Layout | .LayoutShell => if horizon_layout(r.horizon, r.dag, id) is .Some((read, inline, header)) {
+            .Layout | .LayoutShell => if horizon_layout(r.horizon, r.dag, id) is .Some(HorizonLayoutEntry { read, inline, header, derived_primary, is_private }) {
                 r.reads.push(read)
                 match move inline {
                     .Some(shell) => if want_shell { return .Sig(move shell) } else { return .Front(move shell.row) }
-                    .None => return hot_layout_fields(header.load(mut r, id)?, want_shell)
+                    .None => return hot_layout_fields(header.load(mut r, id)?, want_shell, derived_primary, is_private)
                 }
             }
             .Fields => if horizon_fields(r.horizon, r.dag, id) is .Some((read, row)) {
@@ -995,7 +1018,9 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
                         if hit.row.facts is .Some(_) {
                             r.reads.push(read)
                             let header = LayoutHeader.of(hit.row.row)
-                            return hot_layout_fields(header.load(mut r, id)?, want_shell)
+                            let derived_primary = hit.row.derived_primary
+                            let is_private = hit.row.is_private
+                            return hot_layout_fields(header.load(mut r, id)?, want_shell, derived_primary, is_private)
                         }
                         if !take {
                             r.reads.push(read)
@@ -1038,8 +1063,10 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
         let read = r.reads[r.reads.len() - 1]
         if want_layout && shell.facts is .Some(_) {
             let header = LayoutHeader.of(shell.row)
+            let derived_primary = shell.derived_primary
+            let is_private = shell.is_private
             r.memo.signatures.insert(id, HotSignature { read, row: move shell, verified: r.memo.epoch })
-            return hot_layout_fields(header.load(mut r, id)?, want_shell)
+            return hot_layout_fields(header.load(mut r, id)?, want_shell, derived_primary, is_private)
         }
         r.memo.signatures.insert(id, HotSignature { read, row: shell.clone(), verified: r.memo.epoch })
         if kind is .Layout { return .Front(move shell.row) }
@@ -1061,7 +1088,9 @@ priv fn hot_fetch(mut r: WaveRecorder, id: blood_core.DefId, kind: HotKind) -> H
                 if want_shell { return .Sig(shell) }
                 return .Front(move shell.row)
             }
-            hot_layout_fields(LayoutHeader.of(shell.row).load(mut r, id)?, want_shell)
+            let derived_primary = shell.derived_primary
+            let is_private = shell.is_private
+            hot_layout_fields(LayoutHeader.of(shell.row).load(mut r, id)?, want_shell, derived_primary, is_private)
         }
         .Fields => {
             let row = try { fields_row(id, required(mut r, .Output(key))?)? } catch {
@@ -1151,19 +1180,26 @@ priv fn expand_quote_helpers(
     expanded
 }
 
-/// Re-prepare a cached lane program's native state after a downgrade to `.Unprepared`, keeping
-/// already-populated VM tables and populating them once if the refreshed state needs the VM.
-priv fn refresh_lane_native(mut t: HotProgramTables, target: blood.comptime.Target, m: compiler.BirModule, std_syms: Vec<compiler.SymbolHash>) {
-    t.native = prepare_native_for(.Some(target), m, std_syms)
-    let need_vm = !(t.mode is .Native) || !(t.native is .Ready(_) | .Cold(_))
-    if t.vm_derive is .None && need_vm {
-        if t.callees.len() == 0 {
-            t.callees = blood.eval.eval_callees(m)
-            t.hosts = blood.eval.meta_host_table(m)
-        }
-        let vm_derive = (try blood.eval.prepare_vm_derive(m, t.callees, t.hosts)).ok()
-        t.vm_derive = move vm_derive
+/// Whether a deriver invocation reflects `quote` helper definitions into the evaluation world.
+@derive(Copy, Eq)
+priv enum QuoteMode { Skip, Expand }
+
+/// Reject non-deterministic intrinsics reachable from `m.entry`, then run the deriver on the BIR
+/// VM using the caller's `eval_callees(m)` and `std.meta` host tables.
+priv fn run_derive_vm(
+    world: blood.eval.World,
+    move seal: blood.eval.Sealed,
+    m: compiler.BirModule,
+    callees: Vec<Option<u32>>,
+    hosts: blood.eval.MetaHostTable,
+    vm_derive: Option<blood.eval.PreparedVmDerive>,
+    quotes: blood.eval.QuoteHandles,
+) -> blood.eval.DerivedBatch fails { blood.eval.Refused, blood.eval.Trap, blood.eval.Gap } {
+    blood.comptime.reject_derive_nondet(m)?
+    if vm_derive is .Some(prep) {
+        return blood.eval.derive_sealed_items_prepared(world, move seal, m, callees, prep, quotes, blood.eval.Budget.derive())?
     }
+    blood.eval.derive_sealed_items(world, move seal, m, callees, hosts, quotes, blood.eval.Budget.derive())?
 }
 
 /// Run a settled deriver program with its cached tables, or an unsettled one with fresh tables.
@@ -1172,42 +1208,39 @@ priv fn derive_program(
     world: blood.eval.World,
     move seal: blood.eval.Sealed,
     m: compiler.BirModule,
-    mut tables: Option<HotProgramTables>,
-    std_syms: Vec<compiler.SymbolHash>,
-    need_quotes: bool,
-    mut ran_derive: bool,
+    tables: Option<HotProgramTables>,
+    quote_mode: QuoteMode,
 ) -> blood.eval.DerivedBatch fails { blood_core.ReadFault, blood.eval.Gap, blood.eval.Trap, blood.eval.Refused } {
-    let lane: Option<HotProgramTables> = move tables
-    tables = .None
-    match move lane {
-        .Some(t) => {
-            defer { tables = .Some(move t) }
-            let expanded: Option<blood.eval.World> = if need_quotes { expand_quote_helpers(mut r, world, t.quotes.rows)? } else { .None }
-            let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
-            if t.native is .Unprepared && !(t.mode is .Vm) {
-                let want = blood.comptime.Target { target_os: world.target_os, ptr_width: world.ptr_width }
-                refresh_lane_native(mut t, want, m, std_syms)
-            }
-            ran_derive = true
-            blood.comptime.comptime_derive_prepared(active, move seal, m, t.callees, t.hosts, t.vm_derive, t.quotes, std_syms, t.native)?
-        },
-        .None => {
-            let quotes = blood.eval.quote_handles(m)
-            let expanded: Option<blood.eval.World> = if need_quotes { expand_quote_helpers(mut r, world, quotes.rows)? } else { .None }
-            let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
-            blood.comptime.comptime_derive(active, move seal, m, blood.eval.eval_callees(m), blood.eval.meta_host_table(m), quotes, std_syms)?
-        },
+    let fresh_quotes = if tables is .None { blood.eval.quote_handles(m) } else { blood.eval.QuoteHandles {} }
+    let expanded: Option<blood.eval.World> = if quote_mode is .Expand {
+        let rows: [Option<blood.Hash>] = if tables is .Some(t) { t.quotes.rows.view_of() } else { fresh_quotes.rows.view_of() }
+        expand_quote_helpers(mut r, world, rows)?
+    } else { .None }
+    let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
+    match tables {
+        .Some(t) => run_derive_vm(active, move seal, m, t.callees, t.hosts, t.vm_derive, t.quotes)?,
+        .None => run_derive_vm(active, move seal, m, blood.eval.eval_callees(m), blood.eval.meta_host_table(m), .None, fresh_quotes)?,
     }
 }
 
 impl FrontReads for WaveRecorder {
-    fn follow_calls(mut r: Self, budget: u64) {
-        if r.product.phase is .Link { r.follow_budget = budget }
+    fn follow_calls(mut r: Self, budget: u64, target_mask: u8) {
+        if r.product.phase is .Link {
+            r.follow_target_mask = if r.follow_budget == 0 { target_mask } else { r.follow_target_mask | target_mask }
+            r.follow_budget = budget
+        }
     }
 
     fn joint(mut r: Self) -> bool {
         r.joint_accepted = r.joint_offer
         r.joint_offer
+    }
+
+    fn profile_on(mut r: Self) -> bool { r.profile }
+
+    fn note_access(mut r: Self, stats: blood.drive_core.AccessPhaseStats, bir_verify_ns: u64) {
+        r.access.add(stats)
+        r.bir_verify_ns = std.u64.saturating_add(r.bir_verify_ns, bir_verify_ns)
     }
 
     // Only a frontier worker's ticket carries hints; a serial or joint attempt drops them.
@@ -1244,11 +1277,10 @@ impl FrontReads for WaveRecorder {
         let settled = !r.ring.contains(key.provider)
         let want_items = world.defs.get_view(sig_identity(id)) is .Some(td)
             && td.kind is blood.DefKind.Trait { outputs, .. } && outputs.len() > 0
-        let need_quotes = seal.on_fn || want_items
+        let quote_mode: QuoteMode = if seal.on_fn || want_items { .Expand } else { .Skip }
         if settled && r.lent() {
-            if horizon_program_head(r.horizon, r.dag, id, need_quotes) is .Some((behavior, quote_rows, cold)) {
+            if horizon_program_head(r.horizon, r.dag, id, quote_mode) is .Some((behavior, quote_rows)) {
                 r.reads.push(behavior)
-                if cold && !r.warm_programs.contains(id) { r.warm_programs.push(id) }
                 let expanded = expand_quote_helpers(mut r, world, quote_rows)?
                 let active: view blood.eval.World = if expanded is .Some(copy) { copy } else { world }
                 return .Some(horizon_derive(r.horizon, r.dag, id, active, move seal)?)
@@ -1257,44 +1289,33 @@ impl FrontReads for WaveRecorder {
         }
         let tables: Option<HotProgramTables> = .None
         let cached: Option<HotProgram> = if settled { r.memo.programs.remove(id) } else { .None }
-        let (m, bytes, pos, std_syms) = match move cached {
+        let (m, bytes, pos) = match move cached {
             .Some(hit) => {
                 r.reads.push(hit.read)
                 r.programs.push([])
                 let functions = r.programs.swap_remove(hit.index) ?? fail blood_core.ReadFault.Inconsistent
                 let wire = compiler.resume_envelope(hit.wire, move functions) ?? fail blood_core.ReadFault.Inconsistent
                 tables = move hit.tables
-                (move wire.module, move hit.wire, hit.index, move hit.std_syms)
+                (move wire.module, move hit.wire, hit.index)
             }
             .None => {
                 let program = expand_program(mut r, id)? ?? return .None
                 let wire = open_program(program.wire) ?? fail blood_core.ReadFault.Inconsistent
-                (move wire.module, move program.wire, r.programs.len(), move program.std_syms)
+                (move wire.module, move program.wire, r.programs.len())
             }
         }
-        if settled {
-            let want = blood.comptime.Target { target_os: world.target_os, ptr_width: world.ptr_width }
-            let mode = blood.comptime.comptime_mode()
-            let build_on_miss = blood.comptime.comptime_build_on_miss()
-            // Target, comptime mode and cold-build policy are normally process-constant via
-            // `Env.Snapshot`; checking the latter two also keeps dynamic resets in tests exact.
-            let stale = if tables is .Some(t) {
-                t.target != .Some(want) || t.mode != mode || t.build_on_miss != build_on_miss
-            } else { true }
-            if stale { tables = .Some(prepare_program_tables(m, std_syms, .Some(want))) }
-        }
+        if settled && tables is .None { tables = .Some(prepare_program_tables(m)) }
         let behavior = r.reads[r.reads.len() - 1]
-        let ran_derive = false
         defer {
             if settled {
                 r.memo.programs.insert(id, HotProgram {
-                    read: behavior, wire: move bytes, index: pos, std_syms: move std_syms, tables: cache_lane_tables(move tables, ran_derive)
+                    read: behavior, wire: move bytes, index: pos, tables: move tables
                 })
                 if pos == r.programs.len() { r.programs.push(move m.functions) }
                 else { r.programs[pos] = move m.functions }
             }
         }
-        let generated = derive_program(mut r, world, move seal, m, mut tables, std_syms, need_quotes, mut ran_derive)?
+        let generated = derive_program(mut r, world, move seal, m, tables, quote_mode)?
         .Some(generated)
     }
 
@@ -1508,8 +1529,7 @@ impl FrontReads for WaveRecorder {
         let selector = blood_core.Selector.Output(key)
         if provider != r.product && r.ring.len() != 0 && r.ring.contains(provider) {
             let raw = required(mut r, selector)?
-            let (name, def, names) = reflect_decode_bytes(raw.view_of())?
-            reflect_insert(mut world, h, move name, move def, move names)
+            reflect_insert(mut world, h, reflect_decode_bytes(raw.view_of())?)
             return
         }
         if r.lent() {
@@ -1544,22 +1564,22 @@ impl FrontReads for WaveRecorder {
             match move decoded.value {
                 .Some(.Hit) => {
                     if !decoded.volatile && r.memo.reflections.get_view(id) is .Some(hit) && hit.read == read {
-                        reflect_insert(mut world, h, hit.name.clone(), hit.def.clone(), hit.names.clone())
+                        reflect_insert(mut world, h, hit.entry.clone())
                         return
                     }
                     let old = r.memo.reflections.remove(id) ?? fail blood_core.ReadFault.Inconsistent
-                    let (name, def, names) = reflect_decode_bytes(old.raw.view_of())?
+                    let entry = reflect_decode_bytes(old.raw.view_of())?
                     if !decoded.volatile {
-                        store_reflection_into(mut r, id, h, mut world, read, move old.raw, move name, move def, move names)
+                        store_reflection_into(mut r, id, h, mut world, read, move old.raw, move entry)
                     } else {
-                        reflect_insert(mut world, h, move name, move def, move names)
+                        reflect_insert(mut world, h, move entry)
                     }
                 }
-                .Some(.Miss { raw, name, def, names }) => {
+                .Some(.Miss { raw, entry }) => {
                     if !decoded.volatile {
-                        store_reflection_into(mut r, id, h, mut world, read, move raw, move name, move def, move names)
+                        store_reflection_into(mut r, id, h, mut world, read, move raw, move entry)
                     } else {
-                        reflect_insert(mut world, h, move name, move def, move names)
+                        reflect_insert(mut world, h, move entry)
                     }
                 }
                 .None => {
@@ -1583,13 +1603,13 @@ impl FrontReads for WaveRecorder {
                 && hit.read == read
                 && std.bytes.eq(hit.raw.view_of(), raw.view_of())
             {
-                reflect_insert(mut world, h, hit.name.clone(), hit.def.clone(), hit.names.clone())
+                reflect_insert(mut world, h, hit.entry.clone())
                 return
             }
             let _ = r.memo.reflections.remove(id)
         }
-        let (name, def, names) = reflect_decode_bytes(raw.view_of())?
-        store_reflection_into(mut r, id, h, mut world, read, move raw, move name, move def, move names)
+        let entry = reflect_decode_bytes(raw.view_of())?
+        store_reflection_into(mut r, id, h, mut world, read, move raw, move entry)
     }
 }
 
@@ -1614,7 +1634,7 @@ fn read_settled(h: Horizon, at: blood_core.SnapshotId, selector: blood_core.Sele
                     let .Some(digest) = h.digests.get_cloned(key) else { return .None }
                     return .Some(SettledRead { answer: .Some(answer.clone()), seen: .Present(digest) })
                 }
-                return std_summary(h.store.genesis_table(at), key)
+                return std_front_summary(h.front_raw, h.store.genesis_table(at), at, key)
             }
             rows_read(rows.view_of(), h.digests.get_cloned(key), key)
         }
@@ -1701,13 +1721,14 @@ fn settled_decode_ready<T>(seen: blood_core.Presence, volatile: bool, raw: [u8],
 /// before returning a match, matching `read_settled` on missing, absent, blocked, non-ready, and
 /// digest-only entries.
 fn settled_output_with<T>(h: Horizon, at: blood_core.SnapshotId, key: blood_core.OutputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
-    output_with_in(h.computed, h.saved, h.digests, h.store, at, key, decode)
+    output_with_in(h.computed, h.saved, h.digests, h.store, h.front_raw, at, key, decode)
 }
 
 /// `settled_output_with` over the settled tables themselves, wherever they are held.
 fn output_with_in<T>(
     computed: Map<blood_core.Product, Vec<blood_core.Output>>, saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>,
-    digests: Map<blood_core.OutputKey, blood_core.ContentDigest>, store: blood.store_v2.Store, at: blood_core.SnapshotId,
+    digests: Map<blood_core.OutputKey, blood_core.ContentDigest>, store: blood.store_v2.Store,
+    front_raw: u64, at: blood_core.SnapshotId,
     key: blood_core.OutputKey, decode: |[u8]| -> Option<T> from {},
 ) -> HorizonDecode<T> from {} {
     let .Some(rows) = computed.get_view(key.provider) else {
@@ -1719,21 +1740,26 @@ fn output_with_in<T>(
                 _ => HorizonDecode { kind: .NonReady, seen: .Present(digest) }
             }
         }
-        return genesis_decode(store.genesis_table(at), key, decode)
+        return genesis_decode(front_raw, store.genesis_table(at), at, key, decode)
     }
     rows_decode(rows.view_of(), digests.get_cloned(key), key, decode)
 }
 
-/// `settled_output_with` of `key` in a `std.front` table.
-fn genesis_decode<T>(table: [u8], key: blood_core.OutputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
-    match std_summary_span(table, key) {
-        .None => HorizonDecode {}
-        .Some(.None) => HorizonDecode { kind: .Absent }
-        .Some(.Some((pos, end))) => {
-            let raw = table[pos..end]
-            settled_decode_ready(.Present(blood_core.ready_digest(key.facet, raw)), false, raw, decode)
-        }
+/// `settled_output_with` of `key` in a mapped (`front_raw != 0`) or owned `std.front` table.
+fn genesis_decode<T>(
+    front_raw: u64, table: [u8], at: blood_core.SnapshotId,
+    key: blood_core.OutputKey, decode: |[u8]| -> Option<T> from {},
+) -> HorizonDecode<T> from {} {
+    let owned: Vec<u8> = []
+    let raw = if front_raw != 0u64 {
+        let .Some(bytes) = std_front_copy_row(front_raw, at, key) else { return HorizonDecode {} }
+        owned = move bytes
+        owned.view_of()
+    } else {
+        let .Some((pos, end)) = std_summary_span(table, key) else { return HorizonDecode {} }
+        table[pos..end]
     }
+    settled_decode_ready(.Present(blood_core.ready_digest(key.facet, raw)), false, raw, decode)
 }
 
 /// `settled_output_with` of `key` among one settled product's `rows` (`rows_read`).
@@ -1782,7 +1808,7 @@ fn store_decode<T>(store: blood.store_v2.Store, at: blood_core.SnapshotId, key: 
     settled_decode_ready(.Present(blood_core.input_digest(bytes)), false, bytes, decode)
 }
 
-fn horizon_decode_output<T>(raw: u64, dag: u64, at: blood_core.SnapshotId, key: blood_core.OutputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
+fn horizon_decode_output<T: std.Storable>(raw: u64, dag: u64, at: blood_core.SnapshotId, key: blood_core.OutputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
     if dag != 0 { return dag_output_with(dag, at, key, decode) }
     let result: HorizonDecode<T> = HorizonDecode {}
     std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
@@ -1791,7 +1817,7 @@ fn horizon_decode_output<T>(raw: u64, dag: u64, at: blood_core.SnapshotId, key: 
     result
 }
 
-fn horizon_decode_input<T>(raw: u64, dag: u64, at: blood_core.SnapshotId, key: blood_core.InputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
+fn horizon_decode_input<T: std.Storable>(raw: u64, dag: u64, at: blood_core.SnapshotId, key: blood_core.InputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
     if dag != 0 { return dag_input_with(dag, at, key, decode) }
     let result: HorizonDecode<T> = HorizonDecode {}
     std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
@@ -1800,7 +1826,7 @@ fn horizon_decode_input<T>(raw: u64, dag: u64, at: blood_core.SnapshotId, key: b
     result
 }
 
-priv fn observe_horizon_opt<T>(
+priv fn observe_horizon_opt<T: std.Storable>(
     mut r: WaveRecorder,
     selector: blood_core.Selector,
     poison_inconsistent: bool,
@@ -1847,7 +1873,7 @@ priv fn observe_horizon_fields(mut r: WaveRecorder, id: blood_core.DefId, key: b
     observe_horizon_opt(mut r, .Output(key), true, mut non_ready, |bytes: [u8]| -> Option<FrontSigRow> { (try fields_row_bytes(id, bytes)).ok() })?
 }
 
-priv fn observe_horizon_pack<T: bind.Pack>(mut r: WaveRecorder, selector: blood_core.Selector, poison_inconsistent: bool, mut non_ready: bool) -> Option<T> from {} fails { blood_core.ReadFault } {
+priv fn observe_horizon_pack<T: bind.Pack + std.Storable>(mut r: WaveRecorder, selector: blood_core.Selector, poison_inconsistent: bool, mut non_ready: bool) -> Option<T> from {} fails { blood_core.ReadFault } {
     observe_horizon_opt(mut r, selector, poison_inconsistent, mut non_ready, |bytes: [u8]| -> Option<T> { (try decode_answer<T>(bytes)).ok() })?
 }
 
@@ -1887,27 +1913,27 @@ fn observe_settled(mut r: WaveRecorder, selector: blood_core.Selector) -> Option
 /// One immutable view per round. Missing bytes, even for a proven digest,
 /// are a request to the coordinator, never an observed absence. No cache,
 /// cursor, or sibling's tentative result crosses the pool boundary.
-priv fn horizon_program_head(raw: u64, dag: u64, id: blood_core.DefId, need_quotes: bool) -> Option<(blood_core.Read, Vec<Option<blood.Hash>>, bool)> {
-    let result: Option<(blood_core.Read, Vec<Option<blood.Hash>>, bool)> = .None
+priv fn horizon_program_head(raw: u64, dag: u64, id: blood_core.DefId, quote_mode: QuoteMode) -> Option<(blood_core.Read, Vec<Option<blood.Hash>>)> {
+    let result: Option<(blood_core.Read, Vec<Option<blood.Hash>>)> = .None
     if dag != 0 {
         if dag_program(dag, id) is .Some(p) {
             std.rt.shared_with_at<DecodedProgram, ()>(p.item, |item: DecodedProgram| {
-                result = .Some(program_head(p.read, item, need_quotes))
+                result = .Some(program_head(p.read, item, quote_mode))
             })
         }
         return result
     }
     std.rt.shared_with_at<Horizon, ()>(raw, |h: Horizon| {
         if h.decoded_programs.by_id.get_cloned(id) is .Some((read, idx)) && idx < h.decoded_programs.items.len() {
-            result = .Some(program_head(read, h.decoded_programs.items[idx], need_quotes))
+            result = .Some(program_head(read, h.decoded_programs.items[idx], quote_mode))
         }
     })
     result
 }
 
-priv fn program_head(read: blood_core.Read, item: DecodedProgram, need_quotes: bool) -> (blood_core.Read, Vec<Option<blood.Hash>>, bool) {
-    let qs: Vec<Option<blood.Hash>> = if need_quotes { item.quotes.rows.clone() } else { [] }
-    (read, qs, item.native is .Cold)
+priv fn program_head(read: blood_core.Read, item: DecodedProgram, quote_mode: QuoteMode) -> (blood_core.Read, Vec<Option<blood.Hash>>) {
+    let qs: Vec<Option<blood.Hash>> = if quote_mode is .Expand { item.quotes.rows.clone() } else { [] }
+    (read, qs)
 }
 
 enum HorizonDeriveOut {
@@ -1920,7 +1946,7 @@ enum HorizonDeriveOut {
 
 fn horizon_run_derive(world: blood.eval.World, move seal: blood.eval.Sealed, hit: DecodedProgram) -> HorizonDeriveOut {
     try {
-        .Ok(blood.comptime.comptime_derive_prepared(world, move seal, hit.module, hit.callees, hit.hosts, hit.vm_derive, hit.quotes, hit.std_syms, hit.native)?)
+        .Ok(run_derive_vm(world, move seal, hit.module, hit.callees, hit.hosts, hit.vm_derive, hit.quotes)?)
     } catch {
         blood.eval.Gap { what } => .Gap(blood.eval.Gap { what }),
         blood.eval.Trap { kind, func, steps, site, detail } => .Trap(blood.eval.Trap { kind, func, steps, site, detail }),
@@ -1957,77 +1983,20 @@ priv fn horizon_derive(raw: u64, dag: u64, id: blood_core.DefId, world: blood.ev
     }
 }
 
-/// The comptime target the wave's pinned host triple names, if any.
-fn comptime_target_in(parameters: Map<blood_core.InputKey, Vec<u8>>) -> Option<blood.comptime.Target> {
-    let .Some(raw) = parameters.get_view(host_triple_key()) else { return .None }
-    let .Some(host) = (try decode_answer<HostTriple>(raw.view_of())).ok() else { return .None }
-    .Some(blood.comptime.Target {
-        target_os: blood.eval.interp_guest_os(host.triple),
-        ptr_width: blood.eval.interp_guest_ptr_width(host.triple),
-    })
-}
-
-/// Probe/prepare a decoded deriver without compiling on Thread 0 (`allow_build = false`): cold
-/// builds run concurrently across worker lanes, deduplicated per `lib_key` by `$meta_path.lock`.
-priv fn prepare_native_for(target: Option<blood.comptime.Target>, m: compiler.BirModule, std_syms: Vec<compiler.SymbolHash>) -> blood.comptime.PreparedDeriveState {
-    if blood.comptime.comptime_mode() is .Vm { return .Unprepared }
-    let .Some(t) = target else { return .Unprepared }
-    blood.comptime.comptime_prepare_derive(m, std_syms, t, false)
-}
-
-/// Prepare the VM tables and native state a decoded deriver program expands with, shared by
-/// `DecodedProgram` and each lane's `HotProgramTables`.
-priv fn prepare_program_tables(m: compiler.BirModule, std_syms: Vec<compiler.SymbolHash>, target: Option<blood.comptime.Target>) -> HotProgramTables {
+/// Prepare the VM tables a decoded deriver program expands with, shared by `DecodedProgram` and
+/// each lane's `HotProgramTables`.
+priv fn prepare_program_tables(m: compiler.BirModule) -> HotProgramTables {
     let quotes = blood.eval.quote_handles(m)
-    let native = prepare_native_for(target, m, std_syms)
-    let mode = blood.comptime.comptime_mode()
-    let build_on_miss = blood.comptime.comptime_build_on_miss()
-    // Derivers the VM runs in `Native` mode (declined, unprepared, or failed) get their VM
-    // tables once here, not on every expansion (`ct_derive_vm`). A `.Ready(_)` (or `.Cold(_)`)
-    // library skips VM tables up front; `ct_derive_vm` lazily builds them if the library later
-    // falls back on `WorkerRound.Stale` or runs on the VM.
-    let library_state = native is .Ready(_) | .Cold(_)
-    let need_vm = !(mode is .Native) || !library_state
-    let callees = if need_vm { blood.eval.eval_callees(m) } else { [] }
-    let hosts = if need_vm { blood.eval.meta_host_table(m) } else { blood.eval.meta_hosts_empty() }
+    let callees = blood.eval.eval_callees(m)
+    let hosts = blood.eval.meta_host_table(m)
     // VM bytecode lowering is prepared once for both the shared decoded program and every
     // settled lane program; only the unsettled one-shot path lowers on each expansion.
-    let vm_derive: Option<blood.eval.PreparedVmDerive> = if need_vm { (try blood.eval.prepare_vm_derive(m, callees, hosts)).ok() } else { .None }
-    HotProgramTables { callees: move callees, hosts: move hosts, vm_derive: move vm_derive, quotes: move quotes, native: move native, target, mode, build_on_miss }
-}
-
-/// Make lane-local tables safe to retain on `WaveRecorder`: promote a `Cold` native state whose
-/// library is now cached to the module-free `Ready`, and replace any still-`Cold` state with
-/// `Unprepared` so no cloned `BirModule` lives in the lane cache. A derive that failed before
-/// running keeps its tables intact.
-priv fn cache_lane_tables(move tables: Option<HotProgramTables>, ran_derive: bool) -> Option<HotProgramTables> {
-    let .Some(t) = move tables else { return .None }
-    if !ran_derive { return .Some(move t) }
-    if t.native is .Cold {
-        let prev = std.mem.replace<blood.comptime.PreparedDeriveState>(mut t.native, .Unprepared)
-        let next = match move prev {
-            .Cold(pc) => blood.comptime.comptime_promote_derive(move pc),
-            other => move other,
-        }
-        t.native = if next is .Cold { .Unprepared } else { move next }
-    }
-    .Some(move t)
+    let vm_derive: Option<blood.eval.PreparedVmDerive> = (try blood.eval.prepare_vm_derive(m, callees, hosts)).ok()
+    HotProgramTables { callees: move callees, hosts: move hosts, vm_derive: move vm_derive, quotes: move quotes }
 }
 
 fn horizon_warm_program(mut h: Horizon, head: blood_core.SnapshotId, pid: blood_core.DefId) -> bool {
-    if h.decoded_programs.by_id.get_cloned(pid) is .Some((_, idx)) {
-        if idx < h.decoded_programs.items.len() && h.decoded_programs.items[idx].native is .Cold {
-            let prev = std.mem.replace<blood.comptime.PreparedDeriveState>(mut h.decoded_programs.items[idx].native, .Unprepared)
-            let next = match move prev {
-                .Cold(pc) => blood.comptime.comptime_promote_derive(move pc),
-                other => move other,
-            }
-            let upgraded = !(next is .Cold)
-            h.decoded_programs.items[idx].native = move next
-            return upgraded
-        }
-        return false
-    }
+    if h.decoded_programs.by_id.contains(pid) { return false }
     let key = output_key(member_product(pid, .Behavior), .Behavior)
     // Check digest first so an alias (or a full store) never clones or decodes the program.
     let .Some(digest) = settled_output_digest(h, head, key) else { return false }
@@ -2041,7 +2010,7 @@ fn horizon_warm_program(mut h: Horizon, head: blood_core.SnapshotId, pid: blood_
         (try decode_answer<DeriverProgram>(bytes)).ok()
     })
     let .Some(prog) = move dec.value else { return false }
-    let .Some(item) = decoded_program(move prog, comptime_target_in(h.parameters)) else { return false }
+    let .Some(item) = decoded_program(move prog) else { return false }
     let idx = h.decoded_programs.items.len()
     h.decoded_programs.items.push(move item)
     h.decoded_programs.by_digest.insert(digest, idx)
@@ -2049,14 +2018,13 @@ fn horizon_warm_program(mut h: Horizon, head: blood_core.SnapshotId, pid: blood_
     true
 }
 
-/// Open a settled deriver program once, with the native state and VM tables every lane shares.
-fn decoded_program(move prog: DeriverProgram, target: Option<blood.comptime.Target>) -> Option<DecodedProgram> {
+/// Open a settled deriver program once, with the VM tables every lane shares.
+priv fn decoded_program(move prog: DeriverProgram) -> Option<DecodedProgram> {
     let .Some(wire) = (try open_program(prog.wire)).ok() else { return .None }
     let m = move wire.module
-    let tables = prepare_program_tables(m, prog.std_syms, target)
-    let HotProgramTables { callees, hosts, vm_derive, quotes, native, .. } = move tables
+    let HotProgramTables { callees, hosts, vm_derive, quotes } = prepare_program_tables(m)
     .Some(DecodedProgram {
-        module: move m, callees: move callees, hosts: move hosts, vm_derive: move vm_derive, quotes: move quotes, std_syms: move prog.std_syms, native: move native,
+        module: move m, callees: move callees, hosts: move hosts, vm_derive: move vm_derive, quotes: move quotes,
     })
 }
 
@@ -2073,6 +2041,7 @@ struct Horizon {
     param_digests: Map<blood_core.InputKey, blood_core.ContentDigest> = Map.new()
     // The wave's observation tables, so a worker resolves a proposal's known reads (`obs_pre`).
     obs: ObsTables = ObsTables {}
+    front_raw: u64 = 0
 }
 
 /// Hash each pinned parameter once per wave, before a round lends it read-only to the workers. A
@@ -2110,6 +2079,7 @@ struct FrontierJob<S> {
     /// The round's requested worker count; a ring's members attempt in parallel only above one.
     width: u64
     reconcile: bool
+    profile: bool = false
     stage: S
     next: u64
     order: [u64]
@@ -2140,8 +2110,12 @@ struct Ticket {
     answer: Finished
     gap: Option<blood_core.Gap>
     worker_ns: u64 = 0
+    cpu_ns: Option<u64> = .None
     pack_ns: u64 = 0
+    access: blood.drive_core.AccessPhaseStats = blood.drive_core.AccessPhaseStats {}
+    bir_verify_ns: u64 = 0
     follow_budget: u64 = 0
+    priv follow_target_mask: u8 = 255
     // The worker's `FrontReads.hint`s; read only for a `.Ready` answer on a cold wave.
     hints: Vec<blood_core.Product> = []
     // The worker's resolution of a `.Ready` tracked proposal's reads; Thread 0 checks it still holds.
@@ -2212,11 +2186,11 @@ fn LoanAttempt.take(mut slot: LoanAttempt) -> Option<WaveRecorder> {
 /// and starts from an empty `FrontMemo`. The memo only replays reads a fresh decode records too,
 /// so each member's reads, peers and demands match a serial attempt's. `slot.r` stays `.None`
 /// unless the attempt is a clean grouped proposal with exactly one unit of work.
-fn loan_attempt(horizon: u64, dag: u64, at: blood_core.SnapshotId, members: [blood_core.Product], mut slot: LoanAttempt) {
+fn loan_attempt(horizon: u64, dag: u64, at: blood_core.SnapshotId, members: [blood_core.Product], profile: bool, mut slot: LoanAttempt) {
     let ring = Map.new<blood_core.Product, Vec<blood_core.Output>>()
     for q in members { ring.insert(q, []) }
     let p = slot.product
-    let r = WaveRecorder { horizon, dag, at, product: p, ring: move ring }
+    let r = WaveRecorder { horizon, dag, profile, at, product: p, ring: move ring }
     let rows = body_attempt(mut r, p, true, mut slot.work) ?? return
     if rows.len() != 0 || r.invalid || r.demands.len() != 0 || r.blocked is .Some || r.gap is .Some { return }
     if slot.work.len() != 1 { return }
@@ -2241,25 +2215,28 @@ priv fn frontier_loans<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: Fronti
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             std.tasks.par_for_chunks_mut<LoanAttempt>(mut all, step, |_k: u64, mut part: [LoanAttempt]| {
                 for item in mut part {
-                    loan_attempt(job.horizon, job.dag, job.fence.head, members.view_of(), mut item)
+                    loan_attempt(job.horizon, job.dag, job.fence.head, members.view_of(), job.profile, mut item)
                 }
             })
         }
     } else {
         for k in 0..n {
-            loan_attempt(job.horizon, job.dag, job.fence.head, members.view_of(), mut slots[k])
+            loan_attempt(job.horizon, job.dag, job.fence.head, members.view_of(), job.profile, mut slots[k])
             if slots[k].r is .None { return .Ring }
         }
     }
     let work: Vec<AccessWork> = []
     let recorders: Vec<WaveRecorder> = []
+    let prep_access = blood.drive_core.AccessPhaseStats {}
     for k in 0..n {
         let r = slots[k].take() ?? return .Ring
         let w = slots[k].work.pop() ?? return .Ring
+        if job.profile { prep_access.add(r.access) }
         recorders.push(move r)
         work.push(move w)
     }
-    let .Some(batch) = solve_access(members, job.fence, job.domains.access, move recorders, move work, job.width) else { return .Ring }
+    let .Some(batch) = solve_access(members, job.fence, job.domains.access, move recorders, move work, job.width, job.profile) else { return .Ring }
+    if job.profile { batch.timing.access.add(prep_access) }
     .Solved(move batch)
 }
 
@@ -2422,10 +2399,13 @@ fn frontier_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJo
             done.tickets.push(Ticket { index, answer, gap: .None })
             continue
         }
+        let cpu0: Option<u64> = if job.profile { std.rt.thread_cpu_ns() } else { .None }
         let r = lane_recorder(mut scratch, job.horizon, job.fence.head, claim, move memo, move programs)
         r.dag = job.dag
+        r.profile = job.profile
         let result = try blood_core.Stage.produce(job.stage, mut r, product)
         let end = std.rt.monotonic_ns()
+        let cpu_ns: Option<u64> = if job.profile { blood.drive_core.profile_cpu_delta_ns(cpu0, std.rt.thread_cpu_ns()) } else { .None }
         done.timing.calls += 1
         done.timing.worker_ns += end - begin
         if r.demands.len() != 0 {
@@ -2440,6 +2420,9 @@ fn frontier_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJo
         let gap = r.gap
         let blocked_provider = r.blocked_provider
         let follow_budget = r.follow_budget
+        let follow_target_mask = r.follow_target_mask
+        let access = r.access
+        let bir_verify_ns = r.bir_verify_ns
         let hints = move r.hints
         r.hints = []
         let probe = blood_core.Probe { domain: job.domains.at(product.phase), product }
@@ -2450,7 +2433,7 @@ fn frontier_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJo
             if proposal.evidence is .Tracked(entry) { obs = horizon_obs_pre(job.horizon, job.dag, product, entry.key.reads.view_of(), true) }
         }
         let pack_ns = std.rt.monotonic_ns() - end
-        done.tickets.push(Ticket { index, answer, gap, worker_ns: end - begin, pack_ns, follow_budget, hints, obs, blocked_provider })
+        done.tickets.push(Ticket { index, answer, gap, worker_ns: end - begin, cpu_ns, pack_ns, access, bir_verify_ns, follow_budget, follow_target_mask, hints, obs, blocked_provider })
         done.timing.pack_ns += pack_ns
     }
     lane.memo = move memo
@@ -2482,13 +2465,13 @@ fn Lane.collect(mut lane: Lane) -> Replies {
     part
 }
 
-priv fn frontier_share<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut lanes: Vec<Lane>, stage: S, horizon: u64, order: [u64], fence: blood_core.PublishFence, domains: StageDomains, tasks: [Claim], groups: [QueryGroup], width: u64, reconcile: bool) -> Round {
+priv fn frontier_share<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut lanes: Vec<Lane>, stage: S, horizon: u64, order: [u64], fence: blood_core.PublishFence, domains: StageDomains, tasks: [Claim], groups: [QueryGroup], width: u64, reconcile: bool, profile: bool) -> Round {
     let count = if width < 2 { 1u64 } else if width > tasks.len { tasks.len } else { width }
     let next = std.sync.Atomic.new<u32>(count.to_u32())
     if lanes.len() < count { lanes.reserve(count - lanes.len()) }
     while lanes.len() < count { lanes.push(Lane {}) }
     let lane_count = lanes.len()
-    let job = FrontierJob { lane: 0, lane_count, width, reconcile, stage, next: std.rt.atomic_addr(next), order, horizon, fence, domains, tasks, groups }
+    let job = FrontierJob { lane: 0, lane_count, width, reconcile, profile, stage, next: std.rt.atomic_addr(next), order, horizon, fence, domains, tasks, groups }
     if count == 1 { frontier_worker(job, mut lanes[0]) } else {
         let batch = std.buf.slice_mut<Lane>(mut lanes.items, 0, count)
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -2581,6 +2564,7 @@ fn frontier_batch<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut owner: blood
         admitted: move wave.admitted, saved: move f.saved
         param_digests: move wave.memo.param_digests
         obs: move wave.obs
+        front_raw: wave.front_raw
     }
     if share_front {
         snapshot.shared_front = move wave.shared_front
@@ -2621,8 +2605,9 @@ fn frontier_batch<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut owner: blood
     let lanes = move f.lanes
     f.lanes = []
     let reconcile = wave.reconcile
+    let profile = wave.profile
     let (round, back) = with_shared_horizon(move snapshot, |raw: u64| -> Round {
-        frontier_share(mut lanes, stage, raw, order.view_of(), fence, domains, tasks, groups, width, reconcile)
+        frontier_share(mut lanes, stage, raw, order.view_of(), fence, domains, tasks, groups, width, reconcile, profile)
     }) ?? fail QueryFault.SchedulerFault
     // Promote any deriver first demanded in this round into the single shared Horizon cache and
     // drop per-lane duplicate copies of it so 18 lanes share one decoded module.

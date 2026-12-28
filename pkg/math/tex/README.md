@@ -101,9 +101,10 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
     equation numbering); `gather`/`gather*`/`gathered` center single-column display-style rows and
     reject `&`. `\substack{...}` is single-column (rejects `&`) and keeps `Script`/`ScriptScript`
     when already in a script style, otherwise using `Script`.
-  - `array` column formats cap both columns and `|` rules at `MAX_MATRIX_CELLS`, require at least
-    one column, reject extra `&` cells past the declared count, and allow `\hline` (including
-    repeated and trailing `\hline` after `\\`) up to `MAX_ITEMS`.
+  - `array` column formats cap both columns and `|` rules at `limits.max_matrix_cells` (default
+    `MAX_MATRIX_CELLS`), require at least one column, reject extra `&` cells past the declared
+    count, and allow `\hline` (including repeated and trailing `\hline` after `\\`) up to
+    `limits.max_items` (default `MAX_ITEMS`).
   - `\\[dim]` parses signed finite decimal TeX dimensions with units `pt` (`1`), `bp`
     (`72.27 / 72`), `pc` (`12`), `in` (`72.27`), `cm` (`72.27 / 2.54`), `mm` (`72.27 / 25.4`),
     `px` (`0.75`), `em` (`sz`), `ex` (`accent_base_height * sz`, or `0.43 * sz` if non-positive),
@@ -111,7 +112,7 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
     `LayoutErrorKind.LimitExceeded`; negative gaps clamp the effective inter-row gap at `0.0`.
 - **Phantoms, boxes, cancellations, colors, and tags.**
   - `\phantom`, `\hphantom`, and `\vphantom` lay out their body (enforcing depth, visit, and
-    `MAX_ITEMS` limits), discard all emitted primitives, and return an `Ord` box keeping
+    `limits.max_items` limits), discard all emitted primitives, and return an `Ord` box keeping
     `(width, height, depth)`, `(width, 0, 0)`, or `(0, height, depth)`.
   - `\boxed{body}` shifts `body` by `rule_thickness + 0.3 * font_size` (using
     `max(0.01, fraction_rule_thickness) * font_size`) and emits four `PlacedItem.Rule` edges forming
@@ -136,8 +137,11 @@ let box = math.tex.typeset("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", math.tex
   `0..=9`, and `body` placeholders `#1`..`#9` (at most `arity`) plus `##` for a literal `#`.
   Inside macro bodies, `\<scalar>` escapes and `%` comments through end-of-line are kept verbatim
   (so `\#` and `#` inside a comment are not treated as placeholders), braces must be balanced
-  (nesting past `max_depth` fails with `ParseErrorKind.DepthExceeded`), and trailing unpaired `\` or
-  unterminated `%` comments fail with `ParseErrorKind.InvalidMacro`. Duplicate caller-supplied names
+  (nesting past `max_depth` fails with `ParseErrorKind.DepthExceeded`; caller-supplied `Macro.body`
+  allows up to `max_depth` nested `{...}` pairs, while the enclosing `{...}` counts toward
+  `max_depth` for inline definition bodies, braced macro arguments, and verbatim text groups,
+  leaving `max_depth - 1` nested pairs inside), and trailing unpaired `\` or unterminated `%`
+  comments fail with `ParseErrorKind.InvalidMacro`. Duplicate caller-supplied names
   use last-wins order within the 256-entry cap, and caller-definition errors report `offset: 0`.
   Inline `\newcommand{\foo}[n]{body}`, `\newcommand\foo[n]{body}`, `\renewcommand{\foo}[n]{body}`,
   and `\renewcommand\foo[n]{body}` (with optional single-digit `[n]`) are supported in math text and

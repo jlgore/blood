@@ -13,7 +13,7 @@ Zero bespoke cryptography and zero `std.Unsafe` in Blood code: TLS 1.3 handshake
 2. **Capability-free sans-I/O engine (`conn.blood`, `needs { quic.Native }` only):**
    - Linear `ClientTlsCtx`, `ServerTlsCtx`, and `Connection` handles with zero sockets or clocks.
    - `read_packet`, `write_packet`, `write_packets_batch`, `next_expiry_ns`, `handle_expiry`, `close`, `initiate_key_update`, `write_version_negotiation`.
-   - Full stream API: `open_bidi_stream`, `open_uni_stream`, `stream_write`, `stream_finish`, `stream_read`, `stream_reset` (`RESET_STREAM`), `stream_stop_sending` (`STOP_SENDING`), `stream_state`, automatic `MAX_STREAMS` replenishment on remote stream close, and coalesced FIFO `next_event`.
+   - Full stream API: `open_bidi_stream`, `open_uni_stream`, `stream_write`, `stream_finish`, `stream_read`, `stream_reset` (`RESET_STREAM`), `stream_stop_sending` (`STOP_SENDING`), `stream_state`, automatic `MAX_STREAMS` replenishment once a closed remote stream is drained, discarded, or reset by the peer, and coalesced FIFO `next_event`.
    - Unreliable datagrams (RFC 9221): `send_datagram`, `recv_datagram`, `max_datagram_size`.
 3. **Live UDP endpoints (`endpoint.blood`, `needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll }`):**
    - Linear `Client` (`Client.connect`, `stream_write_all`, `stream_read_to_end`, `drive_once`, `flush`, `close`) and multi-connection `Server` (`Server.bind`, DCID demultiplexing across IPv4/IPv6, automatic `< 1200B` Initial filtering, automatic Version Negotiation, `drive_once`, `flush_all`, `close`).

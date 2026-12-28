@@ -9,6 +9,7 @@ priv const RT_SMOKE_MIN_NS: u64 = 20_000_000
 priv enum ProbeFault {
     None,
     LockBusy { from_db_open: u32, count: u32 },
+    LockBusyOnOpen(u32),
     ExclLockBusy(u32),
     DelayThenBusy { delay_ms: u32, from_db_open: u32 },
     LockErrno(i32),
@@ -129,6 +130,14 @@ priv layer OpenProbe.Memory(fault: ProbeFault, wake_after: u32): OpenProbe {
                         if count < std.u32.MAX {
                             s.fault = .LockBusy { from_db_open, count: count - 1 }
                         }
+                        (.Some(.WouldBlock), 0)
+                    } else {
+                        (.None, 0)
+                    }
+                }
+                .LockBusyOnOpen(open_id) => {
+                    if s.db_opens == open_id {
+                        s.faults_hit += 1
                         (.Some(.WouldBlock), 0)
                     } else {
                         (.None, 0)
@@ -280,6 +289,7 @@ priv fn probe_writer_until_err(
                 DEFAULT_STMT_CACHE_CAP,
                 false,
                 .None,
+                .On,
             )
             match move attempt {
                 .Ok((c, _)) => {
@@ -677,8 +687,8 @@ test "sql.sqlite.Open retries exact faults, avoids rollback reopen, and applies 
                         defer pool_close(move fp)
                         let tid = pool_begin(fp, .Immediate)?
                         let _ = pool_run(fp, .In(tid), .Exec, "INSERT INTO t VALUES (99)", [], 0)?
-                        let ActiveTx { id, conn, .. } = lock_matching_tx(fp, tid)?
-                        latch_poisoned_tx(fp, id, move conn)
+                        let ActiveTx { id, conn, restore_fk, .. } = lock_matching_tx(fp, tid)?
+                        latch_poisoned_tx(fp, id, move conn, restore_fk)
                         // Arm on the replacement open so the old writer's close-time
                         // WAL checkpoint lock does not consume a replacement fault.
                         let next_open = OpenProbe.snap().db_opens + 1
@@ -890,6 +900,115 @@ test "sql.sqlite.Open does not retry non-Busy errors or caller body failures" {
         }
         provide { Open("/body.db", busy_ms: 0) } {
             assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 2
+        }
+    }
+}
+
+test "begin_with_foreign_keys handles early begin failure and restore failure by replacing or poisoning" {
+    // Early begin failure (closed active channel after BEGIN IMMEDIATE) rolls back and restores ON.
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
+        let ap = pool_open_memory(100)?
+        defer pool_close(move ap)
+        let taken = lock_active(ap)?
+        std.sync.Channel.close<Option<ActiveTx>>(ap.active)
+        close_opt_tx(move taken)
+        assert err_of(try pool_begin_with_foreign_keys(ap, .Off)) == .Some(.Transaction)
+        assert !is_poisoned(ap)
+        assert pool_pragma_i64(ap, "foreign_keys")? == 1
+
+        // Poisoned in-memory writer with restore_fk poisons the pool instead of returning dirty.
+        let mp = pool_open_memory(100)?
+        defer pool_close(move mp)
+        let (tid, prior) = pool_begin_with_foreign_keys(mp, .Off)?
+        assert prior == .On
+        let ActiveTx { id, conn, restore_fk, .. } = lock_matching_tx(mp, tid)?
+        latch_poisoned_tx(mp, id, move conn, restore_fk)
+        pool_rollback(mp, tid)?
+        assert is_poisoned(mp)
+        assert err_of(try pool_begin_with_foreign_keys(mp, .Off)) == .Some(.Transaction)
+    }
+
+    // File-backed WAL: restore failure under LockBusy replaces the writer configured to prior
+    // (including prior == .Off), or poisons the pool when replacement also fails.
+    if !supports_wal_readers() { return }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let keep = bsqlite.Database.open_rw("/fk_restore.db")?
+        defer bsqlite.Database.close(move keep)
+        let _ = keep.exec("PRAGMA journal_mode = WAL; CREATE TABLE t(n INT); INSERT INTO t VALUES (1);")?
+
+        // BEGIN IMMEDIATE failing Busy after toggling OFF restores ON before returning the writer.
+        {
+            let bp = pool_open("/fk_restore.db", 0, 0)?
+            defer pool_close(move bp)
+            let _ = keep.exec("BEGIN IMMEDIATE")?
+            let got = err_of(try pool_begin_with_foreign_keys(bp, .Off))
+            let _ = keep.exec("ROLLBACK")?
+            assert got == .Some(.Busy)
+            assert !is_poisoned(bp)
+            assert pool_pragma_i64(bp, "foreign_keys")? == 1
+        }
+
+        // Poisoned scoped tx starting from OFF (both unchanged OFF->OFF and toggled OFF->ON)
+        // replaces the file-backed writer configured to OFF rather than the pool default ON.
+        let poison_targets: [sql.ForeignKeysMode] = [.Off, .On]
+        for target_mode in poison_targets {
+            let pp = pool_open("/fk_restore.db", 0, 0)?
+            defer pool_close(move pp)
+            pool_pragma_exec(pp, "foreign_keys = OFF")?
+            let (tid, got_prior) = pool_begin_with_foreign_keys(pp, target_mode)?
+            assert got_prior == .Off
+            let ActiveTx { id, conn, restore_fk, .. } = lock_matching_tx(pp, tid)?
+            latch_poisoned_tx(pp, id, move conn, restore_fk)
+            pool_rollback(pp, tid)?
+            assert !is_poisoned(pp)
+            assert pool_pragma_i64(pp, "foreign_keys")? == 0
+        }
+
+        let cases: [(sql.ForeignKeysMode, sql.ForeignKeysMode, bool)] = [
+            (.On, .Off, false),
+            (.On, .Off, true),
+            (.Off, .On, false),
+            (.Off, .On, true),
+        ]
+        for (prior_mode, target_mode, want_poisoned) in cases {
+            provide { OpenProbe.Memory(.None, 0) } {
+                provide { Fs.Probe } {
+                    let fp = pool_open("/fk_restore.db", 0, 0)?
+                    defer pool_close(move fp)
+                    if prior_mode is .Off {
+                        pool_pragma_exec(fp, "foreign_keys = OFF")?
+                    }
+                    let (tid, got_prior) = pool_begin_with_foreign_keys(fp, target_mode)?
+                    assert got_prior == prior_mode
+                    let ActiveTx { conn, restore_fk, .. } = lock_matching_tx(fp, tid)?
+                    clear_active(fp)
+                    let rb_ok = (try conn.db.exec("ROLLBACK")).is_ok()
+                    let still_in_tx = conn.db.is_in_transaction()
+                    assert rb_ok && !still_in_tx
+                    let opens_before = OpenProbe.snap().db_opens
+                    // Fail every lock on the current writer so restore_conn_foreign_keys fails Busy;
+                    // either let the replacement open succeed or fail it too to force pool poison.
+                    let fault: ProbeFault = if want_poisoned {
+                        .LockBusy { from_db_open: 0, count: std.u32.MAX }
+                    } else {
+                        .LockBusyOnOpen(opens_before)
+                    }
+                    OpenProbe.set_fault(fault)
+                    release_writer_with_fk(fp, move conn, false, restore_fk)
+                    OpenProbe.set_fault(.None)
+                    assert OpenProbe.snap().faults_hit >= 1
+                    assert is_poisoned(fp) == want_poisoned
+                    if !want_poisoned {
+                        assert OpenProbe.snap().db_opens == opens_before + 1
+                        let want_i64: i64 = if prior_mode is .On { 1 } else { 0 }
+                        assert pool_pragma_i64(fp, "foreign_keys")? == want_i64
+                    } else {
+                        assert err_of(try pool_begin_with_foreign_keys(fp, target_mode)) == .Some(.Transaction)
+                    }
+                }
+                let s = OpenProbe.snap()
+                assert s.opens > 0 && s.opens == s.closes
+            }
         }
     }
 }

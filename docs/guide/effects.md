@@ -43,7 +43,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 ```
 
 - `fail .NotFound`, `fail .Bad { code: 42 }`, `fail .Bad(42)` infer the type from the unique `fails` variant.
-- `?` propagates; on Option/Result values it early-returns `.None`/`.Err(e)` when the fn returns that enum. `??` defaults a failure or `.None` (right-associative). `try f()`, or `try { .. }` with no `catch`, turns one error type into a `Result<T, E>`.
+- `?` propagates. On a `Result<T, E>` it returns `.Err(e)` if the fn returns a `Result`, which must have the same `E`. Otherwise (a fn with `fails { E }`, a `try`, a test) it raises `e`; `E` must be an error type, not `str`. On an `Option` it works only in a fn that returns an `Option`, and returns `.None`. `??` defaults a failure or `.None` (right-associative). `try f()`, or `try { .. }` with no `catch`, turns one error type into a `Result<T, E>`.
 - `try { .. } catch { .. }`: name an enum error's variant; `|` joins patterns, even across error types; cover every failure or end `_ => ?` / `_ => v`. `SilentCatch`/`EmptyCatchSwallow` warn on dropping catch-alls or `()`/`""` arms.
 - `catch` guards must be pure read-only: no assignment, mutation, move, `defer`, `fail`, or `needs` calls (`invalid_pattern_guard`).
 - `main` returns `()` or its `u8` exit status. Uncaught failures print `blood failure:` and exit 1; catch them to say more.

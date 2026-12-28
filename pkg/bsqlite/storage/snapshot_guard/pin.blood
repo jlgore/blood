@@ -102,7 +102,8 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     }
     let .Some(main) = p.files.main else { if shared_writer { fail Error.Busy }; return }
     if p.files.journal is .Some && slot_len(p.files.journal)? != 0 { if shared_writer { fail Error.Busy }; return }
-    if slot_len(p.files.main)? < DB_HEADER_LEN { if shared_writer { fail Error.Busy }; return }
+    let main_st = slot_stat(main)?
+    if main_st.len < DB_HEADER_LEN { if shared_writer { fail Error.Busy }; return }
     read_slot(main, 0, DB_HEADER_LEN, mut p.io.read)?
     let head = p.io.read.view_of()
     if head[18] != 2 || head[19] != 2 { if shared_writer { fail Error.Busy }; return }
@@ -125,13 +126,15 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         return
     }
     if p.files.shm is .Some { fail Error.Busy }
-    let shm_made = try { guard_create_shm(p.files.shm_name, shared_writer)? } catch {
+    let create_mode: ShmCreate = if shared_writer { .Required } else { .Optional }
+    let file_mode = sidecar_mode_of(main_st.mode)
+    let shm_made = try { guard_create_shm(p.files.shm_name, create_mode, file_mode)? } catch {
         Error.Io => {
             if shared_writer && p.files.wal is .None {
                 // A failed shared-writer open on a missing WAL identity leaves
                 // the empty log probe the caller's error names. Close the probe
                 // immediately and never unlink a racing creator's index.
-                let probe = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p.files.wal_name), .CreateNew, 420)? } catch {
+                let probe = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p.files.wal_name), .CreateNew, file_mode)? } catch {
                     e => {
                         if e.kind is .Exists { fail Error.Io }
                         let _ = e
@@ -144,25 +147,30 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         },
         e => fail e,
     }
-    let .Some(made) = shm_made else {
-        if shared_writer { fail Error.Busy }
-        return
+    let (shm, created) = match shm_made {
+        .Created(file) => (file, true),
+        .Adopted(file) => (file, false),
+        .Unavailable => {
+            if shared_writer { fail Error.Busy }
+            return
+        }
     }
-    if (try guard_shm_distinct(p.files, made.0.id)) is .Err(e) {
-        let slot: Option<FileRef> = .Some(made.0)
+    if (try guard_shm_distinct(p.files, shm.id)) is .Err(e) {
+        let slot: Option<FileRef> = .Some(shm)
         close_slot(mut slot)
         fail e
     }
-    p.files.shm = .Some(made.0)
-    p.files.made_shm = made.1
+    p.files.shm = .Some(shm)
+    p.files.made_shm = created
     p.files.shm_rw = true
-    if made.1 { p.shm_needs_sole_owner = .Some(made.0.id) }
-    let shm = made.0
+    if created { p.shm_needs_sole_owner = .Some(shm.id) }
     let raw = shm.raw
     let span: u64 = GUARD_SQLITE_SHM_DMS - GUARD_WAL_WRITE_LOCK
     match guard_join_shm_dms(p.files, raw, .FileId(shm.id), input_links(p.lease.access))? {
         .FirstOwner => guard_attach_first_index(mut p, shm, main, size, span)?,
         .Live(pin) => {
+            // A peer initialized the index first, so treat it as adopted.
+            p.files.made_shm = false
             p.lease.guard = .Live(pin)
             p.read_lock_held = true
             p.shm_needs_sole_owner = .None
@@ -179,28 +187,51 @@ priv fn guard_main_alone(raw: i32) -> bool needs { std.sys.Fs } fails { Error } 
     true
 }
 
+/// Whether a caller requires a writable WAL index or may fall back to Watch.
+@derive(Copy, Eq)
+priv enum ShmCreate { Optional, Required }
+
+/// Outcome of creating or opening an unlocked WAL index file.
+@derive(Copy)
+priv enum ShmOpen {
+    /// Created by this call and still empty when reopened read-write.
+    Created(FileRef),
+    /// Created by a peer, or created here and already populated before reopen.
+    Adopted(FileRef),
+    /// An optional reader could not create or open the index for writing.
+    Unavailable,
+}
+
 /// Claim a missing index name exclusively so this lease knows it made it, or
-/// open the one a racing opener made. A reader may continue without an index
-/// only when its subsequent namespace check still finds the name absent.
-priv fn guard_create_shm(name: str, strict: bool) -> Option<(FileRef, bool)> needs { std.sys.Fs } fails { Error } {
-    match move (try std.sys.Fs.open(name, .CreateNew)) {
-        .Ok(fd) => return .Some((finish_claimed_file(name, move fd, true, .Single)?, true)),
+/// open the one a racing opener made. Never unlinks a created name: once
+/// visible, a peer holding a shared main lock may already have opened and
+/// populated the same inode, so that case is returned as Adopted to join via
+/// the DMS lock. A reader may continue without an index only when its
+/// subsequent namespace check still finds the name absent.
+priv fn guard_create_shm(
+    name: str, mode: ShmCreate, file_mode: u32,
+) -> ShmOpen needs { std.sys.Fs } fails { Error } {
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, file_mode)) {
+        .Ok(fd) => return match finish_claimed_file(name, move fd, .Single)? {
+            .Empty(file) => .Created(file),
+            .Populated(file) => .Adopted(file),
+        },
         .Err(e) => {
             if !(e.kind is .Exists) {
-                if !strict { return .None }
+                if mode is .Optional { return .Unavailable }
                 fail io_to_err(e)
             }
         }
     }
     let .Some(st) = regular_stat(name)? else { fail Error.Busy }
-    let access: Access = if strict { .SharedWriter } else { .Reader }
+    let access: Access = if mode is .Required { .SharedWriter } else { .Reader }
     let (held, writable) = guard_open_shm(name, st, access)?
     if !writable {
         let slot: Option<FileRef> = .Some(held)
         close_slot(mut slot)
-        return .None
+        return .Unavailable
     }
-    .Some((held, false))
+    .Adopted(held)
 }
 
 priv fn guard_unlock(raw: i32, start: u64, len: u64) needs { std.sys.Fs } fails { Error } {
@@ -640,10 +671,6 @@ priv fn guard_deadline(p: Pager) -> u64 {
     let ms = p.busy_timeout_ms.to_u64()
     if ms > (std.u64.MAX - now) / 1_000_000 { return std.u64.MAX }
     now + ms * 1_000_000
-}
-
-priv fn repin_live(mut p: Pager) needs { std.sys.Fs } fails { Error } {
-    repin_live_until(mut p, guard_deadline(p))?
 }
 
 priv fn repin_live_until(mut p: Pager, deadline: u64) needs { std.sys.Fs } fails { Error } {

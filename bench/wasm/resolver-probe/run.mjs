@@ -20,7 +20,7 @@ const run = (args) => execFileSync(blood, ['--db', dbPath, ...args], {
 });
 run(['load', '.']);
 const wasmPath = resolve(OUT, 'resolver-probe.wasm');
-run(['build', 'resolver-probe', '--cdylib', '--target', 'wasm32-unknown-unknown', '--symbols', '--frozen', '-o', wasmPath]);
+run(['build', 'resolver-probe', '--cdylib', '--target', 'wasm32-unknown-unknown', '--symbols', '--read-only-store', '-o', wasmPath]);
 
 const bytes = readFileSync(wasmPath);
 const module = new WebAssembly.Module(bytes);

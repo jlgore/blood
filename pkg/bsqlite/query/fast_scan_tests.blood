@@ -98,10 +98,14 @@ test "typed COUNT(*) counts borrowed leaves on empty, one-leaf and multi-level t
         let _ = db.exec("BEGIN; DELETE FROM t WHERE id > 1500")?
         assert fs_prepared(mut db, "SELECT COUNT(*) FROM t", [])? == "1500\n"
         let _ = db.exec("ROLLBACK")?
+        let wr = db.query("SELECT COUNT(*) FROM w")?
+        assert wr.outcome.plan is .CountStar
+        assert integer_cell(wr.rows[0].vals[0])? == 2
+        assert fs_prepared(mut db, "SELECT COUNT(*) FROM w", [])? == "2\n"
         // Each excluded shape still counts exactly, through the general executor.
         for (sql, want) in [("SELECT COUNT(*) FROM t WHERE id > 1990", "10\n"), ("SELECT COUNT(*) FROM t HAVING COUNT(*) > 5000", ""),
                             ("SELECT COUNT(*) + 1 FROM t", "2001\n"), ("SELECT COUNT(*) FROM t LIMIT 1 OFFSET 1", ""),
-                            ("SELECT COUNT(*) FILTER (WHERE id < 3) FROM t", "2\n"), ("SELECT COUNT(*) FROM w", "2\n")] {
+                            ("SELECT COUNT(*) FILTER (WHERE id < 3) FROM t", "2\n")] {
             assert fs_prepared(mut db, sql, [])? == want
             assert !(db.query(sql)?.outcome.plan is .CountStar)
         }
@@ -1532,11 +1536,27 @@ test "pull_next_clocked caches cloned Query across rows, refreshes on clock chan
         checked_finish(move st, mut db)?
         if run is .Err(e) { fail e }
         assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 0
-        // A scalar-only projection still enters pull_next_clocked, then reuses the one clone with no per-row allocation.
-        let ids = db.prepare("SELECT id FROM clk")?
+        // Unreferenced clock-default column skips pull_next_clocked, including non-bare exprs.
+        for sql in ["SELECT id FROM clk", "SELECT id + 0 FROM clk"] {
+            let plain_ids = db.prepare(sql)?
+            let plain_run = try {
+                for i in 1i64..13 {
+                    assert plain_ids.step(mut db)? == .Row
+                    assert integer_cell(plain_ids.column(0)?)? == i
+                    assert db.session.frame[0].clocked_query.len() == 0
+                }
+                assert plain_ids.step(mut db)? == .Done
+            }
+            checked_finish(move plain_ids, mut db)?
+            if plain_run is .Err(e) { fail e }
+        }
+        // A scalar-only projection referencing ts enters pull_next_clocked and reuses one clone.
+        let ids = db.prepare("SELECT id FROM clk WHERE ts IS NOT NULL")?
         let ids_run = try {
-            assert ids.step(mut db)? == .Row && integer_cell(ids.column(0)?)? == 1
-            assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 1
+            assert ids.step(mut db)? == .Row
+            assert integer_cell(ids.column(0)?)? == 1
+            assert db.session.frame.len() == 1
+            assert db.session.frame[0].clocked_query.len() == 1
             let a1 = std.perf.heap_allocs()
             for i in 2i64..13 {
                 assert ids.step(mut db)? == .Row
@@ -1844,4 +1864,100 @@ test "fast_topk singleton rowid range matches scan_point on corrupt interior sib
             }
         }
     }
+}
+
+test "point_cells_fast decodes all integer serial widths across the 8-byte payload boundary" {
+    let f1 = [PointField.Rowid; 8]
+    f1[0] = .Stored { slot: 0u64, affinity: .Integer }
+    let p1 = FastPoint { slot: 0u32, root: 2u32, table: 0u64, budget: 1024u64, count: 1u64, need: 1u64, fields: f1 }
+    let cells: Vec<OwnedVal> = []
+
+    // Single-column exact-length records spanning plen = 2..=6 (< 8, page_int fallback),
+    // plen = 8 (exact fast_page_int_short threshold, tail-aligned 6-byte int at off = 2),
+    // and plen = 10 (8-byte int at off = 2 == plen - 8, fast_page_int8 branch).
+    let single: [([u8], i64); 15] = [
+        (b"\x02\x08", 0i64),
+        (b"\x02\x09", 1i64),
+        (b"\x02\x01\x80", -128i64),
+        (b"\x02\x01\xff", -1i64),
+        (b"\x02\x01\x7f", 127i64),
+        (b"\x02\x02\x80\x00", -32_768i64),
+        (b"\x02\x02\x7f\xff", 32_767i64),
+        (b"\x02\x03\x80\x00\x00", -8_388_608i64),
+        (b"\x02\x03\x7f\xff\xff", 8_388_607i64),
+        (b"\x02\x04\x80\x00\x00\x00", -2_147_483_648i64),
+        (b"\x02\x04\x7f\xff\xff\xff", 2_147_483_647i64),
+        (b"\x02\x05\x80\x00\x00\x00\x00\x00", -140_737_488_355_328i64),
+        (b"\x02\x05\x7f\xff\xff\xff\xff\xff", 140_737_488_355_327i64),
+        (b"\x02\x06\x80\x00\x00\x00\x00\x00\x00\x00", std.i64.MIN),
+        (b"\x02\x06\x7f\xff\xff\xff\xff\xff\xff\xff", std.i64.MAX),
+    ]
+    for (rec, want) in single {
+        cells.clear()
+        assert point_cells_fast(p1, rec, 1i64, mut cells)?
+        assert cells.len() == 1u64
+        assert cells[0] is .Int(v) && v == want
+    }
+
+    // Real affinity promotion on the plen < 8 fallback (plen = 3).
+    let fr = [PointField.Rowid; 8]
+    fr[0] = .Stored { slot: 0u64, affinity: .Real }
+    let pr = FastPoint { slot: 0u32, root: 2u32, table: 0u64, budget: 1024u64, count: 1u64, need: 1u64, fields: fr }
+    cells.clear()
+    assert point_cells_fast(pr, b"\x02\x01\xfc", 1i64, mut cells)?
+    assert cells.len() == 1u64
+    assert cells[0] is .Real(r) && r == -4.0
+
+    // Exact plen = 7 (below threshold) and plen = 8 (at threshold, max tail shift off = 7).
+    let f2 = [PointField.Rowid; 8]
+    f2[0] = .Stored { slot: 0u64, affinity: .Integer }
+    f2[1] = .Stored { slot: 1u64, affinity: .Integer }
+    let p2 = FastPoint { slot: 0u32, root: 2u32, table: 0u64, budget: 1024u64, count: 2u64, need: 2u64, fields: f2 }
+    let rec7: [u8] = b"\x03\x01\x03\xfe\xff\xff\xfd"
+    assert rec7.len() == 7u64
+    cells.clear()
+    assert point_cells_fast(p2, rec7, 1i64, mut cells)?
+    assert cells.len() == 2u64
+    assert cells[0] is .Int(a7) && a7 == -2i64
+    assert cells[1] is .Int(b7) && b7 == -3i64
+
+    let rec8: [u8] = b"\x03\x04\x01\x12\x34\x56\x78\x80"
+    assert rec8.len() == 8u64
+    cells.clear()
+    assert point_cells_fast(p2, rec8, 1i64, mut cells)?
+    assert cells.len() == 2u64
+    assert cells[0] is .Int(a8) && a8 == 0x1234_5678i64
+    assert cells[1] is .Int(b8) && b8 == -128i64
+
+    // plen = 13 (base = 5): 4-byte int decoded with an 8-byte load at off = 4,
+    // plus tail-aligned 3-byte (off = 8) and 2-byte with Real affinity (off = 11).
+    let f3 = [PointField.Rowid; 8]
+    f3[0] = .Stored { slot: 0u64, affinity: .Integer }
+    f3[1] = .Stored { slot: 1u64, affinity: .Integer }
+    f3[2] = .Stored { slot: 2u64, affinity: .Real }
+    let p3 = FastPoint { slot: 0u32, root: 2u32, table: 0u64, budget: 1024u64, count: 3u64, need: 3u64, fields: f3 }
+    let rec13: [u8] = b"\x04\x04\x03\x02\xff\xff\xff\xec\xff\xff\xf6\xff\xfb"
+    assert rec13.len() == 13u64
+    cells.clear()
+    assert point_cells_fast(p3, rec13, 1i64, mut cells)?
+    assert cells.len() == 3u64
+    assert cells[0] is .Int(a13) && a13 == -20i64
+    assert cells[1] is .Int(b13) && b13 == -10i64
+    assert cells[2] is .Real(c13) && c13 == -5.0
+
+    // plen = 16 (base = 8): 1-byte (off = 6) and 3-byte (off = 7) ints decoded with
+    // 8-byte loads, inline 0/1, and tail-aligned 6-byte (off = 10).
+    let f5 = [PointField.Rowid; 8]
+    for i in 0..5u64 { f5[i] = .Stored { slot: i, affinity: .Integer } }
+    let p5 = FastPoint { slot: 0u32, root: 2u32, table: 0u64, budget: 1024u64, count: 5u64, need: 5u64, fields: f5 }
+    let rec16: [u8] = b"\x06\x01\x08\x09\x03\x05\xfb\xfe\xdc\xba\xff\xff\xff\xff\xff\xf9"
+    assert rec16.len() == 16u64
+    cells.clear()
+    assert point_cells_fast(p5, rec16, 1i64, mut cells)?
+    assert cells.len() == 5u64
+    assert cells[0] is .Int(v0) && v0 == -5i64
+    assert cells[1] is .Int(v1) && v1 == 0i64
+    assert cells[2] is .Int(v2) && v2 == 1i64
+    assert cells[3] is .Int(v3) && v3 == -74_566i64
+    assert cells[4] is .Int(v4) && v4 == -7i64
 }

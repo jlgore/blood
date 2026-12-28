@@ -130,6 +130,16 @@ priv fn retire_listener_fd(path: str, own_ino: u64, listener_fd: i32, mut retire
     if listener_fd >= 0i32 { std.sys.close_raw(listener_fd) }
 }
 
+/// Lock an existing private `<sock>.busy` sidecar via `StageDir.lock`, closing the parent handle
+/// before returning so a `fork()`-only child never inherits it.
+priv fn acquire_worker_busy(
+    busy_path: str, wait_ms: u64,
+) -> blood.host.Lock needs { std.sys.Fs } fails { blood.dev.Fallback } {
+    let (stage, leaf) = open_private_stage_parent(busy_path, "worker busy")?
+    defer blood.host.StageDir.close(move stage)
+    lock_private_within(stage, leaf, wait_ms, "worker busy", .Existing)?
+}
+
 fn serve(root: str, provider: blood.Hash, path: str) needs { std.os.Libc, LocalSys, std.sys.Fs } fails { blood.dev.Fallback } {
     if !std.os.linux() { fail decline("requires Linux") }
     let exe = std.os.self_path() ?? fail decline("locate worker")
@@ -139,12 +149,20 @@ fn serve(root: str, provider: blood.Hash, path: str) needs { std.os.Libc, LocalS
     let retired = false
     // Early-failure cleanup if busy-file or provider setup fails before the ordered defers.
     defer retire_listener_fd(path, own_ino, LISTENER, mut retired)
-    let busy = open_private_lock("$path.busy", "worker busy")?
-    defer { std.sys.Fs.close(move busy) ?? () }
+    let busy_path = "$path.busy"
+    {
+        let (parent, leaf) = split_private_parent(busy_path, "worker busy")?
+        let bdir = blood.dev.open_private_dir(parent)?
+        defer std.os.DirFd.close_quiet(move bdir)
+        let init = blood.host.open_private_rw_at(bdir, leaf) ?? fail decline("open worker busy")
+        std.os.close_quiet(move init)
+    }
+    let held_busy: Option<blood.host.Lock> = .None
+    defer { if move held_busy is .Some(lk) { blood.host.Lock.release(move lk) } }
     let worker = start(root, provider)?
     defer stop(worker)
     // LIFO teardown: retire `LISTENER` and sidecars under `<path>.lock` first, then run
-    // `stop(worker)` (`dlclose`/`munmap`), and close `busy` last. Request-triggered teardown
+    // `stop(worker)` (`dlclose`/`munmap`), then release `held_busy` last. Request teardown
     // exits retain the exclusive `.busy` lock across `stop(worker)`; on idle exits unlinking
     // the socket first keeps `worker_still_live` false during `stop(worker)`.
     defer retire_listener_fd(path, own_ino, LISTENER, mut retired)
@@ -166,27 +184,39 @@ fn serve(root: str, provider: blood.Hash, path: str) needs { std.os.Libc, LocalS
         idle_deadline = next_deadline
         if wait_ms > 0 && poll_ms <= 0 { break }
         if !blood.dev.readable(LISTENER, poll_ms) { break }
-        let fd = accept_client(LISTENER)?
-        if fd < 0 { continue }
+        let einval_streak: u64 = 0u64
+        let .Some(fd) = blood.dev.accept_worker_fd(LISTENER, mut einval_streak)? else { continue }
         idle_deadline = .None
-        // Wait a bounded time for the exclusive busy lock; timeout or any other lock error
-        // tears down the worker so a batch never runs without holding it.
-        if !(blood.dev.lock_exclusive_bounded(busy, BUSY_LOCK_WAIT_MS) is .Acquired) {
+        if !((try std.os.lstat(path)) is .Ok(now) && std.sys.stat_ino(now) == own_ino) {
+            retire_listener_fd(path, own_ino, LISTENER, mut retired)
+            std.sys.close_raw(fd)
+            break
+        }
+        // Wait a bounded time for the exclusive busy lock; timeout, missing `.busy`, or any other
+        // lock error tears down the worker so a batch never runs without holding it.
+        let .Ok(busy_lock) = (try acquire_worker_busy(busy_path, BUSY_LOCK_WAIT_MS)) else {
             retire_listener_fd(path, own_ino, LISTENER, mut retired)
             std.sys.close_raw(fd)
             break
         }
         let still_mine = (try std.os.lstat(path)) is .Ok(now) && std.sys.stat_ino(now) == own_ino
-        if !still_mine {
-            retire_listener_fd(path, own_ino, LISTENER, mut retired)
-            std.sys.close_raw(fd)
-            break
+        let busy_raw = match busy_lock.raw_fd() {
+            .Some(r) if still_mine && r >= 0i32 => r
+            _ => {
+                // Release now so a replacement worker's `.busy` is not held across `stop(worker)`.
+                blood.host.Lock.release(move busy_lock)
+                retire_listener_fd(path, own_ino, LISTENER, mut retired)
+                std.sys.close_raw(fd)
+                break
+            }
         }
         meta.last_used_ns = std.rt.monotonic_ns()
         write_worker_meta(path, meta)
         // An interrupted client does not poison the next snapshot, unless the
         // worker acquired a thread (subsequent `fork()` would be unsafe).
-        let outcome = try handle(mut worker, fd, busy.borrow().raw_fd(), idle_ms == 0, path, own_ino, LISTENER, mut retired)
+        let outcome = try handle(
+            mut worker, fd, busy_raw, idle_ms == 0, path, own_ino, LISTENER, mut retired,
+        )
         let (ok, stop_after) = serve_handle_outcome(outcome, single_threaded())
         let still_mine_after = !retired && (try std.os.lstat(path)) is .Ok(now) && std.sys.stat_ino(now) == own_ino
         if still_mine_after {
@@ -195,12 +225,16 @@ fn serve(root: str, provider: blood.Hash, path: str) needs { std.os.Libc, LocalS
         }
         if ok { served += 1u64 }
         if stop_after || !still_mine_after || (served > 0u64 && idle_ms == 0) {
+            let prev = std.mem.replace<Option<blood.host.Lock>>(
+                mut held_busy, .Some(move busy_lock),
+            )
+            if move prev is .Some(old) { blood.host.Lock.release(move old) }
             retire_listener_fd(path, own_ino, LISTENER, mut retired)
             std.sys.close_raw(fd)
             break
         }
         std.sys.close_raw(fd)
-        std.sys.Fs.lock(busy, .Unlock) ?? ()
+        blood.host.Lock.release(move busy_lock)
     }
 }
 

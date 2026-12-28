@@ -114,6 +114,25 @@ bbat)
         *) fail "bbat rendered '$got', expected the file's text" ;;
     esac
     ;;
+bproto)
+    mkdir -p "$tmp/proto dir/sub" || fail "bproto mkdir failed"
+    printf 'syntax = "proto3";\r\npackage smoke.v1;\r\nmessage Ping { string id = 1; }\r\n' > "$tmp/proto dir/sub/ping.proto"
+    bp_proto="$tmp/proto dir"
+    bp_out="$tmp/out dir/nested"
+    if command -v cygpath >/dev/null 2>&1; then
+        bp_proto=$(cygpath -w "$bp_proto")
+        bp_out=$(cygpath -w "$bp_out")
+    fi
+    "$exe" generate --proto-path "$bp_proto" --out "$bp_out" "sub/ping.proto" \
+        || fail "bproto generate exited $?"
+    [ -f "$tmp/out dir/nested/sub/ping.pb.blood" ] || fail "bproto wrote no ping.pb.blood"
+    [ -f "$tmp/out dir/nested/bproto.manifest" ] || fail "bproto wrote no bproto.manifest"
+    "$exe" check --proto-path "$bp_proto" --out "$bp_out" "sub/ping.proto" \
+        || fail "bproto check exited $?"
+    "$exe" export --proto-path "$bp_proto" --out "$tmp/exp" --descriptor-out "$tmp/set.pb" "sub/ping.proto" \
+        || fail "bproto export exited $?"
+    [ -s "$tmp/set.pb" ] || fail "bproto export wrote no descriptor set"
+    ;;
 bsed)
     got=$(printf 'foo\n' | "$exe" 's/foo/bar/') || fail "bsed s/foo/bar/ exited $?"
     [ "$got" = "bar" ] || fail "bsed s/foo/bar/ printed '$got', not 'bar'"
@@ -131,6 +150,39 @@ blood-tools)
     esac
     "$exe" shim --dir "$tmp/shims" > "$tmp/shim.out" || fail "blood-tools shim exited $?"
     [ -f "$tmp/shims/rg" ] || fail "blood-tools shim wrote no rg shim"
+    ;;
+bpm)
+    "$exe" --json --kernel --sort pid > "$tmp/bpm.json" || fail "bpm --json exited $?"
+    grep -q '"pid":4,' "$tmp/bpm.json" || fail "bpm --json did not list System (pid 4)"
+    grep -q '"name":"System"' "$tmp/bpm.json" || fail "bpm --json did not name System"
+    grep -q '"kernel":false' "$tmp/bpm.json" || fail "bpm --json listed no user process"
+    "$exe" --once --sort mem > "$tmp/bpm.txt" || fail "bpm --once exited $?"
+    grep -q '^ *PID USER' "$tmp/bpm.txt" || fail "bpm --once printed no header"
+    [ "$(wc -l < "$tmp/bpm.txt")" -ge 2 ] || fail "bpm --once printed no process rows"
+    ;;
+bsqlite)
+    got=$("$exe" :memory: "SELECT 6 * 7;") || fail "bsqlite :memory: exited $?"
+    [ "$got" = "42" ] || fail "bsqlite :memory: printed '$got', not 42"
+    db_dir="$tmp/db dir"
+    mkdir -p "$db_dir" || fail "bsqlite could not create temp db dir"
+    db="$db_dir/smoke.db"
+    if command -v cygpath >/dev/null 2>&1; then
+        db=$(cygpath -w "$db")
+    fi
+    got=$("$exe" "$db" "PRAGMA journal_mode=WAL; BEGIN; CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'alpha'), (2, 'beta'); COMMIT;") \
+        || fail "bsqlite WAL write exited $?"
+    [ "$got" = "wal" ] || fail "bsqlite WAL switch printed '$got', not wal"
+    got=$(printf '%s\r\n' '-- comment' 'SELECT id, name FROM t' 'ORDER BY id;' | "$exe" --header "$db") \
+        || fail "bsqlite CRLF stdin query exited $?"
+    want=$(printf 'id\tname\n1\talpha\n2\tbeta')
+    [ "$got" = "$want" ] || fail "bsqlite query printed '$got', expected header and 2 rows"
+    "$exe" :memory: "SELECT hex(zeroblob(40000));" > "$tmp/bsq.spill" \
+        || fail "bsqlite spill query exited $?"
+    spill_len=$(wc -c < "$tmp/bsq.spill" | tr -d '[:space:]')
+    [ "$spill_len" = "80001" ] || fail "bsqlite spill printed $spill_len bytes, expected 80001"
+    [ ! -e "$db_dir/smoke.db-wal" ] && [ ! -e "$db_dir/smoke.db-shm" ] \
+        || fail "bsqlite left WAL sidecars behind after close"
+    rm -rf "$db_dir" || fail "bsqlite left an open handle blocking cleanup"
     ;;
 *)
     fail "no live smoke defined for '$tool' (add one here and in tools/win-release-targets.tsv)"

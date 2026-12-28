@@ -11,8 +11,9 @@
 /// - `seq` (`u32`) is updated solely via `fetch_add(1)` (never a plain `store`), so an
 ///   `@__blood_mutex_unwind` bump can never be overwritten. Natively (`!fibers_active()`), each
 ///   individual `park_point` call is bounded to [[SEM_WRAP_SLICE_NS]] (50 ms), and
-///   `acquire_timeout` captures its monotonic deadline before the first attempt and caps each park
-///   to `min(deadline - now, SEM_WRAP_SLICE_NS)`. Normal releases and trap-unwind poisons still
+///   `acquire_timeout` captures its monotonic baseline before the first attempt, tracks remaining
+///   time with `WaitBudget` (debiting completed slices and bounding stalled-clock wake storms), and
+///   caps each park to `min(rem, SEM_WRAP_SLICE_NS)`. Normal releases and trap-unwind poisons still
 ///   wake immediately via `wake_all_u32`; the bounded slice prevents indefinite sleep if a thread
 ///   is suspended between reading `seq` and entering `park_point` across an exact `2^32` wrap (or
 ///   if a poison `fetch_add(1)` collides with a wrapped `expected` value).
@@ -155,8 +156,9 @@ priv fn sem_wake(s: Semaphore) {
 /// bounds each park to [[SEM_WRAP_SLICE_NS]] (50 ms) so a thread suspended across an exact `2^32`
 /// wrap of `seq` re-checks `permits` and `poison` instead of sleeping forever.
 priv fn sem_park_once(seq_addr: u64, expected: u32, fibers: bool) {
-    if fibers {
-        std.rt.park_point(seq_addr, expected, .None);
+    if fibers || std.perf.steps() != 0 {
+        // Matches park_point's .None VM path; keeps the park_point edge native-only for vm_safe.
+        std.rt.park_u32(seq_addr, expected)
         return
     }
     std.rt.park_point(seq_addr, expected, .Some(SEM_WRAP_SLICE_NS));
@@ -206,22 +208,54 @@ priv fn sem_wait_timed_vm(s: Semaphore, n: u64, timeout_ns: u64) -> bool {
     }
 }
 
+/// Advances a native `Semaphore.acquire_timeout` budget after a step that served `slept_ns` and
+/// returns `(next_budget, next_step, nap_ns)`, clamping `next_step` to [[SEM_WRAP_SLICE_NS]].
+/// `next_step == 0` means the budget is exhausted; a non-zero `nap_ns` asks the caller to take a
+/// bounded backoff nap after repeated zero-sleep returns on a stalled clock.
+@overflow(trap)
+priv fn sem_wait_next_step(budget: WaitBudget, now: u64, slept_ns: u64) -> (WaitBudget, u64, u64) {
+    let next = wait_budget_charge(budget, now, slept_ns)
+    let rem = wait_budget_rem(next)
+    if rem == 0 { return (next, 0, 0) }
+    let nap = wait_stalled_nap_ns(next)
+    let step = std.num.min(rem, SEM_WRAP_SLICE_NS)
+    (next, step, nap)
+}
+
 @cold
-priv fn sem_wait_timed_native(s: Semaphore, n: u64, deadline: u64) -> bool {
-    let seq_addr: u64 = atomic_addr_of(s.seq);
-    let _ = s.waiters.fetch_add(1u64, Ordering.SeqCst);
+priv fn sem_wait_timed_native(s: Semaphore, n: u64, timeout_ns: u64, start: u64) -> bool {
+    let seq_addr = atomic_addr_of(s.seq)
+    let _ = s.waiters.fetch_add(1, .SeqCst)
     defer {
-        let _ = s.waiters.fetch_sub(1u64, Ordering.SeqCst);
+        let _ = s.waiters.fetch_sub(1, .SeqCst)
     }
-    loop {
-        let seq: u32 = s.seq.load(Ordering.Acquire);
-        fence(Ordering.SeqCst);
+    loop (budget = wait_budget_start(timeout_ns, start), slept: u64 = 0, waited = false) {
+        let seq = s.seq.load(.Acquire)
+        fence(.SeqCst)
         if s.try_acquire(n) { break true }
-        let now: u64 = std.rt.monotonic_ns();
-        if now >= deadline { break false }
-        let rem: u64 = deadline - now;
-        let step: u64 = if rem > SEM_WRAP_SLICE_NS { SEM_WRAP_SLICE_NS } else { rem };
-        std.rt.park_point(seq_addr, seq, .Some(step));
+        let now = std.rt.monotonic_ns()
+        // Before the first park, debit only real forward clock progress from the initial attempt so
+        // an unchanged reading does not count as a stalled zero-sleep return.
+        let (next, step, nap) = if waited || (start != 0 && now > start) {
+            sem_wait_next_step(budget, now, slept)
+        } else {
+            (budget, std.num.min(wait_budget_rem(budget), SEM_WRAP_SLICE_NS), 0u64)
+        }
+        if step == 0 { break false }
+        if nap != 0 {
+            // Park on a private, never-woken word via `park_point` so `PoolTasks` hands off its
+            // runnable token and the call stays behind the VM-fiber and capability boundary.
+            let nap_word = Atomic.new<u32>(0)
+            std.rt.park_point(atomic_addr_of(nap_word), 0, .Some(nap))
+            continue(next, nap, true)
+        }
+        std.rt.park_point(seq_addr, seq, .Some(step))
+        // `park_point` returns with `seq` unchanged after serving `step` or observing a clock
+        // advance (which `WaitBudget` charges instead), modulo an exact `2^32` wrap of `seq` or a
+        // catch-up jump after a prior stall. A changed `seq` may have woken immediately, so charge
+        // 0 and let `WaitBudget` bound a stalled-clock storm.
+        let served = if s.seq.load(.Acquire) == seq { step } else { 0 }
+        continue(next, served, true)
     }
 }
 
@@ -251,13 +285,12 @@ pub fn Semaphore.acquire(s: Semaphore, n: u64) {
 pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duration) -> bool {
     if timeout.ns <= 0 { return s.try_acquire(n) }
     let timeout_ns: u64 = timeout.ns.to_u64();
-    // On native targets, capture the monotonic deadline before the first lock-free attempt so
+    // On native targets, capture the monotonic baseline before the first lock-free attempt so
     // preemption or CAS contention during that attempt counts against the caller's budget.
     if std.perf.steps() == 0u64 && std.os.target_os() != 3u8 {
-        let start: u64 = std.rt.monotonic_ns();
-        let deadline: u64 = std.rt.add_sat_u64(start, timeout_ns);
+        let start = std.rt.monotonic_ns()
         if s.try_acquire(n) { return true }
-        return sem_wait_timed_native(s, n, deadline)
+        return sem_wait_timed_native(s, n, timeout_ns, start)
     }
     if s.try_acquire(n) { return true }
     if std.rt.fibers_active() {
@@ -265,9 +298,7 @@ pub fn Semaphore.acquire_timeout(s: Semaphore, n: u64, timeout: std.time.Duratio
     }
     // On WASM, `park_u32_timeout` returns immediately and `monotonic_ns` stays 0.
     if std.os.target_os() == 3u8 { return false }
-    let start: u64 = std.rt.monotonic_ns();
-    let deadline: u64 = std.rt.add_sat_u64(start, timeout_ns);
-    sem_wait_timed_native(s, n, deadline)
+    sem_wait_timed_native(s, n, timeout_ns, std.rt.monotonic_ns())
 }
 
 /// Releases `n` permits back to `s` (`n == 0` is a no-op) and wakes all waiting callers when at
@@ -318,9 +349,16 @@ pub fn Semaphore.with_permit<R: ?Discard>(s: view Semaphore, n: u64, body: || ->
     let depth: u64 = if n != 0u64 { mutex_unwind_depth() } else { 0u64 };
     let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 };
     let tok: u64 = sem_acquire_inner(s, n, node_a, depth);
-    defer std.rt.mutex_unwind_leave(tok);
-    defer s.release(n);
+    defer sem_release_linked(s, n, tok)
     body()?
+}
+
+/// Releases `n` permits and unlinks `tok` inside one uncounted unit (releasing first so an
+/// overflow trap in `release` keeps `tok` linked).
+@inline
+priv fn sem_release_linked(s: Semaphore, n: u64, tok: u64) {
+    s.release(n)
+    std.rt.mutex_unwind_leave(tok)
 }
 
 priv fn sem_try_acquire_inner(s: Semaphore, n: u64, node_a: u64, depth: u64) -> (bool, u64) {
@@ -340,7 +378,6 @@ pub fn Semaphore.try_with_permit<R: ?Discard>(s: view Semaphore, n: u64, body: |
     let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 };
     let (got, tok) = sem_try_acquire_inner(s, n, node_a, depth);
     if !got { return Option<R>.None }
-    defer std.rt.mutex_unwind_leave(tok);
-    defer s.release(n);
+    defer sem_release_linked(s, n, tok)
     Option<R>.Some(body()?)
 }

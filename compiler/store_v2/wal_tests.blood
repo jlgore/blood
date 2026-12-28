@@ -99,7 +99,7 @@ test "release_heap resets full session counters without underflow and fails clos
             assert full.blocks.len() == 0
             assert full.backing_index is .None
             assert !full.backing_index_disabled
-            assert full.backing_admitted.len() == 0
+            assert full.store.pages.backing_admitted.len() == 0
 
             assert wt_compact_superseded(mut full, mut cuts)?
             assert wt_reads_eq(full.reads(), want_reads)
@@ -318,4 +318,280 @@ test "validate_frame rejects genesis frames with non-zero end or non-empty direc
     assert wt_validate_genesis_corrupt(make_frame(store, .None, 1, [block], 16)?, store)?
     assert wt_validate_genesis_corrupt(make_frame(store, .None, 1, [], 16)?, store)?
     assert wt_validate_genesis_corrupt(make_frame(store, .None, 1, [block], 0)?, store)?
+}
+
+/// Contiguous in-memory packing helper kept in the test batch as a reference oracle for
+/// `store_tests`, `compact_tests`, and streamed-publish parity checks.
+priv fn pack_sorted(
+    mut data: std.bytes.Bytes, f: Forest, start: u64, addresses: Vec<blood_core.ContentDigest>,
+) -> Vec<Block> fails { DiskFault } {
+    match pack_sorted_into<()>(f, addresses, |raw: [u8]| -> Result<u64, ()> {
+        let at = start + data.len()
+        data.push_bytes(raw)
+        .Ok(at)
+    })? {
+        .Ok(directory) => directory
+        .Err(()) => []
+    }
+}
+
+priv struct TestPublication { next: Anchor, frame: Frame, raw: Vec<u8>, data: Vec<u8> }
+
+priv fn publication(store: Store, prior: Option<Anchor>, history_len: u64, extent: u64, journal: u64) -> TestPublication fails { DiskFault } {
+    let buf = std.bytes.Bytes.new()
+    let directory = pack_sorted(mut buf, store.pages, extent, ordered_addresses(store.pages.staged()))?
+    let data = buf.into_vec()
+    let meta = finish_publication(store, prior, history_len, journal, move directory, data.len())?
+    TestPublication { next: meta.next, frame: move meta.frame, raw: move meta.raw, data }
+}
+
+priv fn wt_asset_op(name: str, len: u64, fill: u8) -> blood_core.EditOp fails { DiskFault } {
+    let path = blood_core.WorkspacePath.parse(name) ?? fail DiskFault.Corrupt
+    let spec = blood_core.AssetSpec { path, kind: .Binary, mode: .Regular, stability: .Sealed }
+    .PutAsset { spec, bytes: Vec.filled(len, fill) }
+}
+
+test "streamed publish matches publication, trims failed frames, keeps crash cuts, and checks limits" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dir = "/wal-stream"
+            let cuts = Cuts {}
+            initialize(dir, 41, "main", mut cuts)?
+            let s = recover_tip(dir)?
+
+            // Gen 1: small, sub-buffer, exact-buffer, and multi-buffer payloads from extent 0.
+            let ops1: Vec<blood_core.EditOp> = [
+                k2_create(0, "a", b"alpha", [])
+                k2_create(1, "b", b"beta", [])
+                wt_asset_op("mid.bin", PACK_STREAM_BUF / 2 + 7, 0x2cu8)?
+                wt_asset_op("exact.bin", PACK_STREAM_BUF, 0x3du8)?
+                wt_asset_op("big.bin", PACK_STREAM_BUF * 2 + 123, 0x5au8)?
+            ]
+            let .Ok(v1) = s.prepare(s.current(), move ops1)? else { fail damaged() }
+            let prior0 = s.anchor
+            let ref1 = publication(s.store, .Some(prior0), s.history_len, prior0.extent, prior0.journal)?
+            let (cnt_dir1, cnt_len1) = count_objects(s.store.pages, prior0.extent)?
+            assert cnt_dir1 == ref1.frame.directory && cnt_len1 == ref1.data.len()
+            assert (try count_objects(s.store.pages, std.sys.MAX_FILE_LEN + 1)) is .Err(.Limit)
+            assert (try count_objects(s.store.pages, std.sys.MAX_FILE_LEN)) is .Err(.Limit)
+
+            s.publish(mut cuts)?
+            let anchor1 = disk_anchor(dir)?
+            assert anchor1 == ref1.next
+            let obj_path = part_path(dir, anchor1.format, "objects")
+            let wal_path = part_path(dir, anchor1.format, "journal")
+            let obj1 = std.sys.Fs.read(obj_path)?
+            let wal1 = std.sys.Fs.read(wal_path)?
+            assert obj1 == ref1.data
+            assert wal1.view_of()[prior0.journal..wal1.len()] == ref1.raw.view_of()
+
+            // Gen 2 at non-zero extent: frame-validation failure after flushing > PACK_STREAM_BUF
+            // truncates `objects` back to `anchor1.extent` and leaves `HEAD` and `journal` untouched.
+            let ops2: Vec<blood_core.EditOp> = [
+                k2_create(2, "c", b"gamma", [])
+                wt_asset_op("big2.bin", PACK_STREAM_BUF + 99, 0x71u8)?
+            ]
+            let .Ok(v2) = s.prepare(v1, move ops2)? else { fail damaged() }
+            let ref2 = publication(s.store, .Some(anchor1), s.history_len, anchor1.extent, anchor1.journal)?
+            let (cnt_dir2, cnt_len2) = count_objects(s.store.pages, anchor1.extent)?
+            assert cnt_dir2 == ref2.frame.directory && cnt_len2 == ref2.data.len()
+            let bad_hist = s.store.history().len() + 1
+            let bad_cuts = Cuts {}
+            let bad_corrupt = try {
+                let _ = install(dir, s.store, .Some(anchor1), bad_hist, 0, .None, .None, .None, mut bad_cuts)?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            assert bad_corrupt
+            assert std.sys.Fs.read(obj_path)? == obj1
+            assert std.sys.Fs.read(wal_path)? == wal1
+            assert disk_anchor(dir)? == anchor1
+
+            // A crash cut immediately after streaming `objects` leaves the uncommitted tail intact;
+            // retrying `publish` trims and commits the exact reference bytes.
+            let crash = Cuts { stop: 1 }
+            let interrupted = try { s.publish(mut crash)?; false } catch { DiskFault.Interrupted => true, _ => ? }
+            assert interrupted
+            assert std.sys.Fs.read(obj_path)?.len() == anchor1.extent + ref2.data.len()
+            assert disk_anchor(dir)? == anchor1
+
+            s.publish(mut cuts)?
+            let anchor2 = disk_anchor(dir)?
+            assert anchor2 == ref2.next
+            let obj2 = std.sys.Fs.read(obj_path)?
+            assert obj2.view_of()[0..anchor1.extent] == ref1.data.view_of()
+            assert obj2.view_of()[anchor1.extent..obj2.len()] == ref2.data.view_of()
+
+            // `PackSink` rejects offsets at or past `MAX_FILE_LEN` without underflowing or writing.
+            let probe = std.sys.Fs.open("/wal-stream-limit", .CreateNew)?
+            defer std.sys.close_quiet(move probe)
+            let over = pack_sink_new(std.sys.MAX_FILE_LEN + 1)
+            let over_lim = try { pack_sink_push(mut over, probe, b"x")?; false } catch { DiskFault.Limit => true, _ => ? }
+            assert over_lim && !over.touched
+            let edge = pack_sink_new(std.sys.MAX_FILE_LEN)
+            let edge_lim = try { pack_sink_push(mut edge, probe, b"x")?; false } catch { DiskFault.Limit => true, _ => ? }
+            assert edge_lim && !edge.touched
+
+            // `stage_checkpoint(..., true)` uses `count_objects` and still agrees with `publication`.
+            let .Ok(v3) = s.prepare(v2, [wt_asset_op("big3.bin", PACK_STREAM_BUF + 17, 0x19u8)?])? else { fail damaged() }
+            let ref3 = publication(s.store, .Some(anchor2), s.history_len, anchor2.extent, anchor2.journal)?
+            let staged = stage_checkpoint(s, true, .None, mut cuts)?
+            assert staged.peak_buf <= PACK_STREAM_BUF
+            assert staged.meta.anchor.fence == ref3.next.fence
+            assert staged.meta.anchor.serial == ref3.next.serial
+            let pack = std.sys.Fs.read(staged.objects_tmp)?
+            assert pack.len() == staged.meta.anchor.extent
+            assert staged.meta.anchor.journal == staged.meta.header.len()
+            let t = staged.meta.base.tickets
+            assert t.len >= 32 && t.at + t.len == pack.len()
+            let tickets_raw = pack.view_of()[t.at..t.at + t.len]
+            assert blood_core.blob_id(tickets_raw) == t.address
+            let want_ticket = std.bytes.Bytes.new()
+            record_ticket(mut want_ticket, anchor2, ref3.next)
+            assert tickets_raw[t.len - 32..t.len] == want_ticket.view_of()
+            std.sys.Fs.remove(staged.objects_tmp)?
+            let _ = v3
+
+            let back = recover(dir)?
+            assert back.current() == v2
+            back.audit()?
+        }
+    }
+}
+
+test "streamed publish avoids allocating a whole-pack buffer on host Fs" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-stream-alloc")?
+        defer { std.os.remove_all(root) ?? () }
+        let dir = "$root/k2"
+        let cuts = Cuts {}
+        initialize(dir, 43, "main", mut cuts)?
+        let s = recover_tip(dir)?
+        let payload = PACK_STREAM_BUF * 16
+        let .Ok(v1) = s.prepare(s.current(), [wt_asset_op("one-mib.bin", payload, 0x42u8)?])? else { fail damaged() }
+        let b0 = std.perf.heap_bytes()
+        s.publish(mut cuts)?
+        let used = std.perf.heap_bytes() - b0
+        assert used < PACK_STREAM_BUF * 4
+        let back = recover(dir)?
+        assert back.current() == v1
+        back.audit()?
+    }
+}
+
+/// Flat 7-field reference layout for `STD_DIRECTORY_DOMAIN`, proving `StdDirectory`'s
+/// `(head, slots, parts)` `bind.Pack` impl stays byte-identical on the wire.
+@derive(bind.Pack)
+priv struct FlatStdDirectory {
+    priv key: blood_core.ContentDigest
+    priv writer: u64
+    priv tree: blood_core.Snapshot
+    priv pack: blood_core.ContentDigest
+    priv catalog: blood_core.ContentDigest
+    priv slots: Vec<u8>
+    priv parts: Vec<StdPart>
+}
+
+test "decode_std_directory reuses envelope buffer for slots and matches Pack" {
+    let key = blood_core.digest("blood.test.genesis-inplace", b"key")
+    let pack = blood_core.digest("blood.test.genesis-inplace", b"pack")
+    let catalog = blood_core.digest("blood.test.genesis-inplace", b"cat")
+    let defs = blood_core.digest("blood.test.genesis-inplace", b"defs")
+    let tree = blood_core.Snapshot {
+        image: blood_core.WorkspaceImage {
+            definitions: defs,
+            bindings: blood_core.ContentDigest.zero(),
+            assets: blood_core.ContentDigest.zero(),
+        },
+        indexes: blood_core.ContentDigest.zero(),
+        parents: .One(genesis().id()),
+    }
+    let slot_count = 6553u64
+    let slots = Vec.filled(slot_count * STD_SLOT_BYTES, 0u8)
+    for i in 0..slot_count - 1 {
+        let at = i * STD_SLOT_BYTES
+        std.bytes.store_u64_le(mut slots.items, at, i ^ 0x55aau64)
+        std.bytes.store_u64_le(mut slots.items, at + STD_SLOT_CELL_OFFSET, i + 1)
+    }
+    let parts: Vec<StdPart> = [
+        StdPart { at: 0, len: PART_SIZE, digest: key },
+        StdPart { at: PART_SIZE, len: 128, digest: pack },
+    ]
+    let flat_wire = blood_core.packed(FlatStdDirectory {
+        key, writer: 29, tree, pack, catalog, slots: slots.clone(), parts: parts.clone(),
+    })
+    let head = StdDirectoryHead { key, writer: 29, tree, pack, catalog }
+    let orig = StdDirectory { head, slots, parts }
+    let wire = blood_core.packed(orig)
+    assert std.bytes.eq(wire.view_of(), flat_wire.view_of())
+
+    // Round-trip via bind.Pack.unpack and verify span decode leaves depth balanced.
+    let r_ref = bind.reader_with_limit(wire.view_of(), bind.MAX_PACK_BYTES)?
+    let ref_dir: StdDirectory = bind.Pack.unpack(wire.view_of(), mut r_ref)?
+    bind.finished(wire.view_of(), r_ref)?
+    let r_span = bind.reader_with_limit(wire.view_of(), bind.MAX_PACK_BYTES)?
+    let (_, _, _) = unpack_std_directory_span(wire.view_of(), mut r_span)?
+    bind.finished(wire.view_of(), r_span)?
+    assert r_span.depth == 0 && bind.remaining_budget(r_span) == bind.remaining_budget(r_ref)
+    let r_flat = bind.reader_with_limit(wire.view_of(), bind.MAX_PACK_BYTES)?
+    let flat_back: FlatStdDirectory = bind.Pack.unpack(wire.view_of(), mut r_flat)?
+    bind.finished(wire.view_of(), r_flat)?
+    assert std.bytes.eq(flat_back.slots.view_of(), ref_dir.slots.view_of())
+
+    // Decoding a ~256 KiB slot table must reuse the envelope buffer instead of copying slots.
+    let env_bytes = envelope(STD_DIRECTORY_DOMAIN, wire.view_of())
+    let b0 = std.perf.heap_bytes()
+    let got = decode_std_directory(move env_bytes, key, 29)?
+    let used = std.perf.heap_bytes() - b0
+    if !(std.os.target() is .Wasm) { assert used < 4096 }
+    assert got.head.key == ref_dir.head.key && got.head.writer == ref_dir.head.writer
+    assert got.head.tree == ref_dir.head.tree && got.head.pack == ref_dir.head.pack
+    assert got.head.catalog == ref_dir.head.catalog
+    assert std.bytes.eq(got.slots.view_of(), ref_dir.slots.view_of())
+    assert got.parts.len() == 2
+    assert got.parts[0].at == 0 && got.parts[0].len == PART_SIZE && got.parts[0].digest == key
+    assert got.parts[1].at == PART_SIZE && got.parts[1].len == 128 && got.parts[1].digest == pack
+
+    // Reject trailing byte, truncated payload, oversized slots length, and non-canonical varint.
+    let trailing = wire.clone()
+    trailing.push(0u8)
+    let bad_trail = envelope(STD_DIRECTORY_DOMAIN, trailing.view_of())
+    assert (try decode_std_directory(move bad_trail, key, 29)) is .Err(DiskFault.Corrupt)
+
+    let bad_trunc = envelope(STD_DIRECTORY_DOMAIN, wire.view_of()[0..wire.len() - 1])
+    assert (try decode_std_directory(move bad_trunc, key, 29)) is .Err(DiskFault.Corrupt)
+
+    let prefix: Vec<u8> = Vec.new()
+    bind.Pack.pack(key, mut prefix.items)
+    bind.Pack.pack(29u64, mut prefix.items)
+    bind.Pack.pack(tree, mut prefix.items)
+    bind.Pack.pack(pack, mut prefix.items)
+    bind.Pack.pack(catalog, mut prefix.items)
+
+    let over = prefix.clone()
+    bind.Pack.pack(400u64, mut over.items)
+    over.push(0u8)
+    let bad_over = envelope(STD_DIRECTORY_DOMAIN, over.view_of())
+    assert (try decode_std_directory(move bad_over, key, 29)) is .Err(DiskFault.Corrupt)
+
+    let noncanon = prefix.clone()
+    noncanon.push(0xa8u8)
+    noncanon.push(0x00u8)
+    for _ in 0..STD_SLOT_BYTES { noncanon.push(0u8) }
+    noncanon.push(0x00u8)
+    let bad_nc = envelope(STD_DIRECTORY_DOMAIN, noncanon.view_of())
+    assert (try decode_std_directory(move bad_nc, key, 29)) is .Err(DiskFault.Corrupt)
+
+    // Reject wrong key, wrong writer, and flipped envelope digest.
+    let env_k = envelope(STD_DIRECTORY_DOMAIN, wire.view_of())
+    assert (try decode_std_directory(move env_k, pack, 29)) is .Err(DiskFault.Corrupt)
+    let env_w = envelope(STD_DIRECTORY_DOMAIN, wire.view_of())
+    assert (try decode_std_directory(move env_w, key, 30)) is .Err(DiskFault.Corrupt)
+    let env_flip = envelope(STD_DIRECTORY_DOMAIN, wire.view_of())
+    let last = env_flip.len() - 1
+    env_flip.items.set(last, env_flip[last] ^ 1u8)
+    assert (try decode_std_directory(move env_flip, key, 29)) is .Err(DiskFault.Corrupt)
 }

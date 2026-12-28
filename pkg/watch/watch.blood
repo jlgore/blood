@@ -63,21 +63,33 @@ priv fn ns_to_ms_i32(ns: u64) -> i32 {
     if ms > 2_147_483_647u64 { 2_147_483_647i32 } else { ms.to_i32() }
 }
 
-/// One coalescer slot: `kind` is the last event seen for the path at `arena[off..off+len]`.
+/// Sentinel marking the absent end of `Coalescer`'s intrusive order list.
+priv const NO_PEND: u32 = std.u32.MAX
+
+/// One coalescer slot: `kind` is the last event seen for `arena[off..off+len]`; `mark_seq` is its
+/// latest recreate or post-recreate delete epoch (0 when unmarked), interpreted with `kind`.
 @derive(Copy)
 priv struct PendEnt {
     priv off: u32,
     priv len: u32,
     priv kind: Kind,
+    priv prev: u32,
+    priv next: u32,
+    priv mark_seq: u64,
+    priv checked_recreate_seq: u64,
 }
 
 /// Per-path last-event-wins coalescer. Paths live in one byte arena; the open-addressed table
-/// stores `entry index + 1` (zero is empty) and insertion order keeps batches deterministic.
+/// stores `entry index + 1` (zero is empty), and an intrusive doubly-linked list keeps batches
+/// deterministic while advancing entries whose effective kind changes (or on repeat deletes).
 pub struct Coalescer {
     priv arena: std.bytes.Bytes,
     priv ents: Vec<PendEnt>,
-    priv order: Vec<u32>,
+    priv head: u32,
+    priv tail: u32,
     priv table: Vec<u32>,
+    priv recreate_seq: u64,
+    priv last_recreate_seq: u64,
     priv flush_at: u64,
 }
 
@@ -89,16 +101,19 @@ pub fn Coalescer.new() -> Coalescer {
         i += 1u64
     }
     Coalescer {
-        arena: std.bytes.Bytes.with_capacity(4096u64),
-        ents: Vec.with_capacity(64u64),
-        order: Vec.with_capacity(64u64),
+        arena: std.bytes.Bytes.with_capacity(4096),
+        ents: Vec.with_capacity(64),
+        head: NO_PEND,
+        tail: NO_PEND,
         table,
-        flush_at: 0u64,
+        recreate_seq: 0,
+        last_recreate_seq: 0,
+        flush_at: 0,
     }
 }
 
 @inline
-pub fn Coalescer.len(c: Coalescer) -> u64 { c.order.len() }
+pub fn Coalescer.len(c: Coalescer) -> u64 { c.ents.len() }
 
 priv fn Coalescer.find(c: Coalescer, path: [u8], h: u64) -> Option<u32> {
     let mask: u64 = c.table.len() - 1u64
@@ -148,38 +163,155 @@ priv fn merge_kind(old: Kind, new: Kind) -> Kind {
     new
 }
 
-/// Records `path` with `kind`; a repeat inside the window merges the kind and keeps the path's
-/// original position in the batch.
+/// Moves `idx` to the tail of the pending list so a kind change or delete flushes after events
+/// recorded in between.
+priv fn Coalescer.move_to_tail(mut c: Coalescer, idx: u32) {
+    if c.tail == idx { return }
+    let e = c.ents[idx]
+    if e.prev == NO_PEND { c.head = e.next } else { c.ents[e.prev].next = e.next }
+    c.ents[e.next].prev = e.prev
+    let old_tail = c.tail
+    c.ents[old_tail].next = idx
+    c.ents[idx].prev = old_tail
+    c.ents[idx].next = NO_PEND
+    c.tail = idx
+}
+
+/// Running state for one forward, incremental-hash scan of strict ancestors.
+@derive(Copy)
+priv struct AncestorScan {
+    priv hash: u64,
+    priv hashed_to: u64,
+    priv best_seq: u64,
+    priv best_recreated: bool,
+}
+
+/// Hashes `path[scan.hashed_to..prefix_len]` once and records any mark newer than `scan.best_seq`.
+priv fn AncestorScan.probe(mut scan: AncestorScan, c: Coalescer, path: [u8], prefix_len: u64) {
+    scan.hash = std.hash.fnv1a_from(scan.hash, path[scan.hashed_to..prefix_len])
+    scan.hashed_to = prefix_len
+    if c.find(path[0..prefix_len], scan.hash) is .Some(anc_idx) {
+        let e = c.ents[anc_idx]
+        if e.mark_seq > scan.best_seq {
+            scan.best_seq = e.mark_seq
+            scan.best_recreated = e.kind != .Delete
+        }
+    }
+}
+
+/// Returns whether the newest mark after `since` among strict ancestors of `path` under `flavor`
+/// is a recreate, hashing each byte of `path` at most once.
+priv fn has_recreated_ancestor(
+    c: Coalescer,
+    path: [u8],
+    since: u64,
+    flavor: std.path.PathFlavor = std.path.host_flavor(),
+) -> bool {
+    let scan = AncestorScan {
+        hash: std.hash.FNV_BASIS,
+        hashed_to: 0,
+        best_seq: since,
+        best_recreated: false,
+    }
+    match flavor {
+        .Posix => {
+            let end = path.len()
+            while end > 1 && path[end - 1] == '/' { end -= 1 }
+            if end <= 1 { return false }
+            if path[0] == '/' { scan.probe(c, path, 1) }
+            for i in 1..end {
+                if path[i] == '/' && path[i - 1] != '/' { scan.probe(c, path, i) }
+            }
+        },
+        .Windows => {
+            let wp = std.path.parse_win_prefix(path)
+            if !std.path.win_prefix_is_complete(path, wp) { return false }
+            let end = std.path.win_trim_end(path, wp)
+            if end <= wp.root_end { return false }
+            // `parse_win_prefix` spans past a separator at byte 7 only for DOS device UNC shares.
+            let is_unc = wp.kind is .Unc
+                || wp.kind is .VerbatimUnc
+                || (wp.kind is .Device && wp.prefix_end > 7
+                    && std.path.is_sep_in(.Windows, path[7]))
+            if is_unc && wp.prefix_end < wp.root_end { scan.probe(c, path, wp.prefix_end) }
+            if wp.root_end > 0 { scan.probe(c, path, wp.root_end) }
+            let verbatim = std.path.win_kind_seps_literal(wp.kind)
+            let cur = wp.root_end
+            loop {
+                let step = std.path.win_next_dir_end(path, cur, end, verbatim)
+                if step == 0 || step >= end { break }
+                scan.probe(c, path, step)
+                cur = step
+            }
+        },
+    }
+    scan.best_recreated
+}
+
+/// Records `path` with `kind`. A repeat inside the window merges the kind; an absorbed
+/// `Create` + `Update` (or duplicate `Create` / `Update`) keeps its slot unless an ancestor was
+/// recreated or recreate-advanced after it, while a kind change or repeat `Delete` moves the entry
+/// to the tail so a later delete never precedes earlier child events. Each path still keeps at most
+/// one slot per window (a delete-and-recreate of the same path merges to the later kind).
 pub fn Coalescer.record(mut c: Coalescer, now: u64, window_ns: u64, path: [u8], kind: Kind) {
-    if c.order.len() == 0u64 { c.flush_at = now.saturating_add(window_ns) }
+    if c.ents.len() == 0 { c.flush_at = now.saturating_add(window_ns) }
     let h: u64 = std.hash.fnv1a(path)
     match c.find(path, h) {
         .Some(idx) => {
-            let e: PendEnt = c.ents[idx]
-            c.ents[idx] = PendEnt { off: e.off, len: e.len, kind: merge_kind(e.kind, kind) }
+            let prev_kind = c.ents[idx].kind
+            let merged = merge_kind(prev_kind, kind)
+            c.ents[idx].kind = merged
+            let since = c.ents[idx].checked_recreate_seq
+            let advance = merged is .Delete
+                || merged != prev_kind
+                || (since < c.last_recreate_seq && has_recreated_ancestor(c, path, since))
+            if advance {
+                c.move_to_tail(idx)
+                if merged != .Delete || c.recreate_seq > 0 {
+                    c.recreate_seq += 1
+                    c.ents[idx].mark_seq = c.recreate_seq
+                    if merged != .Delete { c.last_recreate_seq = c.recreate_seq }
+                }
+            }
+            c.ents[idx].checked_recreate_seq = c.recreate_seq
         },
         .None => {
-            if (c.ents.len() + 1u64) * 2u64 > c.table.len() { c.grow() }
-            let at: u64 = c.arena.len()
+            let mark_seq: u64 = 0
+            if kind is .Delete && c.recreate_seq > 0 {
+                c.recreate_seq += 1
+                mark_seq = c.recreate_seq
+            }
+            if (c.ents.len() + 1) * 2 > c.table.len() { c.grow() }
+            let at = c.arena.len()
             c.arena.push_bytes(path)
-            let idx: u32 = c.ents.len().to_u32()
-            c.ents.push(PendEnt { off: at.to_u32(), len: path.len.to_u32(), kind })
-            c.order.push(idx)
-            let mask: u64 = c.table.len() - 1u64
-            let j: u64 = h & mask
-            while c.table[j] != 0u32 { j = (j + 1u64) & mask }
-            c.table[j] = idx + 1u32
+            let idx = c.ents.len().to_u32()
+            let prev = c.tail
+            c.ents.push(PendEnt {
+                off: at.to_u32(),
+                len: path.len().to_u32(),
+                kind,
+                prev,
+                next: NO_PEND,
+                mark_seq,
+                checked_recreate_seq: c.recreate_seq,
+            })
+            if prev == NO_PEND { c.head = idx } else { c.ents[prev].next = idx }
+            c.tail = idx
+            let mask = c.table.len() - 1
+            let j = h & mask
+            while c.table[j] != 0 { j = (j + 1) & mask }
+            c.table[j] = idx + 1
         },
     }
 }
 
 /// Moves every pending path into `out` as an owned `Event` and empties the window.
 pub fn Coalescer.flush(mut c: Coalescer, mut out: Vec<Event>) -> u64 {
-    let n: u64 = c.order.len()
-    if n == 0u64 { return 0u64 }
-    let i: u64 = 0u64
-    while i < n {
-        let e: PendEnt = c.ents[c.order[i]]
+    let n = c.ents.len()
+    if n == 0 { return 0 }
+    let cur = c.head
+    while cur != NO_PEND {
+        let e = c.ents[cur]
         let off: u64 = e.off.to_u64()
         let raw: [u8] = c.arena.view_range(off, off + e.len.to_u64())
         let path: str = try {
@@ -188,11 +320,14 @@ pub fn Coalescer.flush(mut c: Coalescer, mut out: Vec<Event>) -> u64 {
             std.Malformed { .. } => std.text.from_utf8_lossy(raw)
         }
         out.push(Event { path, kind: e.kind })
-        i += 1u64
+        cur = e.next
     }
     c.arena.clear()
     c.ents.clear()
-    c.order.clear()
+    c.head = NO_PEND
+    c.tail = NO_PEND
+    c.recreate_seq = 0
+    c.last_recreate_seq = 0
     if c.table.len() > 64u64 && n * 8u64 < c.table.len() {
         c.table = Vec.filled(64u64, 0u32)
     } else {

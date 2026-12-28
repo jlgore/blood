@@ -50,8 +50,10 @@ This one cannot, so nobody has to check:
 
 `Package { name: "ui.desktop" }` in `pkg/ui/desktop` matches
 `namespace ui.desktop` and the folder. Internal subfolders keep the parent
-namespace without a manifest. Child `package.blood` marks only capability, FFI,
-or optional-dependency boundaries. Fold three or more `x_*` files into `x/`.
+namespace without a manifest. Nest dot-chained package names when they clarify
+call sites (avoid `util.*`, `misc.*`, `common.*`), giving each leaf its own
+`package.blood` at a capability, FFI, optional-dependency, architecture, or
+format/codec/driver boundary. Fold three or more `x_*` files into `x/`.
 Tests use `*_tests.blood` in `Batch "tests"`; app folders and app package names
 use kebab-case.
 
@@ -107,6 +109,8 @@ lines after any license above `namespace`:
 `Kernel` names the operation and technique, `Reference` gives the scalar
 implementation as `path#symbol`, and `Test` gives the exact test title comparing
 both on the same inputs.
+
+Configure lint rules in a root `blood-lint.json` (see `blood lint --help`).
 
 See also: `blood guide language`, `blood guide naming`, `blood guide ownership`,
 `blood map --sig std.perf.stats.VerdictConfig`

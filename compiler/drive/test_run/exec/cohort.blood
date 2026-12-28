@@ -36,9 +36,18 @@ fn k2_cohort_lane(t: blood.runner.SelectedTest, step: K2DirectStep, policy: bloo
 enum K2CohortArtifact {
     Image(blood.emit.DevImage, blood.emit.NativeLinkSpec)
     Binary(str)
+    /// Cached shard-receipt verification reported a reuse conflict; every cohort member refuses
+    /// with the rendered fault instead of falling back to singleton execution.
+    ReuseConflict(str)
     /// Cohort could not be assembled (e.g. <= 1 eligible member, conflict, or trap);
     /// callers fall back cleanly to the singleton route before any execution.
     Singleton
+}
+
+priv enum K2CohortEmit {
+    Built(ObservedNativeProof)
+    ReuseConflict(blood.drive_core.Fault)
+    Failed
 }
 
 struct K2CohortMember {
@@ -82,7 +91,7 @@ priv fn k2_collect_unit_sources_pairs(mut disk: blood.drive_core.Disk, owner: bl
     let memo = Map.new<blood_core.DefName, Option<compiler.UnitSource>>()
     let missing_source = Set.new<blood_core.DefName>()
     for (_, name) in units {
-        if name.pkg != "std" &&
+        if needs_host_site(h, name) &&
             unit_source_memo(mut memo, h.sites, name, blood.emit.SourceRequest.Traps) is .None {
             let _ = missing_source.insert(name.clone())
         }
@@ -115,22 +124,30 @@ fn k2_collect_unit_sources(mut disk: blood.drive_core.Disk, owner: blood.store_v
 /// Resolve the direct image snapshot directory and persistent/scratch C/direct object cache.
 /// Returns `(tests_dir, dev_cache, owned_scratch)` where `owned_scratch` is removed by the caller.
 fn k2_direct_cache_dirs(h: K2TestHost, cold: bool) -> Option<(str, str, Option<str>)> needs { std.os.Libc } {
-    let tests_dir = if h.frozen { "${h.dir}/k2-tests" } else { "${h.db}/k2-tests" }
+    let tests_base = if h.frozen { h.dir.clone() } else { h.db.clone() }
+    let tests_dir = "$tests_base/k2-tests"
     // C/ObjC objects share `$db/k2-objects` with `blood build`: every `emit_native_objs` job is
-    // keyed by its `#b2-hdr2:` header set and authenticated by its `.o.rcpt`, so a header
+    // keyed by its `#b2-hdr5:` header set and authenticated by its `.o.rcpt`, so a header
     // edit recompiles and an unchanged package reuses its objects across runs.
     let scratch: Option<str> = .None
-    let dev_cache = if !h.frozen && !cold && h.db != "" {
-        "${h.db}/k2-objects"
+    let (dev_base, dev_leaf) = if !h.frozen && !cold && h.db != "" {
+        (h.db.clone(), "k2-objects")
     } else if h.dir != "" {
-        "${h.dir}/dev-c-objs"
+        (h.dir.clone(), "dev-c-objs")
     } else {
         let tmp = blood.drive_core.scratch_work_dir("k2-dev-c") ?? return .None
         scratch = .Some(tmp.clone())
-        "$tmp/dev-c-objs"
+        (tmp, "dev-c-objs")
     }
-    std.os.mkdir_all(tests_dir) ?? ()
-    std.os.mkdir_all(dev_cache) ?? ()
+    let dev_cache = "$dev_base/$dev_leaf"
+    let ok = provide { std.sys.SystemFs } {
+        (try check_store_subdir(tests_base, ["k2-tests"], .CreateMissing)).is_ok() &&
+            (try check_store_subdir(dev_base, [dev_leaf], .CreateMissing)).is_ok()
+    }
+    if !ok {
+        if scratch is .Some(tmp) { std.os.remove_all(tmp) ?? () }
+        return .None
+    }
     .Some((tests_dir, dev_cache, scratch))
 }
 
@@ -213,6 +230,7 @@ fn k2_fill_choice(mut c: K2Choice, t: blood.runner.SelectedTest) {
     if t.abi.kind is .SeedRing { widths, .. } { c.widths = widths.clone() }
     c.tape = t.abi.has_tape
     c.fibers = t.abi.uses_fibers
+    c.engine_bound = t.abi.engine_bound
 }
 
 /// Whether an LLVM test emit may drop the active `QuerySession` heap before invoking LLVM.
@@ -389,7 +407,8 @@ fn k2_build_cohort_in_session(
             } else { true }
         } else { false }
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Emit)
-        let assembled = try qv2_host_batch_image(mut cs, mut disk, h.identity, move batch, .Test, env.native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), "cohort:${env.key.pkg}")
+        let capture: NativeProofCapture = if env.cold { .Off } else { k2_verdicts_cohort_proof_capture(disk, h, env.native, native_route_for_backend(backend), eligible_ids.view_of(), eligible_tests.view_of(), env.picked_ids) }
+        let assembled = try qv2_host_batch_image(mut cs, mut disk, h.identity, move batch, .Test, env.native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), "cohort:${env.key.pkg}", capture)
         let emit_ns = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
         if emit_ns > 0 && k2_wants_slow_items(prof) {
             let a0 = std.perf.heap_allocs()
@@ -398,17 +417,26 @@ fn k2_build_cohort_in_session(
             blood.drive_core.RunProfile.exclude_observer_allocs(mut prof, a0, b0)
         }
         match move assembled {
-            .Ok(.Some(done)) => {
+            .Ok((.Some(done), link_obs)) => {
                 if !direct_valid || (done is .X64(x) && !(x.roots is .Tests(slots) && slots.len() == expected_slots)) {
+                    k2_verdicts_invalidate_direct_native(mut h.verdicts, backend, env.native, link_obs)
                     return K2PreparedCohort.singleton()
                 }
+                if link_obs is .Missing {
+                    k2_verdicts_invalidate_direct_native(mut h.verdicts, backend, env.native, .Missing)
+                }
+                k2_verdicts_record_observed_native_cohort(mut h.verdicts, env.native, eligible_ids.view_of(), move link_obs)
                 return K2PreparedCohort { artifact: .Image(done, env.native.to_owned()), cases: move direct_cases }
             }
-            .Ok(.None) => {
+            .Ok((.None, link_obs)) => {
+                k2_verdicts_invalidate_direct_native(mut h.verdicts, backend, env.native, link_obs)
                 if h.policy.strict || h.policy.jit { return K2PreparedCohort.singleton() }
                 direct_sources = .Some(sources)
             }
-            .Err(_) => return K2PreparedCohort.singleton(),
+            .Err(_) => {
+                k2_verdicts_invalidate_native_routes(mut h.verdicts, env.native, .Declined)
+                return K2PreparedCohort.singleton()
+            }
         }
     }
     if !k2_live(env.owner, env.pin) { return K2PreparedCohort.singleton() }
@@ -452,10 +480,23 @@ fn k2_build_cohort_in_session(
     let _ = blood.drive_core.advance_span(mut prof, mut phase, .Emit)
     // The LLVM build advances the phase itself (into `Link`), so the cohort's item reads its own clock.
     let emit_start: u64 = if k2_wants_slow_items(prof) { blood.drive_core.clock_now_ns() } else { 0u64 }
-    let built = if k2_test_objs_cache_dir(disk, h, env.cold) is .Some(objs_dir) {
-        try k2_emit_cached_test_binary(mut disk, move closed, rep, h, objs_dir, env.cold, env.native, sources, dir, bin, mut prof, mut phase)
+    let lock_bin = bin.clone()
+    defer { blood.drive_core.link_unlink_publish_lock(lock_bin) }
+    let built: K2CohortEmit = if k2_test_objs_cache_dir(disk, h, env.cold) is .Some(objs_dir) {
+        let capture: NativeProofCapture = if env.cold { .Off } else { k2_verdicts_cohort_proof_capture(disk, h, env.native, .LlvmTest, eligible_ids.view_of(), eligible_tests.view_of(), env.picked_ids) }
+        try {
+            K2CohortEmit.Built(k2_emit_cached_test_binary(mut disk, move closed, rep, h, objs_dir, env.cold, env.native, sources, dir, bin, mut prof, mut phase, capture)?)
+        } catch {
+            K2ReuseConflict { fault } => K2CohortEmit.ReuseConflict(fault)
+            blood.drive_core.Fault { .. } => K2CohortEmit.Failed
+        }
     } else {
-        try blood.runner.selected_test_binary(mut disk, move closed, rep, h.identity.emitter, env.native, sources, dir, bin, mut prof, mut phase)
+        try {
+            blood.runner.selected_test_binary(mut disk, move closed, rep, h.identity.emitter, env.native, sources, dir, bin, mut prof, mut phase)?
+            K2CohortEmit.Built(.Missing)
+        } catch {
+            blood.drive_core.Fault { .. } => K2CohortEmit.Failed
+        }
     }
     let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
     if k2_wants_slow_items(prof) {
@@ -465,7 +506,21 @@ fn k2_build_cohort_in_session(
         blood.drive_core.record_item(mut prof, .Emit, "cohort:${env.key.pkg}", emit_ns, "${eligible_tests.len()} tests llvm (incl. cc+link)")
         blood.drive_core.RunProfile.exclude_observer_allocs(mut prof, a0, b0)
     }
-    if built is .Err(_) { return K2PreparedCohort.singleton() }
+    let link_obs = match move built {
+        .Built(obs) => obs
+        .ReuseConflict(fault) => {
+            k2_verdicts_invalidate_native_routes(mut h.verdicts, env.native, .Declined)
+            return K2PreparedCohort { artifact: .ReuseConflict(blood.diag.render_fault(fault, .Compact)), cases }
+        }
+        .Failed => {
+            k2_verdicts_invalidate_native_routes(mut h.verdicts, env.native, .Declined)
+            return K2PreparedCohort.singleton()
+        }
+    }
+    if link_obs is .Missing {
+        k2_verdicts_invalidate_native_routes(mut h.verdicts, env.native, .Declined)
+    }
+    k2_verdicts_record_observed_native_cohort(mut h.verdicts, env.native, eligible_ids.view_of(), move link_obs)
     K2PreparedCohort { artifact: .Binary(bin), cases }
 }
 
@@ -539,6 +594,7 @@ fn k2_try_cohort_exec(
     match prepared.artifact {
         .Image(done, nat) => .Some(.Image(done.clone(), nat.clone(), member.validated))
         .Binary(bin) => .Some(.Binary(bin.clone(), member.validated))
+        .ReuseConflict(text) => fail HostRefusal { text: text.clone() }
         .Singleton => .None
     }
 }

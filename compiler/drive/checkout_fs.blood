@@ -3,14 +3,168 @@
 /// instead, and whole-file text reads that answer `None` or a message rather than failing.
 namespace blood.drive;
 
-/// The `lstat` kind at `path`, never what a link points at: a write's ancestor must be a real
-/// directory and a read's leaf a real file, so no edit follows a link out of the checkout.
+/// The `lstat` kind at `path`, never what a link points at. Collapses every `IoError` to `None`,
+/// so use it only for diagnostic pre-checks; callers that must fail closed on non-`NotFound`
+/// errors use [[k2_run_dir_state]] or [[open_store_subdir]].
 priv fn ws_kind_at(path: str) -> Option<std.sys.FileKind> needs { std.os.Libc } {
     try {
         provide { std.sys.SystemFs } { Option<std.sys.FileKind>.Some(std.sys.Fs.lstat(path)?.kind) }
     } catch {
         std.sys.IoError { .. } => Option<std.sys.FileKind>.None
     }
+}
+
+priv fn walk_store_children(
+    move cur: blood.host.StageDir,
+    rel: [str],
+    opts: blood.host.StageDir.OpenOptions,
+) -> blood.host.StageDir needs { std.sys.Fs } fails { blood.host.FsError } {
+    let dir = move cur
+    for seg in rel {
+        let next = try { dir.open_child(seg, opts)? } catch {
+            err => { blood.host.StageDir.close(move dir); fail err }
+        }
+        blood.host.StageDir.close(move dir)
+        dir = move next
+    }
+    move dir
+}
+
+/// Opens an already-accepted store root `base`. Uses `StageDir.open` directly on the real-dir fast
+/// path and delegates symlinked roots (such as `.blood/store -> store-main`, external `--db` links,
+/// or macOS `/tmp` above a missing root) to [[k2_resolve_store_dir_plan]]. Dangling symlinks fail
+/// with `.Symlink` without creating their target; missing tail segments are created no-follow.
+priv fn open_store_base(
+    base: str,
+    opts: blood.host.StageDir.OpenOptions,
+) -> blood.host.StageDir needs { std.sys.Fs } fails { blood.host.FsError } {
+    let clean = k2_strip_trailing_dot_segs(std.path.host_flavor(), base)
+    match move (try blood.host.StageDir.open(clean, opts)) {
+        .Ok(d) => return move d,
+        .Err(err) => if !(err.kind is .Symlink) { fail err },
+    }
+    let (canon_cur, missing, _) = try { k2_resolve_store_dir_plan(clean)? } catch {
+        blood.drive_core.IoFailed { path, code } => {
+            let kind: blood.host.FsError.Kind = if code == std.os.ENOENT || code == std.os.ELOOP {
+                .Symlink
+            } else if code == std.os.ENOTDIR {
+                .NotDirectory
+            } else {
+                .Io(std.sys.io_of(code, "").kind)
+            }
+            fail blood.host.FsError { kind, path }
+        }
+    }
+    if opts.create is .Existing && missing.len() > 0 {
+        fail blood.host.FsError { kind: .NotFound, path: clean }
+    }
+    let anchor = match move (try blood.host.StageDir.open(canon_cur, blood.host.StageDir.OpenOptions {})) {
+        .Ok(d) => d,
+        .Err(err) => {
+            if err.kind is .NotFound { fail blood.host.FsError { kind: .Symlink, path: clean } }
+            fail err
+        }
+    }
+    missing.reverse()
+    walk_store_children(move anchor, missing.view_of(), opts)?
+}
+
+/// Opens an accepted store root `base` (via [[open_store_base]]) and walks each segment in `rel`
+/// without following symlinks, returning a pinned `blood.host.StageDir` (`O_DIRECTORY | O_NOFOLLOW`
+/// `DirFd` on POSIX, `lstat`-checked `Virtual` on Windows, Wasm, and virtual `Fs` layers). With
+/// `.CreateMissing`, missing directories are created with `blood.host.STORE_DIR_MODE`.
+priv fn open_store_subdir(
+    base: str,
+    rel: [str],
+    create: blood.host.StageDir.Create,
+) -> blood.host.StageDir needs { std.sys.Fs } fails { blood.host.FsError } {
+    let opts = blood.host.StageDir.OpenOptions { create, mode: blood.host.STORE_DIR_MODE }
+    let root = open_store_base(base, opts)?
+    walk_store_children(move root, rel, opts)?
+}
+
+/// Opens `dir` (a store child path `<db>/<leaf>`) and any `extra` segments beneath it without
+/// following symlinks on `<leaf>` or `extra`, while allowing an accepted symlink at `<db>`.
+priv fn open_store_child_path(
+    dir: str,
+    extra: [str],
+    create: blood.host.StageDir.Create,
+) -> blood.host.StageDir needs { std.sys.Fs } fails { blood.host.FsError } {
+    let opts = blood.host.StageDir.OpenOptions { create, mode: blood.host.STORE_DIR_MODE }
+    let clean = k2_strip_trailing_dot_segs(std.path.host_flavor(), dir)
+    let .Some((parent, leaf)) = test_run_log_split_parent_leaf(clean) else {
+        let root = blood.host.StageDir.open(clean, opts)?
+        return walk_store_children(move root, extra, opts)?
+    }
+    let base = open_store_base(parent, opts)?
+    let child = try { base.open_child(leaf, opts)? } catch {
+        err => { blood.host.StageDir.close(move base); fail err }
+    }
+    blood.host.StageDir.close(move base)
+    walk_store_children(move child, extra, opts)?
+}
+
+priv fn store_dir_error_text(err: blood.host.FsError, fallback_path: str) -> str {
+    let where = if err.path != "" { err.path } else { fallback_path }
+    match err.kind {
+        .Symlink => "refusing symbolic link in store path '$where'",
+        .NotDirectory => "refusing non-directory in store path '$where'",
+        .Io(kind) => blood.drive_core.io_error_text(std.sys.io(kind, where), fallback_path),
+        .NotFound => blood.drive_core.io_error_text(std.sys.io(.NotFound, where), fallback_path),
+        .Exists => blood.drive_core.io_error_text(std.sys.io(.Exists, where), fallback_path),
+        _ => "cannot open store directory '$where'",
+    }
+}
+
+priv fn finish_store_dir_check(
+    move res: Result<blood.host.StageDir, blood.host.FsError>,
+    create: blood.host.StageDir.Create,
+    fallback_path: str,
+) fails { HostRefusal } {
+    match move res {
+        .Ok(d) => blood.host.StageDir.close(move d),
+        .Err(err) => {
+            if create is .Existing && err.kind is .NotFound { return }
+            fail HostRefusal { text: store_dir_error_text(err, fallback_path) }
+        }
+    }
+}
+
+/// Verifies (under `.Existing`, treating `.NotFound` as absent) or creates (under `.CreateMissing`)
+/// `base/rel...` through [[open_store_subdir]], propagating any refusal as `HostRefusal`.
+priv fn check_store_subdir(base: str, rel: [str], create: blood.host.StageDir.Create) needs { std.sys.Fs } fails { HostRefusal } {
+    finish_store_dir_check(try open_store_subdir(base, rel, create), create, base)?
+}
+
+priv fn store_rel_segments(base: str, path: str) -> Option<Vec<str>> {
+    let flavor = std.path.host_flavor()
+    let trimmed = std.path.trim_dir_in(flavor, base)
+    if trimmed.len() >= path.len() || !std.path.is_under_in(flavor, path, trimmed) { return .None }
+    // Slice the raw tail instead of calling `relative_in` so `..` is never lexically folded away.
+    let tail = path[trimmed.len()..path.len()].clone()
+    let raw: Vec<str> = if flavor is .Windows { blood.drive_core.path_split_seps(tail) } else { [s.clone() for s in tail.split("/")] }
+    let segs: Vec<str> = [s.clone() for s in raw if s != "" && s != "."]
+    if segs.len() == 0 { .None } else { .Some(segs) }
+}
+
+/// Verifies or creates `path` relative to accepted store root `base` with no-follow on every
+/// segment below `base` (falling back to [[open_store_child_path]] when `path` is outside `base`).
+priv fn check_store_path_under(base: str, path: str, create: blood.host.StageDir.Create) needs { std.sys.Fs } fails { HostRefusal } {
+    if store_rel_segments(base, path) is .Some(segs) {
+        return check_store_subdir(base, segs.view_of(), create)?
+    }
+    finish_store_dir_check(try open_store_child_path(path, [], create), create, path)?
+}
+
+/// Atomically writes `bytes` (up to `limit`) to `leaf` beneath `<db>/<child>/extra...` through a
+/// pinned [[open_store_child_path]] handle. Uses `StageDir.WriteOptions` defaults: omits `fsync`
+/// like [[std.sys.Fs.write_atomic]], and writes owner-only permissions masked by `umask` (tighter
+/// than `Fs.write_atomic`). Returns `false` when `bytes` exceeds `limit` or any step fails.
+priv fn write_store_child_file(dir: str, extra: [str], leaf: str, bytes: [u8], limit: u64) -> bool needs { std.sys.Fs } {
+    if bytes.len() > limit { return false }
+    let .Ok(stage) = move (try open_store_child_path(dir, extra, .CreateMissing)) else { return false }
+    defer blood.host.StageDir.close(move stage)
+    (try stage.write(leaf, bytes, blood.host.StageDir.WriteOptions {})).is_ok()
 }
 
 /// Outcome of verifying and reading an already-open descriptor as a single regular file.
@@ -158,10 +312,10 @@ priv const CHECKOUT_DEFAULT_MODE: u32 = 420u32
 /// Error returned by the checked checkout writer on platforms without POSIX openat/fstatat.
 priv const CHECKOUT_UNSUPPORTED_MSG: str = "checked checkout writer is not supported on this platform"
 
-/// A regular file snapshot captured by `CheckedCheckoutWriter.read_writable_at`. POSIX-only;
+/// A regular file snapshot captured by `checkout_read_at`. POSIX-only;
 /// callers on Windows/WASM use `k2_replace_regular_file` / `std.sys.Fs.write_os`.
-pub struct CheckedCheckoutFile {
-    pub text: str
+priv struct CheckedCheckoutFile {
+    priv text: str
     priv has_mode: bool
     priv create_mode: u32
     priv id: std.sys.FileId
@@ -212,11 +366,6 @@ priv fn checkout_file_matches_stat(f: CheckedCheckoutFile, st: std.sys.Stat) -> 
         && st.changed.ns == f.changed_ns
 }
 
-/// The POSIX `std.sys.FileId` of this snapshot.
-pub fn CheckedCheckoutFile.identity(f: CheckedCheckoutFile) -> std.sys.FileId {
-    f.id
-}
-
 /// Single-file outcome keeping the staged descriptor pinned until close (across `after_publish`,
 /// optional parent sync, and pre-close `RenameUncertain` reconciliation so its inode cannot be
 /// recycled; any check triggered after a delayed `close` error runs after `close(2)` releases
@@ -231,8 +380,8 @@ priv enum CheckoutReplacePinned {
 
 /// Stale-checked atomic file replacer. POSIX-only; callers on Windows/WASM use
 /// `k2_replace_regular_file` / `std.sys.Fs.write_os`.
-pub struct CheckedCheckoutWriter {
-    pub temp_prefix: str
+priv struct CheckedCheckoutWriter {
+    priv temp_prefix: str
 }
 
 @derive(Copy)
@@ -254,7 +403,7 @@ priv enum CheckoutOpenError {
     Io { why: str }
 }
 
-priv fn CheckoutOpenError.message(move err: CheckoutOpenError) -> str {
+priv fn checkout_open_error_message(move err: CheckoutOpenError) -> str {
     match move err {
         .NotFound => "file not found"
         .Symlink => "refused to write (is a symbolic link)"
@@ -346,6 +495,9 @@ priv fn checkout_open_dir(
     .Ok(move cur)
 }
 
+/// Opens the parent directory for `parts` under `root`, refusing any invalid segment before
+/// touching the filesystem. POSIX-only; callers on Windows/WASM use `k2_replace_regular_file` /
+/// `std.sys.Fs.write_os`.
 priv fn checkout_open_parent(
     root: str,
     parts: [str],
@@ -359,31 +511,8 @@ priv fn checkout_open_parent(
     checkout_open_dir(root, parts[0..last], bad)
 }
 
-/// Opens `parts` beneath trusted `root` without following symlinks on any child step (`root`
-/// itself is opened with `DirFd.open_dir` and may be a mount symlink). POSIX-only.
-pub fn CheckedCheckoutWriter.open_dir(
-    root: str,
-    parts: [str],
-) -> Result<std.os.DirFd, str> needs { std.os.Libc } {
-    match move checkout_open_dir(root, parts) {
-        .Ok(fd) => .Ok(move fd)
-        .Err(err) => .Err((move err).message())
-    }
-}
-
-/// Opens the parent directory for `parts` under `root`, refusing any invalid segment before
-/// touching the filesystem. POSIX-only; callers on Windows/WASM use `k2_replace_regular_file` /
-/// `std.sys.Fs.write_os`.
-pub fn CheckedCheckoutWriter.open_parent(
-    root: str,
-    parts: [str],
-) -> Result<std.os.DirFd, str> needs { std.os.Libc } {
-    match move checkout_open_parent(root, parts) {
-        .Ok(fd) => .Ok(move fd)
-        .Err(err) => .Err((move err).message())
-    }
-}
-
+/// Reads a regular file safely through `parent` (enforcing `access`) and snapshots its metadata.
+/// POSIX-only; callers on Windows/WASM use `k2_replace_regular_file` / `std.sys.Fs.write_os`.
 priv fn checkout_read_at(
     parent: std.os.DirFd,
     base: str,
@@ -445,19 +574,6 @@ priv fn checkout_read_at(
         std.Malformed { .. } => return .Err(.Invalid { why: "file is not valid UTF-8" })
     }
     .Ok(checkout_file_from_id(move text, st, id))
-}
-
-/// Reads a writable regular file safely through `parent` and snapshots its metadata.
-/// POSIX-only; callers on Windows/WASM use `k2_replace_regular_file` / `std.sys.Fs.write_os`.
-pub fn CheckedCheckoutWriter.read_writable_at(
-    parent: std.os.DirFd,
-    base: str,
-    max_bytes: Option<u64>,
-) -> Result<CheckedCheckoutFile, str> needs { std.os.Libc } {
-    match move checkout_read_at(parent, base, max_bytes, .Writable) {
-        .Ok(file) => .Ok(file)
-        .Err(err) => .Err((move err).message())
-    }
 }
 
 /// How `CheckoutStageHook.on_rename` directs `checkout_replace_staged`'s `renameat` call in tests.

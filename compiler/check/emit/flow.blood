@@ -51,6 +51,7 @@ pub fn CfgBuilder.resume_gap(mut b: CfgBuilder, gap: PendingGap) -> EmitCursor f
     b.unwinds = gap.saved_unwinds.clone()
     b.handlers = gap.saved_handlers.clone()
     b.template = gap.saved_template
+    b.unwind_cache.cursor = .Stale
     saved
 }
 /// Like `resume_gap`, moving `saved_unwinds` and `saved_handlers` out of `gap` when the caller
@@ -63,6 +64,7 @@ pub fn CfgBuilder.resume_gap_take(mut b: CfgBuilder, mut gap: PendingGap) -> Emi
     b.unwinds = std.mem.take(mut gap.saved_unwinds)
     b.handlers = std.mem.take(mut gap.saved_handlers)
     b.template = gap.saved_template
+    b.unwind_cache.cursor = .Stale
     saved
 }
 /// Ends a gap's fill with its value: `temp` becomes `dst_temp` (its defining op retargeted, or
@@ -78,10 +80,8 @@ pub fn CfgBuilder.close_gap(mut b: CfgBuilder, env: blood.Sigs, gap: PendingGap,
         b.end(blood.cfg.Term.Goto { to: gap.cont_bb })?
     }
     emit_checkpoint_will_overwrite(mut b)
-    b.at = saved.at
-    b.unwinds = saved.unwinds
-    b.handlers = saved.handlers
-    b.template = saved.template
+    emit_restore_cursor(mut b, move saved)
+    b.unwind_cache.cursor = .Stale
 }
 /// Retargets the op in the open block that defines `temp` to write `dst` instead, when nothing
 /// else names `temp` yet: false leaves it.
@@ -199,6 +199,7 @@ priv fn emit_unwind_as(mut b: CfgBuilder, depth: u64, exit: DeferExit, held: Vec
         return
     }
     let popped: Vec<UnwindItem> = Vec.with_capacity(n - depth)
+    defer { while popped.len() != 0 { b.unwinds.push(popped.pop() ?? break) } }
     while b.unwinds.len() > depth && !b.is_dead() {
         popped.push(b.unwinds.pop() ?? break)
         match popped[popped.len() - 1] {
@@ -208,7 +209,6 @@ priv fn emit_unwind_as(mut b: CfgBuilder, depth: u64, exit: DeferExit, held: Vec
             UnwindItem.Loop => ()
         }
     }
-    while popped.len() != 0 { b.unwinds.push(popped.pop() ?? break) }
 }
 /// A `return` from here: in a defer's action it leaves the action (each copy routes it where it
 /// runs), never falls through it.
@@ -288,7 +288,322 @@ priv fn emit_route_handlers(env: blood.Sigs, handlers: Vec<HandlerFrame>, want: 
     }
     Option.None
 }
+/// Key of a shared `DeferExit.Unwinding` `Term.Raise` (`Trace.PassOn`) landing pad. Because each
+/// `DeferId` is pushed once and `UnwindItem.Scope` entries are never mutated in place,
+/// `unwinds[0..=top_d]` and outer handlers (`unwind_depth <= top_d`) are fixed for `defer_id`.
+@derive(Eq, std.Hash, Copy)
+priv struct UnwindPadKey {
+    priv defer_id: DeferId
+    priv row: u64
+    priv ty: u64
+}
+
+@derive(Eq, Copy)
+priv enum DeferShare { Skip, Trivial, Share }
+
+/// Cumulative shareability of a defer and its enclosing defer chain; `best` is the innermost
+/// `.Share` defer at or below it before the first `.Skip`. `local_base` is `g.locals.rows.len()`
+/// recorded once in `begin_defer` (append-only, so outer locals have `index < local_base`).
+@derive(Eq, Copy)
+priv enum DeferChain { Unchecked { local_base: u64 }, Open { best: Option<DeferId> }, Blocked { best: Option<DeferId> } }
+
+/// Immutable `unwinds` slot and enclosing root-body defer (set in `end_cleanup`), plus lazy chain.
+@derive(Eq, Copy)
+priv struct DeferMeta { priv depth: u64 = 0, priv parent: Option<DeferId> = .None, priv chain: DeferChain }
+
+/// Cached innermost active root-body defer in `b.unwinds`; marked `Stale` only when `b.unwinds` is
+/// replaced wholesale (gap swap, cursor restore, or checkpoint restore), never on push/truncate.
+@derive(Eq, Copy)
+priv enum DeferCursor { Stale, At { top: Option<DeferId> } }
+
+/// Whether a routed failure carries a non-spliced `Catch.error` eligible for shared pads.
+@derive(Eq, Copy)
+priv enum RouteShare { Inline, CatchPad }
+
+/// Active and retired shared unwinding `Term.Raise` pads for one `CfgBuilder`, plus lazy
+/// per-body and per-defer join-safety state tracked independently of intervening lexical scopes.
+priv struct UnwindPadCache {
+    priv pads: Map<UnwindPadKey, blood.cfg.BlockId> = Map.new()
+    /// Every pad entry block ever created, including retired ones, so `reservation_exits` skips it.
+    priv pad_blocks: Set<u64> = Set.new()
+    priv defers: Vec<DeferMeta> = []
+    priv cursor: DeferCursor = .At { top: .None }
+    priv params_ok: Option<bool> = .None
+}
+
+/// Innermost `UnwindItem.Defer` in `b.unwinds` (amortized O(1) across scope pushes and truncates).
+priv fn top_active_defer(mut b: CfgBuilder) -> Option<DeferId> {
+    let top: Option<DeferId> = match b.unwind_cache.cursor {
+        .At { top: start } => {
+            let cur = start
+            while cur is .Some(id) {
+                let m = b.unwind_cache.defers[id.raw.to_u64()]
+                if m.depth < b.unwinds.len() && b.unwinds[m.depth] is UnwindItem.Defer { id: got } && got == id { break }
+                cur = m.parent
+            }
+            cur
+        }
+        .Stale => {
+            let n = b.unwinds.len()
+            for k in 0..n {
+                if b.unwinds[n - 1 - k] is UnwindItem.Defer { id } { break .Some(id) }
+            } else { .None }
+        }
+    }
+    b.unwind_cache.cursor = .At { top }
+    top
+}
+
+priv fn record_active_defer(mut b: CfgBuilder, id: DeferId) {
+    let parent = top_active_defer(mut b)
+    let di = id.raw.to_u64()
+    b.unwind_cache.defers[di].depth = b.unwinds.len()
+    b.unwind_cache.defers[di].parent = parent
+    b.unwind_cache.cursor = .At { top: .Some(id) }
+}
+
+priv fn defer_chain_best(b: CfgBuilder, at: Option<DeferId>) -> Option<DeferId> {
+    let cur = at
+    while cur is .Some(id) {
+        let m = b.unwind_cache.defers[id.raw.to_u64()]
+        match m.chain {
+            .Open { best } | .Blocked { best } => return best
+            .Unchecked => cur = m.parent
+        }
+    }
+    .None
+}
+
+priv fn unwind_ty_ok(env: Env, mut s: State, ty: blood.TyId, rule: CallTypeRule) -> bool {
+    // Fail closed (skip sharing) when type-rule inspection hits an unsupported construct.
+    try { call_type_ok(env, mut s, ty, rule, blood.Site.Whole)? } catch { blood.Unsupported => false }
+}
+
+/// Rejects generic bodies and any parameter that can carry a borrow, slice, callable, scope-ref
+/// origin (`ScopeFrame`, `CancelToken`, `Task`, `BorrowedFd`), unresolved `Infer`, or
+/// `@interior_mut`, so exit-time pairwise opaque-loan checks and callback-formal forwarding
+/// cannot lose precision or gain extra reload hops across a shared pad.
+priv fn unwind_params_shareable(env: Env, mut s: State) -> bool {
+    if env.own.generics.len() != 0 { return false }
+    let pc = s.b.g.header.param_count.to_u64()
+    if pc > s.b.g.locals.rows.len() { return false }
+    for i in 0..pc {
+        let ty = s.b.g.locals.rows[i].ty
+        if !unwind_ty_ok(env, mut s, ty, .NoReferences) || !unwind_ty_ok(env, mut s, ty, .NoInteriorMut) {
+            return false
+        }
+    }
+    true
+}
+
+/// The defer template and continuation block of the `defer_run` placeholder opening at `bb`.
+priv fn find_defer_expansion(b: CfgBuilder, bb: blood.cfg.BlockId) -> Option<(DeferId, blood.cfg.BlockId)> {
+    for di in 0..b.defers.len() {
+        for e in b.defers[di].expansions {
+            if e.entry_bb == bb { return .Some((DeferId { raw: di.to_u32() }, e.cont_bb)) }
+        }
+    }
+    .None
+}
+
+priv fn unwind_place_ok(env: Env, mut s: State, place: blood.cfg.PlaceId, local_base: u64, access: blood.cfg.Access) -> bool {
+    let (li, projected) = {
+        let pv = s.b.g.place_view(place)
+        let blood.cfg.Root.Local { local } = pv.root else { return true }
+        (blood.Ordinal.index(local), pv.steps.len() != 0)
+    }
+    if li >= local_base { return true }
+    // Projected outer-local accesses can take the last sibling of a `mixed_storage` slot or write
+    // into an `ST_MAYBE` slot across the join (LinearAtExit, SlotMismatch, UseUninit).
+    if projected || li >= s.b.g.locals.rows.len() { return false }
+    let ty = s.b.g.locals.rows[li].ty
+    unwind_ty_ok(env, mut s, ty, .NoReferences) && (!(access is .Fill) || unwind_ty_ok(env, mut s, ty, .Discardable))
+}
+
+/// Classifies `root` (and any nested defer templates it expands, such as `for_drain`) as safe to
+/// share across joined `Term.Raise` edges. Fails closed on open settle-later gaps, nonlocal exits,
+/// closures, indirect local calls, and outer-local projections or borrow-bearing types.
+priv fn classify_defer_share(env: Env, mut s: State, root: DeferId, local_base: u64) -> DeferShare {
+    let work: Vec<DeferId> = [root]
+    let places: Vec<(blood.cfg.PlaceId, blood.cfg.Access)> = []
+    let has_op = false
+    let wi: u64 = 0
+    while wi < work.len() {
+        let entry = s.b.defers[work[wi].raw.to_u64()].entry
+        wi += 1
+        for bb in s.b.reach_from(entry) {
+            let bi = blood.Ordinal.index(bb)
+            match s.b.blocks[bi].term {
+                blood.cfg.Term.Open => {
+                    if s.b.gaps.any({ g => g.0 == bb }) { return .Skip }
+                    let .Some((inner, _)) = find_defer_expansion(s.b, bb) else { return .Skip }
+                    if !work.contains(inner) { work.push(inner) }
+                }
+                blood.cfg.Term.Nonlocal => return .Skip
+                _ => ()
+            }
+            for oid in s.b.blocks[bi].ops {
+                let op = s.b.g.op_view(oid)
+                if op is blood.cfg.Op.Closure || op is blood.cfg.Op.Call { callee: blood.Callee.Local, .. } { return .Skip }
+                if !(op is blood.cfg.Op.ScopeEnd) { has_op = true }
+                for r in s.b.g.roles(op) {
+                    match r {
+                        .AsWritten { site } => places.push((s.b.uses[blood.Ordinal.index(site)].place, .Inspect))
+                        .Stated { touch } => match touch.operand {
+                            .Site { site } => places.push((s.b.uses[blood.Ordinal.index(site)].place, .Inspect))
+                            .Place { place } => places.push((place, touch.access))
+                            .Local { local } => if blood.Ordinal.index(local) < local_base { return .Skip }
+                            .Temp => ()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (place, access) in places {
+        if !unwind_place_ok(env, mut s, place, local_base, access) { return .Skip }
+    }
+    if has_op { .Share } else { .Trivial }
+}
+
+/// True when `expand_cfg` may splice `op` and feed a spliced `fail` (possibly lent) into its
+/// `Catch.error` before `blood.own` runs. `Callee.Slot` reuses `blood.splice_eligible`; `Callee.Op`
+/// only splices when an `Arg.Temp` holds an `Op.Closure` (`x_try_call`, `.Closure` or `.Fn`), so
+/// `.Closure | .Fn | .Infer` fails closed even before deferred trait evidence resolves.
+priv fn call_may_splice(env: Env, b: CfgBuilder, callee: blood.Callee, op: blood.cfg.OpId) -> bool {
+    match callee {
+        .Slot { slot } => {
+            let si = slot.to_u64()
+            if si >= env.sigs.slot.len() { return true }
+            let row = env.sigs.slot[si].to_u64()
+            row >= env.sigs.sig_count() || blood.splice_eligible(callee, env.sigs.sig_view(row), true, env.d.kind)
+        }
+        .Op => match b.g.op_view(op) {
+            .Call { args, .. } => args.any({ a =>
+                a is .Temp { temp } && b.g.types.nodes[blood.Ordinal.index(b.g.temp_ty(temp))] is .Closure | .Fn | .Infer
+            })
+            _ => true
+        }
+        .SelfRef | .Member | .Local => false
+    }
+}
+
+/// Decides whether `op`'s `Catch.error`s may join shared unwinding pads, lazily classifying each
+/// newly active root-body defer once (O(1) amortized; skips intervening lexical scopes and calls
+/// immediately inside an open handler such as `??`).
+priv fn sync_unwind_share(env: Env, mut s: State, callee: blood.Callee, op: blood.cfg.OpId) -> RouteShare {
+    if s.cur != 0 || s.b.nested || s.b.template is .Some || s.b.g.block_calls.len() != 0 { return .Inline }
+    if s.b.handlers.len() != 0 && s.b.handlers[s.b.handlers.len() - 1].open is .Some { return .Inline }
+    if s.b.unwind_cache.params_ok is .Some(false) || call_may_splice(env, s.b, callee, op) { return .Inline }
+    let .Some(top) = top_active_defer(mut s.b) else { return .Inline }
+    if s.b.unwind_cache.defers[top.raw.to_u64()].chain is .Unchecked {
+        let ok = s.b.unwind_cache.params_ok ?? {
+            let v = unwind_params_shareable(env, mut s)
+            s.b.unwind_cache.params_ok = .Some(v)
+            v
+        }
+        if !ok { return .Inline }
+        let todo: Vec<DeferId> = []
+        let cur: Option<DeferId> = .Some(top)
+        let prev = DeferChain.Open { best: .None }
+        while cur is .Some(id) {
+            let m = s.b.unwind_cache.defers[id.raw.to_u64()]
+            if !(m.chain is .Unchecked) { prev = m.chain; break }
+            todo.push(id)
+            cur = m.parent
+        }
+        while todo.len() != 0 {
+            let id = todo.pop() ?? break
+            let di = id.raw.to_u64()
+            prev = match prev {
+                .Blocked => prev
+                .Open { best } => {
+                    let .Unchecked { local_base } = s.b.unwind_cache.defers[di].chain else { continue }
+                    match classify_defer_share(env, mut s, id, local_base) {
+                        .Share => .Open { best: .Some(id) }
+                        .Trivial => .Open { best }
+                        .Skip => .Blocked { best }
+                    }
+                }
+                .Unchecked => .Blocked { best: .None }
+            }
+            s.b.unwind_cache.defers[di].chain = prev
+        }
+    }
+    if defer_chain_best(s.b, .Some(top)) is .Some { .CatchPad } else { .Inline }
+}
+
+priv fn is_unwind_pad(b: CfgBuilder, bb: blood.cfg.BlockId) -> bool {
+    b.unwind_cache.pad_blocks.len() != 0 && b.unwind_cache.pad_blocks.contains(blood.Ordinal.index(bb))
+}
+
+priv fn emit_raise_inline(mut b: CfgBuilder, row: u64, value: blood.cfg.TempId, trace: blood.cfg.Trace) fails { blood.Unsupported } {
+    emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
+    if !b.is_dead() { b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(row), value, trace })? }
+}
+
+priv fn jump_unwind_pad(mut b: CfgBuilder, entry: blood.cfg.BlockId, value: blood.cfg.TempId) fails { blood.Unsupported } {
+    let at = b.open()
+    b.blocks[blood.Ordinal.index(at)].edge_args.push(blood.cfg.EdgeArgs { edge: 0, args: [value] })
+    b.end(blood.cfg.Term.Goto { to: entry })?
+}
+
+/// Unwinds `b.unwinds` on `DeferExit.Unwinding` for a fresh, non-spliced `Catch.error` temp
+/// (`Trace.PassOn`) and ends in `Term.Raise`. Only `emit_fallible` with `RouteShare.CatchPad` (from
+/// `v_call` after `call_may_splice` rejects `expand_cfg`-spliceable calls) calls this, so every
+/// value filling a shared pad's `Root.Temp` join slot stays a non-lent `Catch.error`. Each edge
+/// unwinds inner `Scope`, `Region`, and unshared defers above `meta.depth`, then jumps via a
+/// `BlockParam` edge arg into a chained pad keyed by `(DeferId, row, ty)`.
+priv fn route_raise_unwind(mut b: CfgBuilder, row: u64, value: blood.cfg.TempId) fails { blood.Unsupported } {
+    if b.is_dead() { return }
+    let start: Option<DeferId> = if b.template is .None && !b.nested && b.defers.len() != 0
+        && b.g.block_calls.len() == 0 && b.unwind_cache.params_ok is .Some(true) {
+        let top = top_active_defer(mut b)
+        defer_chain_best(b, top)
+    } else { .None }
+    if start is .None {
+        emit_raise_inline(mut b, row, value, blood.cfg.Trace.PassOn)?
+        return
+    }
+    let ty = b.g.temp_ty(value)
+    let ty_key = blood.Ordinal.index(ty)
+    let popped: Vec<UnwindItem> = []
+    defer { while popped.len() != 0 { b.unwinds.push(popped.pop() ?? break) } }
+    loop (cur_val: blood.cfg.TempId = value, cur_id: Option<DeferId> = start) {
+        if b.is_dead() { break }
+        let .Some(id) = cur_id else {
+            emit_raise_inline(mut b, row, cur_val, blood.cfg.Trace.PassOn)?
+            break
+        }
+        let meta = b.unwind_cache.defers[id.raw.to_u64()]
+        emit_unwind_as(mut b, meta.depth + 1, DeferExit.Unwinding, [])?
+        if b.is_dead() { break }
+        let key = UnwindPadKey { defer_id: id, row, ty: ty_key }
+        if b.unwind_cache.pads.get_cloned(key) is .Some(entry) {
+            jump_unwind_pad(mut b, entry, cur_val)?
+            break
+        }
+        let entry = b.new_block()
+        let param = b.temp(ty)
+        b.blocks[blood.Ordinal.index(entry)].params.push(blood.cfg.BlockParam { temp: param })
+        let _ = b.unwind_cache.pads.insert(key, entry)
+        let _ = b.unwind_cache.pad_blocks.insert(blood.Ordinal.index(entry))
+        jump_unwind_pad(mut b, entry, cur_val)?
+        while b.unwinds.len() > meta.depth { popped.push(b.unwinds.pop() ?? break) }
+        b.enter(entry)?
+        b.defer_run(id, DeferExit.Unwinding, [])?
+        continue(param, defer_chain_best(b, meta.parent))
+    }
+}
+
 pub fn CfgBuilder.route(mut b: CfgBuilder, env: blood.Sigs, error: blood.SlotPath, value: blood.cfg.TempId, trace: blood.cfg.Trace) fails { blood.Unsupported } {
+    b.route_with(env, error, value, trace, .Inline)?
+}
+
+/// `CatchPad` is passed only for fresh, non-spliced `Catch.error` temps (`Trace.PassOn`) from
+/// `emit_fallible`; `fallible_forwarding`, handler arms, `open_landing`, `ErrorRoute.Forward`,
+/// explicit `fail`, and `pass_on_landing` stay `Inline`.
+priv fn CfgBuilder.route_with(mut b: CfgBuilder, env: blood.Sigs, error: blood.SlotPath, value: blood.cfg.TempId, trace: blood.cfg.Trace, share: RouteShare) fails { blood.Unsupported } {
     let want: Option<blood.Hash> = if b.handlers.len() != 0 && !error.forwarded { blood.def_at(env, error) } else { Option<blood.Hash>.None }
     if b.handlers.len() != 0 && b.open_landing(env, want, error, value, trace)? { return }
     let routed = match if b.handlers.len() != 0 { emit_route_handlers(env, b.handlers, want) } else { Option<blood.ErrorRoute>.None } {
@@ -312,12 +627,11 @@ pub fn CfgBuilder.route(mut b: CfgBuilder, env: blood.Sigs, error: blood.SlotPat
             }
         }
         blood.ErrorRoute.Raise { row } if b.template is Option.None => {
-            emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
-            if !b.is_dead() { b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(row.to_u64()), value, trace })? }
+            if share is .CatchPad { route_raise_unwind(mut b, row.to_u64(), value)? }
+            else { emit_raise_inline(mut b, row.to_u64(), value, trace)? }
         }
         blood.ErrorRoute.Forward if b.template is Option.None && !b.nested => {
-            emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
-            if !b.is_dead() { b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(b.g.header.fails.len() + 1), value, trace })? }
+            emit_raise_inline(mut b, b.g.header.fails.len() + 1, value, trace)?
         }
         _ => {
             let row: u64 = match b.template {
@@ -329,8 +643,8 @@ pub fn CfgBuilder.route(mut b: CfgBuilder, env: blood.Sigs, error: blood.SlotPat
                     return
                 }
             }
-            emit_unwind_as(mut b, 0, DeferExit.Unwinding, [])?
-            if !b.is_dead() { b.end(blood.cfg.Term.Raise { row: blood.Ordinal.of(row), value, trace })? }
+            if share is .CatchPad && b.template is .None && !b.nested { route_raise_unwind(mut b, row, value)? }
+            else { emit_raise_inline(mut b, row, value, trace)? }
         }
     }
 }
@@ -346,7 +660,7 @@ pub fn CfgBuilder.open_handler(mut b: CfgBuilder) -> HandlerFrame {
 }
 /// Whether an open handler (a `try` whose catches are matched after its body) is around the code
 /// being written.
-pub fn emit_in_open_handler(b: CfgBuilder) -> bool { for h in b.handlers { if h.open is Option.Some { break true } } else { false } }
+priv fn emit_in_open_handler(b: CfgBuilder) -> bool { for h in b.handlers { if h.open is Option.Some { break true } } else { false } }
 /// The landings of open handler `frame` so far.
 pub fn CfgBuilder.landings(b: CfgBuilder, frame: HandlerFrame) -> Vec<HandlerArm> fails { blood.Unsupported } {
     let Option.Some(id) = frame.open else { fail emit_malformed() }
@@ -385,27 +699,30 @@ priv fn CfgBuilder.open_landing(mut b: CfgBuilder, env: blood.Sigs, want: Option
 /// Sends landing `arm` of an open handler on from its block as it was routed there.
 pub fn CfgBuilder.pass_on_landing(mut b: CfgBuilder, env: blood.Sigs, arm: HandlerArm) fails { blood.Unsupported } {
     let saved = b.at
+    defer { b.at = saved }
     b.at = Option.None
     b.enter(arm.to)?
     let place = b.local(arm.local)?
     let value = b.read(place, blood.cfg.Use.Move)?
     b.route(env, arm.error, value, arm.trace)?
-    b.at = saved
 }
 /// `error`'s 1-based row in `fails`, added when it has none.
 /// The row of the body's own `fails` an error leaves by, added at the end when new.
 pub fn CfgBuilder.own_row(mut b: CfgBuilder, env: blood.Sigs, error: blood.SlotPath) -> u64 { b.epoch += 1; emit_row_of(env, mut b.g.header.fails, error) }
 priv fn emit_row_of(env: blood.Sigs, mut fails: Vec<blood.SlotPath>, error: blood.SlotPath) -> u64 {
-    for i in 0..fails.len() { if emit_same_row(env, fails[i], error) { return i + 1 } }
+    for i in 0..fails.len() { if infer_same_nominal(env, fails[i], error) { return i + 1 } }
     fails.push(error.clone())
     fails.len()
 }
 /// Each failure owns a fresh landing block. Call arguments have already run outside this handler edge.
 pub fn CfgBuilder.fallible(mut b: CfgBuilder, env: blood.Sigs, errors: Vec<blood.SlotPath>, types: Vec<blood.TyId>) fails { blood.Unsupported } {
+    emit_fallible(mut b, env, errors, types, .Inline)?
+}
+priv fn emit_fallible(mut b: CfgBuilder, env: blood.Sigs, errors: Vec<blood.SlotPath>, types: Vec<blood.TyId>, share: RouteShare) fails { blood.Unsupported } {
     let (landings, ok) = b.fallible_landings(errors, types)?
     for i in 0..landings.len() {
         b.enter(landings[i].0)?
-        b.route(env, errors[i], landings[i].1, blood.cfg.Trace.PassOn)?
+        b.route_with(env, errors[i], landings[i].1, blood.cfg.Trace.PassOn, share)?
     }
     b.enter(ok)?
 }
@@ -454,10 +771,7 @@ pub fn CfgBuilder.successors(b: CfgBuilder, i: u64) -> Vec<blood.cfg.BlockId> {
 pub fn CfgBuilder.open_cont(b: CfgBuilder, i: u64) -> Option<blood.cfg.BlockId> {
     let id: blood.cfg.BlockId = blood.Ordinal.of(i)
     for g in b.gaps { if g.0 == id { return .Some(g.1) } }
-    for tpl in b.defers {
-        for e in tpl.expansions { if e.entry_bb == id { return .Some(e.cont_bb) } }
-    }
-    .None
+    if find_defer_expansion(b, id) is .Some((_, cont)) { .Some(cont) } else { .None }
 }
 
 /// The successors of block `i` no terminator or continuation names: a block literal's stubs and
@@ -557,8 +871,14 @@ pub fn CfgBuilder.reservation_reaches(b: CfgBuilder, site: blood.cfg.UseId, targ
         if cursor == 0 || !seen[i - first] {
             if i >= first { seen[i - first] = true }
             // A defer run or a settle-later gap still Open goes on to its continuation: an edge
-            // escaping past it is still an escape.
-            for to in b.successors(i) {
+            // escaping past it is still an escape, except for the active block currently being
+            // filled (whose `open_cont` exits the enclosing gap rather than the reservation).
+            let next = if b.blocks[i].term is .Open && b.at is .Some(cur) && cur == at {
+                b.side_successors(i)
+            } else {
+                b.successors(i)
+            }
+            for to in next {
                 if blood.Ordinal.index(to) >= first_block { work.push(to) }
             }
         }
@@ -569,6 +889,9 @@ pub fn CfgBuilder.reservation_reaches(b: CfgBuilder, site: blood.cfg.UseId, targ
 priv fn CfgBuilder.reservation_exit_block(mut b: CfgBuilder, bi: u64, sites: Vec<blood.cfg.UseId>, first_block: u64, first_op: u64, outer_exits: Vec<blood.cfg.BlockId>, require_new_op: bool) fails { blood.Unsupported } {
     let blood.cfg.Term.Goto { to } = b.blocks[bi].term else { return }
     if blood.Ordinal.index(to) >= first_block && !outer_exits.contains(to) { return }
+    // Shared unwinding pads always leave via `Term.Raise`, so never append a reservation-exit
+    // `Op.Read` after an edge's `ScopeEnd`s or inside a chained pad after an inner `defer` ran.
+    if is_unwind_pad(b, to) { return }
     if require_new_op && !b.blocks[bi].ops.any(|op| blood.Ordinal.index(op) >= first_op) { return }
     let bb: blood.cfg.BlockId = blood.Ordinal.of(bi)
     for site in sites {

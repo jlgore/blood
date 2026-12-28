@@ -31,8 +31,33 @@ priv enum DirState {
     Damaged(blood_core.ContentDigest)
 }
 
-@derive(Copy)
 priv enum IndexState { Empty, Pending, Ready(Indexes), Damaged(blood_core.ContentDigest) }
+
+@derive(Copy, Eq)
+priv enum LeafState {
+    Empty
+    Pending
+    Ready { start: u64, count: u64 }
+    Damaged
+}
+
+/// Waiting slot for an absent leaf digest in `PinRoute.pending_leaves`.
+/// When two slots or trees share an absent digest, it degrades to `.Shared`
+/// and both stay `.Pending` (falling back to [[leaf_range]]).
+@derive(Copy, Eq)
+priv enum PendingLeaf {
+    One { slot: RouteSlot, index: u32 }
+    Shared
+}
+
+/// Packed byte bounds of one validated `(key, value)` cell inside a radix leaf.
+@derive(Copy)
+priv struct LeafSpan {
+    priv k_start: u32
+    priv k_end: u32
+    priv v_start: u32
+    priv v_end: u32
+}
 
 priv struct RootRoute {
     root: blood_core.ContentDigest = blood_core.ContentDigest.zero()
@@ -40,12 +65,18 @@ priv struct RootRoute {
     pending_mids: u64 = 0
     mids: Vec<DirState> = []
     leaves: Vec<blood_core.ContentDigest> = []
+    priv leaf_states: Vec<LeafState> = []
+    priv leaf_heads: Vec<u64> = []
+    priv leaf_spans: Vec<LeafSpan> = []
+    priv indexed_leaves: std.BTreeMap<blood_core.ContentDigest, LeafState> = std.BTreeMap.new()
 }
 
 priv struct PinRoute {
     admit_gen: u64 = 0
+    priv leaves_indexed: bool = false
     indexes_at: blood_core.ContentDigest = blood_core.ContentDigest.zero()
     indexes_state: IndexState = .Empty
+    priv pending_leaves: std.BTreeMap<blood_core.ContentDigest, PendingLeaf> = std.BTreeMap.new()
     definitions: RootRoute = RootRoute {}
     bindings: RootRoute = RootRoute {}
     assets: RootRoute = RootRoute {}
@@ -57,10 +88,16 @@ priv struct PinRoute {
 pub struct Forest {
     priv objects: Map<blood_core.ContentDigest, Vec<u8>>
     priv pending: Vec<blood_core.ContentDigest>
+    /// Digests resident in `objects` only from lazy indexed `$dir/backing` reads (always a subset
+    /// of `objects`; only `stage_at` promotes an entry to local, as `admit` skips resident ones).
+    priv backing_admitted: Set<blood_core.ContentDigest> = Set.new()
+    /// Strictly increasing `pending` indices promoted from `backing_admitted`, restored in place
+    /// on `rewind` so aborted prepares keep monotonic residency unless backing was cleared.
+    priv promoted: Vec<u64> = []
     priv table: Vec<u8> = []
     priv table_at: Option<(u64, blood_core.SnapshotId)> = .None
     priv std_prefix: Option<StdIndex> = .None
-    priv std_raw: Vec<u8> = []
+    priv std_raw: StdPack = .Lazy
     priv backing: Vec<u8>
     priv ranges: Map<blood_core.ContentDigest, (u64, u64)>
     priv resident_gen: u64 = 0
@@ -73,14 +110,24 @@ pub fn Forest.mark(f: Forest) -> u64 { f.pending.len() }
 
 pub fn Forest.staged(f: Forest) -> [blood_core.ContentDigest] from { f } { f.pending.view_of() }
 
-pub fn Forest.saved(mut f: Forest) { f.pending.clear() }
+pub fn Forest.saved(mut f: Forest) {
+    f.pending.clear()
+    f.promoted.clear()
+}
 
 pub fn Forest.resident(f: Forest) -> u64 { f.objects.len() }
 
 pub fn Forest.rewind(mut f: Forest, mark: u64) {
     if f.pending.len() <= mark { return }
     while f.pending.len() > mark {
-        if (try f.pending.pop()).ok() is .Some(h) { let _ = f.objects.remove(h) }
+        let idx = f.pending.len() - 1
+        let h = f.pending.pop() ?? break
+        if f.promoted.len() != 0 && f.promoted[f.promoted.len() - 1] == idx {
+            let _ = f.promoted.pop() ?? break
+            let _ = f.backing_admitted.insert(h)
+        } else {
+            let _ = f.objects.remove(h)
+        }
     }
     f.route = PinRoute {}
     f.resident_gen += 1
@@ -92,7 +139,18 @@ pub fn Forest.bytes(f: Forest, h: blood_core.ContentDigest) -> [u8] from { f } f
     if f.objects.get_view(h) is .Some(bytes) { return bytes.view_of() }
     if f.ranges.get_cloned(h) is .Some((lo, hi)) { return f.backing.view_of()[lo..hi] }
     if f.std_prefix is .Some(g) {
-        if g.range(f.std_raw.view_of(), h)? is .Some((lo, hi)) { return f.std_raw.view_of()[lo..hi] }
+        match f.std_raw {
+            .Resident(raw) => {
+                if std_index_range(g, raw.view_of(), h)? is .Some((lo, hi)) {
+                    return raw.view_of()[lo..hi]
+                }
+            }
+            .Lazy => {
+                // Check the slot so a damaged slot still fails closed (`damaged: true`)
+                // instead of reporting a satisfiable miss; a valid unloaded slot demands `h`.
+                let _ = std_index_slot(g, g.stamp.len, h)?
+            }
+        }
     }
     fail Demand { address: h }
 }
@@ -105,6 +163,9 @@ pub fn Forest.admit(mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<
 /// Package-private [[Forest.admit]] helper for bytes whose digest a caller already verified equals `h`.
 priv fn forest_admit_verified(mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>) {
     if !f.has(h) {
+        if f.route.pending_leaves.len() != 0 {
+            forest_index_pending_leaf(mut f.route, h, bytes.view_of())
+        }
         f.objects.insert(h, move bytes)
         f.resident_gen += 1
     }
@@ -116,14 +177,21 @@ pub fn Forest.stage(mut f: Forest, move bytes: Vec<u8>) -> blood_core.ContentDig
 
 /// [[Forest.stage]] for bytes whose address a worker already hashed: `h` is
 /// `blob_id(bytes)`, so dedup and staging order stay exactly the serial ones.
-/// Deduplicate only against local `objects` (not attached backing or
-/// `std_prefix`) so a newly staged object matching an unreferenced backing
-/// page stays in `pending` until publication even if backing is later repacked.
+/// Deduplicate only against local `objects` (not attached backing,
+/// `std_prefix`, or lazily loaded `backing_admitted` pages) so a newly staged
+/// object matching an unreferenced backing page is promoted into `pending`
+/// until publication and survives backing eviction or repacking.
 pub fn Forest.stage_at(
     mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>,
 ) -> blood_core.ContentDigest {
     let before = f.objects.len()
-    if f.objects.ensure(h, move bytes) == before {
+    if f.route.pending_leaves.len() != 0 {
+        forest_index_pending_leaf(mut f.route, h, bytes.view_of())
+    }
+    let inserted = f.objects.ensure(h, move bytes) == before
+    let promoted = !inserted && f.backing_admitted.len() != 0 && f.backing_admitted.remove(h)
+    if inserted || promoted {
+        if promoted { f.promoted.push(f.pending.len()) }
         f.pending.push(h)
         f.resident_gen += 1
     }
@@ -155,7 +223,7 @@ priv fn Forest.seal<T: bind.Pack>(mut f: Forest, rows: Vec<T>) -> blood_core.Con
 
 priv fn route(key: [u8]) -> u64 { blood_core.digest("k2.key.v1", key).a & 4095 }
 
-pub fn change(move key: Vec<u8>, move value: Option<Vec<u8>>) -> Change {
+priv fn change(move key: Vec<u8>, move value: Option<Vec<u8>>) -> Change {
     let r = route(key)
     Change { key, value, route: r }
 }
@@ -419,14 +487,39 @@ pub fn Forest.diff(f: Forest, a: blood_core.ContentDigest, b: blood_core.Content
 
 pub fn Forest.mounted(f: Forest) -> bool { f.std_prefix is .Some(_) || f.backing.len() != 0 }
 
+/// Whether a genesis prefix is mounted with frames read on demand (`StdPack.Lazy`).
+priv fn has_lazy_std_prefix(f: Forest) -> bool {
+    f.std_prefix is .Some(_) && f.std_raw is .Lazy
+}
+
+/// Drop a lazy `std_prefix` once publication has pinned or compacted its contents into the
+/// workspace store, keeping already-verified `backing_admitted` entries tracked in `objects`.
+priv fn drop_lazy_std_prefix(mut f: Forest) -> Option<StdIndex> {
+    if !has_lazy_std_prefix(f) { return .None }
+    let taken = std.mem.replace<Option<StdIndex>>(mut f.std_prefix, .None)
+    f.route = PinRoute {}
+    f.resident_gen += 1
+    move taken
+}
+
+/// Whether `h` is resident or listed by a mounted `std_prefix` (including damaged slots).
+priv fn forest_known_in_base(f: Forest, h: blood_core.ContentDigest) -> bool {
+    if f.objects.contains(h) || f.ranges.contains(h) { return true }
+    let .Some(g) = f.std_prefix else { return false }
+    match f.std_raw {
+        .Lazy => !((try std_index_slot(g, g.stamp.len, h)) is .Ok(.None))
+        .Resident(raw) => !((try std_index_range(g, raw.view_of(), h)) is .Ok(.None))
+    }
+}
+
 pub fn Forest.has(f: Forest, h: blood_core.ContentDigest) -> bool {
     if f.objects.contains(h) || f.ranges.contains(h) { return true }
     let .Some(g) = f.std_prefix else { return false }
     // A damaged slot counts as held: the read that follows fails closed
     // instead of a miss sending the caller to admit the page elsewhere.
-    match (try g.range(f.std_raw.view_of(), h)) {
-        .Ok(hit) => hit is .Some(_)
-        .Err(_) => true
+    match f.std_raw {
+        .Lazy => (try std_index_slot(g, g.stamp.len, h)).is_err()
+        .Resident(raw) => !((try std_index_range(g, raw.view_of(), h)) is .Ok(.None))
     }
 }
 

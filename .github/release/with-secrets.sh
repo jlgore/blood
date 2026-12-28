@@ -8,6 +8,7 @@
 # nothing goes to $GITHUB_ENV: no other step of the job sees a secret or the
 # credentials, and <command> sees only its secrets.
 . "$(dirname "$0")/lib.sh"
+set +x
 
 for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
   [ -n "${!name:-}" ] || die "$name is not set; pass the configure-aws-credentials outputs to this step."
@@ -20,7 +21,7 @@ while [ $# -gt 0 ] && [ "$1" != -- ]; do
   [ -n "$value" ] && [ "$value" != None ] || die "$id is empty."
   # Every line, so a PEM never shows in a log, whatever prints it.
   while IFS= read -r line; do
-    [ -z "$line" ] || echo "::add-mask::$line"
+    [ -z "$line" ] || printf '::add-mask::%s\n' "$line"
   done <<< "$value"
   export "$name=$value"
   shift

@@ -9,6 +9,20 @@
 /// Writes live in `map/writes.blood`; table maintenance, `Eq`/`Show` and `std.Set` in `map/table.blood`.
 namespace std;
 
+/// Type-erased SwissTable index backing [[std.Map]], passed as one pointer to monomorphic and
+/// key-only helpers so they share one body without spilling four fields across the stack.
+priv struct MapIndex {
+    ctrl: buf<u64>,
+    idx: buf<u32>,
+    /// The low 32 bits of each entry's `swar_mix`ed hash, in entry order beside `idx`, so
+    /// `reindex` buckets from here instead of calling `Hash.hash` on every key again. A map never
+    /// hands out a mutable key view, so an entry's hash cannot go stale; a future `keys_mut` has to
+    /// refresh this row. `MapSlot.slot` and `idx` are `u32`, capping tables at 2^32 slots
+    /// (`MAP_MAX_LOAD` entries, 2^29 ctrl words), well within these 32 bits.
+    hash_lo: buf<u32>,
+    growth_left: u64,
+}
+
 /// Iteration follows insertion order until [[std.Map.remove]] moves the last entry into the
 /// hole. Use [[std.Map.shift_remove]] to preserve order on removal.
 ///
@@ -20,15 +34,7 @@ namespace std;
 pub struct std.Map<K, V> {
     priv keys: buf<K>,
     priv values: buf<V>,
-    priv ctrl: buf<u64>,
-    priv idx: buf<u32>,
-    /// The low 32 bits of each entry's `swar_mix`ed hash, in entry order beside `idx`, so
-    /// `reindex` buckets from here instead of calling `Hash.hash` on every key again. A map never
-    /// hands out a mutable key view, so an entry's hash cannot go stale; a future `keys_mut` has to
-    /// refresh this row. `MapSlot.slot` and `idx` are `u32`, capping tables at 2^32 slots
-    /// (`MAP_MAX_LOAD` entries, 2^29 ctrl words), well within these 32 bits.
-    priv hash_lo: buf<u32>,
-    priv growth_left: u64,
+    priv table: MapIndex,
 }
 
 /// Result of one SwissTable probe: either a live `(slot, index)` or a vacant `(slot, tag)` ready
@@ -44,7 +50,8 @@ priv enum MapSlot {
 
 /// Steele & Vigna (2021) spectral-optimal 64-bit LCG multiplier; rotating the high 32 bits down
 /// gives Knuth multiplicative low-discrepancy bucketing in one `rorx` (vs `shr`+`xor`), feeds
-/// bits 57..63 to [[swar_h2]], and preserves a 64-bit mask width for clean `lea`/`and` codegen.
+/// the product's bits 57..63 into bits 25..31 for [[swar_h2]], and preserves a 64-bit mask width
+/// for clean `lea`/`and` codegen.
 priv const SWAR_MIX_MULT: u64 = 0xd134_2543_de82_ef95;
 /// The entry index [[seek]] reports for a key the map does not hold.
 priv const NO_ENTRY: u64 = 0xffff_ffff_ffff_ffff;
@@ -70,9 +77,6 @@ priv fn map_max_load(slots: u64) -> u64 {
     if slots >= MAP_LARGE_SLOTS { slots - (slots >> 3) } else { slots - (slots >> 2) }
 }
 
-priv fn u8x16_splat(x: u8) -> simd<u8, 16> = @intrinsic("simd_splat");
-priv fn b8x16_movemask(m: simd<bool, 16>) -> u32 = @intrinsic("simd_movemask");
-
 @inline(always)
 @overflow(wrap)
 priv fn swar_mix(h: u64) -> u64 {
@@ -95,7 +99,7 @@ priv fn swar_h2(mixed: u64) -> u64 {
 @overflow(wrap)
 priv fn ctrl_load16(ctrl: buf<u64>, g2_in: u64) -> simd<u8, 16> {
     let nw: u64 = ctrl.len()
-    if nw < 2 { return u8x16_splat(0x80u8) }
+    if nw < 2 { return std.simd.u8x16.splat(0x80) }
     let g2: u64 = g2_in & (nw - 2)
     let w0: u64 = ctrl.get(g2)
     let w1: u64 = ctrl.get(g2 + 1)
@@ -109,45 +113,60 @@ priv fn ctrl_load16(ctrl: buf<u64>, g2_in: u64) -> simd<u8, 16> {
 @inline(always)
 @overflow(wrap)
 priv fn ctrl_match16(v: simd<u8, 16>, h2: u8) -> u32 {
-    b8x16_movemask(v == u8x16_splat(h2))
+    (v == std.simd.u8x16.splat(h2)).bitmask()
 }
 
 /// 16-bit bitmask of true `EMPTY` (`0x80`) lanes, excluding `DELETED` (`0xFE`) tombstones.
 @inline(always)
 @overflow(wrap)
 priv fn ctrl_empty16(v: simd<u8, 16>) -> u32 {
-    b8x16_movemask(v == u8x16_splat(0x80u8))
+    (v == std.simd.u8x16.splat(0x80)).bitmask()
 }
 
 /// 16-bit bitmask of `DELETED` (`0xFE`) tombstone lanes (called only when a group has no `0x80` lane).
 @inline(always)
 @overflow(wrap)
 priv fn ctrl_deleted16(v: simd<u8, 16>) -> u32 {
-    b8x16_movemask(v == u8x16_splat(0xFEu8))
+    (v == std.simd.u8x16.splat(0xfe)).bitmask()
 }
 
 /// 16-bit bitmask of occupied lanes (`0x00..0x7F`, high bit clear).
 @inline(always)
 @overflow(wrap)
 priv fn ctrl_occ16(v: simd<u8, 16>) -> u32 {
-    b8x16_movemask(v < u8x16_splat(0x80u8))
+    (v < std.simd.u8x16.splat(0x80)).bitmask()
+}
+
+/// Reserves [[FIRST_RESERVE]] slots in an empty entry row and appends its first element.
+@cold
+@overflow(wrap)
+priv fn map_init_first_row<T>(mut row: buf<T>, move x: T) {
+    grow(mut row, 0, FIRST_RESERVE)
+    row.truncate(0)
+    row.push(move x)
+}
+
+/// Allocates the initial 16-slot `ctrl`, `idx`, and `hash_lo` rows for a map's first entry.
+@cold
+@overflow(wrap)
+priv fn map_init_first_index(mut t: MapIndex, mixed: u64) {
+    grow(mut t.hash_lo, 0, FIRST_RESERVE)
+    t.hash_lo.truncate(0)
+    t.hash_lo.push(mixed.to_u32())
+    let ctrl: buf<u64> = std.buf.filled<u64>(2, SWAR_HI)
+    ctrl.set(0, FIRST_CTRL_EMPTY | swar_h2(mixed))
+    t.ctrl = ctrl
+    t.idx = std.buf.filled<u32>(16, 0u32)
+    t.growth_left = 11
 }
 
 /// Initializes an empty map's 16-slot control table and entry rows with its first entry.
 @cold
 @overflow(wrap)
 priv fn map_init_first<K, V>(mut m: std.Map<K, V>, move k: K, move v: V, mixed: u64) {
-    grow(mut m.keys, 0, FIRST_RESERVE); m.keys.truncate(0)
-    grow(mut m.values, 0, FIRST_RESERVE); m.values.truncate(0)
-    grow(mut m.hash_lo, 0, FIRST_RESERVE); m.hash_lo.truncate(0)
-    m.keys.push(move k)
-    m.values.push(move v)
-    m.hash_lo.push(mixed.to_u32())
-    let ctrl: buf<u64> = std.buf.filled<u64>(2, SWAR_HI)
-    ctrl.set(0, FIRST_CTRL_EMPTY | swar_h2(mixed))
-    m.ctrl = ctrl
-    m.idx = std.buf.filled<u32>(16, 0u32)
-    m.growth_left = 11
+    map_init_first_row<K>(mut m.keys, move k)
+    map_init_first_row<V>(mut m.values, move v)
+    map_init_first_index(mut m.table, mixed)
 }
 
 /// Whether placing a new entry should rebuild the index: either `growth_left` is exhausted, or the
@@ -165,15 +184,31 @@ priv fn map_need_reindex_on_tomb(nw: u64, gl: u64, n: u64, has_tomb: bool, step2
     consumed > n && (consumed - n) >= nw
 }
 
-/// Wipes control words in place (zero allocations) when a map becomes empty after consuming at
-/// least `slots / 4` slots into tombstones (<= 0.5 word stores amortized per insert).
+/// Resets every control byte to empty (`0x80`) and returns the fresh `growth_left` for `ctrl`.
 @inline
 @overflow(wrap)
-priv fn map_maybe_clear_graveyard<K, V>(mut m: std.Map<K, V>) {
-    if m.keys.len() == 0 && (m.growth_left & TOMB_BIT) != 0 {
-        let nw: u64 = m.ctrl.len()
-        if map_max_load(nw << 3) - (m.growth_left & GROWTH_MASK) >= (nw << 1) {
-            m.clear()
+priv fn map_reset_control(mut ctrl: buf<u64>) -> u64 {
+    let nw = ctrl.len()
+    if nw >= 2 {
+        let cw: [u64] = std.buf.slice_mut<u64>(mut ctrl, 0, nw)
+        for item in mut cw { item = SWAR_HI }
+        map_max_load(nw << 3)
+    } else {
+        0
+    }
+}
+
+/// Wipes control words in place (zero allocations) when a map becomes empty after consuming at
+/// least `slots / 4` slots into tombstones (<= 0.5 word stores amortized per insert). Callers
+/// must already have popped `keys` and `hash_lo`; leaves `values` untouched so callers can pop the
+/// removed final value afterward.
+@inline
+@overflow(wrap)
+priv fn map_maybe_clear_graveyard(mut t: MapIndex, keys_len: u64) {
+    if keys_len == 0 && (t.growth_left & TOMB_BIT) != 0 {
+        let nw: u64 = t.ctrl.len()
+        if map_max_load(nw << 3) - (t.growth_left & GROWTH_MASK) >= (nw << 1) {
+            t.growth_left = map_reset_control(mut t.ctrl)
         }
     }
 }
@@ -183,15 +218,19 @@ pub fn std.Map.new<K, V>() -> std.Map<K, V> {
     std.Map<K, V> {
         keys: std.buf.new<K>(),
         values: std.buf.new<V>(),
-        ctrl: std.buf.new<u64>(),
-        idx: std.buf.new<u32>(),
-        hash_lo: std.buf.new<u32>(),
-        growth_left: 0,
+        table: MapIndex {
+            ctrl: std.buf.new<u64>(),
+            idx: std.buf.new<u32>(),
+            hash_lo: std.buf.new<u32>(),
+            growth_left: 0,
+        },
     }
 }
 
-/// A map with room for `n` entries in one allocation: the table sized for `n` at 75% max
-/// load and `keys`/`values`/`hash_lo` reserved, so `n` inserts rebuild no table and grow no row.
+/// A map with room for `n` entries up front (when `n > 0`, at most one allocation per backing
+/// buffer: `ctrl`, `idx`, `keys`, `values`, and `hash_lo`): the table is sized for `n` at 75% max
+/// load (87.5% from 262,144 slots up) and the entry rows are reserved, so `n` inserts rebuild no
+/// table and grow no row.
 /// It needs no `K: std.Eq + std.Hash` because it looks nothing up:
 /// `std.Map.with_capacity<str, u64>(64)`.
 pub fn std.Map.with_capacity<K, V>(n: u64) -> std.Map<K, V> {
@@ -202,13 +241,14 @@ pub fn std.Map.with_capacity<K, V>(n: u64) -> std.Map<K, V> {
 
 /// The slots the table holds, so a caller can tell a pre-sized map from a grown one.
 pub fn std.Map.capacity<K, V>(m: std.Map<K, V>) -> u64 {
-    m.ctrl.len() << 3
+    m.table.ctrl.len() << 3
 }
 
-/// Makes room for `additional` more entries in one allocation: the table is rebuilt once at the
-/// capacity those entries need, `keys` and `hash_lo` reserve `additional` slots, and `values`
-/// reserves `additional + 1` slots (leaving one scratch slot for `replace` without over-allocating
-/// to the full slot count), so the inserts that follow neither rebuild the table nor grow a row.
+/// Makes room for `additional` more entries with at most one allocation per backing buffer: the
+/// table is rebuilt once at the capacity those entries need, `keys` and `hash_lo` reserve
+/// `additional` slots, and `values` reserves `additional + 1` slots (leaving one scratch slot for
+/// `replace` without over-allocating to the full slot count), so the inserts that follow neither
+/// rebuild the table nor grow a row.
 /// A table that already has the slots, `additional` empty ones, and tombstones below the
 /// early-rebuild threshold ([[map_need_reindex_on_tomb]]) keeps its index; anything else is rebuilt
 /// at `max(cur_cap, need_cap)` so tombstones are reclaimed without shrinking. `n + additional`
@@ -217,22 +257,29 @@ pub fn std.Map.capacity<K, V>(m: std.Map<K, V>) -> u64 {
 @overflow(wrap)
 pub fn std.Map.reserve<K, V>(mut m: std.Map<K, V>, additional: u64) {
     if additional == 0 { return }
-    let n: u64 = m.keys.len()
+    let extra: u64 = map_reserve_index(mut m.table, m.keys.len(), additional)
+    m.keys.reserve(additional)
+    m.values.reserve(extra)
+}
+
+/// Ensures the slot index can hold `n + additional` entries, reserves `hash_lo`, and returns the
+/// `values` reservation (`additional + 1`, saturating). Traps in [[capacity_for]] before allocating.
+@inline(always)
+@overflow(wrap)
+priv fn map_reserve_index(mut t: MapIndex, n: u64, additional: u64) -> u64 {
     let want: u64 = if n > std.u64.wrapping_sub(std.u64.MAX, additional) { std.u64.MAX } else { std.u64.wrapping_add(n, additional) }
-    let nw: u64 = m.ctrl.len()
+    let nw: u64 = t.ctrl.len()
     let cur_cap: u64 = nw << 3u64
     let need_cap: u64 = capacity_for(want)
     let target_cap: u64 = if cur_cap > need_cap { cur_cap } else { need_cap }
-    let gl: u64 = m.growth_left
+    let gl: u64 = t.growth_left
     let need_reindex: bool = cur_cap < need_cap || (gl & GROWTH_MASK) < additional
     // cur_cap >= need_cap >= 16 implies nw >= 2; nw - 2 is the deepest probe step2 possible.
     if need_reindex || map_need_reindex_on_tomb(nw, gl, n, (gl & TOMB_BIT) != 0, nw - 2) {
-        reindex_index(mut m.ctrl, mut m.idx, mut m.growth_left, m.hash_lo, target_cap)
+        reindex_index(mut t, target_cap, map_max_load(target_cap))
     }
-    let extra: u64 = if additional == std.u64.MAX { additional } else { additional + 1 }
-    m.keys.reserve(additional)
-    m.values.reserve(extra)
-    m.hash_lo.reserve(additional)
+    t.hash_lo.reserve(additional)
+    if additional == std.u64.MAX { additional } else { additional + 1 }
 }
 
 /// The empty map, so `@derive(std.Default)` takes a `Map` field without asking for `K: std.Eq +
@@ -256,18 +303,11 @@ pub fn std.Map.is_empty<K, V>(m: std.Map<K, V>) -> bool {
 /// cleared and refilled across rounds allocates once.
 @overflow(wrap)
 pub fn std.Map.clear<K, V>(mut m: std.Map<K, V>) {
-    if m.keys.len() == 0 && (m.growth_left & TOMB_BIT) == 0 { return }
+    if m.keys.len() == 0 && (m.table.growth_left & TOMB_BIT) == 0 { return }
     m.keys.truncate(0)
     m.values.truncate(0)
-    m.hash_lo.truncate(0)
-    let nw: u64 = m.ctrl.len()
-    if nw >= 2 {
-        let cw: [u64] = std.buf.slice_mut<u64>(mut m.ctrl, 0, nw)
-        for item in mut cw { item = SWAR_HI }
-        m.growth_left = map_max_load(nw << 3)
-    } else {
-        m.growth_left = 0
-    }
+    m.table.hash_lo.truncate(0)
+    m.table.growth_left = map_reset_control(mut m.table.ctrl)
 }
 
 /// The keys in insertion order as a borrowed slice: no copy and no allocation, for a reader that
@@ -300,10 +340,10 @@ priv impl<K: std.Eq> MapKeyMatch<K> for EqKeyMatch<K> {
 /// cached. `h2` is in `0x00..0x7F` while `EMPTY` (`0x80`) and `DELETED` (`0xFE`) have bit 7 set,
 /// so [[ctrl_match16]] flags only occupied slots and [[ctrl_empty16]] stops on the first group
 /// holding a true `0x80` lane.
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn map_probe_with<K, V, M: MapKeyMatch<K>>(m: std.Map<K, V>, k: K, mixed: u64, matcher: M) -> MapSlot {
-    let nw: u64 = m.ctrl.len()
+priv fn map_probe_with<K, M: MapKeyMatch<K>>(t: MapIndex, keys: buf<K>, k: K, mixed: u64, matcher: M) -> MapSlot {
+    let nw: u64 = t.ctrl.len()
     if nw < 2 {
         return MapSlot.Vacant { slot: 0u32, tag: mixed.to_u32(), group: 0u64, rehash: true }
     }
@@ -312,13 +352,13 @@ priv fn map_probe_with<K, V, M: MapKeyMatch<K>>(m: std.Map<K, V>, k: K, mixed: u
     let mixed_lo: u32 = mixed.to_u32()
     loop (g2: u64 = mixed & nmask, step2: u64 = 0, tomb: u64 = NO_ENTRY) {
         let base: u64 = g2 << 3
-        let v: simd<u8, 16> = ctrl_load16(m.ctrl, g2)
+        let v: simd<u8, 16> = ctrl_load16(t.ctrl, g2)
         let raw_ms: u32 = ctrl_match16(v, h2)
         let ms: u32 = if MapKeyMatch.skip_first(matcher) && step2 == 0 { raw_ms & (raw_ms - 1u32) } else { raw_ms }
         while ms != 0u32 {
             let s: u64 = base + ms.trailing_zeros().to_u64()
-            let e: u64 = m.idx.get(s).to_u64()
-            if (!MapKeyMatch.check_hash_lo(matcher) || m.hash_lo.get(e) == mixed_lo) && MapKeyMatch.eq_key(matcher, m.keys.get(e), k) {
+            let e: u64 = t.idx.get(s).to_u64()
+            if (!MapKeyMatch.check_hash_lo(matcher) || t.hash_lo.get(e) == mixed_lo) && MapKeyMatch.eq_key(matcher, keys.get(e), k) {
                 return MapSlot.Occupied { slot: s.to_u32(), index: e.to_u32() }
             }
             ms = ms & (ms - 1u32)
@@ -327,9 +367,9 @@ priv fn map_probe_with<K, V, M: MapKeyMatch<K>>(m: std.Map<K, V>, k: K, mixed: u
         if free != 0u32 {
             let has_tomb: bool = tomb != NO_ENTRY
             let place: u64 = if has_tomb { tomb } else { base + free.trailing_zeros().to_u64() }
-            let rehash: bool = map_need_reindex_on_tomb(nw, m.growth_left, m.keys.len(), has_tomb, step2)
+            let rehash: bool = map_need_reindex_on_tomb(nw, t.growth_left, keys.len(), has_tomb, step2)
             break MapSlot.Vacant {
-                slot: place.to_u32(), tag: mixed_lo, group: m.ctrl.get(place >> 3), rehash
+                slot: place.to_u32(), tag: mixed_lo, group: t.ctrl.get(place >> 3), rehash
             }
         }
         let next_tomb: u64 = if tomb == NO_ENTRY {
@@ -344,30 +384,41 @@ priv fn map_probe_with<K, V, M: MapKeyMatch<K>>(m: std.Map<K, V>, k: K, mixed: u
 }
 
 @inline @overflow(wrap)
-priv fn map_probe_slot<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K) -> MapSlot { map_probe_hashed<K, V>(m, k, swar_mix(std.Hash.hash(k))) }
+priv fn map_probe_slot<K: std.Eq + std.Hash>(t: MapIndex, keys: buf<K>, k: K) -> MapSlot { map_probe_hashed<K>(t, keys, k, swar_mix(std.Hash.hash(k))) }
+@inline(never)
 @overflow(wrap)
-priv fn map_probe_hashed<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K, mixed: u64) -> MapSlot { map_probe_with<K, V, EqKeyMatch<K>>(m, k, mixed, EqKeyMatch<K> {}) }
+priv fn map_probe_hashed<K: std.Eq + std.Hash>(t: MapIndex, keys: buf<K>, k: K, mixed: u64) -> MapSlot { map_probe_with<K, EqKeyMatch<K>>(t, keys, k, mixed, EqKeyMatch<K> {}) }
+
+/// Appends `tag` to `hash_lo` for entry `n` and writes `(slot, n)` into `ctrl` and `idx`, or
+/// returns `true` when the caller must rebuild the index via [[reindex]].
+@overflow(wrap)
+priv fn map_place_vacant_index(mut t: MapIndex, slot: u32, tag: u32, group: u64, rehash: bool, n: u64) -> bool {
+    t.hash_lo.push(tag)
+    let gl: u64 = t.growth_left
+    if rehash || (gl & GROWTH_MASK) == 0 {
+        return true
+    }
+    t.growth_left = gl - 1
+    let s: u64 = slot.to_u64()
+    let wi: u64 = s >> 3
+    let sh: u64 = (s & 7) << 3
+    t.ctrl.set(wi, (group & ~(0xFFu64 << sh)) | (swar_h2(tag.to_u64()) << sh))
+    t.idx.set(s, n.to_u32())
+    false
+}
 
 /// Places a new `(k, v)` pair into the empty slot [[map_probe_slot]] returned, rebuilding the
 /// table when `growth_left` is exhausted. `tag` is the probe's mixed 32-bit hash: its `h2` bits go
 /// in the control byte and the whole word is kept in `hash_lo`. `group` is the 8-byte ctrl
 /// half-word the probe already read for `slot >> 3`, so the byte is set without reloading it.
+@inline(never)
 @overflow(wrap)
 priv fn map_place_vacant<K: std.Eq + std.Hash, V>(mut m: std.Map<K, V>, slot: u32, tag: u32, group: u64, rehash: bool, move k: K, move v: V) -> u64 {
     let n: u64 = m.keys.len()
     m.keys.push(move k)
     m.values.push(move v)
-    m.hash_lo.push(tag)
-    let gl: u64 = m.growth_left
-    if rehash || (gl & GROWTH_MASK) == 0 {
+    if map_place_vacant_index(mut m.table, slot, tag, group, rehash, n) {
         reindex<K, V>(mut m)
-    } else {
-        m.growth_left = gl - 1
-        let s: u64 = slot.to_u64()
-        let wi: u64 = s >> 3
-        let sh: u64 = (s & 7) << 3
-        m.ctrl.set(wi, (group & ~(0xFFu64 << sh)) | (swar_h2(tag.to_u64()) << sh))
-        m.idx.set(s, n.to_u32())
     }
     n
 }
@@ -378,57 +429,57 @@ priv fn map_place_vacant<K: std.Eq + std.Hash, V>(mut m: std.Map<K, V>, slot: u3
 /// to inline their home-group probe automatically (including under ThinLTO) without duplicating
 /// the cold probe loop or forcing `@inline(always)`.
 @inline
-@overflow(wrap) priv fn seek<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K) -> u64 {
-    if m.keys.len() == 0 { return NO_ENTRY }
-    let nw: u64 = m.ctrl.len()
+@overflow(wrap) priv fn seek<K: std.Eq + std.Hash>(t: MapIndex, keys: buf<K>, k: K) -> u64 {
+    if keys.len() == 0 { return NO_ENTRY }
+    let nw: u64 = t.ctrl.len()
     if nw < 2 { return NO_ENTRY }
     // For compact keys, prove `idx.len != 0` up front so LLVM can hoist it out of lookup loops
     // (dropping this guard regresses compact-key `--release` lookups even with `seek_slow` out of
-    // line). Wide keys defer `m.idx` past `Hash` and `ms != 0`.
+    // line). Wide keys defer `t.idx` past `Hash` and `ms != 0`.
     if std.mem.size_of<K>() <= 8 {
-        if m.idx.len() == 0 { return NO_ENTRY }
+        if t.idx.len() == 0 { return NO_ENTRY }
     }
     let mixed: u64 = swar_mix(std.Hash.hash(k))
     let g2: u64 = mixed & (nw - 2)
-    let v0: simd<u8, 16> = ctrl_load16(m.ctrl, g2)
+    let v0: simd<u8, 16> = ctrl_load16(t.ctrl, g2)
     let ms: u32 = ctrl_match16(v0, swar_h2(mixed).to_u8())
     if ms != 0u32 {
         let s: u64 = (g2 << 3) + ms.trailing_zeros().to_u64()
-        if s >= m.idx.len() { return NO_ENTRY }
-        let e0: u64 = m.idx.get(s).to_u64()
-        if e0 < m.keys.len() && std.Eq.eq(m.keys.get(e0), k) { return e0 }
+        if s >= t.idx.len() { return NO_ENTRY }
+        let e0: u64 = t.idx.get(s).to_u64()
+        if e0 < keys.len() && std.Eq.eq(keys.get(e0), k) { return e0 }
     } else if ctrl_empty16(v0) != 0u32 {
         return NO_ENTRY
     }
-    seek_slow<K, V>(m, k, mixed)
+    seek_slow<K>(t, keys, k, mixed)
 }
 
 /// Out-of-line multi-match / multi-group continuation for [[seek]] and [[std.Map.get]]
-/// (expects `m.ctrl.len() >= 2`, re-checked defensively). Marked `@cold` so the emitter attaches
+/// (expects `t.ctrl.len() >= 2`, re-checked defensively). Marked `@cold` so the emitter attaches
 /// `cold noinline` and keeps it out of cross-shard leaf pools, preventing `seek` and `get` from
 /// absorbing the probe loop (raising inlining cost and inflating `Map.get` or callers that inline
 /// `seek`). On `step2 == 0` the lowest set bit of `raw_ms` was already rejected by the caller
 /// (and `0 & (0 - 1) == 0`), so clearing it skips re-comparing that entry with zero extra args.
 @cold
-@overflow(wrap) priv fn seek_slow<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K, mixed: u64) -> u64 {
-    let nw: u64 = m.ctrl.len()
+@overflow(wrap) priv fn seek_slow<K: std.Eq + std.Hash>(t: MapIndex, keys: buf<K>, k: K, mixed: u64) -> u64 {
+    let nw: u64 = t.ctrl.len()
     if nw < 2 { return NO_ENTRY }
-    let idx_len: u64 = m.idx.len()
+    let idx_len: u64 = t.idx.len()
     if idx_len == 0 { return NO_ENTRY }
-    let keys_len: u64 = m.keys.len()
+    let keys_len: u64 = keys.len()
     if keys_len == 0 { return NO_ENTRY }
     let nmask: u64 = nw - 2
     let h2: u8 = swar_h2(mixed).to_u8()
     loop (g2: u64 = mixed & nmask, step2: u64 = 0) {
         let base: u64 = g2 << 3
-        let v: simd<u8, 16> = ctrl_load16(m.ctrl, g2)
+        let v: simd<u8, 16> = ctrl_load16(t.ctrl, g2)
         let raw_ms: u32 = ctrl_match16(v, h2)
         let ms: u32 = if step2 == 0 { raw_ms & (raw_ms - 1u32) } else { raw_ms }
         while ms != 0u32 {
             let s: u64 = base + ms.trailing_zeros().to_u64()
             if s >= idx_len { return NO_ENTRY }
-            let e: u64 = m.idx.get(s).to_u64()
-            if e < keys_len && std.Eq.eq(m.keys.get(e), k) { return e }
+            let e: u64 = t.idx.get(s).to_u64()
+            if e < keys_len && std.Eq.eq(keys.get(e), k) { return e }
             ms = ms & (ms - 1u32)
         }
         if ctrl_empty16(v) != 0u32 { return NO_ENTRY }
@@ -445,28 +496,28 @@ priv fn map_place_vacant<K: std.Eq + std.Hash, V>(mut m: std.Map<K, V>, slot: u3
 pub fn std.Map.get<K: std.Eq + std.Hash, V: std.Clone>(m: std.Map<K, V>, k: K) -> V fails { std.NotFound } {
     let keys_len: u64 = m.keys.len()
     if keys_len == 0 { fail std.NotFound {} }
-    let nw: u64 = m.ctrl.len()
+    let nw: u64 = m.table.ctrl.len()
     if nw < 2 { fail std.NotFound {} }
     let vals_len: u64 = m.values.len()
     if vals_len < keys_len { fail std.NotFound {} }
     if std.mem.size_of<K>() <= 8 {
-        if m.idx.len() == 0 { fail std.NotFound {} }
+        if m.table.idx.len() == 0 { fail std.NotFound {} }
     }
     let mixed: u64 = swar_mix(std.Hash.hash(k))
     let g2: u64 = mixed & (nw - 2)
-    let v0: simd<u8, 16> = ctrl_load16(m.ctrl, g2)
+    let v0: simd<u8, 16> = ctrl_load16(m.table.ctrl, g2)
     let ms: u32 = ctrl_match16(v0, swar_h2(mixed).to_u8())
     if ms != 0u32 {
         let s: u64 = (g2 << 3) + ms.trailing_zeros().to_u64()
-        if s >= m.idx.len() { fail std.NotFound {} }
-        let e0: u64 = m.idx.get(s).to_u64()
+        if s >= m.table.idx.len() { fail std.NotFound {} }
+        let e0: u64 = m.table.idx.get(s).to_u64()
         if e0 < keys_len && std.Eq.eq(m.keys.get(e0), k) {
             return m.values.get(e0).clone()
         }
     } else if ctrl_empty16(v0) != 0u32 {
         fail std.NotFound {}
     }
-    let i: u64 = seek_slow<K, V>(m, k, mixed)
+    let i: u64 = seek_slow<K>(m.table, m.keys, k, mixed)
     if i != NO_ENTRY && i < vals_len {
         return m.values.get(i).clone()
     }
@@ -476,7 +527,7 @@ pub fn std.Map.get<K: std.Eq + std.Hash, V: std.Clone>(m: std.Map<K, V>, k: K) -
 /// Looks up `key` in a `Map<str, V>` by borrowed `view str` without cloning `key`.
 @inline
 pub fn std.Map.get_str<V: std.Clone>(m: std.Map<str, V>, key: str) -> V fails { std.NotFound } {
-    let i: u64 = seek_str<V>(m, key)
+    let i: u64 = seek_str(m.table, m.keys, key)
     if i < m.values.len() { m.values.get(i).clone() } else { fail std.NotFound {} }
 }
 
@@ -495,7 +546,7 @@ pub fn std.Map.lookup<K: std.Eq + std.Hash, V: std.Clone>(m: std.Map<K, V>, k: K
 @overflow(wrap)
 priv fn seek_bytes<V>(m: std.Map<str, V>, key: [u8]) -> u64 {
     if m.keys.len() == 0 { return NO_ENTRY }
-    if m.ctrl.len() < 2 { return NO_ENTRY }
+    if m.table.ctrl.len() < 2 { return NO_ENTRY }
     m.find(key.hash(), |k: str| -> bool { std.bytes.eq(k, key) }) ?? NO_ENTRY
 }
 
@@ -520,7 +571,7 @@ pub fn std.Map.lookup_bytes<V: std.Clone>(m: std.Map<str, V>, key: [u8]) -> std.
 /// explicit and names its cost; [[std.Map.get_view]] borrows the value instead and copies nothing.
 @inline
 pub fn std.Map.get_cloned<K: std.Eq + std.Hash, V: std.Clone>(m: std.Map<K, V>, k: K) -> std.Option<V> {
-    let i: u64 = seek<K, V>(m, k)
+    let i: u64 = seek<K>(m.table, m.keys, k)
     if i < m.values.len() { std.Option<V>.Some { value: m.values.get(i).clone() } } else { std.Option<V>.None }
 }
 
@@ -528,33 +579,33 @@ pub fn std.Map.get_cloned<K: std.Eq + std.Hash, V: std.Clone>(m: std.Map<K, V>, 
 /// key costs no clone; [[std.Map.get_view_str]] borrows the value instead.
 @inline
 pub fn std.Map.get_cloned_str<V: std.Clone>(m: std.Map<str, V>, key: str) -> std.Option<V> {
-    let i: u64 = seek_str<V>(m, key)
+    let i: u64 = seek_str(m.table, m.keys, key)
     if i < m.values.len() { std.Option<V>.Some { value: m.values.get(i).clone() } } else { std.Option<V>.None }
 }
 
 /// Borrows the value at `k` in place as `view V` without copying, or `None` when absent.
 @inline
 pub fn std.Map.get_view<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K) -> std.Option<view V> {
-    let i: u64 = seek<K, V>(m, k)
+    let i: u64 = seek<K>(m.table, m.keys, k)
     if i < m.values.len() { std.Option<view V>.Some { value: m.values.get(i) } } else { std.Option<view V>.None }
 }
 
 /// Borrows the value at `key` in a `Map<str, V>` as `view V` by borrowed `view str` with zero copies.
 @inline
 pub fn std.Map.get_view_str<V>(m: std.Map<str, V>, key: str) -> std.Option<view V> {
-    let i: u64 = seek_str<V>(m, key)
+    let i: u64 = seek_str(m.table, m.keys, key)
     if i < m.values.len() { std.Option<view V>.Some { value: m.values.get(i) } } else { std.Option<view V>.None }
 }
 
 @inline
 pub fn std.Map.contains<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K) -> bool {
-    seek<K, V>(m, k) != NO_ENTRY
+    seek<K>(m.table, m.keys, k) != NO_ENTRY
 }
 
 /// Whether `m` contains `key`, probed by borrowed `view str` with zero allocations.
 @inline
 pub fn std.Map.contains_str<V>(m: std.Map<str, V>, key: str) -> bool {
-    seek_str<V>(m, key) != NO_ENTRY
+    seek_str(m.table, m.keys, key) != NO_ENTRY
 }
 
 /// Whether `m` contains `key`, probed by borrowed `[u8]` with zero allocations; non-UTF-8 byte
@@ -579,14 +630,14 @@ pub fn std.Map.values<K, V: std.Clone>(m: std.Map<K, V>) -> std.Vec<V> {
 /// The entry index of `k`, or `NotFound`.
 @inline
 pub fn std.Map.index_of<K: std.Eq + std.Hash, V>(m: std.Map<K, V>, k: K) -> u64 fails { std.NotFound } {
-    let i: u64 = seek<K, V>(m, k)
+    let i: u64 = seek<K>(m.table, m.keys, k)
     if i == NO_ENTRY { fail std.NotFound {} } else { i }
 }
 
 /// The entry index of `key` in a `Map<str, V>` by borrowed `view str`, or `NotFound`.
 @inline
 pub fn std.Map.index_of_str<V>(m: std.Map<str, V>, key: str) -> u64 fails { std.NotFound } {
-    let i: u64 = seek_str<V>(m, key)
+    let i: u64 = seek_str(m.table, m.keys, key)
     if i == NO_ENTRY { fail std.NotFound {} } else { i }
 }
 
@@ -601,25 +652,24 @@ pub fn std.Map.index_of_slice<T: std.Eq + std.Hash, V>(m: std.Map<std.Vec<T>, V>
 /// `std.Hash.hash` the wanted key has, so anything that hashes and compares like the key can
 /// look it up.
 @inline
-@overflow(wrap)
 pub fn std.Map.find<K, V>(m: std.Map<K, V>, h: u64, is: |K| -> bool) -> u64 fails { std.NotFound } {
     if m.keys.len() == 0 { fail std.NotFound {} }
-    let nw: u64 = m.ctrl.len()
+    let nw: u64 = m.table.ctrl.len()
     if nw < 2 { fail std.NotFound {} }
-    let nmask: u64 = nw - 2
+    let nmask = nw.wrapping_sub(2)
     let mixed: u64 = swar_mix(h)
     let h2: u8 = swar_h2(mixed).to_u8()
     loop (g2: u64 = mixed & nmask, step2: u64 = 0) {
         let base: u64 = g2 << 3
-        let v: simd<u8, 16> = ctrl_load16(m.ctrl, g2)
+        let v: simd<u8, 16> = ctrl_load16(m.table.ctrl, g2)
         let ms: u32 = ctrl_match16(v, h2)
         while ms != 0u32 {
-            let e: u64 = m.idx.get(base + ms.trailing_zeros().to_u64()).to_u64()
+            let e = m.table.idx.get(base.wrapping_add(ms.trailing_zeros().to_u64())).to_u64()
             if is(m.keys.get(e)) { return e }
-            ms = ms & (ms - 1u32)
+            ms = ms & ms.wrapping_sub(1u32)
         }
         if ctrl_empty16(v) != 0u32 { fail std.NotFound {} }
-        let ns2: u64 = step2 + 2
-        continue((g2 + ns2) & nmask, ns2)
+        let ns2 = step2.wrapping_add(2)
+        continue(g2.wrapping_add(ns2) & nmask, ns2)
     }
 }

@@ -1,21 +1,46 @@
 namespace blood.drive;
 
-/// `checkout.pack` / `staged-checkout.pack` v8 binary frame layout (88-byte fixed header):
-/// `[magic: u32 LE "B2CP"][version: u32 LE = 8][runtime_len: u64 LE][decls_len: u64 LE]`
-/// `[runtime_digest: 32B LE][decls_digest: 32B LE][runtime_bytes][decls_bytes][chunk_digests]`,
+/// `checkout.pack` / `staged-checkout.pack` / `std.catalog` v10 binary frame layout
+/// (160-byte fixed header):
+/// `[magic: u32 LE "B2CP"][version: u32 LE = 10][runtime_len: u64 LE][decls_len: u64 LE]`
+/// `[runtime_digest: 32B LE][decls_digest: 32B LE][flags: u64 LE]`
+/// `[base_catalog: 32B LE][base_index: 32B LE][runtime_bytes][decls_bytes][chunk_digests]`,
 /// where `runtime_bytes` is packed `Vec<blood.query.RuntimeRoot>`, `decls_bytes` is packed
-/// `Vec<V2Decl>` (so `runtime_bytes || decls_bytes` equals the `bind.Pack` bytes of
-/// `CheckoutCatalog`), and `chunk_digests` holds `chunk_count * 32` bytes of 8 KiB
+/// `Vec<V2Decl>` (local rows `[0..L)` when `flags == CATALOG_FLAG_STD_BASE`, or the full catalog
+/// when `flags == 0`), and `chunk_digests` holds `chunk_count * 32` bytes of 8 KiB
 /// (`CATALOG_DECLS_CHUNK_LEN`) indexed BLAKE3 digests under `CATALOG_DECLS_CHUNK_DOMAIN`
-/// (`chunk_count = 0` when `decls_len == 0`). `decls_digest` hashes `chunk_digests` under
-/// `CATALOG_DECLS_DOMAIN`, and `CATALOG_DOMAIN` digests the 88-byte header, so
-/// `checkout_runtime` skips `decls_bytes` and `chunk_digests` altogether while
-/// `catalog_open_lazy` verifies only the header, `runtime_bytes`, `chunk_digests`, and the
-/// 8 KiB chunks touched by the edited file's rows.
-const CATALOG_DOMAIN: str = "b2.drive.catalog.v8"
+/// (`chunk_count = 0` when `decls_len == 0`). `flags == 0` requires both base digests zero;
+/// `flags == 1` requires both non-zero (no paths are ever stored in the frame; readers resolve
+/// `std.catalog` and `std.catalog.index` strictly from the running toolchain's `StdBacking`).
+/// `decls_digest` hashes `chunk_digests` under `CATALOG_DECLS_DOMAIN`, and `CATALOG_DOMAIN`
+/// digests the full 160-byte header.
+const CATALOG_DOMAIN: str = "blood.drive.catalog.v10"
 const CATALOG_RUNTIME_DOMAIN: str = "b2.drive.catalog-runtime.v1"
-const CATALOG_DECLS_DOMAIN: str = "b2.drive.catalog-decls.v2"
-const CATALOG_DECLS_CHUNK_DOMAIN: str = "b2.drive.catalog-decls-chunk.v1"
+const CATALOG_DECLS_DOMAIN: str = "blood.drive.catalog-decls.v3"
+const CATALOG_DECLS_CHUNK_DOMAIN: str = "blood.drive.catalog-decls-chunk.v2"
+
+/// Digest-only reference to a shared toolchain `std.catalog` (header digest) and its
+/// `std.catalog.index` sidecar (32-byte `CATALOG_INDEX_DOMAIN` trailer digest).
+@derive(Copy, Eq)
+priv struct CatalogBase {
+    catalog: blood_core.ContentDigest
+    index: blood_core.ContentDigest
+}
+
+/// Shared toolchain base and local-declaration prefix length for a layered catalog republished
+/// after an incremental declaration add or remove (`registry` holds `[local_sorted.., base..]`).
+@derive(Eq)
+priv struct CatalogPackBase {
+    base: CatalogBase
+    local_count: u64
+}
+
+/// Mode requirement when opening a catalog or index file for lazy read-only mapping.
+@derive(Copy, Eq)
+priv enum CatalogOpenMode {
+    AnyRegular
+    TrustedInstall
+}
 
 @derive(Eq)
 priv struct CatalogFrameHeader {
@@ -23,6 +48,7 @@ priv struct CatalogFrameHeader {
     decls_len: u64
     runtime_digest: blood_core.ContentDigest
     decls_digest: blood_core.ContentDigest
+    base: Option<CatalogBase> = .None
 }
 
 priv fn catalog_header_encode(h: CatalogFrameHeader, cap: u64) -> std.bytes.Bytes {
@@ -33,18 +59,31 @@ priv fn catalog_header_encode(h: CatalogFrameHeader, cap: u64) -> std.bytes.Byte
     out.push_u64_le(h.decls_len)
     h.runtime_digest.append_le(mut out)
     h.decls_digest.append_le(mut out)
+    match h.base {
+        .Some(b) => {
+            out.push_u64_le(CATALOG_FLAG_STD_BASE)
+            b.catalog.append_le(mut out)
+            b.index.append_le(mut out)
+        }
+        .None => {
+            let zero = blood_core.ContentDigest.zero()
+            out.push_u64_le(0u64)
+            zero.append_le(mut out)
+            zero.append_le(mut out)
+        }
+    }
     out
 }
 
 priv fn catalog_decls_hash(decls: [u8], keep_table: bool) -> (blood_core.ContentDigest, std.bytes.Bytes) {
     let n = catalog_decls_chunk_count(decls.len())
     let table = if keep_table { std.bytes.Bytes.with_capacity(n * 32u64) } else { std.bytes.Bytes.new() }
-    let chunk_h = std.hash.Blake3.derive_key(CATALOG_DECLS_CHUNK_DOMAIN)
+    let chunk_h = blood.ChunkHasher.new(CATALOG_DECLS_CHUNK_DOMAIN)
     let root_h = std.hash.Blake3.derive_key(CATALOG_DECLS_DOMAIN)
     for c in 0u64..n {
         let c_lo = c * CATALOG_DECLS_CHUNK_LEN
         let c_len = std.num.min<u64>(decls.len() - c_lo, CATALOG_DECLS_CHUNK_LEN)
-        let d = blood.ingest.chunk_digest_with(mut chunk_h, decls[c_lo..c_lo + c_len], c)
+        let d = chunk_h.digest(decls[c_lo..c_lo + c_len], c)
         root_h.update(d)
         if keep_table { table.push_bytes(d) }
     }
@@ -60,14 +99,9 @@ priv fn catalog_decls_verify_all(decls: [u8], table: [u8], expected: blood_core.
     let n = catalog_decls_chunk_count(decls.len())
     if table.len() != n * 32u64 { return false }
     if blood_core.digest(CATALOG_DECLS_DOMAIN, table) != expected { return false }
-    let hasher = std.hash.Blake3.derive_key(CATALOG_DECLS_CHUNK_DOMAIN)
-    for c in 0u64..n {
-        let c_lo = c * CATALOG_DECLS_CHUNK_LEN
-        let c_len = std.num.min<u64>(decls.len() - c_lo, CATALOG_DECLS_CHUNK_LEN)
-        let got = blood.ingest.chunk_digest_with(mut hasher, decls[c_lo..c_lo + c_len], c)
-        if !blood.ingest.digest_eq_32(got, table, c * 32u64) { return false }
-    }
-    true
+    blood.ingest.ChunkAuth.verify_all(
+        CATALOG_DECLS_CHUNK_DOMAIN, decls, CATALOG_DECLS_CHUNK_LEN, table,
+    )
 }
 
 priv fn catalog_header_parse(hdr: [u8], file_len: u64, limit: u64, expected: blood_core.ContentDigest) -> Option<CatalogFrameHeader> {
@@ -82,12 +116,36 @@ priv fn catalog_header_parse(hdr: [u8], file_len: u64, limit: u64, expected: blo
     if file_len - CATALOG_HEADER_LEN != runtime_len + decls_len + table_len { return .None }
     let runtime_digest = blood_core.ContentDigest.load_le(h, 24u64) ?? return .None
     let decls_digest = blood_core.ContentDigest.load_le(h, 56u64) ?? return .None
+    let base = catalog_header_base(h)?
     if blood_core.digest(CATALOG_DOMAIN, h) != expected { return .None }
-    .Some(CatalogFrameHeader { runtime_len, decls_len, runtime_digest, decls_digest })
+    .Some(CatalogFrameHeader { runtime_len, decls_len, runtime_digest, decls_digest, base })
 }
 
-/// Slice the packed `runtime_bytes || decls_bytes` body from a validated v8 frame, excluding the
-/// 88-byte header and the trailing chunk-digest table.
+/// Decode the optional `CatalogBase` (`flags` at 88, digests at 96 and 128) from a v10 header.
+/// Returns `.None` on a short slice, unknown flag, or flag/digest mismatch.
+priv fn catalog_header_base(h: [u8]) -> Option<Option<CatalogBase>> {
+    if h.len() < CATALOG_HEADER_LEN { return .None }
+    let flags = std.bytes.load_u64_le(h, 88u64)
+    let base_cat = blood_core.ContentDigest.load_le(h, 96u64)?
+    let base_idx = blood_core.ContentDigest.load_le(h, 128u64)?
+    if flags == 0u64 {
+        if !base_cat.is_zero() || !base_idx.is_zero() { return .None }
+        return .Some(.None)
+    }
+    if flags == CATALOG_FLAG_STD_BASE {
+        if base_cat.is_zero() || base_idx.is_zero() { return .None }
+        return .Some(.Some(CatalogBase { catalog: base_cat, index: base_idx }))
+    }
+    .None
+}
+
+/// Read the optional `CatalogBase` from an already-validated v10 frame header.
+priv fn catalog_frame_base(frame: [u8]) -> Option<CatalogBase> {
+    catalog_header_base(frame)?
+}
+
+/// Slice the packed `runtime_bytes || decls_bytes` body from a validated v10 frame, excluding the
+/// 160-byte header and the trailing chunk-digest table.
 priv fn catalog_frame_body(frame: [u8]) -> [u8] {
     if frame.len() < CATALOG_HEADER_LEN { return b"" }
     let runtime_len = std.bytes.load_u64_le(frame, 8u64)
@@ -102,41 +160,6 @@ priv fn catalog_frame_runtime(frame: [u8]) -> Option<Vec<blood.query.RuntimeRoot
     let runtime_len = std.bytes.load_u64_le(frame, 8u64)
     if runtime_len > frame.len() - CATALOG_HEADER_LEN { return .None }
     checkout_runtime_unpack(frame[CATALOG_HEADER_LEN..CATALOG_HEADER_LEN + runtime_len])
-}
-
-priv fn catalog_frame_from_parts(runtime: [u8], decls: [u8]) -> (blood_core.ContentDigest, Vec<u8>) {
-    let (decls_digest, table) = catalog_decls_hash(decls, true)
-    let hdr = CatalogFrameHeader {
-        runtime_len: runtime.len(),
-        decls_len: decls.len(),
-        runtime_digest: blood_core.digest(CATALOG_RUNTIME_DOMAIN, runtime),
-        decls_digest,
-    }
-    let out_buf = catalog_header_encode(hdr, CATALOG_HEADER_LEN + runtime.len() + decls.len() + table.len())
-    let key = blood_core.digest(CATALOG_DOMAIN, out_buf.view_of()[0u64..CATALOG_HEADER_LEN])
-    let out = out_buf.into_vec()
-    out.push_bytes(runtime)
-    out.push_bytes(decls)
-    out.push_bytes(table.view_of())
-    (key, move out)
-}
-
-priv fn catalog_frame_from_body(body: [u8]) -> Option<(blood_core.ContentDigest, Vec<u8>)> {
-    let split = checkout_runtime_end(body) ?? return .None
-    .Some(catalog_frame_from_parts(body[0u64..split], body[split..body.len()]))
-}
-
-fn catalog_body_digest(body: [u8]) -> Option<blood_core.ContentDigest> {
-    let split = checkout_runtime_end(body) ?? return .None
-    let (decls_digest, _) = catalog_decls_hash(body[split..body.len()], false)
-    let hdr = CatalogFrameHeader {
-        runtime_len: split,
-        decls_len: body.len() - split,
-        runtime_digest: blood_core.digest(CATALOG_RUNTIME_DOMAIN, body[0u64..split]),
-        decls_digest,
-    }
-    let encoded = catalog_header_encode(hdr, CATALOG_HEADER_LEN)
-    .Some(blood_core.digest(CATALOG_DOMAIN, encoded.view_of()))
 }
 
 /// The complete name table is independent of which calls a body used to
@@ -158,15 +181,20 @@ struct CatalogImage {
     fresh: Option<Vec<u8>> = .None
     decls: Option<Vec<V2Decl>> = .None
     offsets: Option<Vec<u32>> = .None
+    priv pkg_params: Option<Vec<(blood_core.InputKey, blood.PkgMeta)>> = .None
 }
 
 priv fn catalog_frame_begin(cap: u64) -> Vec<u8> {
     let hdr_buf = std.bytes.Bytes.with_capacity(std.num.max<u64>(cap, CATALOG_HEADER_LEN))
-    for _ in 0u64..11u64 { hdr_buf.push_u64_le(0u64) }
+    for _ in 0u64..(CATALOG_HEADER_LEN / 8u64) { hdr_buf.push_u64_le(0u64) }
     hdr_buf.into_vec()
 }
 
-priv fn catalog_frame_finish(mut frame: Vec<u8>, rt_end: u64) -> blood_core.ContentDigest {
+priv fn catalog_frame_finish(
+    mut frame: Vec<u8>,
+    rt_end: u64,
+    base: Option<CatalogBase> = .None,
+) -> blood_core.ContentDigest {
     let decls_end = frame.len()
     let (runtime_digest, decls_digest, table) = {
         let view = frame.view_of()
@@ -179,6 +207,7 @@ priv fn catalog_frame_finish(mut frame: Vec<u8>, rt_end: u64) -> blood_core.Cont
         decls_len: decls_end - rt_end,
         runtime_digest,
         decls_digest,
+        base,
     }
     let encoded = catalog_header_encode(hdr, CATALOG_HEADER_LEN)
     let hv = encoded.view_of()
@@ -188,9 +217,21 @@ priv fn catalog_frame_finish(mut frame: Vec<u8>, rt_end: u64) -> blood_core.Cont
     key
 }
 
-priv fn pack_local_catalog(table: CheckoutCatalog) -> (blood_core.ContentDigest, Vec<u8>, Option<Vec<u32>>) {
+/// Estimated packed wire bytes per `V2Decl` (observed ~198 to 235 B across workspace catalogs),
+/// avoiding repeated 2x frame regrows during `pack_local_catalog` and `pack_catalog_with`.
+priv const CATALOG_DECL_EST_BYTES: u64 = 256u64
+
+/// Shared capacity hint for a packed `CheckoutCatalog` body (runtime roots plus `V2Decl` rows).
+priv fn catalog_pack_estimate(decls_len: u64, runtime_len: u64) -> u64 {
+    runtime_len.saturating_mul(64u64).saturating_add(decls_len.saturating_mul(CATALOG_DECL_EST_BYTES)).saturating_add(64u64)
+}
+
+priv fn pack_local_catalog(
+    table: CheckoutCatalog,
+    base: Option<CatalogBase> = .None,
+) -> (blood_core.ContentDigest, Vec<u8>, Option<Vec<u32>>) {
     let n = table.declarations.len()
-    let est = table.runtime.len() * 64 + n * 96 + 64
+    let est = catalog_pack_estimate(n, table.runtime.len())
     let frame = catalog_frame_begin(CATALOG_HEADER_LEN + est + catalog_decls_table_len(est))
     bind.Pack.pack(table.runtime, mut frame.items)
     let rt_end = frame.len()
@@ -212,38 +253,169 @@ priv fn pack_local_catalog(table: CheckoutCatalog) -> (blood_core.ContentDigest,
             }
         }
     }
-    let key = catalog_frame_finish(mut frame, rt_end)
+    let key = catalog_frame_finish(mut frame, rt_end, base)
     let out_offsets: Option<Vec<u32>> = if fit { .Some(move offsets) } else { .None }
     (key, move frame, move out_offsets)
 }
 
-/// A mounted std layer contributes its frozen declarations under the same
-/// runtime-first layout every reader expects from a catalog image, framed
-/// directly from its packed runtime boundary without re-parsing or using a
-/// fallback digest. A local table keeps its rows and packed row offsets for
-/// the index sidecar.
-fn pack_catalog_with(library: StdOverlay, move table: CheckoutCatalog) -> CatalogImage {
-    if library.catalog is .Some(_) {
-        let est = library.pack_estimate(table.declarations.len(), table.runtime.len())
-        let frame = catalog_frame_begin(CATALOG_HEADER_LEN + est + catalog_decls_table_len(est))
-        let rt_end = library.pack_into(move table.declarations, table.runtime, mut frame)
-        let key = catalog_frame_finish(mut frame, rt_end)
-        return CatalogImage { key, fresh: .Some(move frame) }
+/// Splice an authenticated, packed `std.catalog` frame's package runs with `table.declarations`
+/// in ascending `name.pkg` order without decoding, cloning, or re-encoding `std` rows.
+priv fn pack_flat_std_catalog(
+    std_frame: [u8],
+    spans: [StdPkgSpan],
+    std_count: u64,
+    table: CheckoutCatalog,
+) -> CatalogImage {
+    let body = catalog_frame_body(std_frame)
+    let est = catalog_pack_estimate(table.declarations.len(), table.runtime.len())
+        .saturating_add(body.len())
+    let out = catalog_frame_begin(CATALOG_HEADER_LEN + est + catalog_decls_table_len(est))
+    bind.Pack.pack(table.runtime, mut out.items)
+    let rt_end = out.len()
+    bind.Pack.pack(table.declarations.len() + std_count, mut out.items)
+    let i = 0u64
+    for sp in spans {
+        while i < table.declarations.len() &&
+            table.declarations[i].name.pkg.cmp(sp.pkg) is .Less
+        {
+            bind.Pack.pack(table.declarations[i], mut out.items)
+            i += 1u64
+        }
+        out.push_bytes(body[sp.lo.to_u64()..sp.hi.to_u64()])
     }
-    let (key, frame, offsets) = pack_local_catalog(table)
-    CatalogImage { key, fresh: .Some(move frame), decls: .Some(move table.declarations), offsets: move offsets }
+    while i < table.declarations.len() {
+        bind.Pack.pack(table.declarations[i], mut out.items)
+        i += 1u64
+    }
+    let key = catalog_frame_finish(mut out, rt_end, .None)
+    CatalogImage { key, fresh: .Some(move out) }
+}
+
+/// Frame `table` as a v10 catalog image. When `library` borrows a sealed toolchain
+/// `std.catalog` + `std.catalog.index`, only local declarations are written and the header records
+/// their digests (`CATALOG_FLAG_STD_BASE`). On `.Flat`, verified packed `std.catalog` row spans are
+/// spliced directly into a flat frame without decoding or re-encoding `std` rows. Local-only and
+/// shared frames retain rows and offsets so `save_catalog` writes `checkout.index` directly.
+fn pack_catalog_with(
+    library: StdOverlay,
+    move table: CheckoutCatalog,
+    pack_base: Option<CatalogPackBase> = .None,
+) -> CatalogImage {
+    let base: Option<CatalogBase> = match library.catalog_source {
+        .Shared { base, .. } => .Some(base)
+        .Flat { frame, spans, count } => {
+            return pack_flat_std_catalog(frame.view_of(), spans.view_of(), count, table)
+        }
+        .Empty => {
+            // Refuse to silently drop a mounted library whose catalog payload is absent.
+            // `save_catalog` rejects an empty frame against the zero key.
+            if library.records() != 0u64 {
+                return CatalogImage { key: blood_core.ContentDigest.zero(), fresh: .Some([]) }
+            }
+            if pack_base is .Some(pb) {
+                if pb.local_count > table.declarations.len() {
+                    return CatalogImage { key: blood_core.ContentDigest.zero(), fresh: .Some([]) }
+                }
+                table.declarations.truncate(pb.local_count)
+                .Some(pb.base)
+            } else {
+                .None
+            }
+        }
+    }
+    let (key, frame, offsets) = pack_local_catalog(table, base)
+    CatalogImage {
+        key,
+        fresh: .Some(move frame),
+        decls: .Some(move table.declarations),
+        offsets: move offsets,
+    }
+}
+
+priv const ACCEPTED_CATALOG_TAG: str = "blood.drive.accepted-catalog.v2"
+
+/// Ceiling for enveloped `accepted-catalog` and `staged-catalog` pointer files (head stamp,
+/// catalog digest, and sorted pinned `PkgMeta` parameters; within `store_v2.MAX_FRAME` and
+/// `blood_core.unpacked`'s 16 MiB default cap).
+priv const CATALOG_POINTER_LIMIT: u64 = 4 * 1024 * 1024
+
+/// Authenticated pointer stored at `$dir/accepted-catalog`, pairing the accepted head's
+/// `CacheStamp` digest and `checkout.pack` digest with its sorted pinned `PkgMeta` parameters
+/// so prior-head reachability evaluates the old snapshot under its own package metadata.
+@derive(Eq, bind.Pack)
+priv struct AcceptedCatalog {
+    priv stamp: blood_core.ContentDigest
+    priv catalog: blood_core.ContentDigest
+    priv pkg_params: Option<Vec<(blood_core.InputKey, blood.PkgMeta)>> = .None
+}
+
+priv fn pkg_param_key_cmp(a: blood_core.InputKey, b: blood_core.InputKey) -> Ordering {
+    let (.Root(da), .Root(db)) = (a.subject, b.subject) else { return .Equal }
+    if da.a != db.a { return da.a.cmp(db.a) }
+    if da.b != db.b { return da.b.cmp(db.b) }
+    if da.c != db.c { return da.c.cmp(db.c) }
+    da.d.cmp(db.d)
+}
+
+/// Require every persisted entry to pass `is_pkg_meta_key` in strictly ascending key order
+/// (canonical, duplicate-free, and unable to overwrite fixed `Environment` roots).
+priv fn pkg_params_valid(entries: [(blood_core.InputKey, blood.PkgMeta)]) -> bool {
+    for i in 0..entries.len() {
+        let key = entries[i].0
+        if !blood.query.is_pkg_meta_key(key) { return false }
+        if i > 0 && !(pkg_param_key_cmp(entries[i - 1].0, key) is .Less) { return false }
+    }
+    true
+}
+
+/// Extract and canonically sort every pinned `pkg_meta_key` parameter from `params`.
+/// Returns `.None` if any matching entry fails to unpack as `blood.PkgMeta`.
+priv fn catalog_pkg_params(
+    params: Map<blood_core.InputKey, Vec<u8>>,
+) -> Option<Vec<(blood_core.InputKey, blood.PkgMeta)>> {
+    let out: Vec<(blood_core.InputKey, blood.PkgMeta)> = []
+    for key in params.keys_view() {
+        if !blood.query.is_pkg_meta_key(key) { continue }
+        let .Some(raw) = params.get_view(key) else { continue }
+        let .Some(meta) = (try blood_core.unpacked<blood.PkgMeta>(raw.view_of())).ok() else {
+            return .None
+        }
+        out.push((key, move meta))
+    }
+    out.sort_by(|
+        a: (blood_core.InputKey, blood.PkgMeta),
+        b: (blood_core.InputKey, blood.PkgMeta),
+    | -> Ordering {
+        pkg_param_key_cmp(a.0, b.0)
+    })
+    .Some(move out)
 }
 
 fn accepted_catalog_path(dir: str) -> str { "$dir/accepted-catalog" }
 
-/// Two digests: eight packed u64s, at most ten bytes each.
-fn accepted_file(dir: str) -> CheckoutFile { CheckoutFile { path: accepted_catalog_path(dir), limit: 8 * 10 } }
+fn accepted_file(dir: str) -> CheckoutFile {
+    CheckoutFile { path: accepted_catalog_path(dir), limit: CATALOG_POINTER_LIMIT }
+}
 
-fn accepted_catalog_key(dir: str, pin: blood.query.CacheStamp) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } {
+priv fn read_accepted_catalog(
+    dir: str,
+    pin: blood.query.CacheStamp,
+) -> Option<AcceptedCatalog> needs { std.sys.Fs } {
     let raw = accepted_file(dir).read() ?? return .None
-    let (stamp, key) = blood.codec.unpack<(blood_core.ContentDigest, blood_core.ContentDigest)>(raw) ?? return .None
-    if stamp != blood.query.CacheStamp.digest(pin) { return .None }
-    .Some(key)
+    let entry = (try blood.store_v2.open_envelope<AcceptedCatalog>(
+        ACCEPTED_CATALOG_TAG, raw.view_of(),
+    )).ok() ?? return .None
+    if entry.stamp != blood.query.CacheStamp.digest(pin) { return .None }
+    if entry.pkg_params is .Some(ps) && !pkg_params_valid(ps.view_of()) { return .None }
+    .Some(move entry)
+}
+
+fn accepted_catalog_key(
+    dir: str,
+    pin: blood.query.CacheStamp,
+) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } {
+    let entry = read_accepted_catalog(dir, pin) ?? return .None
+    .Some(entry.catalog)
 }
 
 /// Authenticated `FrozenCheckoutIndex` sidecar beside `checkout.pack` / `staged-checkout.pack`.
@@ -258,7 +430,7 @@ fn accepted_catalog_key(dir: str, pin: blood.query.CacheStamp) -> Option<blood_c
 /// every chunk digest up front; POSIX `ReadMap` opens (`catalog_index_open*`) verify the trailer,
 /// `row_offsets`, and header varints at open and authenticate each remaining 8 KiB slab chunk on
 /// first read via `blood.ingest.ChunkAuth` (latching `corrupt` on any mismatch). Like v3, mapped
-/// reads rely on `CheckoutFile.save` publishing via atomic rename so the mapped inode stays
+/// reads rely on `CheckoutFile.save` and `catalog_index_save_owned` publishing via atomic rename so the mapped inode stays
 /// immutable between verification and subsequent probe reads.
 const CATALOG_INDEX_DOMAIN: str = "b2.drive.catalog-index.v2"
 const CATALOG_INDEX_CHUNK_DOMAIN: str = "b2.drive.catalog-index-chunk.v1"
@@ -321,6 +493,65 @@ fn catalog_index_file_in(dir: str, slot: CatalogSlot) -> CheckoutFile {
     CheckoutFile { path: "$dir/$name", limit: CATALOG_INDEX_MAX_BODY + blood.store_v2.ENVELOPE_OVERHEAD }
 }
 
+priv fn std_catalog_index_file(dir: str) -> CheckoutFile {
+    CheckoutFile { path: "$dir/std.catalog.index", limit: STD_PACK_LIMIT }
+}
+
+priv fn catalog_stat_mode_ok(st: std.sys.Stat, mode: CatalogOpenMode) -> bool {
+    if mode is .AnyRegular { return true }
+    (std.os.target() is .Linux | .MacOs) && (st.kind is std.sys.FileKind.File) &&
+        st.mode != 0u16 && (st.mode & blood.host.GROUP_OTHER_WRITE_MASK) == 0u16
+}
+
+priv fn catalog_fd_mode_ok(fd: std.os.Fd, mode: CatalogOpenMode) -> bool needs { std.sys.Fs } {
+    if mode is .AnyRegular { return true }
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    let .Some(st) = (try std.sys.Fs.stat_fd(fd)).ok() else { return false }
+    catalog_stat_mode_ok(st, mode)
+}
+
+/// Extract the 32-byte trailing `CATALOG_INDEX_DOMAIN` digest of a freshly framed index.
+priv fn catalog_index_frame_trailer(bytes: [u8]) -> Option<blood_core.ContentDigest> {
+    if bytes.len() < CATALOG_INDEX_MIN_LEN { return .None }
+    blood_core.ContentDigest.load_le(bytes, bytes.len() - 32u64)
+}
+
+@derive(Copy)
+priv struct CatalogIndexSizes {
+    priv chunk_count: u64
+    priv table_len: u64
+    priv body_len: u64
+    priv total_len: u64
+}
+
+priv fn catalog_index_sizes(data_len: u64) -> Option<CatalogIndexSizes> {
+    if data_len == 0u64 { return .None }
+    let max_total = CATALOG_INDEX_MAX_BODY + blood.store_v2.ENVELOPE_OVERHEAD
+    if data_len > max_total - CATALOG_INDEX_HEADER_LEN - 32u64 { return .None }
+    let data_end = CATALOG_INDEX_HEADER_LEN + data_len
+    let chunk_count = (data_len - 1u64) / CATALOG_INDEX_CHUNK_LEN + 1u64
+    if chunk_count > (max_total - 32u64 - data_end) / 32u64 || chunk_count > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let table_len = chunk_count * 32u64
+    let body_len = data_end + table_len - 8u64
+    if body_len > CATALOG_INDEX_MAX_BODY { return .None }
+    .Some(CatalogIndexSizes { chunk_count, table_len, body_len, total_len: data_end + table_len + 32u64 })
+}
+
+priv fn catalog_index_push_header(mut out: std.bytes.Bytes, body_len: u64, catalog: blood_core.ContentDigest, chunk_count: u32) {
+    out.push_u64_le(body_len)
+    out.push_u32_le(CATALOG_INDEX_VERSION)
+    catalog.append_le(mut out)
+    out.push_u32_le(CATALOG_INDEX_CHUNK_LEN.to_u32())
+    out.push_u32_le(chunk_count)
+}
+
+priv fn catalog_index_push_offsets(mut out: std.bytes.Bytes, offsets: [u32]) {
+    out.push_u32_le((offsets.len() - 1u64).to_u32())
+    for off in offsets { out.push_u32_le(off) }
+}
+
 fn catalog_index_frame(catalog: blood_core.ContentDigest, frozen: blood.ingest.FrozenCheckoutIndex, offsets: [u32]) -> Option<Vec<u8>> {
     if offsets.len() == 0 || offsets.len() > CATALOG_INDEX_MAX_OFFSETS { return .None }
     let table_bytes = 4u64 + offsets.len() * 4u64
@@ -328,39 +559,23 @@ fn catalog_index_frame(catalog: blood_core.ContentDigest, frozen: blood.ingest.F
     let est_chunks = (table_bytes + hint) / CATALOG_INDEX_CHUNK_LEN + 1u64
     let est_cap = std.num.min<u64>(CATALOG_INDEX_HEADER_LEN + table_bytes + hint + est_chunks * 32u64 + 32u64, CATALOG_INDEX_MAX_BODY + blood.store_v2.ENVELOPE_OVERHEAD)
     let hdr = std.bytes.Bytes.with_capacity(est_cap)
-    hdr.push_u64_le(0u64)
-    hdr.push_u32_le(CATALOG_INDEX_VERSION)
-    catalog.append_le(mut hdr)
-    hdr.push_u32_le(CATALOG_INDEX_CHUNK_LEN.to_u32())
-    hdr.push_u32_le(0u32)
-    hdr.push_u32_le((offsets.len() - 1).to_u32())
-    for off in offsets { hdr.push_u32_le(off) }
+    catalog_index_push_header(mut hdr, 0u64, catalog, 0u32)
+    catalog_index_push_offsets(mut hdr, offsets)
     let out = hdr.into_vec()
     bind.Pack.pack(frozen, mut out.items)
     let data_end = out.len()
     if data_end < CATALOG_INDEX_HEADER_LEN + table_bytes { return .None }
-    let data_len = data_end - CATALOG_INDEX_HEADER_LEN
-    let chunk_count = (data_len - 1u64) / CATALOG_INDEX_CHUNK_LEN + 1u64
-    let max_total = CATALOG_INDEX_MAX_BODY + blood.store_v2.ENVELOPE_OVERHEAD
-    if data_end > max_total - 32u64 || chunk_count > (max_total - 32u64 - data_end) / 32u64 || chunk_count > std.u32.MAX.to_u64() {
-        return .None
-    }
-    let table_len = chunk_count * 32u64
-    let body_len = data_end + table_len - 8u64
-    if body_len > CATALOG_INDEX_MAX_BODY { return .None }
-    std.bytes.store_u64_le(mut out.items, 0u64, body_len)
-    std.bytes.store_u32_le(mut out.items, 48u64, chunk_count.to_u32())
-    let digests = std.bytes.Bytes.with_capacity(table_len)
-    let hasher = std.hash.Blake3.derive_key(CATALOG_INDEX_CHUNK_DOMAIN)
-    let trailer: [u8; 32] = {
+    let sz = catalog_index_sizes(data_end - CATALOG_INDEX_HEADER_LEN)?
+    std.bytes.store_u64_le(mut out.items, 0u64, sz.body_len)
+    std.bytes.store_u32_le(mut out.items, 48u64, sz.chunk_count.to_u32())
+    let (digests, trailer) = {
         let view = out.view_of()
-        for c in 0u64..chunk_count {
-            let c_lo = CATALOG_INDEX_HEADER_LEN + c * CATALOG_INDEX_CHUNK_LEN
-            let c_len = std.num.min<u64>(data_end - c_lo, CATALOG_INDEX_CHUNK_LEN)
-            let d = blood.ingest.chunk_digest_with(mut hasher, view[c_lo..c_lo + c_len], c)
-            digests.push_bytes(d)
-        }
-        catalog_index_trailer_digest(view[0u64..CATALOG_INDEX_HEADER_LEN], digests.view_of())
+        let table = blood.ingest.ChunkAuth.table(
+            CATALOG_INDEX_CHUNK_DOMAIN, view[CATALOG_INDEX_HEADER_LEN..data_end],
+            CATALOG_INDEX_CHUNK_LEN,
+        )?
+        let tr = catalog_index_trailer_digest(view[0u64..CATALOG_INDEX_HEADER_LEN], table.view_of())
+        (move table, tr)
     }
     out.push_bytes(digests.view_of())
     out.push_bytes(trailer)
@@ -368,17 +583,28 @@ fn catalog_index_frame(catalog: blood_core.ContentDigest, frozen: blood.ingest.F
 }
 
 priv fn catalog_index_frame_ok(bytes: [u8], catalog: blood_core.ContentDigest) -> bool {
+    catalog_index_frame_ok_trailer(bytes, catalog, .None)
+}
+
+priv fn catalog_index_frame_ok_trailer(
+    bytes: [u8],
+    catalog: blood_core.ContentDigest,
+    want_trailer: Option<blood_core.ContentDigest>,
+) -> bool {
     let meta = catalog_index_parse_header(bytes, bytes.len(), catalog) ?? return false
-    let expected_trailer = catalog_index_trailer_digest(bytes[0u64..CATALOG_INDEX_HEADER_LEN], bytes[meta.table_off..meta.trailer_off])
-    if !blood.ingest.digest_eq_32(expected_trailer, bytes, meta.trailer_off) { return false }
-    let hasher = std.hash.Blake3.derive_key(CATALOG_INDEX_CHUNK_DOMAIN)
-    for c in 0u64..meta.chunk_count {
-        let c_lo = meta.data_lo + c * meta.chunk_size
-        let c_len = std.num.min<u64>(meta.data_hi - c_lo, meta.chunk_size)
-        let got = blood.ingest.chunk_digest_with(mut hasher, bytes[c_lo..c_lo + c_len], c)
-        if !blood.ingest.digest_eq_32(got, bytes, meta.table_off + c * 32u64) { return false }
+    if want_trailer is .Some(want) &&
+        blood_core.ContentDigest.load_le(bytes, meta.trailer_off) != .Some(want)
+    {
+        return false
     }
-    true
+    let expected_trailer = catalog_index_trailer_digest(
+        bytes[0u64..CATALOG_INDEX_HEADER_LEN], bytes[meta.table_off..meta.trailer_off],
+    )
+    if !blood.ingest.digest_eq_32(expected_trailer, bytes, meta.trailer_off) { return false }
+    blood.ingest.ChunkAuth.verify_all(
+        CATALOG_INDEX_CHUNK_DOMAIN, bytes[meta.data_lo..meta.data_hi],
+        meta.chunk_size, bytes[meta.table_off..meta.trailer_off],
+    )
 }
 
 priv fn catalog_index_header_matches(dir: str, slot: CatalogSlot, catalog: blood_core.ContentDigest) -> bool needs { std.sys.Fs } {
@@ -407,8 +633,8 @@ fn qv2_decl_file_only(d: V2Decl) -> bool {
 }
 
 /// Strict lower bound on the `bind.Pack` wire size of one `V2Decl`: 6 `str` length varints (>= 6B),
-/// 1 `bool` (1B), `BindKey` tag + payload (>= 3B), and `Lineage` `{ hi, lo }` (>= 2B).
-priv const CATALOG_DECL_MIN_WIRE_BYTES: u64 = 12u64
+/// 2 `bool`s (2B), `BindKey` tag + payload (>= 3B), and `Lineage` `{ hi, lo }` (>= 2B).
+priv const CATALOG_DECL_MIN_WIRE_BYTES: u64 = 13
 
 priv fn qv2_decl_to_checkout_entry(row: u64, move d: V2Decl) -> blood.ingest.CheckoutEntry {
     let file_only = qv2_decl_file_only(d)
@@ -479,7 +705,133 @@ priv fn checkout_scan_entries_and_offsets(body: [u8]) -> Option<(Vec<blood.inges
     match move result { .Ok(pair) => .Some(move pair), .Err(_) => .None }
 }
 
+priv struct CatalogIndexHasher {
+    priv hasher: blood.ChunkHasher
+    priv carry: Vec<u8>
+    priv digests: std.bytes.Bytes
+    priv chunks: u64 = 0u64
+}
+
+priv fn catalog_index_write_part(
+    staged: std.sys.AtomicFile,
+    mut h: CatalogIndexHasher,
+    part: [u8],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if part.len() == 0u64 { return }
+    std.sys.AtomicFile.write_all(staged, part)?
+    let pos = 0u64
+    if h.carry.len() > 0u64 {
+        let take = std.num.min<u64>(CATALOG_INDEX_CHUNK_LEN - h.carry.len(), part.len())
+        h.carry.push_bytes(part[0u64..take])
+        pos = take
+        if h.carry.len() == CATALOG_INDEX_CHUNK_LEN {
+            let d = h.hasher.digest(h.carry.view_of(), h.chunks)
+            h.digests.push_bytes(d)
+            h.chunks += 1u64
+            h.carry.clear()
+        }
+    }
+    while part.len() - pos >= CATALOG_INDEX_CHUNK_LEN {
+        let d = h.hasher.digest(part[pos..pos + CATALOG_INDEX_CHUNK_LEN], h.chunks)
+        h.digests.push_bytes(d)
+        h.chunks += 1u64
+        pos += CATALOG_INDEX_CHUNK_LEN
+    }
+    if pos < part.len() {
+        h.carry.push_bytes(part[pos..part.len()])
+    }
+}
+
+/// Stream an owned `FrozenCheckoutIndex` directly through `std.sys.AtomicFile` (same `0o644` mode,
+/// `write_all`, abort-on-error, and atomic rename without `fsync` as `std.sys.Fs.write_atomic`),
+/// avoiding a full-frame `Vec<u8>` copy. Returns `.None` when `frozen` is externally backed.
+priv fn catalog_index_save_owned(
+    dir: str,
+    slot: CatalogSlot,
+    catalog: blood_core.ContentDigest,
+    frozen: blood.ingest.FrozenCheckoutIndex,
+    offsets: [u32],
+) -> Option<CheckoutWrite> needs { std.sys.Fs } {
+    if offsets.len() == 0u64 || offsets.len() > CATALOG_INDEX_MAX_OFFSETS {
+        return .Some(CheckoutWrite { miss: .Some("catalog index exceeds limit") })
+    }
+    let table_bytes = 4u64 + offsets.len() * 4u64
+    // Max idx == 0 header: count (10 B) + digest_hash (4 x 10 B) + slab_len (10 B) = 60 B.
+    let seg_hdr: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let .Some(slab0) = frozen.owned_pack_segment(0u64, mut seg_hdr) else { return .None }
+    let data_len = table_bytes.saturating_add(seg_hdr.len()).saturating_add(slab0.len())
+    let idx = 1u64
+    while frozen.owned_pack_segment(idx, mut seg_hdr) is .Some(slab) {
+        data_len = data_len.saturating_add(seg_hdr.len()).saturating_add(slab.len())
+        idx += 1u64
+    }
+    let .Some(sz) = catalog_index_sizes(data_len) else {
+        return .Some(CheckoutWrite { miss: .Some("catalog index exceeds limit") })
+    }
+    let target = catalog_index_file_in(dir, slot)
+    if sz.total_len > target.limit {
+        return .Some(CheckoutWrite { miss: .Some("${target.path}: ${sz.total_len} bytes exceeds ${target.limit}") })
+    }
+    let hdr = std.bytes.Bytes.with_capacity(CATALOG_INDEX_HEADER_LEN)
+    catalog_index_push_header(mut hdr, sz.body_len, catalog, sz.chunk_count.to_u32())
+    let offs_buf = std.bytes.Bytes.with_capacity(table_bytes)
+    catalog_index_push_offsets(mut offs_buf, offsets)
+    let staged_res: Result<std.sys.AtomicFile, std.sys.IoError> = try {
+        Result<std.sys.AtomicFile, std.sys.IoError>.Ok(std.sys.AtomicFile.create(target.path, CHECKOUT_DEFAULT_MODE)?)
+    } catch {
+        e => Result<std.sys.AtomicFile, std.sys.IoError>.Err(e)
+    }
+    let staged = match move staged_res {
+        .Ok(f) => move f
+        .Err(err) => return .Some(CheckoutWrite { miss: .Some("${target.path}: ${err.kind.message()}") })
+    }
+    let h = CatalogIndexHasher {
+        hasher: blood.ChunkHasher.new(CATALOG_INDEX_CHUNK_DOMAIN),
+        carry: Vec.with_capacity<u8>(CATALOG_INDEX_CHUNK_LEN),
+        digests: std.bytes.Bytes.with_capacity(sz.table_len),
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, hdr.view_of())?
+        catalog_index_write_part(staged, mut h, offs_buf.view_of())?
+        let j = 0u64
+        while frozen.owned_pack_segment(j, mut seg_hdr) is .Some(slab) {
+            catalog_index_write_part(staged, mut h, seg_hdr.view_of())?
+            catalog_index_write_part(staged, mut h, slab)?
+            j += 1u64
+        }
+        if h.carry.len() > 0u64 {
+            let d = h.hasher.digest(h.carry.view_of(), h.chunks)
+            h.digests.push_bytes(d)
+            h.chunks += 1u64
+        }
+        if h.chunks != sz.chunk_count {
+            fail std.sys.io(std.sys.IoKind.Invalid, target.path)
+        }
+        let trailer = catalog_index_trailer_digest(hdr.view_of(), h.digests.view_of())
+        std.sys.AtomicFile.write_all(staged, h.digests.view_of())?
+        std.sys.AtomicFile.write_all(staged, trailer)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match write_err {
+        .Some(err) => {
+            std.sys.AtomicFile.abort(move staged)
+            .Some(CheckoutWrite { miss: .Some("${target.path}: ${err.kind.message()}") })
+        }
+        .None => {
+            try { std.sys.AtomicFile.commit(move staged)? } catch {
+                err => return .Some(CheckoutWrite { miss: .Some("${target.path}: ${err.kind.message()}") })
+            }
+            .Some(CheckoutWrite { written: sz.total_len })
+        }
+    }
+}
+
 priv fn catalog_index_save(dir: str, slot: CatalogSlot, catalog: blood_core.ContentDigest, frozen: blood.ingest.FrozenCheckoutIndex, offsets: [u32]) -> CheckoutWrite needs { std.sys.Fs } {
+    if catalog_index_save_owned(dir, slot, catalog, frozen, offsets) is .Some(w) {
+        return w
+    }
     let framed = match catalog_index_frame(catalog, frozen, offsets) {
         .Some(bytes) => move bytes
         .None => return CheckoutWrite { miss: .Some("catalog index exceeds limit") }
@@ -487,22 +839,14 @@ priv fn catalog_index_save(dir: str, slot: CatalogSlot, catalog: blood_core.Cont
     catalog_index_file_in(dir, slot).save(framed)
 }
 
-@derive(Copy, Eq)
-enum CatalogDigestCheck { Check, Verified }
+priv fn drop_catalog_frame(move _frame: Vec<u8>) {}
 
-fn catalog_index_save_from_bytes(dir: str, slot: CatalogSlot, key: blood_core.ContentDigest, body: [u8], auth: CatalogDigestCheck) -> CheckoutWrite needs { std.sys.Fs } {
-    if auth is .Check && catalog_body_digest(body) != .Some(key) {
-        return CheckoutWrite { miss: .Some("catalog digest mismatch") }
-    }
-    let (entries, offsets) = match checkout_scan_entries_and_offsets(body) {
-        .Some(pair) => move pair
-        .None => return CheckoutWrite { miss: .Some("invalid checkout catalog") }
-    }
+priv fn catalog_index_save_entries(dir: str, slot: CatalogSlot, key: blood_core.ContentDigest, move entries: Vec<blood.ingest.CheckoutEntry>, offsets: [u32]) -> CheckoutWrite needs { std.sys.Fs } {
     let frozen = match blood.ingest.checkout_index_build(move entries) {
         .Some(ix) => blood.ingest.checkout_index_freeze(ix)
         .None => return CheckoutWrite { miss: .Some("cannot index checkout catalog") }
     }
-    catalog_index_save(dir, slot, key, frozen, offsets.view_of())
+    catalog_index_save(dir, slot, key, frozen, offsets)
 }
 
 priv fn catalog_index_save_from_decls(dir: str, slot: CatalogSlot, key: blood_core.ContentDigest, move decls: Vec<V2Decl>, offsets: [u32]) -> CheckoutWrite needs { std.sys.Fs } {
@@ -516,21 +860,37 @@ priv fn catalog_index_save_from_decls(dir: str, slot: CatalogSlot, key: blood_co
     catalog_index_save(dir, slot, key, frozen, offsets)
 }
 
-/// Index verified catalog bytes, from the rows and offsets they were packed with when kept.
-priv fn catalog_index_save_fresh(dir: str, slot: CatalogSlot, key: blood_core.ContentDigest, body: [u8], move decls: Option<Vec<V2Decl>>, move offsets: Option<Vec<u32>>) -> CheckoutWrite needs { std.sys.Fs } {
+/// Index a verified owned catalog frame, dropping `frame` before building the index when
+/// `(decls, offsets)` are kept, or right after scanning entries from its body otherwise.
+priv fn catalog_index_save_fresh(dir: str, slot: CatalogSlot, key: blood_core.ContentDigest, move frame: Vec<u8>, move decls: Option<Vec<V2Decl>>, move offsets: Option<Vec<u32>>) -> CheckoutWrite needs { std.sys.Fs } {
     match (move decls, move offsets) {
-        (.Some(rows), .Some(offs)) => catalog_index_save_from_decls(dir, slot, key, move rows, offs.view_of())
-        _ => catalog_index_save_from_bytes(dir, slot, key, body, .Verified)
+        (.Some(rows), .Some(offs)) => {
+            drop_catalog_frame(move frame)
+            catalog_index_save_from_decls(dir, slot, key, move rows, offs.view_of())
+        }
+        _ => {
+            let scanned = checkout_scan_entries_and_offsets(catalog_frame_body(frame.view_of()))
+            drop_catalog_frame(move frame)
+            let (entries, offs) = match move scanned {
+                .Some(pair) => move pair
+                .None => return CheckoutWrite { miss: .Some("invalid checkout catalog") }
+            }
+            catalog_index_save_entries(dir, slot, key, move entries, offs.view_of())
+        }
     }
 }
 
-priv fn catalog_index_promote_or_build(dir: str, key: blood_core.ContentDigest, body: [u8], move decls: Option<Vec<V2Decl>>, move offsets: Option<Vec<u32>>) -> CheckoutWrite needs { std.sys.Fs } {
+priv fn catalog_index_promote_or_build(dir: str, key: blood_core.ContentDigest, move frame: Vec<u8>, move decls: Option<Vec<V2Decl>>, move offsets: Option<Vec<u32>>) -> CheckoutWrite needs { std.sys.Fs } {
+    let f = move frame
+    if decls is .Some && offsets is .Some {
+        drop_catalog_frame(std.mem.take(mut f))
+    }
     if catalog_index_file_in(dir, .Staged).read() is .Some(raw) {
         if catalog_index_frame_ok(raw.view_of(), key) {
             return catalog_index_file_in(dir, .Accepted).save(raw)
         }
     }
-    catalog_index_save_fresh(dir, .Accepted, key, body, move decls, move offsets)
+    catalog_index_save_fresh(dir, .Accepted, key, move f, move decls, move offsets)
 }
 
 priv struct CatalogIndex {
@@ -599,7 +959,15 @@ priv fn catalog_index_read_rv(rv: std.rt.ReadView, off: u64, len: u64) -> Option
     .Some(move out)
 }
 
-priv fn catalog_index_open_mapped(fd: std.os.Fd, held_len: u64, move map: std.ReadMap, catalog: blood_core.ContentDigest, expected_count: u64, bounds: Option<(u64, u64)>) -> Option<CatalogIndex> needs { std.sys.Fs } {
+priv fn catalog_index_open_mapped(
+    fd: std.os.Fd,
+    held_len: u64,
+    move map: std.ReadMap,
+    catalog: blood_core.ContentDigest,
+    want_trailer: Option<blood_core.ContentDigest>,
+    expected_count: u64,
+    bounds: Option<(u64, u64)>,
+) -> Option<CatalogIndex> needs { std.sys.Fs } {
     if map.len() != held_len {
         defer { let _ = try map.close() }
         return .None
@@ -607,7 +975,14 @@ priv fn catalog_index_open_mapped(fd: std.os.Fd, held_len: u64, move map: std.Re
     let backing = std.MmapTableBacking.from_map(move map)
     let rv = match move backing {
         .Mapped { rv } => rv
-        .Mem { bytes } => return catalog_index_from_bytes(move bytes, catalog, expected_count, bounds)
+        .Mem { bytes } => {
+            if want_trailer is .Some(want) &&
+                catalog_index_frame_trailer(bytes.view_of()) != .Some(want)
+            {
+                return .None
+            }
+            return catalog_index_from_bytes(move bytes, catalog, expected_count, bounds)
+        }
     }
     let keep_rv = false
     defer { if !keep_rv { let _ = try std.rt.ReadView.close(rv) } }
@@ -616,6 +991,11 @@ priv fn catalog_index_open_mapped(fd: std.os.Fd, held_len: u64, move map: std.Re
     let meta = catalog_index_parse_header(hdr_bytes.view_of(), held_len, catalog)?
     let digests = catalog_index_read_rv(rv, meta.table_off, meta.table_len)?
     let trailer = catalog_index_read_rv(rv, meta.trailer_off, 32u64)?
+    if want_trailer is .Some(want) &&
+        blood_core.ContentDigest.load_le(trailer.view_of(), 0u64) != .Some(want)
+    {
+        return .None
+    }
     let expected_trailer = catalog_index_trailer_digest(hdr_bytes.view_of(), digests.view_of())
     if !blood.ingest.digest_eq_32(expected_trailer, trailer.view_of(), 0u64) { return .None }
     let auth = blood.ingest.ChunkAuth.new(CATALOG_INDEX_CHUNK_DOMAIN, meta.data_lo, meta.data_hi, meta.chunk_size, move digests)?
@@ -652,23 +1032,68 @@ priv fn catalog_index_open_mapped(fd: std.os.Fd, held_len: u64, move map: std.Re
     .Some(CatalogIndex { frozen: move idx, row_offsets: move row_offsets })
 }
 
-priv fn catalog_index_open_bounds(dir: str, slot: CatalogSlot, catalog: blood_core.ContentDigest, expected_count: u64, bounds: Option<(u64, u64)>) -> Option<CatalogIndex> needs { std.sys.Fs } {
-    let f = catalog_index_file_in(dir, slot)
+priv fn catalog_index_open_file(
+    f: CheckoutFile,
+    catalog: blood_core.ContentDigest,
+    want_trailer: Option<blood_core.ContentDigest>,
+    expected_count: u64,
+    bounds: Option<(u64, u64)>,
+    mode: CatalogOpenMode,
+) -> Option<CatalogIndex> needs { std.sys.Fs } {
     let (fd, held_len) = checkout_file_open_read(f) ?? return .None
     defer std.sys.close_quiet(move fd)
-    if held_len < CATALOG_INDEX_MIN_LEN { return .None }
+    if held_len < CATALOG_INDEX_MIN_LEN || !catalog_fd_mode_ok(fd, mode) { return .None }
     let mapped: Option<std.ReadMap> = try {
         Option<std.ReadMap>.Some(std.sys.Fs.mmap_ro_fd(fd)?)
     } catch {
-        std.sys.IoError { kind, .. } => if catalog_index_mmap_unsupported(kind) { .None } else { return .None }
+        std.sys.IoError { kind, .. } => {
+            if catalog_index_mmap_unsupported(kind) { .None } else { return .None }
+        }
     }
     match move mapped {
-        .Some(map) => return catalog_index_open_mapped(fd, held_len, move map, catalog, expected_count, bounds)
+        .Some(map) => {
+            return catalog_index_open_mapped(
+                fd, held_len, move map, catalog, want_trailer, expected_count, bounds,
+            )
+        }
         .None => ()
     }
     let bytes = std.bytes.Bytes.with_capacity(held_len)
-    if (try std.sys.Fs.read_at(fd, 0u64, held_len, mut bytes)).ok() != .Some(held_len) { return .None }
+    if (try std.sys.Fs.read_at(fd, 0u64, held_len, mut bytes)).ok() != .Some(held_len) {
+        return .None
+    }
+    if want_trailer is .Some(want) &&
+        catalog_index_frame_trailer(bytes.view_of()) != .Some(want)
+    {
+        return .None
+    }
     catalog_index_from_bytes(move bytes, catalog, expected_count, bounds)
+}
+
+priv fn catalog_index_load_file(
+    f: CheckoutFile,
+    catalog: blood_core.ContentDigest,
+    want_trailer: Option<blood_core.ContentDigest>,
+    expected_count: u64,
+    bounds: Option<(u64, u64)>,
+) -> Option<CatalogIndex> needs { std.sys.Fs } {
+    let raw = f.read()?
+    if want_trailer is .Some(want) && catalog_index_frame_trailer(raw.view_of()) != .Some(want) {
+        return .None
+    }
+    catalog_index_from_bytes(std.bytes.Bytes.from_vec(move raw), catalog, expected_count, bounds)
+}
+
+priv fn catalog_index_open_bounds(
+    dir: str,
+    slot: CatalogSlot,
+    catalog: blood_core.ContentDigest,
+    expected_count: u64,
+    bounds: Option<(u64, u64)>,
+) -> Option<CatalogIndex> needs { std.sys.Fs } {
+    catalog_index_open_file(
+        catalog_index_file_in(dir, slot), catalog, .None, expected_count, bounds, .AnyRegular,
+    )
 }
 
 /// Load and authenticate a `FrozenCheckoutIndex` into a single owned byte buffer without copying
@@ -688,7 +1113,7 @@ priv fn catalog_index_load_with_offsets(dir: str, slot: CatalogSlot, catalog: bl
 }
 
 /// Open a `FrozenCheckoutIndex` backed by a read-only `std.ReadMap` on POSIX (where
-/// `CheckoutFile.save` uses atomic rename, keeping the mapped inode immutable), verifying the
+/// `CheckoutFile.save` and `catalog_index_save_owned` use atomic rename, keeping the mapped inode immutable), verifying the
 /// trailer, `row_offsets`, and header varints at open and each remaining 8 KiB slab chunk lazily on
 /// first read; falls back to eager `catalog_index_load` on Windows (so a live mapping never blocks
 /// concurrent renames) or a single-buffer `read_at` when `mmap_ro_fd` returns `ENOSYS`/`ENOTSUP`.
@@ -719,39 +1144,60 @@ priv fn catalog_index_open_with_offsets(dir: str, slot: CatalogSlot, catalog: bl
 /// both the live pin and the digest of the bytes they actually received.
 /// Reuse already verified those bytes against the seal in checkout_edit.
 fn save_catalog(dir: str, pin: Option<blood.query.CacheStamp>, move image: CatalogImage) -> CheckoutWrite needs { std.sys.Fs } {
-    let CatalogImage { key, fresh, decls, offsets } = move image
-    let held: Option<blood_core.ContentDigest> = if pin is .Some(p) { accepted_catalog_key(dir, p) } else { .None }
+    let CatalogImage { key, fresh, decls, offsets, pkg_params } = move image
+    let held_entry: Option<AcceptedCatalog> =
+        if pin is .Some(p) { read_accepted_catalog(dir, p) } else { .None }
+    let held: Option<blood_core.ContentDigest> =
+        if held_entry is .Some(e) { .Some(e.catalog) } else { .None }
     let result = CheckoutWrite {}
-    if fresh is .Some(frame) {
+    if move fresh is .Some(frame) {
+        let f = move frame
         let target = checkout_file(dir)
-        if catalog_header_parse(frame.view_of(), frame.len(), target.limit, key) is .None {
+        if catalog_header_parse(f.view_of(), f.len(), target.limit, key) is .None {
             return CheckoutWrite { miss: .Some("invalid checkout catalog frame") }
         }
         // Bytes already accepted under this key only need a missing or stale sidecar.
         let installed = held == .Some(key) && catalog_bytes(dir, key) is .Some
         if !installed {
-            result = target.save(frame)
+            result = save_catalog_frame(dir, .Accepted, key, f.view_of())
             if result.miss is .Some { return result }
         }
+        if decls is .Some && offsets is .Some {
+            drop_catalog_frame(std.mem.take(mut f))
+        }
         if !installed || !catalog_index_file_ok(dir, .Accepted, key) {
-            let idx_w = catalog_index_promote_or_build(dir, key, catalog_frame_body(frame.view_of()), move decls, move offsets)
+            let idx_w = catalog_index_promote_or_build(dir, key, move f, move decls, move offsets)
             result.written += idx_w.written
         }
     } else if held != .Some(key) && !catalog_index_header_matches(dir, .Accepted, key) {
         if catalog_bytes(dir, key) is .Some(raw) {
-            let idx_w = catalog_index_promote_or_build(dir, key, catalog_frame_body(raw.view_of()), .None, .None)
+            let idx_w = catalog_index_promote_or_build(dir, key, move raw, .None, .None)
             result.written += idx_w.written
         }
     }
-    if pin is .Some(p) && held != .Some(key) {
-        let mark = accepted_file(dir).save(blood_core.packed((blood.query.CacheStamp.digest(p), key)))
-        result.written += mark.written
-        result.miss = move mark.miss
+    if pin is .Some(p) {
+        let same_mark = held_entry is .Some(e) && e.catalog == key && e.pkg_params == pkg_params
+        if !same_mark {
+            let entry = AcceptedCatalog {
+                stamp: blood.query.CacheStamp.digest(p),
+                catalog: key,
+                pkg_params: move pkg_params,
+            }
+            let wire = blood.store_v2.envelope(ACCEPTED_CATALOG_TAG, blood_core.packed(entry))
+            let mark = accepted_file(dir).save(wire)
+            result.written += mark.written
+            result.miss = move mark.miss
+        }
     }
     result
 }
 
-/// Read-only mapped v8 `checkout.pack` whose 88-byte header, `runtime_bytes`, trailing
+priv struct CatalogLazyBase {
+    cat: CatalogLazy
+    row_offsets: Vec<u32>
+}
+
+/// Read-only mapped v10 `checkout.pack` whose 160-byte header, `runtime_bytes`, trailing
 /// chunk-digest table, and leading `decl_count` varint are verified on open, while individual
 /// 8 KiB `decls_bytes` chunks are verified lazily on first row read through `ChunkAuth`.
 /// Matches `FrozenCheckoutIndex`'s trust model (`checkout.pack` is replaced only via atomic rename,
@@ -763,19 +1209,32 @@ priv struct CatalogLazy {
     body_len: u64 = 0u64
     decls_start: u64 = 0u64
     decl_count: u64 = 0u64
+    base_ref: Option<CatalogBase> = .None
+    /// Optional single attached read-only `std.catalog` base layer.
+    base: Option<Box<CatalogLazyBase>> = .None
 }
 
 priv fn catalog_lazy_close(lazy: CatalogLazy) {
-    if lazy.rv.len() == 0u64 { return }
-    let _ = try std.rt.ReadView.close(lazy.rv)
+    if lazy.rv.len() != 0u64 {
+        defer { let _ = try std.rt.ReadView.close(lazy.rv) }
+    }
+    if lazy.base is .Some(b) {
+        catalog_lazy_close(b.view().cat)
+    }
 }
 
 priv fn catalog_lazy_is_corrupt(lazy: CatalogLazy) -> bool {
-    lazy.auth.is_corrupt() || lazy.read_failed.load(std.sync.Ordering.Acquire)
+    if lazy.auth.is_corrupt() || lazy.read_failed.load(std.sync.Ordering.Acquire) { return true }
+    if lazy.base is .Some(b) { return catalog_lazy_is_corrupt(b.view().cat) }
+    false
 }
 
 priv fn catalog_lazy_read_decl(lazy: CatalogLazy, offsets: [u32], row: u64) -> Option<V2Decl> {
     if catalog_lazy_is_corrupt(lazy) { return .None }
+    if row >= lazy.decl_count && lazy.base is .Some(bx) {
+        let b = bx.view()
+        return catalog_lazy_read_decl(b.cat, b.row_offsets.view_of(), row - lazy.decl_count)
+    }
     if offsets.len() == 0u64 || row >= offsets.len() - 1u64 { return .None }
     let start = offsets[row].to_u64()
     let end = offsets[row + 1u64].to_u64()
@@ -790,24 +1249,59 @@ priv fn catalog_lazy_read_decl(lazy: CatalogLazy, offsets: [u32], row: u64) -> O
     (try blood.codec.unpack_bytes<V2Decl>(bytes.view_of())).ok()
 }
 
-/// Open and lazily authenticate a mapped v8 `checkout.pack` / `staged-checkout.pack` without
-/// reading or hashing unread `decls_bytes` chunks. Sets `try_eager = true` only when mapping is
-/// unavailable on this platform or backing (Windows, `ENOSYS`/`ENOTSUP`, or `.Mem`), so missing or
-/// digest-mismatched files fail closed immediately without a redundant eager read.
+/// Verify every remaining declaration chunk of `lazy` (excluding any attached base) and return
+/// its full body (`runtime_bytes ++ decls_bytes`) so callers can scan packed rows without
+/// unpacking every `V2Decl`.
+priv fn catalog_lazy_read_body(lazy: CatalogLazy) -> Option<std.bytes.Bytes> {
+    if catalog_lazy_is_corrupt(lazy) || lazy.decls_start > lazy.body_len { return .None }
+    let decls_off = CATALOG_HEADER_LEN + lazy.decls_start
+    let decls_len = lazy.body_len - lazy.decls_start
+    if decls_len != 0u64 && !lazy.auth.verify_range(lazy.rv, decls_off, decls_len) {
+        return .None
+    }
+    let .Some(bytes) = catalog_index_read_rv(lazy.rv, CATALOG_HEADER_LEN, lazy.body_len) else {
+        lazy.read_failed.store(true, std.sync.Ordering.Release)
+        return .None
+    }
+    .Some(move bytes)
+}
+
+/// Open and lazily authenticate a mapped v10 `checkout.pack` / `staged-checkout.pack` /
+/// `std.catalog` without reading or hashing unread `decls_bytes` chunks. Sets `try_eager = true`
+/// only when mapping is unavailable on this platform or backing (Windows, `ENOSYS`/`ENOTSUP`,
+/// `.Mem`, or a writable shared file), so missing or digest-mismatched files fail closed
+/// immediately without a redundant eager read.
 priv struct CatalogLazyOpen {
     cat: CatalogLazy
     runtime: Vec<blood.query.RuntimeRoot>
 }
 
-priv fn catalog_open_lazy(dir: str, slot: CatalogSlot, digest: blood_core.ContentDigest, mut try_eager: bool) -> Option<CatalogLazyOpen> needs { std.sys.Fs } {
+priv fn catalog_open_lazy(
+    dir: str,
+    slot: CatalogSlot,
+    digest: blood_core.ContentDigest,
+    mut try_eager: bool,
+) -> Option<CatalogLazyOpen> needs { std.sys.Fs } {
+    catalog_open_lazy_file(checkout_file_in(dir, slot), digest, .AnyRegular, mut try_eager)
+}
+
+priv fn catalog_open_lazy_file(
+    f: CheckoutFile,
+    digest: blood_core.ContentDigest,
+    mode: CatalogOpenMode,
+    mut try_eager: bool,
+) -> Option<CatalogLazyOpen> needs { std.sys.Fs } {
     if std.os.target() is .Windows {
         try_eager = true
         return .None
     }
-    let f = checkout_file_in(dir, slot)
     let (fd, held_len) = checkout_file_open_read(f) ?? return .None
     defer std.sys.close_quiet(move fd)
     if held_len < CATALOG_HEADER_LEN { return .None }
+    if !catalog_fd_mode_ok(fd, mode) {
+        try_eager = true
+        return .None
+    }
     let mapped: Option<std.ReadMap> = try {
         Option<std.ReadMap>.Some(std.sys.Fs.mmap_ro_fd(fd)?)
     } catch {
@@ -851,7 +1345,8 @@ priv fn catalog_open_lazy(dir: str, slot: CatalogSlot, digest: blood_core.Conten
     let decl_count: u64 = (try bind.Pack.unpack<u64>(probe[0u64..probe_len], mut cursor)).ok() ?? return .None
     if cursor.at > hdr.decls_len { return .None }
     let post = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .None
-    if !(post.kind is std.sys.FileKind.File) || post.len != held_len { return .None }
+    if !(post.kind is std.sys.FileKind.File) || post.len != held_len ||
+        !catalog_stat_mode_ok(post, mode) { return .None }
     keep_rv = true
     .Some(CatalogLazyOpen {
         cat: CatalogLazy {
@@ -860,7 +1355,154 @@ priv fn catalog_open_lazy(dir: str, slot: CatalogSlot, digest: blood_core.Conten
             body_len: hdr.runtime_len + hdr.decls_len,
             decls_start: hdr.runtime_len + cursor.at,
             decl_count,
+            base_ref: hdr.base,
         },
         runtime: move runtime,
     })
+}
+
+/// Cheaply check that `dir/std.catalog` and `dir/std.catalog.index` are regular, non-symlink
+/// POSIX files without group/other write bits (`blood.host.GROUP_OTHER_WRITE_MASK`) whose
+/// header, empty runtime section, and index trailer match `summary`, without reading or hashing
+/// declaration payloads. Used before emitting a `CATALOG_FLAG_STD_BASE` workspace catalog; never
+/// touches or unlinks toolchain files.
+priv fn std_catalog_borrowable(dir: str, summary: StdSummary) -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    if summary.catalog.is_zero() || summary.catalog_index.is_zero() { return false }
+    let cf = std_catalog_file(dir)
+    let (cfd, clen) = checkout_file_open_read(cf) ?? return false
+    defer std.sys.close_quiet(move cfd)
+    if clen < CATALOG_HEADER_LEN || !catalog_fd_mode_ok(cfd, .TrustedInstall) { return false }
+    let chdr_buf = std.bytes.Bytes.with_capacity(CATALOG_HEADER_LEN)
+    if !catalog_read_exact_at(cfd, 0u64, CATALOG_HEADER_LEN, mut chdr_buf) { return false }
+    let chdr = catalog_header_parse(chdr_buf.view_of(), clen, cf.limit, summary.catalog)
+        ?? return false
+    if chdr.base is .Some(_) || chdr.decls_len == 0u64 || chdr.runtime_len > 16u64 {
+        return false
+    }
+    let rt_buf = std.bytes.Bytes.with_capacity(chdr.runtime_len)
+    if !catalog_read_exact_at(cfd, CATALOG_HEADER_LEN, chdr.runtime_len, mut rt_buf) {
+        return false
+    }
+    if blood_core.digest(CATALOG_RUNTIME_DOMAIN, rt_buf.view_of()) != chdr.runtime_digest {
+        return false
+    }
+    let rt = checkout_runtime_unpack(rt_buf.view_of()) ?? return false
+    if rt.len() != 0u64 { return false }
+
+    let xf = std_catalog_index_file(dir)
+    let (xfd, xlen) = checkout_file_open_read(xf) ?? return false
+    defer std.sys.close_quiet(move xfd)
+    if xlen < CATALOG_INDEX_MIN_LEN || !catalog_fd_mode_ok(xfd, .TrustedInstall) { return false }
+    let xhdr_buf = std.bytes.Bytes.with_capacity(CATALOG_INDEX_HEADER_LEN)
+    if !catalog_read_exact_at(xfd, 0u64, CATALOG_INDEX_HEADER_LEN, mut xhdr_buf) { return false }
+    let meta = catalog_index_parse_header(xhdr_buf.view_of(), xlen, summary.catalog)
+        ?? return false
+    let tr_buf = std.bytes.Bytes.with_capacity(32u64)
+    if !catalog_read_exact_at(xfd, meta.trailer_off, 32u64, mut tr_buf) { return false }
+    blood_core.ContentDigest.load_le(tr_buf.view_of(), 0u64) == .Some(summary.catalog_index)
+}
+
+/// Attach the shared `std.catalog` and `std.catalog.index` named by `lazy_cat.base_ref` (if any)
+/// strictly from `std_backing` (never from `.blood/`). Closes `local_frozen` and returns `.None`
+/// on mismatch, missing or group/other-writable file, non-Linux/macOS, or `BackingVerify.Audit`
+/// (falling back to eager full-chunk verification or a clean miss without modifying toolchain
+/// files).
+priv fn catalog_attach_std_base(
+    mut lazy_cat: CatalogLazy,
+    move local_frozen: blood.ingest.FrozenCheckoutIndex,
+    std_backing: blood.store_v2.StdBacking,
+) -> Option<blood.ingest.FrozenCheckoutIndex> needs { std.sys.Fs } {
+    let .Some(b) = lazy_cat.base_ref else { return .Some(move local_frozen) }
+    if lazy_cat.base is .Some(_) || std_backing.verify() is .Audit ||
+        !(std.os.target() is .Linux | .MacOs)
+    {
+        blood.ingest.frozen_checkout_index_close(local_frozen)
+        return .None
+    }
+    let .Some(base_dir) = std_backing.dir() else {
+        blood.ingest.frozen_checkout_index_close(local_frozen)
+        return .None
+    }
+    let ignored_eager = false
+    let .Some(base_open) = catalog_open_lazy_file(
+        std_catalog_file(base_dir), b.catalog, .TrustedInstall, mut ignored_eager,
+    ) else {
+        blood.ingest.frozen_checkout_index_close(local_frozen)
+        return .None
+    }
+    let CatalogLazyOpen { cat: base_cat, runtime: base_rt } = move base_open
+    if base_cat.base_ref is .Some(_) || base_rt.len() != 0u64 {
+        catalog_lazy_close(base_cat)
+        blood.ingest.frozen_checkout_index_close(local_frozen)
+        return .None
+    }
+    let .Some(base_idx) = catalog_index_open_file(
+        std_catalog_index_file(base_dir),
+        b.catalog,
+        .Some(b.index),
+        base_cat.decl_count,
+        .Some((base_cat.decls_start, base_cat.body_len)),
+        .TrustedInstall,
+    ) else {
+        catalog_lazy_close(base_cat)
+        blood.ingest.frozen_checkout_index_close(local_frozen)
+        return .None
+    }
+    let CatalogIndex { frozen: base_frozen, row_offsets: base_offsets } = move base_idx
+    let .Some(layered) = blood.ingest.FrozenCheckoutIndex.with_base(
+        move local_frozen, move base_frozen,
+    ) else {
+        catalog_lazy_close(base_cat)
+        return .None
+    }
+    lazy_cat.base = .Some(Box.new(CatalogLazyBase {
+        cat: move base_cat, row_offsets: move base_offsets,
+    }))
+    .Some(move layered)
+}
+
+/// Open a `FrozenCheckoutIndex` for an already-unpacked catalog whose local frame has `local_count`
+/// rows and optional `base_ref` covering the trailing `total_count - local_count` rows.
+priv fn catalog_index_open_layered(
+    dir: str,
+    slot: CatalogSlot,
+    catalog: blood_core.ContentDigest,
+    local_count: u64,
+    total_count: u64,
+    base_ref: Option<CatalogBase>,
+    std_backing: blood.store_v2.StdBacking,
+) -> Option<blood.ingest.FrozenCheckoutIndex> needs { std.sys.Fs } {
+    if total_count < local_count { return .None }
+    let local = catalog_index_open(dir, slot, catalog, local_count)?
+    let .Some(b) = base_ref else {
+        if total_count != local_count {
+            blood.ingest.frozen_checkout_index_close(local)
+            return .None
+        }
+        return .Some(move local)
+    }
+    let .Some(base_dir) = std_backing.dir() else {
+        blood.ingest.frozen_checkout_index_close(local)
+        return .None
+    }
+    let base_count = total_count - local_count
+    let xf = std_catalog_index_file(base_dir)
+    let base_idx: Option<CatalogIndex> = if std_backing.verify() is .Audit ||
+        !(std.os.target() is .Linux | .MacOs)
+    {
+        catalog_index_load_file(xf, b.catalog, .Some(b.index), base_count, .None)
+    } else {
+        match catalog_index_open_file(
+            xf, b.catalog, .Some(b.index), base_count, .None, .TrustedInstall,
+        ) {
+            .Some(opened) => .Some(move opened)
+            .None => catalog_index_load_file(xf, b.catalog, .Some(b.index), base_count, .None)
+        }
+    }
+    let .Some(bi) = move base_idx else {
+        blood.ingest.frozen_checkout_index_close(local)
+        return .None
+    }
+    blood.ingest.FrozenCheckoutIndex.with_base(move local, move bi.frozen)
 }

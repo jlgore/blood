@@ -1,5 +1,19 @@
 namespace bsqlite
 
+/// Fused swap check for an already-decoded wholly local cell (`begin`, `old_len`).
+/// Avoids re-decoding `ne_span` and returning a 96-byte `SlabFree` struct, and tracks
+/// exact first-fit slack so `frags > 57` still takes a `>= nbyte + 4` freeblock directly.
+priv fn slab_check_swap_known(page: [u8], low: u64, usable: u64, width: u64, count: u64, content: u64,
+                         begin: u64, old_len: u64, src: CellSrc, data: [u8], cell_len: u64) -> SlabCheck fails { Error } {
+    let fp = empty_free_plan()
+    let k = slab_check_swap_into(page, low, usable, width, count, content, begin, old_len, src, data, cell_len, mut fp)?
+    if k == SWAP_NOOP { .Noop }
+    else if k == SWAP_SAME { .Direct(begin, true, empty_free_plan()) }
+    else if k == SWAP_DIRECT { .Direct(begin, false, fp) }
+    else if k == SWAP_REJECT { .Reject }
+    else { .Fallback }
+}
+
 priv fn w8_open(path: str, fast: bool) -> Database needs { std.sys.Fs } fails { Error } {
     let db = Database.open_writer(path, "")?
     db.session.pager.fast_paths = fast
@@ -46,7 +60,7 @@ priv fn w8_apply_swap_known(mut page: std.bytes.Bytes, low: u64, usable: u64, n:
     if r is .Err(e) { fail e }
 }
 
-test "slab_copy_bytes, slab_put_varint, fd_int_be and fd_put_int_at cover all widths and boundaries" {
+test "slab_copy_bytes, slice_put_varint, fd_int_be and fd_put_int_at cover all widths and boundaries" {
     let dst = std.bytes.Bytes.zeroed(128)
     let src = std.bytes.Bytes.zeroed(128)
     for i in 0..128u64 { src.set(i, ((i * 73 + 19) & 0xff).to_u8()) }
@@ -64,7 +78,7 @@ test "slab_copy_bytes, slab_put_varint, fd_int_be and fd_put_int_at cover all wi
         let ref_v = std.bytes.Bytes.new()
         put_varint(mut ref_v, v)
         let buf = std.bytes.Bytes.zeroed(16)
-        let end = slab_put_varint(mut buf, 2, v)
+        let end = { let bs = buf.slice_mut(0, 16); slice_put_varint(mut bs, 2, v) }
         assert end == 2 + ref_v.len()
         assert std.slice.cmp<u8>(buf.view_range(2, end), ref_v.view_of()) is .Equal
     }
@@ -817,31 +831,41 @@ priv fn w8_hints16_all_zero(hints: [u16]) -> bool {
     true
 }
 
-priv fn w8_class_counts_eq(a: [Classes], b: [Classes]) -> bool {
-    if a.len != b.len { return false }
-    for i in 0u64..a.len {
-        if a[i].table != b[i].table || a[i].column.raw != b[i].column.raw { return false }
-        match (a[i].state, b[i].state) {
-            (.Unavailable, .Unavailable) => (),
-            (.Ready(ca), .Ready(cb)) => {
-                if ca.len() != cb.len() { return false }
-                for k in 0u64..ca.len() { if ca[k] != cb[k] { return false } }
-            }
-            (.Collecting(ca), .Collecting(cb)) => {
-                if ca.len() != cb.len() { return false }
-                for k in 0u64..ca.len() { if ca[k] != cb[k] { return false } }
-            }
-            _ => return false,
+priv fn w8_class_state_eq(a: ClassCounts, b: ClassCounts) -> bool {
+    match (a, b) {
+        (.Unavailable, .Unavailable) | (.Zero, .Zero) => true,
+        (.Ready(ca), .Ready(cb)) | (.Collecting(ca), .Collecting(cb)) => {
+            if ca.len() != cb.len() { return false }
+            for k in 0..ca.len() { if ca[k] != cb[k] { return false } }
+            true
         }
+        _ => false,
     }
-    true
 }
 
 priv fn w8_evidence_eq(a: Evidence, b: Evidence) -> bool {
-    if !w8_class_counts_eq(a.committed.view_of(), b.committed.view_of()) { return false }
+    let (ca, cb) = (a.committed.view_of(), b.committed.view_of())
+    if ca.len() != cb.len() { return false }
+    for i in 0..ca.len() {
+        if ca[i].table != cb[i].table || ca[i].column.raw != cb[i].column.raw ||
+            !w8_class_state_eq(ca[i].state, cb[i].state) { return false }
+    }
     match (a.current, b.current) {
         (.Same, .Same) | (.Unavailable, .Unavailable) => true,
-        (.Active(ca), .Active(cb)) => w8_class_counts_eq(ca.view_of(), cb.view_of()),
+        (.Active(wa), .Active(wb)) => {
+            if wa.len() != wb.len() { return false }
+            for i in 0..wa.len() {
+                let sa = match wa[i].state {
+                    .Owned(s) => s, .Inherited(k) if k < ca.len() => ca[k].state, _ => return false,
+                }
+                let sb = match wb[i].state {
+                    .Owned(s) => s, .Inherited(k) if k < cb.len() => cb[k].state, _ => return false,
+                }
+                if wa[i].table != wb[i].table || wa[i].column.raw != wb[i].column.raw ||
+                    !w8_class_state_eq(sa, sb) { return false }
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -985,7 +1009,12 @@ test "fast_delete inline class-count decrement matches slow path across widths, 
         }
         assert w8_evidence_eq(fast.session.facts, slow.session.facts)
         let saw_ready = match fast.session.facts.current {
-            .Active(cs) => for c in cs.view_of() { if c.state is .Ready { break true } } else { false },
+            .Active(cs) => {
+                let base = fast.session.facts.committed.view_of()
+                for c in cs.view_of() {
+                    if class_entry_kind(base, c.state) is .Ready { break true }
+                } else { false }
+            }
             _ => false,
         }
         assert saw_ready
@@ -1218,5 +1247,195 @@ test "single-SET in-place 1-to-3-byte integer shrink matches fast_paths=0 across
         let _ = slow.exec("COMMIT")?
         assert tp_rows(mut fast, "SELECT id, v FROM one") == "1,5"
         assert tp_rows(mut slow, "SELECT id, v FROM one") == "1,5"
+    }
+}
+
+test "fd_ready memo caches rowid readiness and invalidates on DDL, savepoint, table, and FK mode" {
+    provide { std.sys.MemFs } {
+        let db = w8_open("/fd_ready_memo.db", true)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys = OFF; CREATE TABLE p(id INTEGER PRIMARY KEY, v INT); CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id)); CREATE TABLE chk(id INTEGER PRIMARY KEY, v INT CHECK(v >= 0)); CREATE TABLE wr(id INT PRIMARY KEY, v INT) WITHOUT ROWID; CREATE TABLE log(x INT); INSERT INTO p VALUES(1, 10);")?
+        assert db.session.insert.ready.fk_mode == .Empty
+
+        let _ = db.exec("BEGIN; INSERT INTO p VALUES(2, 20);")?
+        let .Some(cat0) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(pi) = cat0.schema.table_index("p") else { fail Error.Corrupt }
+        let .Some(ci) = cat0.schema.table_index("c") else { fail Error.Corrupt }
+        let .Some(chki) = cat0.schema.table_index("chk") else { fail Error.Corrupt }
+        let .Some(wri) = cat0.schema.table_index("wr") else { fail Error.Corrupt }
+        let p_id = TableId { raw: pi.to_u32() }
+        let c_id = TableId { raw: ci.to_u32() }
+        let chk_id = TableId { raw: chki.to_u32() }
+        let wr_id = TableId { raw: wri.to_u32() }
+        let ep0 = db.session.pager.schema_epoch
+
+        // Warm memo for p with foreign_keys = OFF; verify repeated hit and
+        // non-ready sibling tables (CHECK, WITHOUT ROWID) do not alias p's slot.
+        assert fd_ready(mut db.session, p_id, .Forbid)
+        assert db.session.insert.ready.epoch == ep0 && db.session.insert.ready.table == p_id && db.session.insert.ready.fk_mode == .Off
+        assert fd_ready(mut db.session, p_id, .Forbid)
+        assert !fd_ready(mut db.session, chk_id, .Forbid)
+        assert fd_ready(mut db.session, chk_id, .Allow)
+        assert !fd_ready(mut db.session, chk_id, .Forbid)
+        assert !fd_ready(mut db.session, wr_id, .Forbid)
+        assert fd_ready(mut db.session, c_id, .Forbid)
+        assert db.session.insert.ready.table == c_id && db.session.insert.ready.fk_mode == .Off
+
+        // Same-epoch foreign_keys toggle must miss the .Off memo entry and
+        // reject both child and referenced parent tables (while keeping p/c
+        // uncached for .On).
+        db.session.rules.foreign_keys = true
+        assert !fd_ready(mut db.session, c_id, .Forbid)
+        assert !fd_ready(mut db.session, p_id, .Forbid)
+        assert db.session.insert.ready.fk_mode == .Off
+        db.session.rules.foreign_keys = false
+        assert fd_ready(mut db.session, p_id, .Forbid)
+
+        // DDL inside a savepoint bumps schema_epoch and invalidates the memo;
+        // rolling back the savepoint advances schema_epoch again and restores readiness.
+        let _ = db.exec("SAVEPOINT sp; CREATE TRIGGER tr_p AFTER INSERT ON p BEGIN INSERT INTO log VALUES(NEW.id); END;")?
+        let ep1 = db.session.pager.schema_epoch
+        assert ep1.raw > ep0.raw
+        assert !fd_ready(mut db.session, p_id, .Forbid)
+        w8_exec_args(mut db, "INSERT INTO p VALUES(?1, ?2)", [.Int(3), .Int(30)])?
+        assert tp_rows(mut db, "SELECT x FROM log") == "3"
+        let _ = db.exec("ROLLBACK TO sp; RELEASE sp;")?
+        let ep2 = db.session.pager.schema_epoch
+        assert ep2.raw > ep1.raw
+        // Catalog stays at ep1 until the next fresh_catalog reload, so fd_ready fails closed first.
+        assert !fd_ready(mut db.session, p_id, .Forbid)
+        fresh_catalog(mut db.session)?
+        assert fd_ready(mut db.session, p_id, .Forbid)
+        assert db.session.insert.ready.epoch == ep2 && db.session.insert.ready.fk_mode == .Off
+
+        // Missing catalog and stale catalog epoch must fail closed even if memo matches.
+        let saved_cat = std.mem.replace(mut db.session.catalog, .None)
+        assert !fd_ready(mut db.session, p_id, .Forbid)
+        db.session.catalog = move saved_cat
+        db.session.pager.schema_epoch = Epoch { raw: ep2.raw + 1 }
+        assert !fd_ready(mut db.session, p_id, .Forbid)
+        db.session.pager.schema_epoch = ep2
+        assert fd_ready(mut db.session, p_id, .Forbid)
+
+        // Cross-transaction PRAGMA foreign_keys = ON rejects a dangling insert
+        // and updates the memo to .On for an unrelated table (log).
+        let _ = db.exec("COMMIT; PRAGMA foreign_keys = ON; BEGIN;")?
+        w8_exec_args(mut db, "INSERT INTO log VALUES(?1)", [.Int(99)])?
+        let .Some(cat1) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(li) = cat1.schema.table_index("log") else { fail Error.Corrupt }
+        let log_id = TableId { raw: li.to_u32() }
+        assert fd_ready(mut db.session, log_id, .Forbid)
+        assert db.session.insert.ready.table == log_id && db.session.insert.ready.fk_mode == .On
+        assert !fd_ready(mut db.session, c_id, .Forbid)
+        assert !w8_try_args(mut db, "INSERT INTO c VALUES(?1, ?2)", [.Int(1), .Int(999)])?
+        w8_exec_args(mut db, "INSERT INTO c VALUES(?1, ?2)", [.Int(1), .Int(1)])?
+        let _ = db.exec("COMMIT;")?
+        assert tp_rows(mut db, "SELECT id, pid FROM c") == "1,1"
+        assert tp_rows(mut db, "SELECT x FROM log") == "99"
+    }
+}
+
+test "nb_take_run matches nb_take on valid table-leaf cells, applies left overrides, and rejects corrupt bounds" {
+    provide { std.sys.MemFs } {
+        let db = w8_open("/w8nb", true)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size = 1024; CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB)")?
+        // 9-byte (negative), 1-byte, 2-byte, 3-byte, and 4-byte rowids, plus
+        // exact total == 127 (fast path), total == 128 (fallback), and overflow.
+        let _ = db.exec("INSERT INTO t VALUES(-5, X'aa'), (7, X'bb'), (300, X'cc'), (20000, X'dd'), (3000000, X'ee'), (4000000, zeroblob(123)), (5000000, zeroblob(124)), (6000000, zeroblob(1100))")?
+        let _ = db.exec("BEGIN")?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let primary = cat.trees[cat.tables[0].primary.raw]
+        let root = primary.root
+        let g = db.session.pager.pool.geometry
+        let u = g.usable
+        let t0 = fetch(mut db.session.pager, root, .Current, .Seek)?
+        let page = std.bytes.Bytes.new()
+        page.push_bytes(page_view(db.session.pager, t0)?[0..u])
+        let n = tr_table_head(page.view_of(), root, g, primary)?
+        assert n.kind is .TableLeaf
+        assert n.count == 8
+
+        // Confirm slots 5, 6, and 7 sit on total == 127, total == 128, and overflow.
+        let off5 = std.bytes.load_u16_be(page.view_of(), n.first.to_u64() + 10).to_u64()
+        let off6 = std.bytes.load_u16_be(page.view_of(), n.first.to_u64() + 12).to_u64()
+        let off7 = std.bytes.load_u16_be(page.view_of(), n.first.to_u64() + 14).to_u64()
+        let (tot5, _) = cell_varint(page.view_of(), off5)?
+        let (tot6, _) = cell_varint(page.view_of(), off6)?
+        let (_, data7) = node_cell(page.view_of(), root, g, n.kind, off7.to_u32())?
+        assert tot5 == 127
+        assert tot6 == 128
+        let .Some(pay7) = data7 else { fail Error.Corrupt }
+        assert pay7.first is .Some
+
+        // Full run with base (0) < content exercises the wrapping bias and matches nb_take.
+        assert n.content > 0
+        let got = neighborhood_new()
+        let want = neighborhood_new()
+        nb_take_run(page.view_of(), root, g, n, 0, n.count, mut got, .None)?
+        for k in 0..n.count {
+            nb_take(page.view_of(), root, g, n, k, mut want, .None)?
+        }
+        assert got.cells.len() == want.cells.len()
+        for i in 0..want.cells.len() {
+            assert got.cells[i].rowid == want.cells[i].rowid
+            assert got.cells[i].left == want.cells[i].left
+            assert std.bytes.eq(nb_body(got, i)?, nb_body(want, i)?)
+        }
+
+        // Subrange with base > content and a prior cell checks non-wrapping bias and left override.
+        let prior_left = PageId { raw: 77 }
+        let override_left = PageId { raw: 9 }
+        let sub = neighborhood_new()
+        nb_push(mut sub, page.view_of(), .Some(prior_left), .Some(1))?
+        assert sub.bytes.len() > n.content.to_u64()
+        nb_take_run(page.view_of(), root, g, n, 1, 7, mut sub, .Some(override_left))?
+        assert sub.cells.len() == 7
+        assert sub.cells[0].left == .Some(prior_left)
+        assert sub.cells[1].left == .Some(override_left)
+        for j in 2u64..7u64 {
+            assert sub.cells[j].left is .None
+        }
+        for j in 1u64..7u64 {
+            assert sub.cells[j].rowid == want.cells[j].rowid
+            assert std.bytes.eq(nb_body(sub, j)?, nb_body(want, j)?)
+        }
+
+        // An empty range with a left override pushes nothing and succeeds.
+        let empty = neighborhood_new()
+        nb_take_run(page.view_of(), root, g, n, 3, 3, mut empty, .Some(override_left))?
+        assert empty.cells.len() == 0
+
+        // A pointer array that runs past u fails Corrupt before any cell is pushed.
+        let bad_nb = neighborhood_new()
+        let n_past = Node { first: (u + 1).to_u32(), ..n }
+        assert (try nb_take_run(page.view_of(), root, g, n_past, 0, 1, mut bad_nb, .None)) is .Err(.Corrupt)
+        assert bad_nb.cells.len() == 0
+        let n_odd = Node { first: (u - 1).to_u32(), ..n }
+        assert (try nb_take_run(page.view_of(), root, g, n_odd, 0, 1, mut bad_nb, .None)) is .Err(.Corrupt)
+        assert bad_nb.cells.len() == 0
+        let tail_page = std.bytes.Bytes.new()
+        tail_page.push_bytes(page.view_of())
+        let off0 = std.bytes.load_u16_be(page.view_of(), n.first.to_u64())
+        tail_page.put_u16_be(u - 2, off0)
+        let n_short = Node { first: (u - 2).to_u32(), ..n }
+        assert (try nb_take_run(tail_page.view_of(), root, g, n_short, 0, 2, mut bad_nb, .None)) is .Err(.Corrupt)
+        assert bad_nb.cells.len() == 0
+
+        // Corrupt cell offsets: below content, equal to u, and a 3-byte cell at u - 3.
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(page.view_of())
+        let p0 = n.first.to_u64()
+        bad.put_u16_be(p0, (n.content - 1).to_u16())
+        assert (try nb_take_run(bad.view_of(), root, g, n, 0, 1, mut bad_nb, .None)) is .Err(.Corrupt)
+        bad.put_u16_be(p0, u.to_u16())
+        assert (try nb_take_run(bad.view_of(), root, g, n, 0, 1, mut bad_nb, .None)) is .Err(.Corrupt)
+        let near_end = u - 3
+        bad.put_u16_be(p0, near_end.to_u16())
+        bad.set(near_end, 1)
+        bad.set(near_end + 1, 1)
+        bad.set(near_end + 2, 0)
+        assert (try nb_take_run(bad.view_of(), root, g, n, 0, 1, mut bad_nb, .None)) is .Err(.Corrupt)
+        let _ = db.exec("ROLLBACK")?
     }
 }

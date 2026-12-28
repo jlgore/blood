@@ -1,4 +1,4 @@
-/// Multi-file checkout applier shared by `blood lint --fix` and upcoming `blood rewrite`.
+/// Multi-file checkout applier shared by `blood lint --fix` and `blood rewrite`.
 /// Validates workspace-relative `.blood` paths (including Windows-ambiguous segments on every OS),
 /// writes atomically per file, and runs best-effort rollback on mid-batch failure (not crash-atomic
 /// across `SIGKILL`). On POSIX system disks, reads and writes use `DirFd`/`O_NOFOLLOW` confinement,
@@ -28,7 +28,7 @@ priv fn edit_path_error_text(reason: EditPathError) -> str {
     match reason {
         .UnsafePath { why } => why.clone()
         .ForbiddenDir => "is inside a hidden directory"
-        .NotBloodFile => "is not a .blood source file"
+        .NotBloodFile => "is not a Blood source file"
         .ManifestDenied => "is a package or workspace manifest"
         .DuplicatePath => "appears more than once in the edit batch"
     }
@@ -49,6 +49,11 @@ priv enum SnapshotRead {
     Unreadable
 }
 
+/// Whether a `FileEditPlan` edits an ordinary Blood source module or an explicit `package.blood`
+/// manifest (used only by manifest-scoped rewrite passes under the workspace mutation lock).
+@derive(Copy, Eq)
+priv enum EditTarget { Source, PackageManifest }
+
 /// One planned whole-file replacement beneath a checkout root (replace `base` with `next` when
 /// the file on disk still matches `base` and, when set, `identity`).
 priv struct FileEditPlan {
@@ -56,6 +61,7 @@ priv struct FileEditPlan {
     priv base: str
     priv next: str
     priv identity: Option<std.sys.FileId> = .None
+    priv target: EditTarget = .Source
 }
 
 /// Why a batch commit aborted before publishing every planned file.
@@ -213,10 +219,7 @@ priv fn win_segment_fault(seg: str) -> Option<str> {
     .None
 }
 
-/// Validate that `rel` is a normalized checkout-relative `.blood` source file matching
-/// `pkg_walk_names`'s dot-segment skip rule (rejecting dot-directories, dotfiles, Windows-ambiguous
-/// or reserved segments on every OS, non-`.blood` files, and manifests).
-priv fn check_edit_path(rel: str) -> Result<Vec<str>, EditPathError> {
+priv fn check_confined_rel_parts(rel: str) -> Result<Vec<str>, EditPathError> {
     if checkout_rel_fault(rel) is .Some(why) {
         return .Err(.UnsafePath { why })
     }
@@ -233,13 +236,40 @@ priv fn check_edit_path(rel: str) -> Result<Vec<str>, EditPathError> {
         }
     }
     let leaf = parts[last]
-    if !leaf.ends_with(".blood") || blood.drive_core.is_dot_segment(leaf) {
+    if !blood.host.has_blood_source_ext(leaf) || blood.drive_core.is_dot_segment(leaf) {
         return .Err(.NotBloodFile)
+    }
+    .Ok(parts)
+}
+
+/// Validate that `rel` is a normalized checkout-relative `.blood` source file matching
+/// `pkg_walk_names`'s dot-segment skip rule (rejecting dot-directories, dotfiles, Windows-ambiguous
+/// or reserved segments on every OS, non-`.blood` files, and manifests).
+priv fn check_edit_path(rel: str) -> Result<Vec<str>, EditPathError> {
+    let parts = match check_confined_rel_parts(rel) {
+        .Ok(p) => p
+        .Err(err) => return .Err(err)
     }
     if blood.drive_core.manifest_data_file(std.text.lower(rel)) {
         return .Err(.ManifestDenied)
     }
     .Ok(parts)
+}
+
+priv fn check_plan_path(rel: str, target: EditTarget) -> Result<Vec<str>, EditPathError> {
+    match target {
+        .Source => check_edit_path(rel)
+        .PackageManifest => {
+            let parts = match check_confined_rel_parts(rel) {
+                .Ok(p) => p
+                .Err(err) => return .Err(err)
+            }
+            if parts[parts.len() - 1] != "package.blood" {
+                return .Err(.ManifestDenied)
+            }
+            .Ok(parts)
+        }
+    }
 }
 
 /// Read the UTF-8 text of `rel` under `root`, or `.None` when missing, refused, or non-UTF-8.
@@ -316,7 +346,7 @@ priv fn read_snapshot_parts(
             let leaf = parts[parts.len() - 1]
             match move checkout_read_at(parent, leaf, cap, .ReadOnly) {
                 .Ok(file) => {
-                    let id = file.identity()
+                    let id = file.id
                     let text = file.text.clone()
                     .Ready { snap: FileSnapshot { text, identity: .Some(id) } }
                 }
@@ -386,7 +416,7 @@ priv fn snapshot_at_matches(
     want_id: std.sys.FileId,
 ) -> PostPublishMatch needs { std.os.Libc } {
     match checkout_read_at(parent, leaf, .Some(want_text.len()), .ReadOnly) {
-        .Ok(file) if file.identity() == want_id && file.text == want_text => .Ours
+        .Ok(file) if file.id == want_id && file.text == want_text => .Ours
         _ => .Other
     }
 }
@@ -405,7 +435,7 @@ priv fn reconcile_uncertain_at(
     let cap = if base.len() > next.len() { base.len() } else { next.len() }
     match checkout_read_at(parent, leaf, .Some(cap), .ReadOnly) {
         .Ok(file) => {
-            let cur_id = file.identity()
+            let cur_id = file.id
             if cur_id == staged_id && file.text == next {
                 .Ours
             } else if cur_id == orig_id && file.text == base {
@@ -420,9 +450,9 @@ priv fn reconcile_uncertain_at(
 
 /// Finalize a confirmed POSIX replacement while `pin` stays open until close (through
 /// `after_publish` and pre-close reconciliation). On a prior sync/hook failure, snapshot while
-/// pinned and close with `close_quiet`; otherwise run `checkout_close_pin` and re-check after
-/// `close(2)` releases `pin` if it reports an error. Closing per file keeps large batches well
-/// below `EMFILE`.
+/// pinned and still close via `checkout_close_pin`; otherwise run `checkout_close_pin` and
+/// re-check after `close(2)` releases `pin` if it reports an error. Closing per file keeps large
+/// batches well below `EMFILE`.
 priv fn finish_published_posix(
     parent: std.os.DirFd,
     leaf: str,
@@ -434,7 +464,7 @@ priv fn finish_published_posix(
 ) -> ReplaceStatus needs { std.os.Libc, CheckoutStageHook } {
     if prior_failed {
         let state = snapshot_at_matches(parent, leaf, want_text, id)
-        std.os.close_quiet(move pin)
+        let _ = checkout_close_pin(move pin)
         return .PostPublishFailed { id, state }
     }
     if checkout_close_pin(move pin) is .Some(_) {
@@ -467,7 +497,7 @@ priv fn replace_one_posix(
         .Err(.Changed | .TooBig) => return .Stale
         .Err(.ReadOnly | .Invalid | .Io) => return .Unpublished
     }
-    let orig_id = orig.identity()
+    let orig_id = orig.id
     if plan.identity is .Some(expected) && orig_id != expected { return .Stale }
     if orig.text != plan.base { return .Stale }
     let full = cli_disk_for_rel(root, plan.path)
@@ -509,15 +539,18 @@ priv fn replace_one_posix(
     }
 }
 
-/// Non-`DirFd` replacement path for Windows, WASM, and non-system disks (`DirFd.rename_at_bytes`
-/// returns `ENOSYS` on Windows/WASM). Matches `dev`'s `k2_replace_regular_file` (`Fs.write_os`)
-/// path plus ancestor/leaf `lstat` checks, and does not provide handle-relative confinement against
-/// concurrent junction/symlink swaps between `lstat` and `write_os` or capture `FileId`.
+/// Non-`DirFd` replacement path for Windows and WASM system disks (`DirFd.rename_at_bytes`
+/// returns `ENOSYS` on Windows/WASM). Non-system disks fail closed with `.Unpublished` so
+/// in-memory reads never mix with ambient `std.sys.Fs` checks or writes. Matches
+/// `k2_replace_regular_file` (`Fs.write_os`) plus ancestor/leaf `lstat` checks, and does not
+/// provide handle-relative confinement against concurrent junction/symlink swaps between `lstat`
+/// and `write_os` or capture `FileId`.
 priv fn replace_one_fallback(
     mut disk: blood.drive_core.Disk,
     root: str,
     plan: FileEditPlan,
 ) -> ReplaceStatus needs { std.os.Libc, std.sys.Fs, FileReplaceHook } {
+    if !disk.is_system() { return .Unpublished }
     if !checkout_no_symlink_under(root, plan.path) { return .NotAFile }
     let cur = read_checkout_text_bounded(mut disk, root, plan.path, .Some(plan.base.len()))
     if !(cur is .Ready { snap } && snap.text == plan.base) { return .Stale }
@@ -567,7 +600,7 @@ priv fn rollback_files_hooked(
     let mode = edit_io_mode(disk)
     let lost: Vec<str> = []
     for entry in restore {
-        let parts = match check_edit_path(entry.path) {
+        let parts = match check_plan_path(entry.path, entry.target) {
             .Ok(p) => p
             .Err(_) => {
                 lost.push(entry.path.clone())
@@ -576,21 +609,11 @@ priv fn rollback_files_hooked(
         }
         match replace_one(mut disk, root, parts.view_of(), entry, temp_prefix, mode) {
             .Published { .. } => ()
-            .Stale | .NotAFile | .Unpublished => lost.push(entry.path.clone())
-            .PostPublishFailed { state, .. } => {
-                if state is .Other { lost.push(entry.path.clone()) }
+            .Stale | .NotAFile | .Unpublished | .PostPublishFailed { .. } | .FailedUncertain => {
+                lost.push(entry.path.clone())
             }
             .RenameUncertain { state, .. } => {
                 if !(state is .Ours) { lost.push(entry.path.clone()) }
-            }
-            .FailedUncertain => {
-                let ok = match read_snapshot_parts(
-                    mut disk, root, entry.path, parts.view_of(), mode, .Some(entry.next.len()),
-                ) {
-                    .Ready { snap } => snap.text == entry.next
-                    _ => false
-                }
-                if !ok { lost.push(entry.path.clone()) }
             }
         }
     }
@@ -603,6 +626,7 @@ priv fn inverse_plan(entry: FileEditPlan, id: Option<std.sys.FileId>) -> FileEdi
         base: entry.next.clone(),
         next: entry.base.clone(),
         identity: id,
+        target: entry.target,
     }
 }
 
@@ -629,15 +653,16 @@ priv fn commit_file_edits_staged(
     let seen = Set.new<str>()
     let parsed: Vec<Vec<str>> = Vec.with_capacity(changes.len())
     for entry in changes {
-        let parts = match check_edit_path(entry.path) {
+        let parts = match check_plan_path(entry.path, entry.target) {
             .Ok(p) => p
             .Err(reason) => return .Aborted {
                 abort: .PathDenied { path: entry.path.clone(), reason },
                 unrestored: [],
             }
         }
-        if is_denied_manifest_text(entry.path, entry.base)
-            || is_denied_manifest_text(entry.path, entry.next)
+        if entry.target is .Source
+            && (is_denied_manifest_text(entry.path, entry.base)
+                || is_denied_manifest_text(entry.path, entry.next))
         {
             return .Aborted {
                 abort: .PathDenied { path: entry.path.clone(), reason: .ManifestDenied },
@@ -651,6 +676,12 @@ priv fn commit_file_edits_staged(
             }
         }
         parsed.push(parts)
+    }
+    if !disk.is_system() && changes.len() > 0 {
+        return .Aborted {
+            abort: .WriteFailed { path: changes[0].path.clone() },
+            unrestored: [],
+        }
     }
     for i in 0..changes.len() {
         let ok = match mode {
@@ -749,6 +780,7 @@ priv fn commit_file_edits_staged(
 /// Commit `changes` with path confinement, duplicate rejection, preflight regular-file checks,
 /// stale-byte and file-identity verification, per-file atomic replace, and best-effort rollback.
 /// No-op entries (`next == base`) are still validated but skipped without touching inode or mode.
+/// Non-system disks fail closed with `.WriteFailed` for non-empty batches without touching `Fs`.
 priv fn commit_file_edits_hooked(
     mut disk: blood.drive_core.Disk,
     root: str,

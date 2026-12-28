@@ -49,6 +49,8 @@ pub fn count_items() -> i64 needs { sql.Db } fails { sql.Error } {
 | `sql.pg.Open(config)`, `sql.pg.Pooled(pool)` | A PostgreSQL connection pool |
 | `sql.Recorder(dialect)` | A test double that records every call |
 
+A single `sql.sqlite.Open`, `sql.sqlite.Memory`, or `sql.sqlite.MemoryWith` layer can be shared across scoped `fork` tasks instead of opening one per task; see [sql.sqlite](sqlite/README.md#transactions-and-pooling) for writer serialization and WAL reader pooling.
+
 ## Run queries
 
 A `sql"..."` string builds a query, and these methods run it. The same names exist as functions that take SQL text and a list of values, such as `sql.query_one<Item>("SELECT id, name FROM items WHERE id = ?", [sql.int(1)])`. In plain SQL text, write `?` for each value, or `?1`, `?2` to use one value twice.
@@ -162,7 +164,7 @@ let migrations: Vec<sql.Migration> = [
 let applied = sql.migrate(migrations)?
 ```
 
-`sql.migrate` runs each new version in its own transaction and returns how many it applied. It records each version with a checksum in `schema_migrations`. Changing an applied migration fails with `MigrationMismatch`.
+`sql.migrate` runs each new version in its own transaction and returns how many it applied. It records each version with a checksum in `schema_migrations`. Changing an applied migration fails with `MigrationMismatch`. On SQLite, a pending migration may start with a leading `PRAGMA foreign_keys = OFF` or `ON` (plus an optional stripped trailing `ON` after a leading `OFF`); `sql.migrate` runs it via `Db.begin_with_foreign_keys` (restoring the writer's prior setting before releasing the writer lease) and runs `PRAGMA foreign_key_check` before commit when turning `ON` to `OFF`. Other `PRAGMA foreign_keys` setters on pending migrations fail with `Usage`; see `sql.migrate` and `Db.begin_with_foreign_keys` docs for the full contract.
 
 ## Batches and middleware
 

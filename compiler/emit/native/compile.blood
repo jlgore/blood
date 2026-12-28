@@ -303,25 +303,126 @@ priv fn native_lstat_regular_nonempty(path: str) -> bool needs { std.os.Libc } {
     native_lstat_regular_len(path) is .Some(_)
 }
 
-priv fn native_write_obj_receipt(obj_path: str, job_key: blood.Hash, obj_bytes: [u8]) -> bool needs { std.os.Libc } {
+priv fn native_write_obj_receipt(
+    obj_path: str,
+    job_key: blood.Hash,
+    obj_bytes: [u8],
+    tier: BlobTier = .Local,
+) -> bool needs { std.os.Libc } {
     let obj_hash = blood.digest("b2.native.obj-bytes.v1", obj_bytes)
     let payload = "${job_key.hex()}:${obj_hash.hex()}"
     let pb = std.bytes.of_str(payload)
     let mac = blood.digest("b2.native.obj-rcpt.v1", pb.view_of())
-    let rcpt_path = "${obj_path}.rcpt"
-    let pid: i32 = std.os.current_pid().to_i32()
-    let tmp = "${rcpt_path}.tmp.${pid.to_i64()}.${std.rt.temp_nonce(pid, "nrcp")}"
     let body = std.bytes.of_str("${NATIVE_OBJ_RCPT_MAGIC}${payload}:${mac.hex()}\n")
-    try {
-        std.os.replace_file(tmp, body.view_of(), std.os.Durability.RenameOnly)?
-        let _ = std.os.rename(tmp, rcpt_path)?
-        true
-    } catch {
-        std.os.Errno { .. } => {
-            std.os.unlink_quiet(tmp)
-            false
+    let mode = if tier is .Host { EMIT_HOST_BLOB_MODE } else { EMIT_LOCAL_BLOB_MODE }
+    emit_replace_file_mode("${obj_path}.rcpt", body.view_of(), mode) == 0
+}
+
+/// Tier-scoped lookup key so a `.Local` verification never satisfies a `.Host` check.
+priv fn native_verified_key(path: str, tier: BlobTier) -> str {
+    match tier {
+        .Local => "L:$path"
+        .Host => "H:$path"
+    }
+}
+
+/// Whether `c_drv` (from [[c_driver_id_status]]) may carry an active Clang default `.cfg` (whose
+/// opaque flags can inject `-g`, profile, or coverage). Fails closed on `non-clang` and unknown.
+priv fn native_driver_may_have_cfg(c_drv: str) -> bool {
+    !c_drv.starts_with("cfg:absent:") && !c_drv.starts_with("cfg:disabled:")
+}
+
+/// Whether a native C/ObjC job may be read from or published to the shared host object cache.
+/// Active Clang default `.cfg` files are excluded (opaque flags such as implicit `-g`); explicit
+/// debug flags without `-fdebug-compilation-dir=.` embed `cwd` (`DW_AT_comp_dir`).
+priv fn native_inputs_host_cacheable(
+    force: bool, uncertain: bool, date_time: bool, flags: [str], driver_cfg: bool,
+) -> bool {
+    if force || uncertain || date_time || driver_cfg { return false }
+    let has_debug = false
+    let pinned_dir = false
+    let i: u64 = 0u64
+    while i < flags.len {
+        let f = flags[i]
+        if f == REPRO_DEBUG_COMP_DIR_FLAG {
+            pinned_dir = true
+        } else if f.starts_with("-fdebug-compilation-dir")
+            || (f.starts_with("-ffile-compilation-dir") && f != REPRO_FILE_COMP_DIR_FLAG) {
+            pinned_dir = false
+        } else if emit_backing_flag_is_debug(f) || f.starts_with("-g") {
+            has_debug = true
+        }
+        i += if np_flag_takes_next_arg(f) { 2u64 } else { 1u64 }
+    }
+    !has_debug || pinned_dir
+}
+
+/// Whether `j` may be read from or published to the shared host object cache.
+priv fn native_job_host_cacheable(j: NativeJob) -> bool {
+    native_inputs_host_cacheable(
+        j.force, j.uncertain, j.date_time, j.flags.view_of(), j.driver_cfg,
+    )
+}
+
+/// Resolve `host_cache` via [[emit_receipt_host_cache_real]] and `is_cache_dir_usable`, skipping
+/// cold/verify oracle runs, profile, and unverified identities, and rejecting empty paths,
+/// symlinks, non-private roots, and aliases of `objs_dir`.
+priv fn native_host_cache_dir_for(
+    host_cache: Option<str>, objs_dir: str, cc: CcIdentity,
+) -> Option<str> needs { std.os.Libc } {
+    if emit_receipt_oracle(false) || cc_is_profile(cc) || cc.trust is .Unverified { return .None }
+    let .Some(hc) = emit_receipt_host_cache_real(host_cache, objs_dir) else { return .None }
+    if blood.drive_core.is_cache_dir_usable(hc, [], .ReadOnly) { .Some(hc) } else { .None }
+}
+
+priv fn native_host_cache_dir(plan: NativePlan) -> Option<str> needs { std.os.Libc } {
+    native_host_cache_dir_for(plan.host_cache, plan.objs_dir, plan.cc)
+}
+
+priv fn native_is_direct_child(path: str, dir: str) -> bool {
+    if dir == "" { return false }
+    let prefix = "$dir/"
+    path.starts_with(prefix) && emit_obj_name_ok(path[prefix.len..path.len])
+}
+
+/// Whether every saved native object path in `objs` sits directly inside `objs_dir` or inside the
+/// currently eligible `host_cache` (with stat-valid `.o` and `.o.rcpt` entries). Resolves
+/// `host_cache` lazily so local-only receipts perform no host-cache I/O.
+pub fn native_saved_objs_allowed(
+    objs: [str], objs_dir: str, host_cache: Option<str>, cc: CcIdentity,
+) -> bool needs { std.os.Libc } {
+    let resolved_host = false
+    let eff_host: Option<str> = .None
+    for o in objs {
+        if native_is_direct_child(o, objs_dir) { continue }
+        if !resolved_host {
+            eff_host = native_host_cache_dir_for(host_cache, objs_dir, cc)
+            resolved_host = true
+        }
+        let .Some(hc) = eff_host else { return false }
+        if !native_is_direct_child(o, hc) { return false }
+        if !emit_host_obj_ok(o) || !emit_host_blob_ok("${o}.rcpt", NATIVE_OBJ_RCPT_MAX_BYTES) {
+            return false
         }
     }
+    true
+}
+
+/// Pick the shared host path when a stat-valid object and receipt both exist, else `objs_dir`.
+/// Callers still authenticate bytes and receipt hash via [[native_obj_verified_with_hash]].
+priv fn native_select_obj_target(
+    objs_dir: str,
+    host_dir: Option<str>,
+    obj_key: blood.Hash,
+    cacheable: bool,
+) -> (str, BlobTier) needs { std.os.Libc } {
+    if cacheable && host_dir is .Some(hc) {
+        let host = native_obj_path(hc, obj_key)
+        if emit_host_obj_ok(host) && emit_host_blob_ok("${host}.rcpt", NATIVE_OBJ_RCPT_MAX_BYTES) {
+            return (host, .Host)
+        }
+    }
+    (native_obj_path(objs_dir, obj_key), .Local)
 }
 
 /// Upper bound on a `#b2-obj1:<key>:<hash>:<mac>\n` receipt (204 bytes with 32-byte hashes).
@@ -333,11 +434,18 @@ priv fn native_read_nofollow_nonempty(
     mut disk: blood.drive_core.Disk,
     path: str,
     max: u64,
+    tier: BlobTier,
 ) -> Option<Vec<u8>> needs { std.os.Libc } {
     if disk.is_system() {
-        let raw = obj_receipt_read_bounded(path, max) ?? return .None
-        return if raw.len() == 0u64 { .None } else { .Some(raw) }
+        let .Some((fd, st, len)) = emit_open_regular_file(path) else { return .None }
+        let raw_fd = fd.raw
+        defer std.os.close_quiet(move fd)
+        if len == 0u64 || len > max || (tier is .Host && !emit_host_blob_stat_ok(st)) {
+            return .None
+        }
+        return emit_read_fd_exact(raw_fd, len)
     }
+    if tier is .Host { return .None }
     if !native_lstat_regular_nonempty(path) { return .None }
     let raw = try { blood.drive_core.disk_read(mut disk, path)? } catch {
         NotFound { .. } => return .None
@@ -350,12 +458,15 @@ priv fn native_read_nofollow_nonempty(
 /// `${obj_path}.rcpt` receipt for `job_key`, returning `(raw_bytes, obj_hash)` where `obj_hash` is
 /// the `b2.native.obj-bytes.v1` digest already authenticated by the receipt (one hash pass).
 /// Reads and checks the tiny receipt prefix before opening or hashing `obj_path`.
-fn native_obj_verified_with_hash(
+priv fn native_obj_verified_with_hash(
     mut disk: blood.drive_core.Disk,
     obj_path: str,
     job_key: blood.Hash,
+    tier: BlobTier,
 ) -> Option<(Vec<u8>, blood.Hash)> needs { std.os.Libc } {
-    let rcpt_raw = native_read_nofollow_nonempty(mut disk, "${obj_path}.rcpt", NATIVE_OBJ_RCPT_MAX_BYTES) ?? return .None
+    let rcpt_raw = native_read_nofollow_nonempty(
+        mut disk, "${obj_path}.rcpt", NATIVE_OBJ_RCPT_MAX_BYTES, tier,
+    ) ?? return .None
     let rcpt_text = try { std.text.from_utf8(rcpt_raw)? } catch {
         std.Malformed { .. } => return .None
     }
@@ -363,7 +474,8 @@ fn native_obj_verified_with_hash(
     if !rcpt_text.starts_with("${NATIVE_OBJ_RCPT_MAGIC}${key_hex}:") {
         return .None
     }
-    let obj_bytes = native_read_nofollow_nonempty(mut disk, obj_path, STD_ARCHIVE_FILE_MAX_BYTES) ?? return .None
+    let max_obj = if tier is .Host { EMIT_MAX_OBJ_BYTES } else { STD_ARCHIVE_FILE_MAX_BYTES }
+    let obj_bytes = native_read_nofollow_nonempty(mut disk, obj_path, max_obj, tier) ?? return .None
     let obj_hash = blood.digest("b2.native.obj-bytes.v1", obj_bytes.view_of())
     let payload = "${key_hex}:${obj_hash.hex()}"
     let pb = std.bytes.of_str(payload)
@@ -374,8 +486,25 @@ fn native_obj_verified_with_hash(
     .Some((obj_bytes, obj_hash))
 }
 
-priv fn native_obj_verified(mut disk: blood.drive_core.Disk, obj_path: str, job_key: blood.Hash) -> bool needs { std.os.Libc } {
-    native_obj_verified_with_hash(mut disk, obj_path, job_key) is .Some(_)
+/// Verify `job.obj` against its keyed `.rcpt` file under the job's storage tier, returning the
+/// authenticated `b2.native.obj-bytes.v1` digest.
+pub fn NativeJob.verify_obj_hash(
+    job: NativeJob,
+    mut disk: blood.drive_core.Disk,
+) -> Option<blood.Hash> needs { std.os.Libc } {
+    match native_obj_verified_with_hash(mut disk, job.obj, job.key, job.tier) {
+        .Some((_, h)) => .Some(h)
+        .None => .None
+    }
+}
+
+priv fn native_obj_verified(
+    mut disk: blood.drive_core.Disk,
+    obj_path: str,
+    job_key: blood.Hash,
+    tier: BlobTier,
+) -> bool needs { std.os.Libc } {
+    native_obj_verified_with_hash(mut disk, obj_path, job_key, tier) is .Some(_)
 }
 
 /// Compile every source in `plan` whose object the cache lacks, in one `run_batch` window, and
@@ -386,20 +515,28 @@ priv fn emit_native_objs(plan: NativePlan, mut disk: blood.drive_core.Disk) -> N
     emit_native_objs_verified(plan, Map.new<str, blood.Hash>(), mut disk)?
 }
 
-priv fn emit_native_objs_verified(plan: NativePlan, verified: Map<str, blood.Hash>, mut disk: blood.drive_core.Disk) -> NativeReceipt needs { std.os.Libc } fails { NativeFault, NotFound, blood.drive_core.IoFailed } {
+priv fn emit_native_objs_verified(
+    plan: NativePlan,
+    verified: Map<str, blood.Hash>,
+    mut disk: blood.drive_core.Disk,
+    rebuild: Vec<str> = [],
+) -> NativeReceipt needs { std.os.Libc } fails {
+    NativeFault, NotFound, blood.drive_core.IoFailed
+} {
     let planned = native_jobs(plan, mut disk, false)?
-    emit_native_objs_from_jobs(plan, planned, verified, mut disk)?
+    emit_native_objs_from_jobs(plan, planned, verified, mut disk, rebuild)?
 }
 
-/// Emit any object in `planned` not already verified on disk. `verified` maps object paths already
-/// authenticated by `native_obj_verified_with_hash` in the current link call to the exact `job_key`
-/// they matched, skipping redundant re-reads/re-hashes while still recompiling whenever `j.force`
-/// is set or `j.key` differs.
+/// Emit any object in `planned` not already verified on disk. `verified` maps
+/// [[native_verified_key]] entries already authenticated by `native_obj_verified_with_hash` in the
+/// current link call to the exact `job_key` they matched; `rebuild` lists mismatched shared-cache
+/// paths that must be recompiled without unlinking inside `host_cache`.
 priv fn emit_native_objs_from_jobs(
     plan: NativePlan,
     planned: Vec<NativeJob>,
     verified: Map<str, blood.Hash>,
     mut disk: blood.drive_core.Disk,
+    rebuild: Vec<str> = [],
 ) -> NativeReceipt needs { std.os.Libc } fails { NativeFault, NotFound, blood.drive_core.IoFailed } {
     let started = std.rt.monotonic_ns()
     for j in planned {
@@ -412,30 +549,76 @@ priv fn emit_native_objs_from_jobs(
     }
     let receipt = NativeReceipt {}
     let jobs: Vec<NativeJob> = []
+    let job_slots: Vec<u64> = []
+    let job_replace: Vec<HostReplace> = []
     let seen_verified = verified.clone()
-    for j in planned {
+    let rw_access = plan.host_cache_access is .ReadWrite
+    let host_dir: Option<str> = if disk.is_system() { native_host_cache_dir(plan) } else { .None }
+    let can_touch_host = rw_access && match host_dir {
+        .Some(hd) => emit_host_dir_writable(hd)
+        .None => false
+    }
+    for idx in 0..planned.len() {
+        let j = planned[idx]
         receipt.objects.push(j.obj.clone())
-        if j.force {
-            jobs.push(j.clone())
-            continue
-        }
-        let have_obj = if disk.is_system() {
-            match seen_verified.get_cloned(j.obj) {
+        let must_rebuild = rebuild.contains(j.obj)
+        let have_obj = if j.force || must_rebuild || (j.tier is .Host && host_dir is .None) {
+            false
+        } else if disk.is_system() {
+            let vkey = native_verified_key(j.obj, j.tier)
+            match seen_verified.get_cloned(vkey) {
                 .Some(vk) if vk.eq(j.key) => true
                 _ => {
-                    let ok = native_obj_verified(mut disk, j.obj, j.key)
-                    if ok { seen_verified.insert(j.obj.clone(), j.key) }
+                    let ok = native_obj_verified(mut disk, j.obj, j.key, j.tier)
+                    if ok { seen_verified.insert(vkey, j.key) }
                     ok
                 }
             }
         } else {
             native_present(j.obj)?
         }
-        if !have_obj { jobs.push(j.clone()) }
+        if have_obj {
+            if j.tier is .Host && can_touch_host {
+                emit_touch_host_hit(j.obj)
+                emit_touch_host_hit("${j.obj}.rcpt")
+            }
+            continue
+        }
+        let local_obj = if j.tier is .Host {
+            native_obj_path(plan.objs_dir, j.key)
+        } else {
+            j.obj.clone()
+        }
+        if !j.force && !must_rebuild && !rw_access && disk.is_system() && j.tier is .Host
+            && native_obj_verified(mut disk, local_obj, j.key, .Local) {
+            receipt.objects[idx] = local_obj
+            continue
+        }
+        // Always stage compiler temp files in `plan.objs_dir`, never in `host_cache`.
+        let cj = j.clone()
+        cj.obj = local_obj.clone()
+        receipt.objects[idx] = local_obj
+        let rep: HostReplace = if must_rebuild || j.tier is .Host {
+            .ForceReplace
+        } else {
+            .KeepIdentical
+        }
+        jobs.push(move cj)
+        job_slots.push(idx)
+        job_replace.push(rep)
     }
     blood.drive_core.test_phase_trace("native_stage jobs=${jobs.len()}", started)
     if jobs.len() == 0 { return receipt }
     native_make_dir(plan.objs_dir)?
+    // Re-check after creating `plan.objs_dir` so a newly created alias is rejected too.
+    let host_pub: Option<str> = if rw_access && disk.is_system()
+        && jobs.any(|j| native_job_host_cacheable(j))
+        && native_host_cache_dir(plan) is .Some(hd)
+        && emit_host_pub_dir_ready(hd) {
+        .Some(hd)
+    } else {
+        .None
+    }
     let pid: i32 = std.os.current_pid().to_i32()
     let nonce = std.rt.temp_nonce(pid, "nobj")
     let tmps: Vec<str> = []
@@ -574,12 +757,47 @@ priv fn emit_native_objs_from_jobs(
         } else {
             .None
         }
-        let ren: i32 = try { std.os.rename(tmp_obj, jobs[k].obj)?; 0 } catch { std.os.Errno { code } => code }
-        if ren != 0 { native_unlink_all(tmps); fail NativeFault.Io { op: .Rename, code: ren, path: "$tmp_obj -> ${jobs[k].obj}" } }
-        if disk.is_system() {
-            match compiled_bytes {
-                .Some(bytes) => { let _ = native_write_obj_receipt(jobs[k].obj, jobs[k].key, bytes.view_of()) }
-                .None => std.os.unlink_quiet("${jobs[k].obj}.rcpt")
+        let placed = false
+        if host_pub is .Some(hd)
+            && native_job_host_cacheable(jobs[k])
+            && compiled_bytes is .Some(bytes)
+            && bytes.len() <= EMIT_MAX_OBJ_BYTES {
+            let host_obj = native_obj_path(hd, jobs[k].key)
+            // Promote the object before its receipt (matching `direct/receipt/compile.blood`) so a
+            // failed promotion never leaves an orphan or mismatched `.o.rcpt`. If the receipt write
+            // fails after `tmp_obj` moved, materialize the local fallback from `bytes` in RAM.
+            if emit_promote_host_tmp_obj(tmp_obj, host_obj, job_replace[k]) {
+                if native_write_obj_receipt(host_obj, jobs[k].key, bytes.view_of(), .Host) {
+                    receipt.objects[job_slots[k]] = host_obj
+                } else {
+                    let bv = bytes.view_of()
+                    let rc = emit_replace_file_mode(jobs[k].obj, bv, EMIT_LOCAL_BLOB_MODE)
+                    if rc != 0 {
+                        native_unlink_all(tmps)
+                        fail NativeFault.Io { op: .Replace, code: rc, path: jobs[k].obj.clone() }
+                    }
+                    let _ = native_write_obj_receipt(jobs[k].obj, jobs[k].key, bv, .Local)
+                }
+                placed = true
+            }
+        }
+        if !placed {
+            let ren: i32 = try { std.os.rename(tmp_obj, jobs[k].obj)?; 0 } catch {
+                std.os.Errno { code } => code
+            }
+            if ren != 0 {
+                native_unlink_all(tmps)
+                fail NativeFault.Io { op: .Rename, code: ren, path: "$tmp_obj -> ${jobs[k].obj}" }
+            }
+            if disk.is_system() {
+                match compiled_bytes {
+                    .Some(bytes) => {
+                        let _ = native_write_obj_receipt(
+                            jobs[k].obj, jobs[k].key, bytes.view_of(), .Local,
+                        )
+                    }
+                    .None => std.os.unlink_quiet("${jobs[k].obj}.rcpt")
+                }
             }
         }
         if !jobs[k].force {

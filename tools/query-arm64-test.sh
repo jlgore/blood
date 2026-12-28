@@ -8,8 +8,6 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 "$BLOOD_COMPILER" new demo >/dev/null
 printf 'Workspace { members: ["demo"] }\n' >workspace.blood
-# K2 is the default driver: BLOOD_QUERY_V2 stays unset.
-unset BLOOD_QUERY_V2
 export BLOOD_DEV_BACKEND=arm64 BLOOD_DEV_STRICT=1
 export BLOOD_DEV_STATS="$tmp/stats"
 b() { "$BLOOD_COMPILER" --db "$tmp/db" "$@"; }

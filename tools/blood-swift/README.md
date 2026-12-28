@@ -6,20 +6,24 @@ built by Apple's own `xcodebuild`. Nothing in the generated API is hand-written 
 schema names the surface, the compiler's header proves the ABI, and the generator emits both.
 
 This directory is an **opt-in workspace**, not a root-workspace member. The compiler resolves
-`std` from a workspace member, so build the tool from a disposable checkout layout that keeps
-`std` beside it:
+`std` and `pkg/abi` from workspace members, so build the tool from a disposable checkout layout
+that keeps `std` and `pkg/abi` beside it:
 
 ```sh
 ROOT=/path/to/fresh/blood-checkout
 WORK=$ROOT/target/apple-bindings/work/checkout
-mkdir -p "$WORK/tools"
+mkdir -p "$WORK/pkg" "$WORK/tools"
 cp -R "$ROOT/std" "$WORK/std"
+cp -R "$ROOT/pkg/abi" "$WORK/pkg/abi"
 cp -R "$ROOT/tools/blood-swift" "$WORK/tools/blood-swift"
-printf 'Workspace { members: ["std", "tools/blood-swift"] }\n' > "$WORK/workspace.blood"
+printf 'Workspace { members: ["std", "pkg/abi", "tools/blood-swift"] }\n' > "$WORK/workspace.blood"
 
 BLOOD=/path/to/blood
-$BLOOD --db $ROOT/target/db-apple load "$WORK"
-$BLOOD --db $ROOT/target/db-apple build blood_swift.main --dev -o $ROOT/target/tool/blood_swift
+(
+  cd "$WORK"
+  $BLOOD --db $ROOT/target/db-apple load .
+  $BLOOD --db $ROOT/target/db-apple build blood_swift.main --dev -o $ROOT/target/tool/blood_swift
+)
 ```
 
 A sealed std store (`blood build --std-store DIR`) can be passed later with
@@ -72,8 +76,9 @@ slice whose family is not selected rather than packaging it silently. For every 
 that the file is exactly arm64 and carries the destination's exact Mach-O platform and minimum OS.
 It also requires a module map with exactly one `header "<Module>.h"` line, refuses a stale
 `BloodCDylib.h`, stages the new XCFramework, and only replaces the old product after `xcodebuild`
-writes exactly the requested members, each carrying the validated header and module map and one
-`Info.plist` entry. A rejected slice leaves the previous XCFramework byte-for-byte intact.
+writes exactly the requested members, each carrying the validated header and module map under
+`Headers/C<Module>/` and one `Info.plist` entry. A rejected slice leaves the previous XCFramework
+byte-for-byte intact.
 
 ## Apple destination matrix
 
@@ -141,7 +146,9 @@ blood_swift derive --checkout /path/to/blood \
 Name the package and module, never the symbols. `derive` asks the compiler for the package's
 `Swift_for_*` methods, so every derived struct, fieldless enum and function in the package is
 discovered from the typed facts; no `--type`, `--fn`, or namespace list is needed. A package must
-use the Blood `src/` layout and one namespace per binding module. `--package-name` (default: the
+use one namespace per binding module and at least one `@derive(abi.Swift)` function (types-only
+packages are refused because `derive` builds a `--staticlib` XCFramework); root-level and custom
+`src:` layouts and the root namespace are supported. `--package-name` (default: the
 package directory's leaf) may be given when the manifest name differs; `--std` and `--abi` default
 under `--checkout`; `--blood` defaults to `blood` on `PATH`. Repeated runs produce byte-identical
 schema, shim, header, and Swift source.
@@ -281,7 +288,7 @@ declared repr.
 cd /path/to/my_package
 ROOT=/path/to/checkout
 BLOOD=/path/to/blood
-BLOOD_STD_STORE=$ROOT/target/std-store $BLOOD --db $ROOT/target/db-apple \
+BLOOD_STD_STORE=$ROOT/target/std-store $BLOOD --db $ROOT/target/db-my-package \
   build my_package.c_entry --staticlib --emit-header $ROOT/target/apple-bindings/build/include/mymodule.h \
   -o $ROOT/target/apple-bindings/build/libmymodule-macos.a --target arm64-apple-macos15.0
 # repeat with each triple from `blood_swift targets`, writing the same header path

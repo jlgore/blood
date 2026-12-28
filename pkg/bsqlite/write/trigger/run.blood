@@ -6,7 +6,31 @@ priv const TRIG_DIRECT_CELL_LIMIT: u64 = 65_536
 /// A suspended trigger command owns detached rows (INSERT) or detached
 /// primary keys (UPDATE, DELETE), or whole OLD images for a view. Child
 /// edits can spill but must release that suffix before this command advances.
-priv struct TriggerCursor { priv rows: Spool, priv floor: u64, priv retained: u64 }
+priv struct TriggerCursor {
+    priv rows: Spool,
+    priv floor: u64,
+    priv retained: u64,
+    priv sql: SqlState,
+    priv resolved: Option<Box<Query>> = .None,
+}
+
+/// Releases post-bind `q.subqueries` and `q.sources` buffers and returns a retained byte
+/// estimate for a boxed, resolved trigger UPDATE query, including defaults and IN sets.
+priv fn resolved_query_bytes(mut q: Query) -> u64 fails { Error } {
+    // Nothing reads q.subqueries or q.sources after bind_write_resolved and
+    // reject_indexed_between; drop raw sub.sql slices and cloned target names.
+    q.subqueries = []
+    q.sources = []
+    let n: u64 = 0
+    // Mirror bind_trigger's arena charge (covers boxed Query, facts, args, and sources).
+    charge(mut n, 4096)?
+    charge(mut n, ss_query_bytes(q))?
+    charge_scaled(mut n, q.exprs.len(), 256)?
+    charge_scaled(mut n, q.defaults.len(), std.mem.size_of<ColDefault>())?
+    for set in q.sets { charge_membership(mut n, set)? }
+    n
+}
+
 priv enum TriggerStepFlow { Complete, Submit(EventFrame, Option<ConflictPolicy>), Raise(RaiseAction) }
 
 @inline
@@ -252,13 +276,47 @@ priv fn try_direct_trigger_insert(mut p: Pager, cat: Catalog, owner: Table, even
     .Some(move out)
 }
 
+@derive(Copy)
+priv enum TriggerSubDefer {
+    /// Defer only subqueries inside row-value tests (matches DELETE and top-level DML).
+    RowTest,
+    /// Defer subqueries in row-value tests or TVF arguments (matches `prepare_nested_mode`).
+    Insert,
+    /// Defer all selected subqueries until expression evaluation (WHEN and RAISE).
+    Always,
+}
+
+@derive(Copy)
+priv enum TriggerSubScope {
+    All,
+    /// UPDATE SET expressions (parsed before `q.projected` in `trigger_syntax`).
+    Set,
+    /// UPDATE WHERE expression (parsed at or after `q.projected` in `trigger_syntax`).
+    Where,
+    /// Single selected expression root (WHEN and RAISE).
+    Expr(ExprId),
+}
+
+@derive(Copy)
+priv struct TriggerSubMode {
+    priv scope: TriggerSubScope = .All,
+    priv deferral: TriggerSubDefer,
+}
+
 priv fn trigger_resolve_subqueries(mut p: Pager, cat: Catalog, owner: Table, event: EventFrame,
-                                   mut q: Query, hash_key: std.crypto.SipKey, root: Option<ExprId>) needs { std.sys.Fs } fails { Error } {
+    base_q: Query, mut q: Query, hash_key: std.crypto.SipKey, mode: TriggerSubMode)
+    needs { std.sys.Fs } fails { Error } {
     for si in 0..q.subqueries.len() {
         let sub = q.subqueries[si]
-        if root is .Some(e) && !expr_reaches(q, e, enclosing_sub_target(q, sub.target), 0) { continue }
         if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
-        if sub_only_in_empty_row_in(q, sub.target) {
+        let in_scope = match mode.scope {
+            .All => true,
+            .Set => sub.target.raw.to_u64() < q.projected,
+            .Where => sub.target.raw.to_u64() >= q.projected,
+            .Expr(e) => expr_reaches(base_q, e, enclosing_sub_target(base_q, sub.target), 0),
+        }
+        if !in_scope { continue }
+        if sub_only_in_empty_row_in(base_q, sub.target) {
             q.exprs[sub.target.raw].kind = ExprKind.Lit(Val.Null)
             q.exprs[sub.target.raw].hint |= EXPR_HINT_EMPTY_IN_SUB
             continue
@@ -266,9 +324,11 @@ priv fn trigger_resolve_subqueries(mut p: Pager, cat: Catalog, owner: Table, eve
         let (side, used_cols) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, event.verb)?
         let outer_row: Option<WriteRow> = if side == 1u8 { event.new } else if side == 2u8 { event.old } else { .None }
         let outer = trigger_outer_scope(owner, side, outer_row, used_cols.view_of())?
-        // A WHEN or RAISE expression can skip a nested CASE arm. Writes
-        // without an expression root retain the ordinary DML deferral rules.
-        let can_defer = root is .Some(_) || sub_in_row_test(q, sub.target)
+        let can_defer = match mode.deferral {
+            .Always => true,
+            .RowTest => sub_in_row_test(base_q, sub.target),
+            .Insert => sub_in_row_test(base_q, sub.target) || sub_in_tvf_arg(base_q, sub.target),
+        }
         let tmpl: Option<Query> = .None
         let entry = deferred_plain_entry_cached(mut p, cat, sub, outer, sub.kind, can_defer, hash_key, mut tmpl)?
         apply_entry(mut q, sub.target, sub.probe, sub.kind, entry)?
@@ -279,8 +339,10 @@ priv fn trigger_resolve_subqueries(mut p: Pager, cat: Catalog, owner: Table, eve
 /// WHERE, WHEN and the two result arms share an arena. Only execute
 /// subqueries belonging to the expression selected by this firing.
 priv fn bind_trigger_expr(mut p: Pager, cat: Catalog, owner: Table, event: EventFrame,
-                          mut q: Query, hash_key: std.crypto.SipKey, expr: ExprId, tab: TableRef) needs { std.sys.Fs } fails { Error } {
-    trigger_resolve_subqueries(mut p, cat, owner, event, mut q, hash_key, .Some(expr))?
+    base_q: Query, mut q: Query, hash_key: std.crypto.SipKey, expr: ExprId, tab: TableRef)
+    needs { std.sys.Fs } fails { Error } {
+    let mode = TriggerSubMode { scope: .Expr(expr), deferral: .Always }
+    trigger_resolve_subqueries(mut p, cat, owner, event, base_q, mut q, hash_key, mode)?
     bind_query(mut q, tab)?
 }
 
@@ -290,7 +352,7 @@ priv fn trigger_predicate(mut p: Pager, cat: Catalog, owner: Table, event: Event
     if q.subqueries.len() == 0 { return predicate(q, row, expr, mut tmp)? is .True }
     let bound = q.clone()
     bound.filter = .Some(expr)
-    bind_trigger_expr(mut p, cat, owner, event, mut bound, hash_key, expr, row.table)?
+    bind_trigger_expr(mut p, cat, owner, event, q, mut bound, hash_key, expr, row.table)?
     predicate(bound, row, expr, mut tmp)? is .True
 }
 
@@ -301,7 +363,8 @@ priv fn trigger_guard(mut p: Pager, cat: Catalog, hash_key: std.crypto.SipKey,
     resolve_operands(mut q, values.view_of())?
     let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
     if q.subqueries.len() != 0 {
-        bind_trigger_expr(mut p, cat, owner, event, mut q, hash_key, terms.roots[0], tab)?
+        bind_trigger_expr(mut p, cat, owner, event, terms.arena, mut q, hash_key,
+            terms.roots[0], tab)?
     }
     let row = RowView { table: tab, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], sql }
     let tmp = std.bytes.Bytes.new()
@@ -337,7 +400,9 @@ priv fn trigger_raise(mut p: Pager, cat: Catalog, owner: Table, event: EventFram
         if raising { fail .Corrupt }
         return .Continue
     }
-    if q.subqueries.len() != 0 { bind_trigger_expr(mut p, cat, owner, event, mut q, hash_key, e, tab)? }
+    if q.subqueries.len() != 0 {
+        bind_trigger_expr(mut p, cat, owner, event, step.arena, mut q, hash_key, e, tab)?
+    }
     let tmp = std.bytes.Bytes.new()
     let v = eval_expr(q, row, e, mut tmp)?
     if !raising { return .Continue }
@@ -365,14 +430,40 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
     let rows = spool_new()
     if step.verb == .Insert || step.verb == .Select {
         let input = DmlInput.Prepared(values, step.fragments.view_of())
-        mu_source(mut p, cat, step.arena, step.width, input, mut e, mut rows)?
+        if step.arena.subqueries.len() != 0 {
+            let q = step.arena.clone()
+            if q.bounds.len() > 0 {
+                apply_limit_plan(mut q, q.bounds[0], values)?
+                q.bounds = []
+            }
+            if q.bad_limit is .Some(at) { fail Error.Sql { at } }
+            // Match run_query's LIMIT 0 suppression; compile_trigger_step already validated q.
+            if q.limit != .Some(0) {
+                trigger_resolve_subqueries(mut p, cat, owner, event, step.arena, mut q,
+                    cache.hash_key, TriggerSubMode { deferral: .Insert })?
+                // Keep entries so bind_query still indexes IN sets and keeps scalar affinity.
+                for sub in mut q.subqueries { sub.resolved = true }
+                mu_source(mut p, cat, q, step.width, input, mut e, mut rows)?
+            }
+        } else {
+            mu_source(mut p, cat, step.arena, step.width, input, mut e, mut rows)?
+        }
     } else {
         let .Some(dest) = step.target else { fail Error.Corrupt }
         let q = step.arena.clone()
         let dest_t = target_meta(cat, cache.views.view_of(), dest)?
         if q.subqueries.len() != 0 {
             resolve_operands(mut q, values)?
-            trigger_resolve_subqueries(mut p, cat, owner, event, mut q, cache.hash_key, .None)?
+            if step.verb == .Update {
+                // Defer SET subqueries until the first matching row in command_row.
+                if q.filter is .Some {
+                    trigger_resolve_subqueries(mut p, cat, owner, event, step.arena, mut q,
+                        cache.hash_key, TriggerSubMode { scope: .Where, deferral: .RowTest })?
+                }
+            } else {
+                trigger_resolve_subqueries(mut p, cat, owner, event, step.arena, mut q,
+                    cache.hash_key, TriggerSubMode { deferral: .RowTest })?
+            }
             bind_write_resolved(mut q, dest_t, .None)?
         } else {
             specialize_write(mut q, dest_t, values)?
@@ -389,13 +480,13 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
     }
     let retained = spool_retained(rows)
     charge(mut budget.bytes, retained)?
-    TriggerCursor { rows, floor, retained }
+    TriggerCursor { rows, floor, retained, sql: live_sql(p) }
 }
 
 priv fn table_has_expr_default(t: Table, rules: Rules) -> bool {
     if rules.defaults.len() != 0 { return true }
     for c in t.cols {
-        if dflt_short_unsupported(c.dflt) { return true }
+        if dflt_needs_eval(c.dflt) { return true }
     }
     false
 }
@@ -428,7 +519,7 @@ priv fn trigger_insert(cat: Catalog, dest: ChangeTarget, t: Table, sql: SqlState
         let dtmp = std.bytes.Bytes.new()
         for i in 0..t.cols.len() {
             if t.rowid_alias == .Some(i.to_u32()) || !omitted[i] { continue }
-            if dflt_short_unsupported(t.cols[i].dflt) {
+            if dflt_needs_eval(t.cols[i].dflt) {
                 row.vals[i] = eval_col_default(t, rules, [], i, sql, mut dtmp, mut data)?
             }
         }
@@ -447,8 +538,10 @@ priv fn trigger_insert(cat: Catalog, dest: ChangeTarget, t: Table, sql: SqlState
     event
 }
 
-priv fn command_row(mut p: Pager, cat: Catalog, cache: TriggerCache, step: TriggerStep, values: [OwnedVal], caller: ObjectRef,
-               mut cursor: TriggerCursor) -> Option<EventFrame> needs { std.sys.Fs } fails { Error } {
+priv fn command_row(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Table,
+    outer_event: EventFrame, step: TriggerStep, values: [OwnedVal], caller: ObjectRef,
+    mut cursor: TriggerCursor, mut budget: CallBudget) -> Option<EventFrame>
+    needs { std.sys.Fs } fails { Error } {
     if step.verb == .Select { return .None }
     let .Some(dest) = step.target else { fail Error.Corrupt }
     let t = target_meta(cat, cache.views.view_of(), dest)?
@@ -470,12 +563,43 @@ priv fn command_row(mut p: Pager, cat: Catalog, cache: TriggerCache, step: Trigg
             let id = if key is .Rowid(n) { n } else { 0i64 }
             let defaults = trigger_table_defaults(t, p.sql.now_ns)?
             mu_decode(primary, t, defaults.view_of(), id, mut e.decode)?
-        } else if dest is .Virtual(_) { virtual_image(e.row.view_of())? }
+        } else if dest is .Virtual(vid) {
+            let img = virtual_image(e.row.view_of())?
+            if step.verb == .Delete { img } else {
+                let .Some(full) = virtual_load_row(mut p, cat, vid, img.id, mut e.decode)? else { continue }
+                full
+            }
+        }
         else { view_image(t, e.row.view_of())? }
         let change: RowChange = if step.verb == .Delete { .Delete(move old) } else {
-            let q = step.arena.clone()
-            specialize_write(mut q, t, values)?
-            let next = assign_terms(t, q, step.targets.view_of(), old, true, mut e.result, live_sql(p))?
+            // Virtual-table UPDATE reads the command-start last_insert_rowid() on every row.
+            let (rowid_mode, sql) = if dest is .Virtual {
+                (RowidMode.StrictInt, cursor.sql)
+            } else {
+                (RowidMode.Table, live_sql(p))
+            }
+            let next = if step.arena.subqueries.len() != 0 {
+                if cursor.resolved is .None {
+                    let q = step.arena.clone()
+                    resolve_operands(mut q, values)?
+                    trigger_resolve_subqueries(mut p, cat, owner, outer_event, step.arena, mut q,
+                        cache.hash_key, TriggerSubMode { scope: .Set, deferral: .RowTest })?
+                    bind_write_resolved(mut q, t, .None)?
+                    reject_indexed_between(writable_ref(t), q)?
+                    let extra = resolved_query_bytes(mut q)?
+                    charge(mut budget.bytes, extra)?
+                    cursor.retained += extra
+                    cursor.resolved = .Some(Box.new(move q))
+                }
+                let .Some(rq) = cursor.resolved else { fail Error.Corrupt }
+                assign_terms(t, rq.view(), step.targets.view_of(), old, true, rowid_mode,
+                    mut e.result, sql)?
+            } else {
+                let q = step.arena.clone()
+                specialize_write(mut q, t, values)?
+                assign_terms(t, q, step.targets.view_of(), old, true, rowid_mode, mut e.result,
+                    sql)?
+            }
             if dest is .View { record_budget(next.vals.view_of(), 0, [])? }
             .Update(move old, move next)
         }
@@ -609,7 +733,8 @@ priv fn run_triggers(mut p: Pager, cat: Catalog, state: RuleState, facts: Eviden
             .Some(existing) => move existing,
             .None => open_command(mut p, cat, state.cache, owner, frame.event, step, values.view_of(), facts, mut stack.budget)?,
         }
-        let child = command_row(mut p, cat, state.cache, step, values.view_of(), id, mut cursor)?
+        let child = command_row(mut p, cat, state.cache, owner, frame.event, step,
+            values.view_of(), id, mut cursor, mut stack.budget)?
         if child is .Some(event) {
             frame.cursor = .Some(move cursor)
             let policy = if step.target is .Some(.Virtual(_)) { step.mode } else { trigger_mode(frame.mode, step.mode) }

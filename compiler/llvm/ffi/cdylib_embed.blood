@@ -1,7 +1,10 @@
 /// The `--cdylib` embedding contract: a host process Blood does not own `dlopen`s the library and
 /// calls its `@export` entry points from threads Blood never spawned. Two runtime guarantees make
-/// that safe. Both belong to `RtMode.Library` alone: a program owns its threads and traps to
-/// `_exit(101)`, and a `--dylib` borrows the host's runtime instead of carrying these.
+/// that safe. Keeping the arena across calls, the trap firewall, and the five host C entry points
+/// belong to `RtMode.Library` alone (a program traps to `_exit(101)`), while the thread-exit hook
+/// itself is shared with every native runtime-owning image ([[thread_exit_hook]]) so C-started
+/// threads calling a `@c_fn` also release their arena and buffer cache on exit. A `--dylib`
+/// borrows the host's runtime instead of carrying these.
 ///
 /// **A foreign thread keeps its arena.** The first `@export` a thread runs adopts this thread's
 /// `std.rt` block on its first allocation (`arena_slow` -> `arena_adopt`), and the wrapper then
@@ -10,9 +13,9 @@
 /// destructor (`_tlv_atexit` on Darwin, `FlsAlloc` on Windows), bound at that non-null
 /// `STATE_ARENA_BASE` store and on first buffer-cache initialization (the `RtTls` attach helpers
 /// listed in `is_buf_tls_attach_offset` in `compiler/llvm/llvm_rt_glue.blood`), runs
-/// `@__blood_arena_foreign_exit` when the foreign thread exits —
-/// even if the call later traps through a host jump buffer, never enters an arena, or exits its
-/// thread inside a C callback. A call that never allocates never touches the key.
+/// `@__blood_arena_foreign_exit` (and `std.rt.buf_flush`, when linked) when the foreign thread
+/// exits, even if the call later traps through a host jump buffer, never enters an arena, or exits
+/// its thread inside a C callback. A call that never allocates never touches the key.
 ///
 /// **A trap refuses one call instead of killing the host.** Every guarded `@export` / `@c_fn`
 /// wrapper opens its own `_setjmp` boundary, saves the one it found (an enclosing call's, or
@@ -51,11 +54,23 @@ pub fn cdylib_firewall(mode: RtMode, target: LlvmTarget) -> bool {
     mode is RtMode.Library && !target_is_wasm(target)
 }
 
-/// The `jmp_buf` every guarded `--cdylib` `@export` / `@c_fn` wrapper reserves (`signal_safe`
-/// callbacks, bare runtime hooks ([[bare_runtime_export_hook]]) and provably trap-free pure leaves omit
-/// it): a superset of every supported target's `jmp_buf` (glibc x86_64 writes 200 bytes, aarch64
-/// Darwin 192, MSVC 256), 16-byte aligned.
-pub const EMBED_JMP_BUF_TY: str = "[64 x i64]";
+/// Whether a target has a native thread-exit destructor hook that allocating code registers via
+/// `@__blood_arena_thread_attach`. `RtMode.Shared` calls the hook exported by its
+/// `RtMode.HostExport` host; Wasm has no host thread-exit destructor.
+priv fn thread_exit_attach(target: LlvmTarget) -> bool {
+    !target_is_wasm(target)
+}
+
+/// Native images that own a runtime unit emit the thread-exit hook so threads started outside
+/// Blood (a `--cdylib` host or C calling a `@c_fn` in a program) free their arena and flush their
+/// buffer cache on exit. `RtMode.Shared` borrows its host's runtime, and Wasm has no host
+/// thread-exit destructor.
+pub fn thread_exit_hook(mode: RtMode, target: LlvmTarget) -> bool {
+    thread_exit_attach(target) && match mode {
+        .Program | .Library | .HostExport | .Resident => true
+        .Shared => false
+    }
+}
 
 /// `dllexport ` on a COFF `--cdylib` for a C entry point a host resolves by name; empty
 /// elsewhere (ELF/Mach-O export every default-visibility definition of the library).
@@ -81,8 +96,17 @@ pub fn write_embed_globals(mut out: str, link: str, target: LlvmTarget) {
         return
     }
     out.push("@__blood_arena_key = ${link}global i32 0, align 4\n@__blood_arena_key_ok = ${link}global i8 0, align 1\n")
-    ensure_rt_decl(mut out, "@pthread_key_create", "declare i32 @pthread_key_create(ptr, ptr) nounwind")
-    ensure_rt_decl(mut out, "@pthread_setspecific", "declare i32 @pthread_setspecific(i32, ptr) nounwind")
+    let nonlazy_attr = c_nonlazybind_attr(target)
+    ensure_rt_decl(
+        mut out,
+        "@pthread_key_create",
+        "declare i32 @pthread_key_create(ptr, ptr) nounwind${nonlazy_attr}",
+    )
+    ensure_rt_decl(
+        mut out,
+        "@pthread_setspecific",
+        "declare i32 @pthread_setspecific(i32, ptr) nounwind${nonlazy_attr}",
+    )
 }
 
 /// `@__blood_arena_thread_attach`: register this thread's exit hook, so the thread's exit frees
@@ -126,15 +150,29 @@ pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget) {
     out.push("done:\n  ret void\n}\n\n")
 }
 
+/// Optional `std.rt.buf_flush` call line for thread-exit teardown and `blood_thread_leave`.
+priv fn buf_flush_call_ir(buf_flush: Option<UnitSym>) -> str {
+    match buf_flush {
+        .Some(bf) => "  call fastcc i8 ${bf.raw}()\n"
+        .None => ""
+    }
+}
+
 /// `@__blood_arena_thread_dtor`: the thread-exit hook the key calls. The exiting thread still owns
-/// its TLS, so this is `@__blood_arena_foreign_exit` — the one teardown that frees the overflow
-/// chain, the parked spares and the block. Darwin clears the registration mark once that is done, so
-/// a later exit hook that calls back into Blood registers again.
-pub fn write_thread_arena_dtor(mut out: str, link: str, target: LlvmTarget) {
+/// its TLS, so this runs `@__blood_arena_foreign_exit` and then `buf_flush` (when linked) to drain
+/// `%BufCacheExt`, free lists and owned slabs. Darwin clears the registration mark afterward so
+/// `buf_flush` cannot re-register `_tlv_atexit`, while a later exit hook that calls back into
+/// Blood registers again.
+pub fn write_thread_arena_dtor(
+    mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
+) {
+    let flush_call = buf_flush_call_ir(buf_flush)
     let unmark: str = if target_is_darwin(target) {
         "  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n  store i8 0, ptr %ap, align 1\n"
     } else { "" }
-    out.push("define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n${unmark}  ret void\n}\n\n")
+    out.push("define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0 {\n")
+    out.push("entry:\n  call void @__blood_arena_foreign_exit()\n")
+    out.push("${flush_call}${unmark}  ret void\n}\n\n")
 }
 
 /// `@__blood_trap_guard_reset`: clear the thread's last trap record before a guarded call, so a
@@ -156,129 +194,107 @@ pub fn write_trap_guard_reset(mut out: str, link: str) {
 /// - `i32 blood_last_trap_code(void)` is the last refused call's 1-based trap kind, 0 for none.
 /// - `const char *blood_last_trap_msg(void)` is its 1 KiB message on this thread (never null).
 /// - `i32 blood_cdylib_last_trap(void)` is 1 when the last `@export` call here was refused.
-pub fn write_embed_api(mut out: str, target: LlvmTarget) {
+pub fn write_embed_api(mut out: str, target: LlvmTarget, buf_flush: Option<UnitSym>) {
     let dll = embed_dll(target)
+    let flush_call = buf_flush_call_ir(buf_flush)
     out.push("define ${dll}i32 @blood_thread_enter() nounwind #0 {\nentry:\n  call void @__blood_arena_thread_attach()\n  ret i32 0\n}\n\n")
-    out.push("define ${dll}void @blood_thread_leave() nounwind #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n  ret void\n}\n\n")
+    out.push("define ${dll}void @blood_thread_leave() nounwind #0 {\n")
+    out.push("entry:\n  call void @__blood_arena_foreign_exit()\n${flush_call}  ret void\n}\n\n")
     out.push("define ${dll}i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n\n")
     out.push("define ${dll}ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  %ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n  ret ptr %ep\n}\n\n")
     out.push("define ${dll}i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n\n")
 }
 
-/// Every `--cdylib` runtime piece above in one place, called from the runtime unit after
-/// `write_arena_foreign_exit` (whose new `@__blood_arena_scratch_reset` it reuses).
-pub fn write_cdylib_embed_runtime(mut out: str, link: str, target: LlvmTarget) {
-    write_embed_globals(mut out, link, target)
+/// Thread-exit hook globals, `@__blood_arena_thread_attach`, and `@__blood_arena_thread_dtor`,
+/// shared by every native runtime-owning image ([[thread_exit_hook]]).
+priv fn write_thread_exit_runtime(
+    mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
+) {
+    // Only `@__blood_arena_thread_attach` is called from other units; the key/FLS state and
+    // destructor stay unit-private like `@__blood_altstack_key` and `@__blood_altstack_dtor`.
+    write_embed_globals(mut out, "private ", target)
     write_thread_arena_attach(mut out, link, target)
-    write_thread_arena_dtor(mut out, link, target)
-    write_trap_guard_reset(mut out, link)
-    write_embed_api(mut out, target)
+    write_thread_arena_dtor(mut out, "private ", target, buf_flush)
 }
 
-/// Borrowed names of one [[unwind_ext512_branch]] emission.
-@derive(Copy)
-priv struct UnwindExtBranch { priv p: view str, priv tail: view str, priv do_lbl: view str, priv next_lbl: view str }
-
-/// The five instruction lines that load the runtime TLS pointer and branch on `TLS_FLAG_EXT_512`:
-/// `do_lbl` when the 512-byte backing block is present, `next_lbl` otherwise.
-priv fn unwind_ext512_branch(b: UnwindExtBranch, mode: RtMode, target: LlvmTarget) -> Vec<str> {
-    let UnwindExtBranch { p, tail, do_lbl, next_lbl } = b
-    let flag = std.rt.TLS_FLAG_EXT_512
-    let tls_call = rt_tls_addr_call(mode, target, "@__blood_rt_tls")
-    let out: Vec<str> = [
-        "%${p}tp${tail} = $tls_call",
-        "%${p}fl${tail} = load i64, ptr %${p}tp${tail}, align 8",
-        "%${p}bm${tail} = and i64 %${p}fl${tail}, $flag",
-        "%${p}ext${tail} = icmp ne i64 %${p}bm${tail}, 0",
-        "br i1 %${p}ext${tail}, label %$do_lbl, label %$next_lbl",
-    ]
-    out
+/// Every `--cdylib` runtime piece above in one place, called from the runtime unit after
+/// `write_arena_foreign_exit` (whose new `@__blood_arena_scratch_reset` it reuses).
+pub fn write_cdylib_embed_runtime(
+    mut out: str, link: str, target: LlvmTarget, buf_flush: Option<UnitSym>,
+) {
+    write_thread_exit_runtime(mut out, link, target, buf_flush)
+    write_trap_guard_reset(mut out, link)
+    write_embed_api(mut out, target, buf_flush)
 }
 
 /// Borrowed names of one [[unwind_store_lo_insts]] emission.
 @derive(Copy)
 priv struct UnwindStoreLo { priv tp: view str, priv val: view str, priv p: view str, priv tail: view str }
 
-/// The six instruction lines that store $val into the low 32 bits of `TLS_MASK_DEPTH`, preserving
-/// the current upper 32 bits (including the pending-interrupt bit 63), then branch to `next_lbl`.
-priv fn unwind_store_lo_insts(s: UnwindStoreLo, target: LlvmTarget, next_lbl: str) -> Vec<str> {
+/// The five instruction lines that store `$val` into the low 32 bits of `TLS_MASK_DEPTH`,
+/// preserving the current upper 32 bits (including the pending-interrupt bit 63).
+priv fn unwind_store_lo_insts(s: UnwindStoreLo, target: LlvmTarget) -> Vec<str> {
     let UnwindStoreLo { tp, val, p, tail } = s
-    let idx_ty: str = if target_ptr_width(target) is PtrWidth.B32 { "i32" } else { "i64" }
+    let idx_ty = if target_ptr_width(target) is .B32 { "i32" } else { "i64" }
     let off = std.rt.TLS_MASK_DEPTH
-    let hi = std.rt.TLS_MASK_DEPTH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64
-    let out: Vec<str> = [
-        "%${p}p${tail} = getelementptr i8, ptr $tp, $idx_ty $off",
+    let hi = std.rt.TLS_MASK_DEPTH_MASK ^ 0xFFFF_FFFF_FFFF_FFFF
+    [
+        "%${p}p${tail} = getelementptr inbounds i8, ptr $tp, $idx_ty $off",
         "%${p}cur${tail} = load i64, ptr %${p}p${tail}, align 8",
         "%${p}hi${tail} = and i64 %${p}cur${tail}, $hi",
         "%${p}nv${tail} = or i64 %${p}hi${tail}, $val",
         "store i64 %${p}nv${tail}, ptr %${p}p${tail}, align 8",
-        "br label %$next_lbl",
     ]
-    out
 }
 
-/// Saves this thread's low-32-bit interrupt-mask depth (`TLS_MASK_DEPTH`, guarded by
-/// `TLS_FLAG_EXT_512`) into the wrapper's `%uw_save` volatile slot before arming a trap
-/// boundary, and branches to `next_lbl` either way. Returns `(head_insts, do_insts)`: the
-/// head runs in the current block and the `uw_sv_do` block runs only when the 512-byte
-/// backing block is present.
-priv fn embed_unwind_save_blocks(mode: RtMode, target: LlvmTarget, next_lbl: str) -> (Vec<str>, Vec<str>) {
-    let idx_ty: str = if target_ptr_width(target) is PtrWidth.B32 { "i32" } else { "i64" }
+/// Saves this thread's low-32-bit interrupt-mask depth (`TLS_MASK_DEPTH`) into the wrapper's
+/// `%uw_save` volatile slot before arming a trap boundary, then branches to `next_lbl`.
+priv fn embed_unwind_save_insts(mode: RtMode, target: LlvmTarget, next_lbl: str) -> Vec<str> {
+    let idx_ty = if target_ptr_width(target) is .B32 { "i32" } else { "i64" }
     let off = std.rt.TLS_MASK_DEPTH
     let mask = std.rt.TLS_MASK_DEPTH_MASK
-    let head: Vec<str> = Vec.new()
-    head.push("store volatile i64 0, ptr %uw_save, align 8")
-    let branch = unwind_ext512_branch(UnwindExtBranch { p: "uws_", tail: "", do_lbl: "uw_sv_do", next_lbl }, mode, target)
-    for i in move branch { head.push(i) }
-    let do_insts: Vec<str> = [
-        "%uws_p = getelementptr i8, ptr %uws_tp, $idx_ty $off",
+    let tls_call = rt_tls_addr_call(mode, target, "@__blood_rt_tls")
+    [
+        "%uws_tp = $tls_call",
+        "%uws_p = getelementptr inbounds i8, ptr %uws_tp, $idx_ty $off",
         "%uws_cur = load i64, ptr %uws_p, align 8",
         "%uws_lo = and i64 %uws_cur, $mask",
         "store volatile i64 %uws_lo, ptr %uw_save, align 8",
         "br label %$next_lbl",
     ]
-    (head, do_insts)
 }
 
-/// Restores the low 32 bits saved by [[embed_unwind_save_blocks]] into `TLS_MASK_DEPTH`,
-/// preserving the current upper 32 bits (including the pending-interrupt bit 63) and guarded
-/// by `TLS_FLAG_EXT_512`. Returns `(head_insts, do_insts)`: the head branches between
-/// `uw_rs_do_<pfx>` and `uw_rs_done_<pfx>`.
-priv fn embed_unwind_restore_blocks(mode: RtMode, target: LlvmTarget, pfx: str) -> (Vec<str>, Vec<str>) {
-    let head: Vec<str> = Vec.new()
-    let bp: str = "uwr_"
-    let btail: str = "_$pfx"
-    let bdo: str = "uw_rs_do_$pfx"
-    let bnext: str = "uw_rs_done_$pfx"
-    let branch = unwind_ext512_branch(UnwindExtBranch { p: bp, tail: btail, do_lbl: bdo, next_lbl: bnext }, mode, target)
-    for i in move branch { head.push(i) }
-    let do_insts: Vec<str> = Vec.new()
-    do_insts.push("%uwr_sv_$pfx = load volatile i64, ptr %uw_save, align 8")
-    let stp: str = "%uwr_tp_$pfx"
-    let sval: str = "%uwr_sv_$pfx"
-    let store = unwind_store_lo_insts(UnwindStoreLo { tp: stp, val: sval, p: bp, tail: btail }, target, bnext)
-    for i in move store { do_insts.push(i) }
-    (head, do_insts)
+/// Straight-line instruction lines restoring the low 32 bits saved by [[embed_unwind_save_insts]]
+/// into `TLS_MASK_DEPTH`, preserving the current upper 32 bits (including the pending-interrupt bit
+/// 63). Leaves the current block unterminated.
+priv fn embed_unwind_restore_insts(mode: RtMode, target: LlvmTarget, pfx: str) -> Vec<str> {
+    let tls_call = rt_tls_addr_call(mode, target, "@__blood_rt_tls")
+    let insts: Vec<str> = [
+        "%uwr_tp_$pfx = $tls_call",
+        "%uwr_sv_$pfx = load volatile i64, ptr %uw_save, align 8",
+    ]
+    let bp = "uwr_"
+    let btail = "_$pfx"
+    let stp = "%uwr_tp_$pfx"
+    let sval = "%uwr_sv_$pfx"
+    let store = unwind_store_lo_insts(UnwindStoreLo { tp: stp, val: sval, p: bp, tail: btail }, target)
+    for i in move store { insts.push(i) }
+    insts
 }
 
-/// [[embed_unwind_save_blocks]] rendered as indented LLVM IR with its `uw_sv_do` block.
+/// [[embed_unwind_save_insts]] rendered as indented LLVM IR ending in `br label %$next_lbl`.
 priv fn embed_unwind_save_ir(mode: RtMode, target: LlvmTarget, next_lbl: str) -> str {
-    let (head, do_insts) = embed_unwind_save_blocks(mode, target, next_lbl)
-    let out: str = ""
-    for i in move head { out.push("  $i\n") }
-    out.push("uw_sv_do:\n")
-    for i in move do_insts { out.push("  $i\n") }
+    let insts = embed_unwind_save_insts(mode, target, next_lbl)
+    let out = ""
+    for i in move insts { out.push("  $i\n") }
     out
 }
 
-/// [[embed_unwind_restore_blocks]] rendered as indented LLVM IR with its do/done blocks.
+/// [[embed_unwind_restore_insts]] rendered as straight-line indented LLVM IR.
 priv fn embed_unwind_restore_ir(mode: RtMode, target: LlvmTarget, pfx: str) -> str {
-    let (head, do_insts) = embed_unwind_restore_blocks(mode, target, pfx)
-    let out: str = ""
-    for i in move head { out.push("  $i\n") }
-    out.push("uw_rs_do_$pfx:\n")
-    for i in move do_insts { out.push("  $i\n") }
-    out.push("uw_rs_done_$pfx:\n")
+    let insts = embed_unwind_restore_insts(mode, target, pfx)
+    let out = ""
+    for i in move insts { out.push("  $i\n") }
     out
 }
 
@@ -296,30 +312,23 @@ priv fn push_export_mask_decls(mut traps: TrapSiteTable, rt_mode: RtMode, target
 }
 
 /// Push a `[4 x ptr]` mask-save sentinel (`{ prev, &node[1], saved_lo32_padded, jp }`) onto
-/// `@__blood_ctx_restore_head` when the thread's `RtTls` carries the 512-byte extension, so a
-/// trap unwind can restore `TLS_MASK_DEPTH`'s low 32 bits. `node[1]` points at itself, making
-/// the node distinct from `@__blood_cbctx_*` nodes and Darwin EH markers (`slot == &n[2]`), and
-/// harmless on an older host that writes `node[2]` back into `node[1]`.
+/// `@__blood_ctx_restore_head` so a trap unwind can restore `TLS_MASK_DEPTH`'s low 32 bits.
+/// `node[1]` points at itself, making the node distinct from `@__blood_cbctx_*` nodes and Darwin EH
+/// markers (`slot == &n[2]`).
 priv fn export_mask_node_push_ir(p: str, node: str, mode: RtMode, target: LlvmTarget) -> str {
     let pal = ptr_bytes(target_ptr_width(target))
-    let idx_ty: str = if target_ptr_width(target) is PtrWidth.B32 { "i32" } else { "i64" }
+    let idx_ty = if target_ptr_width(target) is .B32 { "i32" } else { "i64" }
     let off = std.rt.TLS_MASK_DEPTH
-    let out: str = ""
+    let out = ""
     out.push("  %${p}uw_hp = ${rt_tls_addr_call(mode, target, "@__blood_ctx_restore_head")}\n")
     out.push("  %${p}uw_in = load ptr, ptr %${p}uw_hp, align $pal\n")
-    let bp: str = "${p}uwm_"
-    let btail: str = ""
-    let bdo: str = "${p}uwm_do"
-    let bnext: str = "${p}uwm_done"
-    let branch = unwind_ext512_branch(UnwindExtBranch { p: bp, tail: btail, do_lbl: bdo, next_lbl: bnext }, mode, target)
-    for i in move branch { out.push("  $i\n") }
-    out.push("${p}uwm_do:\n")
+    out.push("  %${p}uwm_tp = ${rt_tls_addr_call(mode, target, "@__blood_rt_tls")}\n")
     out.push("  store ptr %${p}uw_in, ptr $node, align $pal\n")
     out.push("  %${p}uwm_sl = getelementptr inbounds [4 x ptr], ptr $node, i64 0, i64 1\n")
     out.push("  store ptr %${p}uwm_sl, ptr %${p}uwm_sl, align $pal\n")
     out.push("  %${p}uwm_old = getelementptr inbounds [4 x ptr], ptr $node, i64 0, i64 2\n")
     out.push("  store ptr null, ptr %${p}uwm_old, align $pal\n")
-    out.push("  %${p}uwm_mp = getelementptr i8, ptr %${p}uwm_tp, $idx_ty $off\n")
+    out.push("  %${p}uwm_mp = getelementptr inbounds i8, ptr %${p}uwm_tp, $idx_ty $off\n")
     out.push("  %${p}uwm_md = load i64, ptr %${p}uwm_mp, align 8\n")
     out.push("  %${p}uwm_lo = trunc i64 %${p}uwm_md to i32\n")
     out.push("  store i32 %${p}uwm_lo, ptr %${p}uwm_old, align 4\n")
@@ -328,8 +337,6 @@ priv fn export_mask_node_push_ir(p: str, node: str, mode: RtMode, target: LlvmTa
     out.push("  %${p}uwm_jpf = getelementptr inbounds [4 x ptr], ptr $node, i64 0, i64 3\n")
     out.push("  store ptr %${p}uwm_jp, ptr %${p}uwm_jpf, align $pal\n")
     out.push("  store ptr $node, ptr %${p}uw_hp, align $pal\n")
-    out.push("  br label %${p}uwm_done\n")
-    out.push("${p}uwm_done:\n")
     out
 }
 
@@ -338,23 +345,20 @@ priv fn export_mask_node_pop_ir(p: str, pal: u64) -> str {
     "  store ptr %${p}uw_in, ptr %${p}uw_hp, align $pal\n"
 }
 
-/// Restore `TLS_MASK_DEPTH`'s low 32 bits from the saved `i32` at `old_ptr` when the 512-byte
-/// backing block is present, preserving the current upper 32 bits (`old_ptr` is a real pointer
-/// to the saved value; no `ptrtoint` is involved).
+/// Restore `TLS_MASK_DEPTH`'s low 32 bits from the saved `i32` at `old_ptr`, preserving the current
+/// upper 32 bits (`old_ptr` is a real pointer to the saved value; no `ptrtoint` is involved), then
+/// branch to `next_lbl`.
 priv fn export_mask_restore_from_ptr_ir(mode: RtMode, target: LlvmTarget, pfx: str, old_ptr: str, next_lbl: str) -> str {
-    let out: str = ""
-    let bp: str = "${pfx}_"
-    let btail: str = ""
-    let bdo: str = "${pfx}_do"
-    let branch = unwind_ext512_branch(UnwindExtBranch { p: bp, tail: btail, do_lbl: bdo, next_lbl }, mode, target)
-    for i in move branch { out.push("  $i\n") }
-    out.push("${pfx}_do:\n")
+    let out = "  %${pfx}_tp = ${rt_tls_addr_call(mode, target, "@__blood_rt_tls")}\n"
     out.push("  %${pfx}_sv32 = load i32, ptr $old_ptr, align 4\n")
     out.push("  %${pfx}_sv = zext i32 %${pfx}_sv32 to i64\n")
-    let stp: str = "%${pfx}_tp"
-    let sval: str = "%${pfx}_sv"
-    let store = unwind_store_lo_insts(UnwindStoreLo { tp: stp, val: sval, p: bp, tail: btail }, target, next_lbl)
+    let bp = "${pfx}_"
+    let btail = ""
+    let stp = "%${pfx}_tp"
+    let sval = "%${pfx}_sv"
+    let store = unwind_store_lo_insts(UnwindStoreLo { tp: stp, val: sval, p: bp, tail: btail }, target)
     for i in move store { out.push("  $i\n") }
+    out.push("  br label %$next_lbl\n")
     out
 }
 
@@ -364,15 +368,13 @@ priv struct UnwindContStore { priv tp: view str, priv val: view str, priv p: vie
 
 /// The comparison and store instruction lines that write `TLS_CONT_STATE` = `$val` at
 /// `%${p}p${tail}` when it differs from the current value, branching to `st_lbl` to store and
-/// `next_lbl` otherwise. Returns `(cmp_insts, st_insts)`. The GEP is deliberately
-/// non-`inbounds` because the `RtMode.Shared` dylib imports `@__blood_rt_tls` as 256 bytes
-/// (`[256 x i8]`) for pre-patch host compatibility, not its 512-byte extension.
+/// `next_lbl` otherwise. Returns `(cmp_insts, st_insts)`.
 priv fn unwind_cont_store_if_diff(s: UnwindContStore, target: LlvmTarget, st_lbl: str, next_lbl: str) -> (Vec<str>, Vec<str>) {
     let UnwindContStore { tp, val, p, tail } = s
-    let idx_ty: str = if target_ptr_width(target) is PtrWidth.B32 { "i32" } else { "i64" }
+    let idx_ty = if target_ptr_width(target) is .B32 { "i32" } else { "i64" }
     let off = std.rt.TLS_CONT_STATE
     let cmp_insts: Vec<str> = [
-        "%${p}p${tail} = getelementptr i8, ptr $tp, $idx_ty $off",
+        "%${p}p${tail} = getelementptr inbounds i8, ptr $tp, $idx_ty $off",
         "%${p}cur${tail} = load i64, ptr %${p}p${tail}, align 8",
         "%${p}diff${tail} = icmp ne i64 %${p}cur${tail}, $val",
         "br i1 %${p}diff${tail}, label %$st_lbl, label %$next_lbl",
@@ -385,25 +387,17 @@ priv fn unwind_cont_store_if_diff(s: UnwindContStore, target: LlvmTarget, st_lbl
 }
 
 /// Saves `std.rt.TLS_CONT_STATE` into the wrapper's volatile `slot` and clears it to
-/// `CONT_STATE_RUNNING` on entry when `TLS_FLAG_EXT_512` is set. Returns
-/// `(head, do_insts, clr_insts)`: `head` seeds the slot with `CONT_STATE_RUNNING` and branches
-/// between `cs_sv_do` and `next_lbl`; `do_insts` saves the value and branches to `cs_sv_clr`
-/// only when it is non-running; `clr_insts` clears it to `CONT_STATE_RUNNING` and continues at
-/// `next_lbl`.
-priv fn export_cont_save_clear_blocks(mode: RtMode, target: LlvmTarget, slot: str, next_lbl: str) -> (Vec<str>, Vec<str>, Vec<str>) {
-    let idx_ty: str = if target_ptr_width(target) is PtrWidth.B32 { "i32" } else { "i64" }
+/// `CONT_STATE_RUNNING` on entry. Returns `(head, clr_insts)`: `head` saves the value and branches
+/// to `cs_sv_clr` only when it is non-running; `clr_insts` clears it to `CONT_STATE_RUNNING` and
+/// continues at `next_lbl`.
+priv fn export_cont_save_clear_blocks(mode: RtMode, target: LlvmTarget, slot: str, next_lbl: str) -> (Vec<str>, Vec<str>) {
+    let idx_ty = if target_ptr_width(target) is .B32 { "i32" } else { "i64" }
     let off = std.rt.TLS_CONT_STATE
     let running = std.rt.CONT_STATE_RUNNING
-    let head: Vec<str> = Vec.new()
-    head.push("store volatile i64 $running, ptr $slot, align 8")
-    let bp: str = "css_"
-    let btail: str = ""
-    let bdo: str = "cs_sv_do"
-    let bnext: str = next_lbl.clone()
-    let branch = unwind_ext512_branch(UnwindExtBranch { p: bp, tail: btail, do_lbl: bdo, next_lbl: bnext }, mode, target)
-    for i in move branch { head.push(i) }
-    let do_insts: Vec<str> = [
-        "%css_p = getelementptr i8, ptr %css_tp, $idx_ty $off",
+    let tls_call = rt_tls_addr_call(mode, target, "@__blood_rt_tls")
+    let head: Vec<str> = [
+        "%css_tp = $tls_call",
+        "%css_p = getelementptr inbounds i8, ptr %css_tp, $idx_ty $off",
         "%css_cur = load i64, ptr %css_p, align 8",
         "store volatile i64 %css_cur, ptr $slot, align 8",
         "%css_nz = icmp ne i64 %css_cur, $running",
@@ -413,69 +407,52 @@ priv fn export_cont_save_clear_blocks(mode: RtMode, target: LlvmTarget, slot: st
         "store i64 $running, ptr %css_p, align 8",
         "br label %$next_lbl",
     ]
-    (head, do_insts, clr_insts)
+    (head, clr_insts)
 }
 
-/// [[export_cont_save_clear_blocks]] rendered as indented LLVM IR with its `cs_sv_do` and
-/// `cs_sv_clr` blocks.
+/// [[export_cont_save_clear_blocks]] rendered as indented LLVM IR with its `cs_sv_clr` block.
 priv fn export_cont_save_clear_ir(mode: RtMode, target: LlvmTarget, slot: str, next_lbl: str) -> str {
-    let (head, do_insts, clr_insts) = export_cont_save_clear_blocks(mode, target, slot, next_lbl)
-    let out: str = ""
+    let (head, clr_insts) = export_cont_save_clear_blocks(mode, target, slot, next_lbl)
+    let out = ""
     for i in move head { out.push("  $i\n") }
-    out.push("cs_sv_do:\n")
-    for i in move do_insts { out.push("  $i\n") }
     out.push("cs_sv_clr:\n")
     for i in move clr_insts { out.push("  $i\n") }
     out
 }
 
-/// Restores `TLS_CONT_STATE` from the volatile slot saved on entry when `TLS_FLAG_EXT_512` is
-/// set. Returns `(head, do_insts, st_insts)`: `head` branches between `cs_rs_do_<pfx>` and
-/// `cs_rs_done_<pfx>`; `do_insts` loads the saved value and compares it with the current state,
-/// branching to `cs_rs_st_<pfx>` only when different; `st_insts` stores it and continues at
-/// `cs_rs_done_<pfx>`.
-priv fn export_cont_restore_blocks(mode: RtMode, target: LlvmTarget, pfx: str, slot: str) -> (Vec<str>, Vec<str>, Vec<str>) {
-    let head: Vec<str> = Vec.new()
-    let bp: str = "csr_"
-    let btail: str = "_$pfx"
-    let bdo: str = "cs_rs_do_$pfx"
-    let bnext: str = "cs_rs_done_$pfx"
-    let branch = unwind_ext512_branch(UnwindExtBranch { p: bp, tail: btail, do_lbl: bdo, next_lbl: bnext }, mode, target)
-    for i in move branch { head.push(i) }
-    let do_insts: Vec<str> = Vec.new()
-    do_insts.push("%csr_sv_$pfx = load volatile i64, ptr $slot, align 8")
-    let stp: str = "%csr_tp_$pfx"
-    let sval: str = "%csr_sv_$pfx"
-    let cp: str = "csr_"
-    let st_lbl: str = "cs_rs_st_$pfx"
-    let next_lbl: str = "cs_rs_done_$pfx"
-    let store = unwind_cont_store_if_diff(UnwindContStore { tp: stp, val: sval, p: cp, tail: btail }, target, st_lbl, next_lbl)
-    let (cmp_insts, st_insts) = store
-    for i in move cmp_insts { do_insts.push(i) }
-    (head, do_insts, st_insts)
+/// Restores `TLS_CONT_STATE` from the volatile slot saved on entry. Returns `(head, st_insts)`:
+/// `head` loads the saved value and compares it with the current state, branching to
+/// `cs_rs_st_<pfx>` only when different; `st_insts` stores it and continues at `cs_rs_done_<pfx>`.
+priv fn export_cont_restore_blocks(mode: RtMode, target: LlvmTarget, pfx: str, slot: str) -> (Vec<str>, Vec<str>) {
+    let tls_call = rt_tls_addr_call(mode, target, "@__blood_rt_tls")
+    let head: Vec<str> = [
+        "%csr_tp_$pfx = $tls_call",
+        "%csr_sv_$pfx = load volatile i64, ptr $slot, align 8",
+    ]
+    let btail = "_$pfx"
+    let stp = "%csr_tp_$pfx"
+    let sval = "%csr_sv_$pfx"
+    let cp = "csr_"
+    let st_lbl = "cs_rs_st_$pfx"
+    let next_lbl = "cs_rs_done_$pfx"
+    let (cmp_insts, st_insts) = unwind_cont_store_if_diff(UnwindContStore { tp: stp, val: sval, p: cp, tail: btail }, target, st_lbl, next_lbl)
+    for i in move cmp_insts { head.push(i) }
+    (head, st_insts)
 }
 
-/// Link a `{ [4 x ptr], i64 }` cont-state sentinel `{ prev, &node[3], null, jp }, saved_cont`
-/// onto `@__blood_ctx_restore_head` when `TLS_FLAG_EXT_512` is set, so a trap unwind restores
-/// `TLS_CONT_STATE` saved in `$slot`. `node[3]` is the `jp` field while `node[1]` is `slot`,
-/// storing `&node[3]`; that `slot` value is distinct from real `@__blood_cbctx_*` TLS globals,
-/// the mask sentinel (`slot == &node[1]`), and the Darwin EH marker (`slot == &node[2]`); on a
-/// pre-patch host that does not recognize it, `pop_slot` writes `null` into the already-read
-/// stack word `node[3]` safely. There is no separate pop helper: [[export_cont_node_push_ir]]
-/// relies on its caller pushing it after `eh_push`/`mask_push` and popping via
-/// `eh_pop`/`mask_pop`, which restore the pre-push head and unlink `%csnode` in one store.
+/// Link a `{ [4 x ptr], i64 }` cont-state sentinel `{ prev, &node[3], null, jp }, saved_cont` onto
+/// `@__blood_ctx_restore_head` so a trap unwind restores `TLS_CONT_STATE` saved in `$slot`.
+/// `node[3]` is the `jp` field while `node[1]` is `slot`, storing `&node[3]`; that `slot` value is
+/// distinct from real `@__blood_cbctx_*` TLS globals, the mask sentinel (`slot == &node[1]`), and
+/// the Darwin EH marker (`slot == &node[2]`). There is no separate pop helper:
+/// [[export_cont_node_push_ir]] relies on its caller pushing it after `eh_push`/`mask_push` and
+/// popping via `eh_pop`/`mask_pop`, which restore the pre-push head and unlink `%csnode` in one
+/// store.
 priv fn export_cont_node_push_ir(p: str, node: str, mode: RtMode, target: LlvmTarget, slot: str) -> str {
     let pal = ptr_bytes(target_ptr_width(target))
-    let out: str = ""
+    let out = ""
     out.push("  %${p}csn_hp = ${rt_tls_addr_call(mode, target, "@__blood_ctx_restore_head")}\n")
     out.push("  %${p}csn_in = load ptr, ptr %${p}csn_hp, align $pal\n")
-    let bp: str = "${p}csn_"
-    let btail: str = ""
-    let bdo: str = "${p}csn_do"
-    let bnext: str = "${p}csn_done"
-    let branch = unwind_ext512_branch(UnwindExtBranch { p: bp, tail: btail, do_lbl: bdo, next_lbl: bnext }, mode, target)
-    for i in move branch { out.push("  $i\n") }
-    out.push("${p}csn_do:\n")
     out.push("  store ptr %${p}csn_in, ptr $node, align $pal\n")
     out.push("  %${p}csn_sl = getelementptr inbounds [4 x ptr], ptr $node, i64 0, i64 1\n")
     out.push("  %${p}csn_sp = getelementptr inbounds [4 x ptr], ptr $node, i64 0, i64 3\n")
@@ -489,22 +466,15 @@ priv fn export_cont_node_push_ir(p: str, node: str, mode: RtMode, target: LlvmTa
     out.push("  %${p}csn_jp = load ptr, ptr %${p}csn_jpp, align $pal\n")
     out.push("  store ptr %${p}csn_jp, ptr %${p}csn_sp, align $pal\n")
     out.push("  store ptr $node, ptr %${p}csn_hp, align $pal\n")
-    out.push("  br label %${p}csn_done\n")
-    out.push("${p}csn_done:\n")
     out
 }
 
-/// Restore `TLS_CONT_STATE` from the `i64` at `val_ptr` when `TLS_FLAG_EXT_512` is set,
-/// leaving the state untouched when it already equals the saved value. Branches to `next_lbl`
-/// on every path (the `st` block falls through to `next_lbl`).
+/// Restore `TLS_CONT_STATE` from the `i64` at `val_ptr`, leaving the state untouched when it
+/// already equals the saved value. Branches to `next_lbl` on every path (the `st` block falls
+/// through to `next_lbl`).
 priv fn export_cont_restore_from_ptr_ir(mode: RtMode, target: LlvmTarget, pfx: str, val_ptr: str, next_lbl: str) -> str {
-    let out: str = ""
-    let bp: str = "${pfx}_"
-    let btail: str = ""
-    let bdo: str = "${pfx}_do"
-    let branch = unwind_ext512_branch(UnwindExtBranch { p: bp, tail: btail, do_lbl: bdo, next_lbl }, mode, target)
-    for i in move branch { out.push("  $i\n") }
-    out.push("${pfx}_do:\n")
+    let out = "  %${pfx}_tp = ${rt_tls_addr_call(mode, target, "@__blood_rt_tls")}\n"
+    let btail = ""
     out.push("  %${pfx}_sv = load i64, ptr $val_ptr, align 8\n")
     let stp: str = "%${pfx}_tp"
     let sval: str = "%${pfx}_sv"
@@ -518,14 +488,61 @@ priv fn export_cont_restore_from_ptr_ir(mode: RtMode, target: LlvmTarget, pfx: s
     out
 }
 
+/// Saves any active thread trap record (`@__blood_trap_code` and `@__blood_export_err`) into
+/// `%tc_save` (volatile across `setjmp`) and `%err_save` before arming a job boundary, then clears
+/// the live record so the job starts clean. Skips the `EXPORT_ERR_BYTES` copy on the common path
+/// where `@__blood_trap_code == 0`. Callers must already have checked `@__blood_in_trap == 0`.
+priv fn embed_trap_save_ir(next_lbl: str) -> str {
+    let out: str = ""
+    out.push("  %tr_cp_sv = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n")
+    out.push("  %tr_in = load i32, ptr %tr_cp_sv, align 4\n")
+    out.push("  store volatile i32 %tr_in, ptr %tc_save, align 4\n")
+    out.push("  %tr_has_sv = icmp ne i32 %tr_in, 0\n")
+    out.push("  br i1 %tr_has_sv, label %tr_sv_do, label %$next_lbl, !prof ${COLD_PROF_WEIGHTS}\n")
+    out.push("tr_sv_do:\n")
+    out.push("  %tr_ep_sv = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n")
+    out.push("  call void @llvm.memcpy.p0.p0.i64(")
+    out.push("ptr nonnull align 16 %err_save, ptr nonnull align 16 %tr_ep_sv, ")
+    out.push("i64 $EXPORT_ERR_BYTES, i1 false)\n")
+    out.push("  store i32 0, ptr %tr_cp_sv, align 4\n")
+    out.push("  store i8 0, ptr %tr_ep_sv, align 1\n")
+    out.push("  br label %$next_lbl\n")
+    out
+}
+
+/// Restores the prior trap record saved by [[embed_trap_save_ir]] when `%tc_save != 0`, or clears
+/// any record left by the job via `@__blood_trap_guard_reset()` when none was active on entry.
+priv fn embed_trap_restore_ir(pfx: str) -> str {
+    let out: str = ""
+    out.push("  %tr_sv_$pfx = load volatile i32, ptr %tc_save, align 4\n")
+    out.push("  %tr_has_$pfx = icmp ne i32 %tr_sv_$pfx, 0\n")
+    out.push("  br i1 %tr_has_$pfx, label %tr_rs_do_$pfx, label %tr_rs_clr_$pfx, ")
+    out.push("!prof ${COLD_PROF_WEIGHTS}\n")
+    out.push("tr_rs_do_$pfx:\n")
+    out.push("  %tr_cp_$pfx = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n")
+    out.push("  store i32 %tr_sv_$pfx, ptr %tr_cp_$pfx, align 4\n")
+    out.push("  %tr_ep_$pfx = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n")
+    out.push("  call void @llvm.memcpy.p0.p0.i64(")
+    out.push("ptr nonnull align 16 %tr_ep_$pfx, ptr nonnull align 16 %err_save, ")
+    out.push("i64 $EXPORT_ERR_BYTES, i1 false)\n")
+    out.push("  br label %tr_rs_done_$pfx\n")
+    out.push("tr_rs_clr_$pfx:\n")
+    out.push("  call void @__blood_trap_guard_reset()\n")
+    out.push("  br label %tr_rs_done_$pfx\n")
+    out.push("tr_rs_done_$pfx:\n")
+    out
+}
+
 /// `@blood_rt_run_job` under native `RtMode.Library`: wraps a single job invocation in its own
 /// `setjmp` boundary and `@__blood_export_enter` / `@__blood_export_leave` frame, saving and
-/// restoring any enclosing `@__blood_export_jmp` so nested exports and inline helping on a caller
-/// thread stay isolated. A trap unwinds only frames, mutexes and scopes opened inside the job
+/// restoring any enclosing `@__blood_export_jmp` and any prior non-zero thread trap record
+/// (`@__blood_trap_code` / `@__blood_export_err`) so nested exports, runtime-owned jobs and inline
+/// helping on a caller thread stay isolated without clobbering `blood_last_trap_code()` or
+/// `blood_last_trap_msg()`. A trap unwinds only frames, mutexes and scopes opened inside the job
 /// (stopping at the entry `@__blood_active_scope`), stores the 1-based trap kind (`1..=127`) in
-/// `RtTls[std.rt.TLS_JOB_TRAP_CODE / 8]`, clears the thread's trap record and returns so
-/// `pool_run` / `blocking_run_node` retire the run, propagate the trap onto `live` and keep the
-/// detached worker alive.
+/// `RtTls[std.rt.TLS_JOB_TRAP_CODE / 8]`, restores the caller's trap record (or clears it when none
+/// was active) and returns so `pool_run` / `blocking_run_node` retire the run, propagate the trap
+/// onto `live` and keep the detached worker alive.
 pub fn write_cdylib_run_job(mut out: str, link: str, target: LlvmTarget, pal: u64, apple_objc: bool) {
     let sj = target_setjmp_abi(target)
     ensure_rt_decl(mut out, "@${sj.setjmp_sym}", sj.setjmp_decl)
@@ -533,6 +550,7 @@ pub fn write_cdylib_run_job(mut out: str, link: str, target: LlvmTarget, pal: u6
         (.Some(fsym), .Some(fd)) => ensure_rt_decl(mut out, "@$fsym", fd),
         _ => ()
     }
+    ensure_rt_decl(mut out, "@llvm.memcpy.p0.p0.i64", DECL_MEMCPY)
     ensure_in_trap_global(mut out)
     let trap_word = std.rt.TLS_JOB_TRAP_CODE / 8u64
     let fallback = std.rt.TRAP_ASSERTION_FAILED.to_u64()
@@ -545,11 +563,11 @@ pub fn write_cdylib_run_job(mut out: str, link: str, target: LlvmTarget, pal: u6
         "  %r = call fastcc i8 %fp(ptr %ep)\n"
     }
     let eh_pad: str = if unwind_eh {
-        "eh_cleanup:\n  %eh_lp = landingpad { ptr, i32 } cleanup\n  %jp_ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_eb = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_eb, ptr %jp_ep, align $pal\n${embed_unwind_restore_ir(.Library, target, "e")}  resume { ptr, i32 } %eh_lp\n"
+        "eh_cleanup:\n  %eh_lp = landingpad { ptr, i32 } cleanup\n  %jp_ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_eb = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_eb, ptr %jp_ep, align $pal\n${embed_trap_restore_ir("e")}${embed_unwind_restore_ir(.Library, target, "e")}  resume { ptr, i32 } %eh_lp\n"
     } else { "" }
-    out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0${pers} {\nentry:\n  %xframe = alloca [$EXPORT_FRAME_WORDS x i64], align 8\n  %jmp = alloca $EMBED_JMP_BUF_TY, align 16\n  %jp_save = alloca ptr, align $pal\n  %uw_save = alloca i64, align 8\n  %it_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it_v = load i8, ptr %it_p, align 1\n  %in_unwind = icmp ne i8 %it_v, 0\n  br i1 %in_unwind, label %unwind_drop, label %save_jmp\nunwind_drop:\n  %ufp = inttoptr i64 %code to ptr\n  %uep = inttoptr i64 %env to ptr\n  %ur = call fastcc i8 %ufp(ptr %uep)\n  ret void\nsave_jmp:\n  %jp_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_in = load ptr, ptr %jp_ptr, align $pal\n  store volatile ptr %jp_in, ptr %jp_save, align $pal\n${embed_unwind_save_ir(.Library, target, "guard_arm")}guard_arm:\n  %tls_g = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_g = getelementptr inbounds [64 x i64], ptr %tls_g, i64 0, i64 $trap_word\n  store i64 0, ptr %tc_g, align 8\n  call void @__blood_trap_guard_reset()\n")
+    out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0${pers} {\nentry:\n  %xframe = alloca [$EXPORT_FRAME_WORDS x i64], align 8\n  %jmp = alloca [${sj.jmp_buf_bytes} x i8], align ${sj.jmp_buf_align}\n  %jp_save = alloca ptr, align $pal\n  %uw_save = alloca i64, align 8\n  %tc_save = alloca i32, align 4\n  %err_save = alloca [$EXPORT_ERR_BYTES x i8], align 16\n  %it_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it_v = load i8, ptr %it_p, align 1\n  %in_unwind = icmp ne i8 %it_v, 0\n  br i1 %in_unwind, label %unwind_drop, label %save_jmp\nunwind_drop:\n  %ufp = inttoptr i64 %code to ptr\n  %uep = inttoptr i64 %env to ptr\n  %ur = call fastcc i8 %ufp(ptr %uep)\n  ret void\nsave_jmp:\n  %jp_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_in = load ptr, ptr %jp_ptr, align $pal\n  store volatile ptr %jp_in, ptr %jp_save, align $pal\n${embed_unwind_save_ir(.Library, target, "guard_arm")}guard_arm:\n  %tls_g = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_g = getelementptr inbounds [64 x i64], ptr %tls_g, i64 0, i64 $trap_word\n  store i64 0, ptr %tc_g, align 8\n${embed_trap_save_ir("tr_sv_done")}tr_sv_done:\n")
     out.push(export_setjmp_ir(target))
-    out.push("\n  %caught = icmp ne i32 %sj, 0\n  br i1 %caught, label %trap_exit, label %head\ntrap_exit:\n  %cp_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c_raw = load i32, ptr %cp_t, align 4\n  %c_m32 = and i32 %c_raw, 127\n  %c_zero = icmp eq i32 %c_m32, 0\n  %c_or = select i1 %c_zero, i32 $fallback, i32 %c_m32\n  %c_64 = zext i32 %c_or to i64\n  %tls_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_t = getelementptr inbounds [64 x i64], ptr %tls_t, i64 0, i64 $trap_word\n  store i64 %c_64, ptr %tc_t, align 8\n  call void @__blood_trap_guard_reset()\n  %jp_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_back = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_back, ptr %jp_tp, align $pal\n${embed_unwind_restore_ir(.Library, target, "t")}  ret void\nhead:\n  %jp_h = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  store ptr %jmp, ptr %jp_h, align $pal\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %base_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base_in = load ptr, ptr %base_ptr, align $pal\n  %wm = load i64, ptr %wmp, align 8\n  %no_base = icmp eq ptr %base_in, null\n  %at_zero = icmp eq i64 %wm, 0\n  %reset_on_trap = or i1 %no_base, %at_zero\n  %owned_arena = select i1 %reset_on_trap, ptr $owned_sentinel, ptr null\n  call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm)\n${run_call}  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  br label %done\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  br label %done\ndone:\n  %base_out = load ptr, ptr %base_ptr, align $pal\n  %has_base_out = icmp ne ptr %base_out, null\n  %adopted = and i1 %no_base, %has_base_out\n  br i1 %adopted, label %scratch, label %leave\nscratch:\n  call void @__blood_arena_scratch_reset()\n  br label %leave\nleave:\n  %jp_l = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_c = load ptr, ptr %jp_l, align $pal\n  %mine = icmp eq ptr %jp_c, %jmp\n  br i1 %mine, label %disarm, label %finish\ndisarm:\n  %jp_in2 = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_in2, ptr %jp_l, align $pal\n  br label %finish\nfinish:\n  call void @__blood_export_leave(ptr %xframe)\n  call void @__blood_trap_guard_reset()\n  %tls_l = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_l = getelementptr inbounds [64 x i64], ptr %tls_l, i64 0, i64 $trap_word\n  store i64 0, ptr %tc_l, align 8\n  ret void\n${eh_pad}}\n\n")
+    out.push("\n  %caught = icmp ne i32 %sj, 0\n  br i1 %caught, label %trap_exit, label %head\ntrap_exit:\n  %cp_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c_raw = load i32, ptr %cp_t, align 4\n  %c_m32 = and i32 %c_raw, 127\n  %c_zero = icmp eq i32 %c_m32, 0\n  %c_or = select i1 %c_zero, i32 $fallback, i32 %c_m32\n  %c_64 = zext i32 %c_or to i64\n  %tls_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_t = getelementptr inbounds [64 x i64], ptr %tls_t, i64 0, i64 $trap_word\n  store i64 %c_64, ptr %tc_t, align 8\n${embed_trap_restore_ir("t")}  %jp_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_back = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_back, ptr %jp_tp, align $pal\n${embed_unwind_restore_ir(.Library, target, "t")}  ret void\nhead:\n  %jp_h = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  store ptr %jmp, ptr %jp_h, align $pal\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %base_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base_in = load ptr, ptr %base_ptr, align $pal\n  %wm = load i64, ptr %wmp, align 8\n  %no_base = icmp eq ptr %base_in, null\n  %at_zero = icmp eq i64 %wm, 0\n  %reset_on_trap = or i1 %no_base, %at_zero\n  %owned_arena = select i1 %reset_on_trap, ptr $owned_sentinel, ptr null\n  call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm)\n${run_call}  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  br label %done\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  br label %done\ndone:\n  %base_out = load ptr, ptr %base_ptr, align $pal\n  %has_base_out = icmp ne ptr %base_out, null\n  %adopted = and i1 %no_base, %has_base_out\n  br i1 %adopted, label %scratch, label %leave\nscratch:\n  call void @__blood_arena_scratch_reset()\n  br label %leave\nleave:\n  %jp_l = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_c = load ptr, ptr %jp_l, align $pal\n  %mine = icmp eq ptr %jp_c, %jmp\n  br i1 %mine, label %disarm, label %finish\ndisarm:\n  %jp_in2 = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_in2, ptr %jp_l, align $pal\n  br label %finish\nfinish:\n  call void @__blood_export_leave(ptr %xframe)\n${embed_trap_restore_ir("f")}  %tls_l = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_l = getelementptr inbounds [64 x i64], ptr %tls_l, i64 0, i64 $trap_word\n  store i64 0, ptr %tc_l, align 8\n  ret void\n${eh_pad}}\n\n")
 }
 
 /// Declare `@__blood_trap_guard_reset` on `traps.sites` (deduped by symbol), shared by guarded

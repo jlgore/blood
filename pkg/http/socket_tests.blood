@@ -16,11 +16,13 @@ priv enum MockSendStep {
     WouldBlock { advance_ns: u64 },
     Eintr { advance_ns: u64 },
     BrokenPipe,
+    Reset,
 }
 
 @derive(Copy)
 priv enum MockPollStep {
     Ready { n: u64, advance_ns: u64 },
+    Event { event: std.sys.PollEvent, advance_ns: u64 },
     Eintr { advance_ns: u64 },
     FailInvalid,
 }
@@ -61,7 +63,7 @@ priv shareable service MockSockCtl {
     fn on_poll_open() fails { std.sys.IoError };
     fn on_poll_register() fails { std.sys.IoError };
     fn on_poll_modify();
-    fn on_poll_wait(timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError };
+    fn on_poll_wait(mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError };
     fn on_poll_close();
     fn on_recv(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
     fn on_send(tx: [u8]) -> u64 fails { std.sys.IoError };
@@ -161,7 +163,7 @@ priv layer MockSockCtlMem: MockSockCtl {
     fn on_poll_modify() {
         std.sync.Shared.with_mutex<MockSockState, ()>(state, |mut st: MockSockState| { st.poll_modify_calls += 1 })
     }
-    fn on_poll_wait(timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+    fn on_poll_wait(mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
         let step: MockPollStep = std.sync.Shared.with_mutex<MockSockState, MockPollStep>(state, |mut st: MockSockState| {
             st.poll_wait_calls += 1
             st.last_timeout = .Some(timeout_ns)
@@ -180,7 +182,17 @@ priv layer MockSockCtlMem: MockSockCtl {
                         st.now_ns = sat_add_u64(st.now_ns, advance_ns)
                     })
                 }
+                for _ in 0..n { out.push(mock_poll_event(true, true, false, false)) }
                 n
+            },
+            .Event { event, advance_ns } => {
+                if advance_ns > 0 {
+                    std.sync.Shared.with_mutex<MockSockState, ()>(state, { mut st: MockSockState =>
+                        st.now_ns = sat_add_u64(st.now_ns, advance_ns)
+                    })
+                }
+                out.push(event)
+                1u64
             },
             .Eintr { advance_ns } => {
                 if advance_ns > 0 {
@@ -282,6 +294,7 @@ priv layer MockSockCtlMem: MockSockCtl {
                 fail std.sys.io_of(std.os.EINTR, "mock send eintr")
             },
             .BrokenPipe => fail std.sys.io(std.sys.IoKind.BrokenPipe, "mock epipe"),
+            .Reset => fail std.sys.io_of(std.os.ECONNRESET, "mock send reset"),
         }
     }
     fn recv_calls() -> u64 { std.sync.Shared.with_mutex<MockSockState, u64>(state, |mut st: MockSockState| { st.recv_calls }) }
@@ -322,8 +335,9 @@ priv layer MockSockPoll: std.sys.Poll needs { MockSockCtl } {
         MockSockCtl.on_poll_modify()
     }
     fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } { () }
-    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
-        MockSockCtl.on_poll_wait(timeout_ns)?
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        MockSockCtl.on_poll_wait(mut out, timeout_ns)?
     }
     fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {
         MockSockCtl.on_poll_close()
@@ -1149,6 +1163,297 @@ test "http.poll.wait_until clamps sub-millisecond max_slice_ns to 1 ms without s
 
             assert http.poll.wait_until(mut poll, mut events, .None, .Some(1u64))? == http.poll.Wait.Ready
             assert MockSockCtl.last_timeout() == .Some(.Some(1_000_000u64))
+        }
+    }
+}
+
+priv fn mock_poll_event(readable: bool, writable: bool, hangup: bool, error: bool) -> std.sys.PollEvent {
+    std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable, writable, hangup, error }
+}
+
+priv fn mock_poll_ev(event: std.sys.PollEvent, advance_ns: u64 = 0) -> MockPollStep {
+    MockPollStep.Event { event, advance_ns }
+}
+
+priv fn mock_script(polls: [MockPollStep], sends: [MockSendStep]) needs { MockSockCtl } {
+    MockSockCtl.reset(1_000)
+    for i in 0..polls.len() { MockSockCtl.push_poll(polls[i]) }
+    for i in 0..sends.len() { MockSockCtl.push_send(sends[i]) }
+}
+
+priv fn write_all_io_err(mut s: http.Socket, data: [u8], deadline: u64) -> Option<std.sys.IoError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { tls.Error } {
+    try {
+        s.write_all(data, deadline)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+        _ => ?,
+    }
+}
+
+priv fn run_stream_write(payload: [u8], deadline: Option<StreamDeadline>) -> Result<(), ClientError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(42)
+    defer { std.sys.Net.close(move fd) ?? () }
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let events: Vec<std.sys.PollEvent> = []
+    let interest = std.sys.Interest.of(.Readable)
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(payload)
+    try stream_write_fd(fd, mut poll, mut events, mut interest, data, deadline, .None, Method.Post, "http://example.test/")
+}
+
+priv fn assert_stream_transport_errno(res: Result<(), ClientError>, code: i32, path: str)
+    needs { std.test.Asserts } {
+    let want = std.text.show(std.sys.io_of(code, path))
+    match res {
+        .Err(ClientError.Request { kind: RequestError.Transport { detail }, .. }) => assert detail == want,
+        _ => std.test.fail_msg("expected RequestError.Transport for ${want}"),
+    }
+}
+
+priv fn mock_tls_socket(raw_fd: i32, queued: [u8]) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, tls.CertWriteError, tls.ServerConfigError, tls.CertRejected, tls.Error, tls.BadServerName } {
+    let session = sock_test_tls_client_session()?
+    let wire = tls.io.Wire.new(std.os.from_raw(raw_fd))
+    if queued.len() > 0 { wire.queue_write(queued) }
+    http.Socket.from_tls(tls.io.Stream.from_session(move wire, move session, .None))?
+}
+
+priv fn mock_tls_handshake(raw_fd: i32, seed_tag: u8) -> tls.io.Handshake
+    fails { tls.CertWriteError, tls.CertRejected, tls.BadServerName } {
+    let roots = tls.TrustStore.new()
+    let root = sock_test_root()?
+    roots.insert_der(root.view_of())?
+    let cfg = tls.ClientConfig { server_name: tls.ServerName.parse("127.0.0.1")?, roots, alpn: [] }
+    let now = std.time.Timestamp { ns: 1_750_000_000i64 * 1_000_000_000i64 }
+    tls.io.Handshake.client_manual(move cfg, std.os.from_raw(raw_fd), sock_test_key(seed_tag), now)
+}
+
+priv fn handshake_io_err(raw_fd: i32, seed_tag: u8) -> Option<std.sys.IoError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { tls.CertWriteError, tls.CertRejected, tls.BadServerName, tls.Error } {
+    let hs = mock_tls_handshake(raw_fd, seed_tag)?
+    try {
+        let opened = http.Socket.handshake(move hs, 10_000)?
+        opened.close_before(0)
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+        _ => ?,
+    }
+}
+
+test "write-only poll hangup and error fail stalled plain and stream writes" {
+    let hup = mock_poll_event(true, false, true, false)
+    // Poll.Live sets writable alongside error on all three OSes; sim_err covers non-writable error.
+    let err_ev = mock_poll_event(true, true, false, true)
+    let both = mock_poll_event(true, true, true, true)
+    let sim_err = mock_poll_event(false, false, true, true)
+    let wr = mock_poll_event(false, true, false, false)
+    let wr_hup = mock_poll_event(true, true, true, false)
+    let wb = MockSendStep.WouldBlock { advance_ns: 0 }
+    let rd_only = std.sys.Interest.of(.Readable)
+    let wr_only = std.sys.Interest.of(.Writable)
+
+    // write_poll_errno aggregates across split events and only flags strictly write-only waits.
+    assert write_poll_errno(rd_only, [both]) == .None
+    assert write_poll_errno(rd_only.with(.Writable), [both]) == .None
+    assert write_poll_errno(wr_only, []) == .None
+    assert write_poll_errno(wr_only, [hup, wr]) == .None
+    assert write_poll_errno(wr_only, [wr_hup]) == .None
+    assert write_poll_errno(wr_only, [hup]) == .Some(std.os.EPIPE)
+    assert write_poll_errno(wr_only, [err_ev]) == .Some(std.os.EIO)
+    assert write_poll_errno(wr_only, [both]) == .Some(std.os.EIO)
+    assert write_poll_errno(wr_only, [sim_err]) == .Some(std.os.EIO)
+    assert write_poll_errno(wr_only, [hup, err_ev]) == .Some(std.os.EIO)
+
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let s = open_mock_socket()?
+            defer s.close()
+
+            // Non-writable hangup -> EPIPE, error (writable or not) -> EIO, and ECONNRESET is preserved.
+            for (ev, step, code, path) in [
+                (hup, wb, std.os.EPIPE, "poll"),
+                (err_ev, wb, std.os.EIO, "poll"),
+                (both, wb, std.os.EIO, "poll"),
+                (sim_err, wb, std.os.EIO, "poll"),
+                (both, MockSendStep.Reset, std.os.ECONNRESET, "mock send reset"),
+                (sim_err, MockSendStep.Reset, std.os.ECONNRESET, "mock send reset"),
+            ] {
+                mock_script([mock_poll_ev(ev)], [step])
+                assert write_all_io_err(mut s, b"ab", 10_000)? == .Some(std.sys.io_of(code, path))
+                assert MockSockCtl.poll_wait_calls() == 1
+                assert MockSockCtl.send_calls() == 1
+            }
+
+            // Partial progress continues; a subsequent stalled hangup fails BrokenPipe.
+            mock_script([mock_poll_ev(hup), mock_poll_ev(hup)], [MockSendStep.Wrote { n: 2, advance_ns: 0 }, wb])
+            assert write_all_io_err(mut s, b"abcd", 10_000)? == .Some(std.sys.io_of(std.os.EPIPE, "poll"))
+            assert MockSockCtl.poll_wait_calls() == 2
+            assert MockSockCtl.send_calls() == 2
+            assert MockSockCtl.sent_bytes() == std.slice.to_vec("ab")
+
+            // EINTR retries without an earlier error event poisoning a later writable wakeup.
+            mock_script([mock_poll_ev(err_ev), mock_poll_ev(wr)], [MockSendStep.Eintr { advance_ns: 0 }, wb])
+            s.write_all(b"ok", 10_000)?
+            assert MockSockCtl.sent_bytes() == std.slice.to_vec("ok")
+
+            // Writable hangup still retries on transient WouldBlock.
+            mock_script([mock_poll_ev(wr_hup)], [wb])
+            s.write_all(b"ok", 10_000)?
+            assert MockSockCtl.sent_bytes() == std.slice.to_vec("ok")
+
+            // Deadline expiry wins over synthetic poll error (both on wakeup and during send).
+            mock_script([mock_poll_ev(hup, 50)], [])
+            assert write_all_io_err(mut s, b"ab", 1_050)? is .Some(std.sys.IoError { kind: .TimedOut, .. })
+            assert MockSockCtl.send_calls() == 0
+            mock_script([mock_poll_ev(hup)], [MockSendStep.WouldBlock { advance_ns: 50 }])
+            assert write_all_io_err(mut s, b"ab", 1_050)? is .Some(std.sys.IoError { kind: .TimedOut, .. })
+            assert MockSockCtl.send_calls() == 1
+
+            // Read waits ignore non-writable hangup and still retry WouldBlock.
+            mock_script([mock_poll_ev(hup)], [])
+            MockSockCtl.push_recv(move MockRecvStep.WouldBlock { advance_ns: 0 })
+            mock_sock_push_str_recv("ok", 0)
+            let dst = std.bytes.Bytes.new()
+            assert s.read(mut dst, 8, 10_000)? == 2
+            assert std.bytes.eq(dst.view_of(), b"ok")
+
+            // stream_write_fd: hangup -> EPIPE, error (writable or not) -> EIO, ECONNRESET preserved.
+            for (ev, step, code, path) in [
+                (hup, wb, std.os.EPIPE, "poll"),
+                (err_ev, wb, std.os.EIO, "poll"),
+                (both, wb, std.os.EIO, "poll"),
+                (sim_err, MockSendStep.Reset, std.os.ECONNRESET, "mock send reset"),
+            ] {
+                mock_script([mock_poll_ev(ev)], [wb, step])
+                assert_stream_transport_errno(run_stream_write(b"abcd", .None)?, code, path)
+                assert MockSockCtl.poll_wait_calls() == 1
+                assert MockSockCtl.send_calls() == 2
+            }
+
+            // stream_write_fd keeps poll_errno across EINTR without re-polling, and clears it on progress.
+            mock_script([mock_poll_ev(hup)], [wb, MockSendStep.Eintr { advance_ns: 0 }, wb])
+            assert_stream_transport_errno(run_stream_write(b"abcd", .None)?, std.os.EPIPE, "poll")
+            assert MockSockCtl.poll_wait_calls() == 1
+            assert MockSockCtl.send_calls() == 3
+
+            mock_script([mock_poll_ev(err_ev), mock_poll_ev(wr)], [wb, MockSendStep.Wrote { n: 2, advance_ns: 0 }, wb])
+            assert run_stream_write(b"abcd", .None)?.is_ok()
+            assert MockSockCtl.sent_bytes() == std.slice.to_vec("abcd")
+
+            // stream_write_fd prefers deadline expiry (on wakeup or during post-wakeup send).
+            let dl = Option.Some(StreamDeadline { at_ns: 1_050, phase: TimeoutPhase.Total })
+            mock_script([mock_poll_ev(hup, 50)], [wb])
+            assert run_stream_write(b"abcd", dl)? is .Err(ClientError.Request { kind: RequestError.Timeout { phase: .Total }, .. })
+            assert MockSockCtl.send_calls() == 1
+            mock_script([mock_poll_ev(hup)], [wb, MockSendStep.WouldBlock { advance_ns: 50 }])
+            assert run_stream_write(b"abcd", dl)? is .Err(ClientError.Request { kind: RequestError.Timeout { phase: .Total }, .. })
+            assert MockSockCtl.send_calls() == 2
+        }
+    }
+}
+
+test "write-only poll hangup and error fail stalled TLS write, flush, handshake, and close" {
+    let hup = mock_poll_event(true, false, true, false)
+    let err_ev = mock_poll_event(true, true, false, true)
+    let both = mock_poll_event(true, true, true, true)
+    let wb = MockSendStep.WouldBlock { advance_ns: 0 }
+    let w4 = MockSendStep.Wrote { n: 4, advance_ns: 0 }
+
+    provide { MockSockCtlMem } {
+        provide { MockSockClock, MockSockPoll, MockSockNet } {
+            // Initial write (before_pw == 0, 0 bytes sent), ECONNRESET, and pre-queued .Blocked.
+            for (fd, queued, ev, step, code, path) in [
+                (50i32, "", hup, wb, std.os.EPIPE, "poll"),
+                (51i32, "", both, MockSendStep.Reset, std.os.ECONNRESET, "mock send reset"),
+                (52i32, "queued", err_ev, wb, std.os.EIO, "poll"),
+            ] {
+                mock_script([mock_poll_ev(ev)], [step])
+                let ts = mock_tls_socket(fd, queued)?
+                defer ts.close_before(0)
+                assert write_all_io_err(mut ts, b"hi", 10_000)? == .Some(std.sys.io_of(code, path))
+                assert MockSockCtl.poll_wait_calls() == 1
+                assert MockSockCtl.send_calls() == 1
+            }
+
+            // Partial initial ciphertext (sent_bytes > 0) and draining prior queued bytes count as progress.
+            for (fd, queued) in [(53i32, ""), (54i32, "prev")] {
+                mock_script([mock_poll_ev(hup)], [w4, wb])
+                let ts = mock_tls_socket(fd, queued)?
+                defer ts.close_before(0)
+                ts.write_all(b"hi", 10_000)?
+                assert MockSockCtl.poll_wait_calls() == 2
+            }
+
+            // TLS flush (.Pending) continues on partial drain, then fails BrokenPipe when stalled.
+            mock_script([mock_poll_ev(hup), mock_poll_ev(hup)], [w4, wb, wb])
+            let ts_flush = mock_tls_socket(55, b"queued-bytes")?
+            defer ts_flush.close_before(0)
+            let flush_err: Option<std.sys.IoError> = try { ts_flush.flush(10_000)?; .None } catch {
+                std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+                _ => ?,
+            }
+            assert flush_err == .Some(std.sys.io_of(std.os.EPIPE, "poll"))
+            assert MockSockCtl.poll_wait_calls() == 2
+            assert MockSockCtl.send_calls() == 3
+
+            // TLS handshake: stalled write fails BrokenPipe; partial write advances then stalls on EIO.
+            mock_script([mock_poll_ev(hup)], [wb, wb])
+            MockSockCtl.push_recv(move MockRecvStep.WouldBlock { advance_ns: 0 })
+            MockSockCtl.push_recv(move MockRecvStep.WouldBlock { advance_ns: 0 })
+            assert handshake_io_err(56, 20)? == .Some(std.sys.io_of(std.os.EPIPE, "poll"))
+            assert MockSockCtl.poll_wait_calls() == 1
+            assert MockSockCtl.fd_close_calls() == 1
+            assert MockSockCtl.poll_close_calls() == 1
+
+            mock_script([mock_poll_ev(hup), mock_poll_ev(err_ev)], [wb, w4, wb, wb])
+            for _ in 0..3u64 { MockSockCtl.push_recv(move MockRecvStep.WouldBlock { advance_ns: 0 }) }
+            assert handshake_io_err(57, 21)? == .Some(std.sys.io_of(std.os.EIO, "poll"))
+            assert MockSockCtl.poll_wait_calls() == 2
+            assert MockSockCtl.fd_close_calls() == 1
+            assert MockSockCtl.poll_close_calls() == 1
+
+            // TLS handshake: post-wakeup advance surfaces peer EOF as Truncated instead of EIO.
+            mock_script([mock_poll_ev(both)], [wb, wb])
+            MockSockCtl.push_recv(move MockRecvStep.WouldBlock { advance_ns: 0 })
+            MockSockCtl.push_recv(move MockRecvStep.Eof)
+            let hs_trunc: bool = try {
+                let opened = http.Socket.handshake(mock_tls_handshake(58, 22)?, 10_000)?
+                opened.close_before(0)
+                false
+            } catch {
+                tls.Error.Truncated { .. } => true,
+                _ => ?,
+            }
+            assert hs_trunc
+            assert MockSockCtl.fd_close_calls() == 1
+            assert MockSockCtl.poll_close_calls() == 1
+
+            // TLS close_before stops after one still-pending finish on hangup/error, and drains if writable.
+            for (fd, ev) in [(59i32, hup), (60i32, err_ev), (62i32, both)] {
+                mock_script([mock_poll_ev(ev)], [wb, wb])
+                let ts_close = mock_tls_socket(fd, b"")?
+                ts_close.close_before(10_000)
+                assert MockSockCtl.poll_wait_calls() == 1
+                assert MockSockCtl.send_calls() == 2
+                assert MockSockCtl.fd_close_calls() == 1
+                assert MockSockCtl.poll_close_calls() == 1
+            }
+
+            mock_script([mock_poll_ev(hup)], [wb])
+            let ts_done = mock_tls_socket(61, b"")?
+            ts_done.close_before(10_000)
+            assert MockSockCtl.poll_wait_calls() == 1
+            assert MockSockCtl.send_calls() == 2
+            assert MockSockCtl.sent_bytes().len() > 0
+            assert MockSockCtl.fd_close_calls() == 1
+            assert MockSockCtl.poll_close_calls() == 1
         }
     }
 }

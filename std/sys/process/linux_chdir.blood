@@ -4,10 +4,33 @@
 /// On Linux, `std.sys.actions_dir` looks up `posix_spawn_file_actions_addchdir_np` through
 /// `dlsym(RTLD_DEFAULT, ...)` and returns `ENOSYS` when absent. `spawn_child` stays on the
 /// `posix_spawnp` fast path whenever the symbol exists (glibc 2.29+ and dynamic musl 1.2.4+) or
-/// `cmd.cwd` is empty, and falls back to `linux_fork_exec_in_dir` otherwise. The child branch
-/// (`linux_fork_child_exec`) runs strictly async-signal-safe calls over buffers and pointer tables
-/// built before `fork`, reporting `errno` back through a close-on-exec status pipe.
+/// `cmd.cwd` is empty, and falls back to `linux_prepare_fork_fds` + `linux_fork_exec_prepared`
+/// otherwise. The child branch (`linux_fork_child_exec`) runs strictly async-signal-safe calls
+/// over buffers and pointer tables built before `fork`, reporting `errno` back through a
+/// close-on-exec status pipe.
 namespace std;
+
+@derive(Copy)
+priv enum SpawnCwdMode {
+    PosixSpawn,
+    LinuxFork,
+}
+
+@derive(Copy)
+priv enum ForkStderr {
+    Separate,
+    MergeStdout,
+}
+
+priv linear struct LinuxForkFds {
+    priv null_in: i32,
+    priv null_out: i32,
+    priv null_err: i32,
+    priv error_pipe: std.sys.PipePair,
+    priv in_fd: i32,
+    priv out_fd: i32,
+    priv err_fd: i32,
+}
 
 @derive(Copy)
 @repr(transparent)
@@ -408,74 +431,122 @@ priv fn fork_read_child_errno(err_read: i32, child_pid: i32) -> i32 needs { std.
     if code > 0i32 { code } else { std.os.EIO }
 }
 
-/// Spawns `cmd` inside `cmd.cwd` on Linux using `fork` + `chdir` + `execve` when
-/// `posix_spawn_file_actions_addchdir_np` is unavailable. Returns `0` (writing `pid`) or an errno.
-priv fn linux_fork_exec_in_dir(
-    mut pid: std.sys.SpawnPid,
+/// Returns a `LinuxForkFds` holding no open descriptors.
+priv fn linux_fork_fds_closed() -> LinuxForkFds {
+    LinuxForkFds {
+        null_in: -1,
+        null_out: -1,
+        null_err: -1,
+        error_pipe: std.sys.PipePair { read: -1, write: -1 },
+        in_fd: -1,
+        out_fd: -1,
+        err_fd: -1,
+    }
+}
+
+/// Closes every open descriptor owned by `fds` and resets each slot to `-1` (idempotent).
+priv fn linux_fork_fds_reset(mut fds: LinuxForkFds) needs { std.os.Libc } {
+    if fds.null_in >= 0 {
+        std.sys.close_raw(fds.null_in)
+        fds.null_in = -1
+    }
+    if fds.null_out >= 0 {
+        std.sys.close_raw(fds.null_out)
+        fds.null_out = -1
+    }
+    if fds.null_err >= 0 {
+        std.sys.close_raw(fds.null_err)
+        fds.null_err = -1
+    }
+    if fds.error_pipe.read >= 0 {
+        std.sys.close_raw(fds.error_pipe.read)
+        fds.error_pipe.read = -1
+    }
+    if fds.error_pipe.write >= 0 {
+        std.sys.close_raw(fds.error_pipe.write)
+        fds.error_pipe.write = -1
+    }
+    fds.in_fd = -1
+    fds.out_fd = -1
+    fds.err_fd = -1
+}
+
+/// Closes every open descriptor owned by `fds` and consumes the handle.
+priv fn linux_fork_fds_close(move fds: LinuxForkFds) needs { std.os.Libc } {
+    linux_fork_fds_reset(mut fds)
+    let LinuxForkFds {
+        null_in: _,
+        null_out: _,
+        null_err: _,
+        error_pipe: _,
+        in_fd: _,
+        out_fd: _,
+        err_fd: _,
+    } = move fds
+}
+
+/// Opens and lifts above stdio every descriptor needed by the Linux `fork` + `chdir` + `execve`
+/// fallback (`/dev/null` stubs and the close-on-exec error pipe) before any `Stream.File` target is
+/// truncated. On failure, closes every descriptor it opened and resets `fds`.
+priv fn linux_prepare_fork_fds(
+    mut fds: LinuxForkFds,
     child: std.sys.Child,
     cmd: std.sys.Command,
     stdin_mode: SpawnStdin,
-    share_file: bool,
+    stderr_mode: ForkStderr,
+) needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if cmd.program.len() == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+    if cmd.stdout is .MergeStdout { fail std.os.Errno { code: std.os.EINVAL } }
+    errdefer linux_fork_fds_reset(mut fds)
+    let merge_err = stderr_mode is .MergeStdout
+    if stdin_mode is .Null {
+        fds.null_in = fork_open_devnull(std.os.O_RDONLY)?
+    }
+    if cmd.stdout is .Null {
+        fds.null_out = fork_open_devnull(std.os.O_WRONLY)?
+    }
+    if !merge_err && (cmd.stderr is .Null) {
+        fds.null_err = fork_open_devnull(std.os.O_WRONLY)?
+    }
+    fds.in_fd = match stdin_mode {
+        .Inherit => -1,
+        .Null => fds.null_in,
+        .Pipe { raw } => raw,
+    }
+    fds.out_fd = match cmd.stdout {
+        .Inherit => -1,
+        .Null => fds.null_out,
+        .Capture | .File => raw_of(child.out.write),
+        .MergeStdout => fail std.os.Errno { code: std.os.EINVAL },
+    }
+    fds.err_fd = if merge_err {
+        -2
+    } else {
+        match cmd.stderr {
+            .Inherit => -1,
+            .Null => fds.null_err,
+            .Capture | .File => raw_of(child.err.write),
+            .MergeStdout => -2,
+        }
+    }
+    let _ = std.sys.ProcSys.pipe2(mut fds.error_pipe, std.os.O_CLOEXEC)?
+    fds.error_pipe.read = lift_above_stdio(fds.error_pipe.read)?
+    fds.error_pipe.write = lift_above_stdio(fds.error_pipe.write)?
+}
+
+/// Runs the Linux `fork` + `chdir` + `execve` fallback with descriptors prepared by
+/// [[linux_prepare_fork_fds]]. Consumes `fds.error_pipe` once `fork` succeeds; the caller closes
+/// remaining descriptors via [[linux_fork_fds_close]]. Returns `0` (writing `pid`) or an errno.
+priv fn linux_fork_exec_prepared(
+    mut pid: std.sys.SpawnPid,
+    mut fds: LinuxForkFds,
+    cmd: std.sys.Command,
     group: SpawnGroup,
     argv: Vec<str>,
     envp: Vec<str>,
 ) -> i32 needs { std.os.Libc, std.sys.ProcSys } {
     if !(std.os.target() is .Linux) { return std.os.ENOSYS }
-    if cmd.program.len == 0u64 { return std.os.ENOENT }
-    let need_null_rd: bool = stdin_mode is SpawnStdin.Null;
-    let merge_err: bool = share_file || (cmd.stderr is std.sys.Stream.MergeStdout);
-    let need_null_out: bool = cmd.stdout is std.sys.Stream.Null;
-    let need_null_err: bool = !merge_err && (cmd.stderr is std.sys.Stream.Null);
-    let null_rd: i32 = -1i32;
-    let null_out: i32 = -1i32;
-    let null_err: i32 = -1i32;
-    let err_pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 };
-    defer {
-        if null_rd >= 0i32 { std.sys.close_raw(null_rd) }
-        if null_out >= 0i32 { std.sys.close_raw(null_out) }
-        if null_err >= 0i32 { std.sys.close_raw(null_err) }
-        if err_pair.read >= 0i32 { std.sys.close_raw(err_pair.read) }
-        if err_pair.write >= 0i32 { std.sys.close_raw(err_pair.write) }
-    }
-    if need_null_rd {
-        null_rd = try { fork_open_devnull(std.os.O_RDONLY)? } catch { std.os.Errno { code } => return code };
-    }
-    if need_null_out {
-        null_out = try { fork_open_devnull(std.os.O_WRONLY)? } catch { std.os.Errno { code } => return code };
-    }
-    if need_null_err {
-        null_err = try { fork_open_devnull(std.os.O_WRONLY)? } catch { std.os.Errno { code } => return code };
-    }
-    let in_fd: i32 = match stdin_mode {
-        SpawnStdin.Inherit => -1i32,
-        SpawnStdin.Null => null_rd,
-        SpawnStdin.Pipe { raw } => raw,
-    };
-    let out_fd: i32 = match cmd.stdout {
-        std.sys.Stream.Inherit {} => -1i32,
-        std.sys.Stream.Null {} => null_out,
-        std.sys.Stream.Capture {} | std.sys.Stream.File { .. } => raw_of(child.out.write),
-        std.sys.Stream.MergeStdout {} => return std.os.EINVAL,
-    };
-    let err_fd: i32 = if merge_err {
-        -2i32
-    } else {
-        match cmd.stderr {
-            std.sys.Stream.Inherit {} => -1i32,
-            std.sys.Stream.Null {} => null_err,
-            std.sys.Stream.Capture {} | std.sys.Stream.File { .. } => raw_of(child.err.write),
-            std.sys.Stream.MergeStdout {} => -2i32,
-        }
-    };
-    let pipe_rc: i32 = try {
-        let _ = std.sys.ProcSys.pipe2(mut err_pair, std.os.O_CLOEXEC)?;
-        err_pair.read = lift_above_stdio(err_pair.read)?;
-        err_pair.write = lift_above_stdio(err_pair.write)?;
-        0i32
-    } catch {
-        std.os.Errno { code } => code,
-    };
-    if pipe_rc != 0i32 { return pipe_rc }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cmd.cwd.len + 1u64);
     let cwd_off: u64 = fork_push_cstr(mut buf, cmd.cwd);
     let argv_offs: Vec<u64> = Vec.with_capacity(argv.len());
@@ -514,11 +585,11 @@ priv fn linux_fork_exec_in_dir(
     let all_sigs: std.sys.SigSet = std.sys.SigSet { words: [std.u64.MAX; 16] };
     let saved_mask: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] };
     let plan: ForkChildPlan = ForkChildPlan {
-        err_read: err_pair.read,
-        err_write: err_pair.write,
-        in_fd,
-        out_fd,
-        err_fd,
+        err_read: fds.error_pipe.read,
+        err_write: fds.error_pipe.write,
+        in_fd: fds.in_fd,
+        out_fd: fds.out_fd,
+        err_fd: fds.err_fd,
         cwd_addr: base + cwd_off,
         argv_addr: fork_u64_slice_ptr(argv_ptrs[0u64..argv_ptrs.len()]),
         envp_addr: fork_u64_slice_ptr(envp_ptrs[0u64..envp_ptrs.len()]),
@@ -556,10 +627,10 @@ priv fn linux_fork_exec_in_dir(
     // Keep pre-fork C buffers and pointer arrays live past `fork`.
     let _keep: u64 = buf.len() + argv_ptrs.len() + envp_ptrs.len() + cand_ptrs.len();
     if forked < 0i32 { return fork_err }
-    std.sys.close_raw(err_pair.write);
-    err_pair.write = -1i32;
-    let err_read: i32 = err_pair.read;
-    err_pair.read = -1i32;
+    std.sys.close_raw(fds.error_pipe.write)
+    fds.error_pipe.write = -1
+    let err_read = fds.error_pipe.read
+    fds.error_pipe.read = -1
     let child_rc: i32 = fork_read_child_errno(err_read, forked);
     if child_rc != 0i32 { return child_rc }
     pid = std.sys.SpawnPid { value: forked };

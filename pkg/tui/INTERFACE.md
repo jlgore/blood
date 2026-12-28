@@ -26,10 +26,12 @@
 Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a signature.
 
 - `package.blood` — deps, caps, `ffi`, batches.
-- `color.blood`, `id.blood` — 4-byte packed `Color`; hierarchical `Id` (`NO_ID`, `ROOT_ID`).
-- `style.blood`, `theme.blood` — typed sizing (`Sizing`, `Align`, `Justify`, `TextAlign`, `Anchor`, `Axis`, `Border`, `Insets`), `Style`/`Box`/`Scroll`/`Overlay`, leaf `*Options`, `InkPen`, and pre-resolved non-`Copy` `Theme`.
+- `color.blood`, `id.blood` — `to_term_style` over `ui.tokens.PackedColor`; hierarchical `Id` (`NO_ID`, `ROOT_ID`).
+- `style.blood`, `theme.blood` — typed sizing (`Sizing`, `Align`, `Justify`, `Anchor`, `Axis`, `Border`, `Insets`), `Style`/`Box`/`Scroll`/`Overlay`, leaf `*Options`, `InkPen`, and pre-resolved non-`Copy` `Theme`.
 - `view.blood` — `View<Msg>` builder; linear `Group`/`RichGroup`/`IdScope`; transparent unkeyed `box`/`row`/`col` and explicit `box_keyed`/`row_keyed`/`col_keyed`, `scroll`, `overlay`, `rich`, `push_key`/`push_index`/`pop_scope`, `keyed`, `indexed`, `with_theme`, plus matching `open_*`/`open_*_keyed` and `end`/`end_rich` closers.
-- `leaves.blood` — `()`-returning leaves with trailing defaulted options: `text`, `text_with_suffix`, `text_untrusted`, `span`, `spacer`, `divider`, `button`, `badge`, `progress`, `canvas`, `input_box`, `input_span`; handlers `on_click`, `on_hover`, `on_backdrop_click`.
+- `leaves.blood` — `()`-returning leaves with trailing defaulted options: `text`, `text_with_suffix`, `text_untrusted`, `span`, `link_span`, `spacer`, `divider`, `button`, `badge`, `progress`, `canvas`, `input_box`, `input_span`; handlers `on_click`, `on_hover`, `on_backdrop_click`.
+- `canvas.blood` - visible-rect and canvas helpers (`node_visible_rect`, `canvas_area*`,
+  `canvas_origin`, `paint_canvas`, `paint_each_canvas`).
 - `commands.blood` — `KeyChord`, `CommandSpec`, chord matching and fuzzy command filtering.
 - `vlist.blood` — `VList` (exact `i64`-row Fenwick tree), `Seek`, `VisibleRange`.
 - `runtime.blood`, `engine/{host,settle}.blood` (both declare `namespace tui`) — `Action`, `RunConfig`, `Runtime<Msg>`, `open_host`, and `run` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
@@ -45,5 +47,6 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
 ## Engine (`namespace tui.engine`)
 - `engine/packed.blood`, `engine/slab.blood` — 16-byte `TuiStyle` and packed enums; SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `NodeKind`, `RichSpan`, `Hit`, slot tables.
 - `engine/{metrics,measure,flex,place,hit}.blood` — `layout(decl, cols, rows, mut laid)` and `hit_test(decl, laid, col, row) -> Option<Hit>`.
-- `engine/{scratch,text,widgets,raster,surface}.blood` — rasterizer (`PaintScratch`, `paint*`, `paint_overlays*`) and, in a trailing `namespace tui` block inside `surface.blood`, canvas helpers (`node_visible_rect`, `canvas_area*`, `canvas_origin`, `paint_canvas`, `paint_each_canvas`).
+- `engine/{scratch,text,widgets,raster,surface}.blood` - rasterizer (`PaintScratch`, `paint*`,
+  `paint_overlays*`); `namespace tui` canvas helpers live in `canvas.blood`.
 - `engine/focus.blood` — `FocusState`, focus traversal, collapsed-focus sync, overlay focus traps (`active_trap*`).

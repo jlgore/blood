@@ -19,6 +19,7 @@ priv struct Relation {
     values_later_coll: bool = false,
     is_multi_values: bool = false,
     is_compound: bool = false,
+    priv rowids_presence: RowidPresence = .Required,
     rows: Vec<OutRow>,
     row_errs: Vec<RowErr> = [],
     poison_errs: Vec<KeyErr> = [],
@@ -43,16 +44,18 @@ priv enum KeyProj { None, Replace(ExprId), Append(ExprId) }
 priv struct Run {
     priv destination: Destination,
     priv header: bool = false,
-    priv depth: u64 = 0,
     priv pull: bool = false,
     priv exists_only: bool = false,
+    /// Caller-vouched secondary-index consistency (only from trusted writer sessions).
+    priv trusted_indexes: bool = false,
+    priv depth: u64 = 0,
     /// For decorrelated subqueries, replace (`Exists`/`SelfIn`) or append
     /// (`Scalar`/`RowScalar`) the correlation key column after `bind_query` so star
     /// expansion, projection aliases, and `ORDER BY` ordinals validate against the
     /// original projection width first.
     priv key_proj: KeyProj = .None,
-    /// Caller-vouched secondary-index consistency (only from trusted writer sessions).
-    priv trusted_indexes: bool = false,
+    /// Outer equality predicates forwarded into a `UNION ALL` compound source.
+    priv pushed: PushedRef = .Absent,
 }
 
 priv fn column_label(c: ProjCol) -> str {
@@ -168,7 +171,7 @@ priv fn finish(q: Query, t: TableRef, plan: Plan, mode: Run, move acc: Acc, mut 
     if has_win(q) { finish_windows(q, t, mut acc.tmp, mut acc.results)? }
     let peak: u64 = acc.buckets.groups.len() + acc.results.peak
     if q.order.len() > 0 {
-        sort_results(q, mut acc.results.rows)
+        sort_results(q, mut acc.results.rows)?
     }
     let retained = acc.results.retained
     let skipped = acc.results.skipped
@@ -396,16 +399,42 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             }
         }
     }
+    dispatch_bound(mut p, mut q, t, s, mut env, ids, index, mode, .Compute, mut rel, mut out)?
+}
+
+/// Whether `dispatch_bound` computes slot demand or reuses a prepared pass.
+@derive(Copy)
+priv enum DemandMode { Compute, Ready }
+
+/// Shared post-bind dispatch for `run_bound` and `start_bound_select`.
+priv fn dispatch_bound(
+    mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64],
+    picked: Option<IndexPlan>, mode: Run, demand: DemandMode,
+    mut rel: Relation, mut out: Output,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let index = picked
+    // Drop an unforced order-only secondary scan whose LIMIT + OFFSET exceeds
+    // probe_budget so we neither waste index probes nor bypass fast_topk.
+    if index is .Some(ix) && ix.access is .All && !(ix.tail is .Clustered) &&
+        !(q.sources[0].hint is .Force) &&
+        trim_index_order(s, q, t, ix, probe_budget(p)) is .None {
+        index = .None
+    }
     // `open_scan` skips unforced secondary indexes when `row_order` is set and
     // cannot reorder index entries by rowid, so keep rowid-ordered indexed reads
     // off the direct pull path and let `probe_physical_index` hand sorted,
     // deduplicated rowids to the pull cursor (falling back to a lazy table pull
     // if an unforced probe hits `probe_budget`), avoiding eager `MAX_RETAINED` buffering.
     let want_pull = mode.pull && mode.depth == 0 && q.stream && ids.len == 0 && !q.has_per_row_sub
-    let can_pull = want_pull && !(q.row_order is .Some && index is .Some)
+    let row_ord_ix = q.row_order is .Some && index is .Some
+    let disj_pull = !(env.pass is .Describe) && want_pull && !row_ord_ix &&
+        t.root != 0 && !t.without_rowid &&
+        q.filter is .Some(fe) && has_disjunctive_conjunct(q, fe, 0)
+    let can_pull = want_pull && !row_ord_ix && !disj_pull
     // A prepared read binds its cursor source once. Nested results still
     // need the execution scope, so they describe only.
-    if env.pass is .Describe && (!can_pull || q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0) {
+    if env.pass is .Describe &&
+        (!can_pull || q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0) {
         return ss_none()
     }
     q.stepped = env.pass is .Execute
@@ -426,7 +455,7 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         rel.pull = .Some(ScanSpec { root: t.root, table, index })
         q.stream = false
         q.need_cmp = q.need
-        q.resident = resident_slots(q, t)
+        if demand is .Compute { apply_slot_demand(mut q, t) }
         return Outcome { rows: 0, plan: if t.root == 0 { .NoTable } else { .TableScan }, peak_rows: 0 }
     }
     if mode.destination is .Typed {
@@ -439,27 +468,36 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             return emit_count_star(q, mode, n, mut rel, mut out)?
         }
     }
-    if p.fast_paths && t.root != 0 && !t.without_rowid && index is .None && !q.has_per_row_sub && is_count_star(q) {
+    if p.fast_paths && t.root != 0 && (!t.without_rowid || t.root >= 2) &&
+        index is .None && !q.has_per_row_sub && is_count_star(q) {
         let ix_root: u32 = if mode.trusted_indexes && mode.depth == 0 && t.root >= 2 &&
             q.defer_filter is .None && !q.defer_key_err && !(q.sources[0].hint is .Table) {
             pick_count_index(s, q, t)
         } else {
             0
         }
-        let n: u64 = if ix_root >= 2 { count_index_cells(mut p, ix_root)? } else { count_cells(mut p, t.root)? }
+        let n: u64 = if ix_root >= 2 {
+            count_index_cells(mut p, ix_root)?
+        } else if t.without_rowid {
+            count_index_cells(mut p, t.root)?
+        } else {
+            count_cells(mut p, t.root)?
+        }
         return emit_count_star(q, mode, n, mut rel, mut out)?
     }
-    q.resident = resident_slots(q, t)
+    if demand is .Compute { apply_slot_demand(mut q, t) }
     if want_pull && !can_pull && t.root != 0 && !t.without_rowid {
         let table: Option<u64> = if t.root > 1 { s.table_index(q.sources[0].name) } else { .None }
-        let probed = probe_physical_index(mut p, q, t, s, index)?
+        let fb: ProbeFallback = if row_ord_ix { .ProbeIndex } else { .StreamIndex }
+        let probed = probe_physical_index(mut p, q, t, s, index, fb)?
         match move probed {
             .Empty(range) => return Outcome { rows: 0, plan: Plan.RowidRange(range), peak_rows: 0 },
             .Point(key) => {
                 rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
                 return Outcome { rows: 0, plan: Plan.RowidSeek(key), peak_rows: 0 }
             }
-            .Rowids { ids: probed_ids, plan, .. } => {
+            .Rowids { ids: probed_ids, plan, presence, .. } => {
+                rel.rowids_presence = presence
                 if probed_ids.len() == 0 {
                     return Outcome { rows: 0, plan, peak_rows: 0 }
                 }
@@ -468,7 +506,10 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
                 return Outcome { rows: 0, plan, peak_rows: 0 }
             }
             .Fallback(_) => {
-                rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
+                let pull_ix: Option<IndexPlan> = if row_ord_ix { .None } else { index }
+                rel.pull = .Some(ScanSpec {
+                    root: t.root, table, index: pull_ix, list_probe: .Skip,
+                })
                 return Outcome { rows: 0, plan: .TableScan, peak_rows: 0 }
             }
         }
@@ -507,7 +548,27 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
     }
     let acc: Acc = accumulator_with_key(q, mode.header, env.hash_key)
-    let plan: Plan = if t.without_rowid && index is .Some(ix) {
+    let wr_disj: Option<DisjunctiveIndex> = if t.without_rowid && q.filter is .Some(fe) &&
+        has_disjunctive_conjunct(q, fe, 0) {
+        let forced = q.sources.len() > 0 && q.sources[0].hint is .Force
+        let max_keys = if forced { MAX_INDEX_IDS } else { probe_budget(p) }
+        let lim = DisjunctiveLimit { max_keys, dedup: .UniqueLiteralClass }
+        choose_index_with(s, q, t, .Some(lim), index)?.1
+    } else { .None }
+    let plan: Plan = if t.without_rowid && wr_disj is .Some(disj) {
+        if disj.values.len() == 0 {
+            Plan.IndexEq
+        } else {
+            let reported: Plan = .IndexEq
+            for i in 0..disj.values.len() {
+                if acc.stopped { break }
+                let sub = disjunctive_subplan(disj, i)
+                let got = scan_secondary(mut p, q, t, s, sub, mut acc, mut out)?
+                if i == 0 { reported = got }
+            }
+            reported
+        }
+    } else if t.without_rowid && index is .Some(ix) {
         scan_secondary(mut p, q, t, s, ix, mut acc, mut out)?
     } else if t.without_rowid {
         let trimmed_primary = false
@@ -530,18 +591,22 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
         Plan.PrimaryIndex
     } else if t.root != 0 {
-        if p.fast_paths && !q.defer_key_err && q.has_agg && index is .Some {
-            match scan_physical_probe(mut p, q, t, s, index, mut acc, mut out)? {
-                .Done(done) => done,
-                .Fallback(range) => {
-                    if range.lo == std.i64.MIN && range.hi == std.i64.MAX && q.group_by.len() == 0 && !q.needs_sample && q.row_order is .None {
-                        if try_fast_agg(mut p, q, t, mode, env.hash_key, mut rel, mut out)? is .Some(done) { return done }
-                    }
-                    scan_physical_table(mut p, q, t, range, mut acc, mut out)?
-                }
+        let fast_agg_ok = p.fast_paths && !q.defer_key_err && q.has_agg && index is .Some
+        match scan_physical_probe(mut p, q, t, s, index, mut acc, mut out)? {
+            .Done(done) => done,
+            .ListDone(done) => {
+                rel.rowids_presence = .Optional
+                done
             }
-        } else {
-            scan_physical(mut p, q, t, s, index, mut acc, mut out)?
+            .Fallback(range) => {
+                if fast_agg_ok && range.lo == std.i64.MIN && range.hi == std.i64.MAX &&
+                    q.group_by.len() == 0 && !q.needs_sample && q.row_order is .None {
+                    if try_fast_agg(
+                        mut p, q, t, mode, env.hash_key, mut rel, mut out,
+                    )? is .Some(done) { return done }
+                }
+                scan_physical_table(mut p, q, t, range, mut acc, mut out)?
+            }
         }
     } else if ids.len > 0 {
         fts_guard_missing(mut q, env.tables.view_of(), ids)?
@@ -569,6 +634,15 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
 
 priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
     if mode.depth > 16 || env.statements >= 128 { fail Error.ResourceLimit }
+    env.schema_trust = schema_trust(p)
+    let gated = view_trust_gated(env.trust_check, env.view_stack.len())
+    if ((!p.trusted_schema && gated) || env.pass is .Describe) && query_has_untrusted(q) {
+        env.saw_untrusted = true
+        if !p.trusted_schema && gated {
+            env.trust_rejected = true
+            fail .Sql { at: 0 }
+        }
+    }
     let base_outer: u64 = 0
     if mode.depth == 1 {
         let ob: u64 = match env.outer {
@@ -584,6 +658,7 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
     env.statements += 1
     if mode.depth == 0 && !(env.pass is .Describe) { stamp_sql_clock(mut p) }
     q.sql = live_sql(p)
+    q.lexical_probe = env.lexical_probe is .Active
     let start: u64 = env.tables.len()
     let first_cte = env.bindings.len()
     let saved_vis = env.visible
@@ -639,7 +714,8 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
         }
     } else {
         if s.fts.len() != 0 { env.fts_plans = fts_prepare_query(mut p, mut q, s, mut env, mode.depth + 1)? }
-        prepare_sources(mut p, mut q, s, mut env, mode.depth + 1, mode.exists_only, mut cols, mut ids)?
+        prepare_sources(mut p, mut q, s, mut env, mode.depth + 1, mode.exists_only, mode.pushed, mut cols, mut ids)?
+        if env.fts_plans.len() != 0 { fts_bind_bm25_slots(mut q, cols.view_of(), env.fts_plans.view_of())? }
         TableRef { cols: cols.view_of(), rowid_alias: .None, root: 0 }
     }
     let result: Outcome = run_bound(mut p, mut q, t, s, mut env, ids.view_of(), mode, mut rel, mut out)?

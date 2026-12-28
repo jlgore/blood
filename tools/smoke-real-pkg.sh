@@ -254,8 +254,8 @@ finish
 # show --sig SYMBOL
 run "show --sig" 1500 512 -- show --sig "$show_sym"
 [ "$rc" -eq 0 ] || want "exit $rc"
-short=${show_sym##*.}
-grep -Eq "fn ${short}[(<]" "$out" || want "no signature for fn $short"
+show_re=$(printf '%s\n' "$show_sym" | sed 's/[][\\.*^$()+?{|]/\\&/g')
+grep -Eq "(^|[^A-Za-z0-9_])fn ([^[:space:](<]+\.)*${show_re}[(<]" "$out" || want "no signature for fn $show_sym"
 finish
 
 # map --sig

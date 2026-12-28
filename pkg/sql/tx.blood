@@ -31,8 +31,8 @@ pub fn tx_with<T>(
 }
 
 /// Run `body` inside a `TxMode.Deferred` transaction.
-/// Inlines the guard directly rather than forwarding `body` to `tx_with`, because block-taking
-/// `@inline` callees cannot forward their closure parameter as a value during CFG expansion.
+/// Inlines the guard directly rather than forwarding `body` to `tx_with`, so it stays
+/// block-spliced (forwarding a closure parameter directly to a call opts an `@inline` fn out).
 @inline
 pub fn tx<T>(
     body: |mut Tx| -> T from { body } fails E,
@@ -76,8 +76,7 @@ pub fn tx_write<T>(
 /// because `@inline` block expansion rejects calling it directly inside a stacked stateful `InTx`
 /// `provide` block); calling directly on a top-level single-writer `Db` (such as `sql.sqlite`)
 /// begins a transaction without rebinding `Db`.
-/// Inlines the guard directly rather than forwarding `body` to `tx_with`, because block-taking
-/// `@inline` callees cannot forward their closure parameter as a value during CFG expansion.
+/// Inlines the guard directly rather than delegating to `tx_with`, matching `tx`.
 @inline
 pub fn savepoint<T>(
     body: || -> T from { body } fails E,
@@ -321,15 +320,34 @@ priv fn in_tx_savepoint_handle(
     })
 }
 
+priv fn in_tx_begin_locked(tx_id: u64, mut st: InTxState) -> u64 needs { Db } fails { Error } {
+    let (h, after_h) = next_savepoint_handle(tx_id, st.next_handle)?
+    let seq = in_tx_alloc_seq(mut st)?
+    st.next_handle = after_h
+    let _ = Db.in_tx_savepoint(tx_id, .Save, seq)?
+    st.live.push(SavepointSlot { handle: h, seq })
+    h
+}
+
 priv fn in_tx_begin(tx_id: u64, state: std.sync.Mutex<InTxState>) -> u64 needs { Db } fails { Error } {
-    state.with(|mut st: InTxState| -> u64 {
-        if st.poisoned { fail Error.Transaction }
-        let (h, after_h) = next_savepoint_handle(tx_id, st.next_handle)?
-        let seq = in_tx_alloc_seq(mut st)?
-        st.next_handle = after_h
-        let _ = Db.in_tx_savepoint(tx_id, SavepointOp.Save, seq)?
-        st.live.push(SavepointSlot { handle: h, seq })
-        h
+    state.with({ (mut st: InTxState) -> u64 =>
+        if st.poisoned { fail .Transaction }
+        in_tx_begin_locked(tx_id, mut st)?
+    })
+}
+
+priv fn in_tx_begin_with_foreign_keys(
+    tx_id: u64,
+    state: std.sync.Mutex<InTxState>,
+    mode: ForeignKeysMode,
+) -> (u64, ForeignKeysMode) needs { Db } fails { Error } {
+    state.with({ (mut st: InTxState) -> (u64, ForeignKeysMode) =>
+        if st.poisoned { fail .Transaction }
+        if !(Db.dialect() is .Sqlite) { fail .Usage }
+        let rows = db_run_rows(.In(tx_id), .Query, "PRAGMA foreign_keys", [], 0)?
+        let prior: ForeignKeysMode = if decode_scalar<bool>(rows)? { .On } else { .Off }
+        if prior != mode { fail .Transaction }
+        (in_tx_begin_locked(tx_id, mut st)?, prior)
     })
 }
 
@@ -546,19 +564,24 @@ priv fn sp_parse_live_uident(bs: [u8], lo: u64, qend: u64, uk: UescapeKind, live
     sp_parse_live_unquoted(buf, 0u64, out_len, live)
 }
 
+priv fn quoted_word_bounds(bs: [u8], lo: u64, hi: u64) -> Option<(u64, u64)> {
+    if hi > bs.len() || hi < lo || hi - lo < 2 { return .None }
+    let first = bs[lo]
+    let last = bs[hi - 1]
+    let closed = (first == '"' && last == '"')
+        || (first == '\'' && last == '\'')
+        || (first == '`' && last == '`')
+        || (first == '[' && last == ']')
+    if closed { .Some((lo + 1, hi - 1)) } else { .None }
+}
+
 priv fn sp_word_is_live(bs: [u8], w: SpWord, live: Vec<SavepointSlot>) -> bool {
     match w {
         .Empty { .. } => false,
         .Plain { lo, hi } => sp_parse_live_unquoted(bs, lo, hi, live),
-        .Quoted { lo, hi } => {
-            if hi - lo < 2u64 { return false }
-            let first: u8 = bs[lo]
-            let last: u8 = bs[hi - 1u64]
-            let closed: bool = (first == 34u8 && last == 34u8)
-                || (first == 39u8 && last == 39u8)
-                || (first == 96u8 && last == 96u8)
-                || (first == 91u8 && last == 93u8)
-            if closed { sp_parse_live_unquoted(bs, lo + 1u64, hi - 1u64, live) } else { false }
+        .Quoted { lo, hi } => match quoted_word_bounds(bs, lo, hi) {
+            .Some((inner_lo, inner_hi)) => sp_parse_live_unquoted(bs, inner_lo, inner_hi, live),
+            .None => false,
         },
         .UIdent { lo, qend, uescape, .. } => sp_parse_live_uident(bs, lo, qend, uescape, live),
     }
@@ -783,7 +806,10 @@ priv fn in_tx_run_batch(
 /// `dialect` forwards directly); `run_batch` holds that `Mutex` across the entire call so
 /// concurrent savepoint operations cannot interleave mid-batch. Nested `begin`/`commit`/`rollback`
 /// ignore `TxMode`, enforce strict LIFO ordering, and allocate distinct monotonic handles (never
-/// colliding with `tx_id`) and savepoint names (`sp_1`, `sp_2`, ...).
+/// colliding with `tx_id`) and savepoint names (`sp_1`, `sp_2`, ...). `begin_with_foreign_keys`
+/// rejects non-SQLite dialects with `Error.Usage`, probes `PRAGMA foreign_keys` via `Db.run` on
+/// `tx_id` (visible to any outer `QueryBudget`/`SlowLog`), rejects `prior != mode` with
+/// `Error.Transaction` without poisoning, and otherwise opens a nested savepoint.
 ///
 /// Nested `InTx` layers allocate `sp_<seq>` sequence numbers from the outermost enclosing `InTx`
 /// via `Db.in_tx_signal` (so single-level stays `sp_1`, `sp_2`, ..., nested scopes never collide
@@ -840,6 +866,10 @@ pub layer InTx(tx_id: u64): Db needs { Db } {
 
     fn begin(_mode: TxMode) -> u64 fails { Error } {
         in_tx_begin(tx_id, state)?
+    }
+
+    fn begin_with_foreign_keys(mode: ForeignKeysMode) -> (u64, ForeignKeysMode) fails { Error } {
+        in_tx_begin_with_foreign_keys(tx_id, state, mode)?
     }
 
     fn commit(sp_id: u64) fails { Error } {

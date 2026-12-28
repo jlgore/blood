@@ -5,8 +5,9 @@
 /// Safety architecture:
 /// - All raw memory and atomic intrinsics stay inside `namespace std.rt;` using `RtRoot`'s
 ///   canonical `ROOT_WIN_FD_TABLE` and `ROOT_WIN_NT_*` slots (`std/rt/mem.blood`).
-/// - Each 32-byte slot holds `{ state, raw_handle, aux_reserved, next_free }`, where `state`
-///   packs `(gen32 << 32) | (closing1 << 31) | (kind4 << 27) | (flags11 << 16) | pins16`.
+/// - Each 32-byte slot holds `{ state, raw_handle, aux_reserved, next_free, flock_state }`,
+///   where `next_free` (offset 24) and `flock_state` (offset 28) are disjoint atomic `u32`s.
+///   `state` packs `(gen32 << 32) | (closing1 << 31) | (kind4 << 27) | (flags11 << 16) | pins16`.
 /// - [[std.os.WinFdPin]] is `linear`, so forgetting `win_fd_unpin(move pin)` or double-unpinning
 ///   is a compile-time check error (refcount underflow is statically impossible).
 /// - All raw table mutation and pinning helpers (`win_fd_alloc*`, `win_fd_pin`, `win_fd_unpin`,
@@ -43,6 +44,20 @@ priv const WFD_KIND_SHIFT: u64 = 27u64;
 priv const WFD_KIND_MASK: u64 = 0xFu64;
 priv const WFD_CLOSING_BIT: u64 = 0x8000_0000u64;
 priv const WFD_GEN_SHIFT: u64 = 32u64;
+
+/// Disjoint 4-byte-aligned atomic `u32` offsets sharing the trailing 8 bytes of `WinFdSlot`.
+priv const WFD_SLOT_NEXT_FREE: u64 = 24
+priv const WFD_SLOT_FLOCK: u64 = 28
+
+/// `WinFdSlot.flock_state` bitfield: `waiters1 | busy1 | mode2`. Used by `File` slots for
+/// whole-file lock transitions and by `Socket` slots to serialize UDP `connect` with its
+/// `SIO_UDP_CONNRESET` update (always releasing with `Unlocked`).
+priv const WFD_FLOCK_UNLOCKED: u32 = 0
+priv const WFD_FLOCK_SHARED: u32 = 1
+priv const WFD_FLOCK_EXCLUSIVE: u32 = 2
+priv const WFD_FLOCK_MODE_MASK: u32 = 3
+priv const WFD_FLOCK_BUSY: u32 = 4
+priv const WFD_FLOCK_WAITERS: u32 = 8
 
 priv const WFD_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 priv const WFD_FLAG_RDONLY: u32 = 4u32;
@@ -171,6 +186,7 @@ priv fn wfd_ensure_stdio(root: u64, fd_idx: u64) fails { std.os.Errno } {
                                 if raw_h == 0u64 {
                                     rt_store_u64(slot_addr, 8u64, 0u64);
                                     rt_store_u64(slot_addr, 16u64, 0u64);
+                                    wfd_flock_reset(slot_addr)
                                     let next_gen: u64 = ((cur_state >> WFD_GEN_SHIFT) + 1u64) & 0xFFFF_FFFFu64;
                                     std.rt.atomic_store_at<u64>(
                                         slot_addr,
@@ -182,6 +198,7 @@ priv fn wfd_ensure_stdio(root: u64, fd_idx: u64) fails { std.os.Errno } {
                                     let kind_tag: u64 = if ftype == 3u32 { 3u64 } else { 2u64 };
                                     rt_store_u64(slot_addr, 8u64, raw_h);
                                     rt_store_u64(slot_addr, 16u64, 0u64);
+                                    wfd_flock_reset(slot_addr)
                                     let next_gen: u64 = ((cur_state >> WFD_GEN_SHIFT) + 1u64) & 0xFFFF_FFFFu64;
                                     std.rt.atomic_store_at<u64>(
                                         slot_addr,
@@ -192,6 +209,7 @@ priv fn wfd_ensure_stdio(root: u64, fd_idx: u64) fails { std.os.Errno } {
                             } else {
                                 rt_store_u64(slot_addr, 8u64, 0u64);
                                 rt_store_u64(slot_addr, 16u64, 0u64);
+                                wfd_flock_reset(slot_addr)
                                 let next_gen: u64 = ((cur_state >> WFD_GEN_SHIFT) + 1u64) & 0xFFFF_FFFFu64;
                                 std.rt.atomic_store_at<u64>(
                                     slot_addr,
@@ -225,7 +243,7 @@ priv fn wfd_pop_or_bump(root: u64) -> (u64, u64) fails { std.os.Errno } {
             break (WFD_FREE_END, 0u64)
         };
         let slot_addr: u64 = page + ((idx & WFD_L2_MASK) << WFD_SLOT_SHIFT);
-        let next_idx: u64 = std.rt.atomic_load_at<u64>(slot_addr + 24u64, std.sync.Ordering.Relaxed) & 0xFFFF_FFFFu64;
+        let next_idx = std.rt.atomic_load_at<u32>(slot_addr + WFD_SLOT_NEXT_FREE, .Relaxed).to_u64()
         let next_head: u64 = std.u64.wrapping_add(head & 0xFFFF_FFFF_0000_0000u64, 0x1_0000_0000u64) | next_idx;
         let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
             free_at,
@@ -272,7 +290,8 @@ priv fn wfd_push_free(root: u64, fd_idx: u64, slot_addr: u64) {
     if fd_idx < 3u64 { return };
     let free_at: u64 = root + WFD_ROOT_FREE;
     loop (head: u64 = std.rt.atomic_load_at<u64>(free_at, std.sync.Ordering.Acquire)) {
-        std.rt.atomic_store_at<u64>(slot_addr + 24u64, head & 0xFFFF_FFFFu64, std.sync.Ordering.Relaxed);
+        let next_u32 = (head & 0xFFFF_FFFF).to_u32()
+        std.rt.atomic_store_at<u32>(slot_addr + WFD_SLOT_NEXT_FREE, next_u32, .Relaxed)
         let next_head: u64 = std.u64.wrapping_add(head & 0xFFFF_FFFF_0000_0000u64, 0x1_0000_0000u64) | (fd_idx & 0xFFFF_FFFFu64);
         let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
             free_at,
@@ -297,6 +316,7 @@ priv fn wfd_finalize_slot(root: u64, fd_idx: u64, slot_addr: u64, prev_state: u6
     let aux_handle: u64 = std.rt.atomic_load_at<u64>(slot_addr + 16u64, std.sync.Ordering.Acquire);
     rt_store_u64(slot_addr, 8u64, 0u64);
     std.rt.atomic_store_at<u64>(slot_addr + 16u64, 0u64, std.sync.Ordering.Relaxed);
+    wfd_flock_reset(slot_addr)
     let err_code: i32 = 0;
     // Always free lazy per-DirFd WinDirState (32 B header + optional 32 KiB native batch slab)
     // outside target_os() == 2 and ignoring WFD_FLAG_NO_OS_CLOSE so cross-OS poison tests never leak.
@@ -321,7 +341,7 @@ priv fn wfd_finalize_slot(root: u64, fd_idx: u64, slot_addr: u64, prev_state: u6
                     let ok: i32 = provide { WinKernelSys } { WinKernelSys.close_handle(handle) };
                     if ok == 0 {
                         let gle: u32 = provide { WinKernelSys } { WinKernelSys.get_last_error() };
-                        err_code = std.sys.win32_error_to_errno(gle);
+                        err_code = std.rt.win32_error_to_errno(gle);
                     }
                 }
             }
@@ -332,7 +352,7 @@ priv fn wfd_finalize_slot(root: u64, fd_idx: u64, slot_addr: u64, prev_state: u6
             let aux_ok: i32 = provide { WinKernelSys } { WinKernelSys.close_handle(aux_handle) };
             if aux_ok == 0 && err_code == 0 {
                 let gle: u32 = provide { WinKernelSys } { WinKernelSys.get_last_error() };
-                err_code = std.sys.win32_error_to_errno(gle);
+                err_code = std.rt.win32_error_to_errno(gle);
             }
         }
     };
@@ -351,6 +371,7 @@ pub fn std.rt.wfd_alloc_raw(kind_tag: u64, handle: u64, flags: u32) -> i32 fails
     let next_gen: u64 = ((prev_state >> WFD_GEN_SHIFT) + 1u64) & 0xFFFF_FFFFu64;
     rt_store_u64(slot_addr, 8u64, handle);
     rt_store_u64(slot_addr, 16u64, 0u64);
+    wfd_flock_reset(slot_addr)
     std.rt.atomic_store_at<u64>(
         slot_addr,
         wfd_pack_state(next_gen, false, kind_tag, flags, 0u64),
@@ -570,7 +591,7 @@ pub fn std.rt.win_fd_is_cloexec(raw: i32) -> bool fails { std.os.Errno } {
         let ok: i32 = provide { WinKernelSys } { WinKernelSys.get_handle_information(handle, mut hflags) };
         if ok == 0 {
             let gle: u32 = provide { WinKernelSys } { WinKernelSys.get_last_error() };
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+            fail std.os.Errno { code: std.rt.win32_error_to_errno(gle) }
         };
         (hflags & 1u32) == 0u32
     } else {
@@ -600,6 +621,114 @@ pub fn std.rt.wfd_aux_cas_raw(slot_addr: u64, aux_handle: u64) -> (u64, bool) {
     )
 }
 
+/// Whole-file sentinel lock mode currently held by one open Windows `File` descriptor slot.
+@derive(Copy, Eq, Show)
+pub enum WinFlockState {
+    Unlocked,
+    Shared,
+    Exclusive,
+}
+
+/// How a caller responds when another thread is mid-transition on the same descriptor slot.
+@derive(Copy, Eq, Show)
+pub enum WinFlockWait {
+    /// Blocking `Shared`, `Exclusive`, or `Unlock`: park until the in-flight transition ends.
+    Block,
+    /// Non-blocking `SharedNonBlocking` or `ExclusiveNonBlocking`: return `Busy` immediately.
+    TryOnly,
+}
+
+/// Outcome of attempting to enter a slot's serialized whole-file lock transition gate.
+@derive(Copy, Eq, Show)
+pub enum WinFlockEntry {
+    /// Caller owns the slot's transition gate and must call `wfd_flock_end_raw` once while keeping
+    /// its `WinFdPin` live.
+    Entered(WinFlockState),
+    /// The slot was idle and already held the requested `want` mode; no gate was acquired.
+    AlreadyHeld,
+    /// Another thread holds the gate and the caller requested `TryOnly`.
+    Busy,
+}
+
+/// Resets `WinFdSlot.flock_state` to idle `Unlocked` before publishing or freeing a slot.
+@inline
+@overflow(trap)
+priv fn wfd_flock_reset(slot_addr: u64) {
+    std.rt.atomic_store_at<u32>(slot_addr + WFD_SLOT_FLOCK, WFD_FLOCK_UNLOCKED, .Relaxed)
+}
+
+/// Encodes `state` into the low two bits of `WinFdSlot.flock_state`.
+priv fn wfd_flock_encode(state: WinFlockState) -> u32 {
+    match state {
+        .Unlocked => WFD_FLOCK_UNLOCKED,
+        .Shared => WFD_FLOCK_SHARED,
+        .Exclusive => WFD_FLOCK_EXCLUSIVE,
+    }
+}
+
+/// Decodes the low two bits of `WinFdSlot.flock_state` into `WinFlockState`.
+priv fn wfd_flock_decode(bits: u32) -> WinFlockState {
+    if bits == WFD_FLOCK_SHARED {
+        .Shared
+    } else if bits == WFD_FLOCK_EXCLUSIVE {
+        .Exclusive
+    } else {
+        .Unlocked
+    }
+}
+
+/// Enters the per-slot whole-file lock transition gate at `slot_addr + 28`, or returns
+/// `AlreadyHeld` without acquiring the gate when the slot is idle and already holds `want`.
+/// Caller MUST hold a live `WinFdPin` on `slot_addr` across the entire wait and until after
+/// `wfd_flock_end_raw`. The transition gate is local to this slot; unrelated slots do not share
+/// it. Contended waits yield any `PoolTasks` runnable token and slice via `park_point`.
+@overflow(trap)
+pub fn std.rt.wfd_flock_begin_raw(
+    slot_addr: u64,
+    wait: WinFlockWait,
+    want: Option<WinFlockState>,
+) -> WinFlockEntry {
+    let addr = slot_addr + WFD_SLOT_FLOCK
+    loop (cur = std.rt.atomic_load_at<u32>(addr, .Acquire)) {
+        if (cur & WFD_FLOCK_BUSY) == 0 {
+            let held = wfd_flock_decode(cur & WFD_FLOCK_MODE_MASK)
+            if want is .Some(target) && held == target {
+                break .AlreadyHeld
+            }
+            let desired = (cur & WFD_FLOCK_MODE_MASK) | WFD_FLOCK_BUSY
+            let (prev, won) = std.rt.atomic_cas_at<u32>(addr, cur, desired, .AcqRel, .Acquire)
+            if won {
+                break .Entered(held)
+            }
+            continue(prev)
+        }
+        if wait is .TryOnly {
+            break .Busy
+        }
+        let wait_val = cur | WFD_FLOCK_WAITERS
+        if cur != wait_val {
+            let (prev, won) = std.rt.atomic_cas_at<u32>(addr, cur, wait_val, .AcqRel, .Acquire)
+            if !won {
+                continue(prev)
+            }
+        }
+        std.rt.park_point(addr, wait_val, .None)
+        continue(std.rt.atomic_load_at<u32>(addr, .Acquire))
+    }
+}
+
+/// Publishes `next` as the slot's held whole-file lock mode, releases the transition gate, and
+/// wakes any parked waiters on `slot_addr + 28`. Caller MUST hold the gate from
+/// `wfd_flock_begin_raw` and keep its `WinFdPin` live until after this call returns.
+@overflow(trap)
+pub fn std.rt.wfd_flock_end_raw(slot_addr: u64, next: WinFlockState) {
+    let addr = slot_addr + WFD_SLOT_FLOCK
+    let prev = std.rt.atomic_swap_at<u32>(addr, wfd_flock_encode(next), .AcqRel)
+    if (prev & WFD_FLOCK_WAITERS) != 0 {
+        std.rt.wake_all_u32(addr)
+    }
+}
+
 /// Maps `bytes` (`> 0`) of open regular-file descriptor `fd` read-only via `CreateFileMappingW` +
 /// `MapViewOfFile`, closing the mapping handle immediately after `MapViewOfFile`. Called only from
 /// `std.rt.read_map` when `std.os.target_os() == 2u8`.
@@ -618,7 +747,7 @@ priv fn wfd_map_ro(fd: i32, bytes: u64) -> u64 fails { std.os.Errno } {
     };
     if hmap == 0u64 {
         let gle: u32 = provide { WinKernelSys } { WinKernelSys.get_last_error() };
-        let code: i32 = if gle != 0u32 { std.sys.win32_error_to_errno(gle) } else { std.os.ENOMEM };
+        let code = if gle != 0 { std.rt.win32_error_to_errno(gle) } else { std.os.ENOMEM }
         fail std.os.Errno { code }
     };
     let addr: u64 = win_opt_ptr_raw(provide { WinKernelSys } {
@@ -631,7 +760,7 @@ priv fn wfd_map_ro(fd: i32, bytes: u64) -> u64 fails { std.os.Errno } {
     };
     let _ = provide { WinKernelSys } { WinKernelSys.close_handle(hmap) };
     if addr == 0u64 {
-        let code: i32 = if map_gle != 0u32 { std.sys.win32_error_to_errno(map_gle) } else { std.os.ENOMEM };
+        let code = if map_gle != 0 { std.rt.win32_error_to_errno(map_gle) } else { std.os.ENOMEM }
         fail std.os.Errno { code }
     };
     addr
@@ -647,14 +776,15 @@ priv fn wfd_unmap_ro(addr: u64) fails { std.os.Errno } {
     let ok: i32 = provide { WinKernelSys } { WinKernelSys.unmap_view_of_file(win_opt_ptr(addr)) };
     if ok == 0 {
         let gle: u32 = provide { WinKernelSys } { WinKernelSys.get_last_error() };
-        let code: i32 = if gle != 0u32 { std.sys.win32_error_to_errno(gle) } else { std.os.EINVAL };
+        let code = if gle != 0 { std.rt.win32_error_to_errno(gle) } else { std.os.EINVAL }
         fail std.os.Errno { code }
     }
 }
 
-/// Lazily resolves and caches `NtCreateFile`, `NtSetInformationFile`, and `RtlNtStatusToDosError`
-/// from `ntdll.dll` in `RtRoot[ROOT_WIN_NT_*]` using `GetModuleHandleA` + `GetProcAddress` (zero
-/// extra `.lib` link dependency). Returns `(nt_create_file_fp, rtl_ntstatus_to_dos_error_fp)`.
+/// Lazily resolves and caches `NtCreateFile`, `NtSetInformationFile`, `NtQueryInformationFile`,
+/// and `RtlNtStatusToDosError` from `ntdll.dll` in `RtRoot[ROOT_WIN_NT_*]` using
+/// `GetModuleHandleA` + `GetProcAddress` (zero extra `.lib` link dependency). Returns
+/// `(nt_create_file_fp, rtl_ntstatus_to_dos_error_fp)`.
 @overflow(trap)
 pub fn std.rt.win_nt_resolve() -> (u64, u64) {
     if !(std.os.target() is .Windows) {
@@ -699,9 +829,19 @@ pub fn std.rt.win_nt_resolve() -> (u64, u64) {
                 } else {
                     0u64
                 };
+                let fp_query_info = if ntdll != 0 {
+                    win_opt_ptr_raw(provide { WinKernelSys } {
+                        WinKernelSys.get_proc_address(ntdll, "NtQueryInformationFile")
+                    })
+                } else {
+                    0
+                }
                 std.rt.atomic_store_at<u64>(root_at(ROOT_WIN_NT_CREATE_FILE), fp_create, std.sync.Ordering.Release);
                 std.rt.atomic_store_at<u64>(root_at(ROOT_WIN_NT_STATUS_FN), fp_status, std.sync.Ordering.Release);
                 std.rt.atomic_store_at<u64>(root_at(ROOT_WIN_NT_SET_INFO_FILE), fp_set_info, std.sync.Ordering.Release);
+                std.rt.atomic_store_at<u64>(
+                    root_at(ROOT_WIN_NT_QUERY_INFO_FILE), fp_query_info, .Release,
+                )
                 std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release);
                 std.rt.wake_all_u32(state_at);
                 break (fp_create, fp_status)
@@ -724,6 +864,17 @@ pub fn std.rt.win_nt_set_info_resolve() -> (u64, u64) {
         std.rt.atomic_load_at<u64>(root_at(ROOT_WIN_NT_SET_INFO_FILE), std.sync.Ordering.Acquire),
         fp_status,
     )
+}
+
+/// Returns the cached `NtQueryInformationFile` `ntdll.dll` entry point initialized once by
+/// `std.rt.win_nt_resolve` (`0` when unavailable).
+@overflow(trap)
+priv fn std.win_nt_query_info_resolve() -> u64 {
+    if !(std.os.target() is .Windows) {
+        return 0
+    }
+    let _ = std.rt.win_nt_resolve()
+    std.rt.atomic_load_at<u64>(root_at(ROOT_WIN_NT_QUERY_INFO_FILE), .Acquire)
 }
 
 namespace std;
@@ -858,6 +1009,21 @@ priv fn win_fd_pin_aux_load(pin: WinFdPin) -> u64 {
 /// currently pinned descriptor `pin`, returning `(winning_value, won)`.
 priv fn win_fd_pin_aux_cas(pin: WinFdPin, aux_handle: u64) -> (u64, bool) {
     std.rt.wfd_aux_cas_raw(pin.slot_addr, aux_handle)
+}
+
+/// Enters the per-slot whole-file lock transition gate for currently pinned descriptor `pin`, or
+/// returns `AlreadyHeld` when the slot is idle and already holds `want`.
+priv fn win_fd_flock_begin(
+    pin: WinFdPin,
+    wait: std.rt.WinFlockWait,
+    want: Option<std.rt.WinFlockState>,
+) -> std.rt.WinFlockEntry {
+    std.rt.wfd_flock_begin_raw(pin.slot_addr, wait, want)
+}
+
+/// Releases `pin`'s owned whole-file lock transition gate and records `next` as the held mode.
+priv fn win_fd_flock_end(pin: WinFdPin, next: std.rt.WinFlockState) {
+    std.rt.wfd_flock_end_raw(pin.slot_addr, next)
 }
 
 /// Pins `fd` and passes its Win32 kernel `HANDLE` (`File`, `Pipe`, or `Dir`) to `body`, ensuring

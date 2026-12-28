@@ -99,6 +99,277 @@ priv fn np_line_ends_with_splice(bytes: [u8], ls: u64, le: u64) -> bool {
     end >= ls + 3 && bytes[end - 3] == '?' && bytes[end - 2] == '?' && bytes[end - 1] == '/'
 }
 
+/// How strictly `np_scan_preprocessed_no_asm_mode` treats inline assembly keywords.
+@derive(Copy, Eq)
+priv enum AsmScanPolicy {
+    /// Reject every inline assembly keyword (external MSVC x86 confinement).
+    Strict
+    /// Allow only strictly directive-free GNU inline assembly (symbol labels, empty barriers, and
+    /// instruction-only templates with plain operands) that cannot reference external files (local
+    /// native object caching).
+    AllowSafeLocal
+}
+
+priv fn token_is_asm_keyword(tok: str) -> bool {
+    tok == "__asm" || tok == "_asm" || tok == "asm" || tok == "__asm__"
+}
+
+/// Whether `bytes[ls..le]` (starting at `#`) opens a `clang -E` `# <digit>...` linemarker.
+priv fn line_is_linemarker(bytes: [u8], ls: u64, le: u64) -> bool {
+    ls + 2 < le && bytes[ls + 1] == ' ' && np_is_c_digit(bytes[ls + 2])
+}
+
+/// Skip whitespace (including newlines) and `clang -E` `# <digit>...` linemarkers between tokens
+/// of a local `asm(...)` statement. Fails closed on any other directive or a spliced linemarker.
+priv fn skip_local_asm_ws(bytes: [u8], mut i: u64) -> bool {
+    let n = bytes.len()
+    let at_bol = i == 0 || bytes[i - 1] == '\n' || bytes[i - 1] == '\r'
+    while i < n {
+        let b = bytes[i]
+        if np_is_hws(b) {
+            i += 1
+        } else if b == '\n' || b == '\r' {
+            i += 1
+            at_bol = true
+        } else if at_bol && b == '#' {
+            let le = std.bytes.find_byte2(bytes, i, n, '\n', '\r')
+            if np_line_ends_with_splice(bytes, i, le) || !line_is_linemarker(bytes, i, le) {
+                return false
+            }
+            i = le
+            at_bol = false
+        } else {
+            break
+        }
+    }
+    true
+}
+
+/// Strict ASCII allowlist for unescaped bytes inside a safe local `asm` template literal.
+/// Excludes `.` (all GAS/LLVM-MC directives), quotes, `\`, `?` (trigraphs), `#`, `@`, `/`,
+/// angle brackets, raw newlines/control bytes, and non-ASCII bytes.
+/// Soundness relies on excluding both `.` and `"` (e.g. do not relax `.` for arm64 `v0.16b`).
+priv fn local_asm_template_byte_ok(b: u8) -> bool {
+    np_is_c_ident_cont(b)
+        || b == ' ' || b == '\t' || b == '%' || b == ',' || b == ';' || b == ':'
+        || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+        || b == '|' || b == '+' || b == '-' || b == '*'
+}
+
+@derive(Copy)
+priv enum LocalAsmStrKind { Constraint, RegConstraint, MemConstraint, Clobber }
+
+/// Consume concatenated plain string literals for a local `asm` template (only
+/// [[local_asm_template_byte_ok]] and `\n`/`\t`/`\r` escapes) and return the constraint policy:
+/// `.Constraint` without an unescaped `%` (paired `%%` excluded), `.MemConstraint` only for exact
+/// `"stmxcsr %0"` / `"ldmxcsr %0"` (keeping `%0` in operand position against MSVC `__identifier`
+/// dotted or empty-function-name symbols), and `.RegConstraint` otherwise.
+priv fn skip_local_asm_template(bytes: [u8], mut i: u64) -> Option<LocalAsmStrKind> {
+    let n = bytes.len()
+    if i >= n || bytes[i] != '"' { return .None }
+    let start = i
+    let end = i
+    let prev_pct = false
+    let has_pct = false
+    while i < n && bytes[i] == '"' {
+        i += 1
+        while i < n && bytes[i] != '"' {
+            let b = bytes[i]
+            if b == '\\' {
+                if i + 1 >= n { return .None }
+                let esc = bytes[i + 1]
+                if esc != 'n' && esc != 't' && esc != 'r' { return .None }
+                i += 2
+            } else if local_asm_template_byte_ok(b) {
+                i += 1
+            } else {
+                return .None
+            }
+            if prev_pct && b != '%' { has_pct = true }
+            prev_pct = b == '%' && !prev_pct
+        }
+        if i >= n { return .None }
+        i += 1
+        end = i
+        if !skip_local_asm_ws(bytes, mut i) { return .None }
+    }
+    if !has_pct && !prev_pct { return .Some(.Constraint) }
+    let raw = bytes[start..end]
+    if std.bytes.eq(raw, b"\"stmxcsr %0\"") || std.bytes.eq(raw, b"\"ldmxcsr %0\"") {
+        return .Some(.MemConstraint)
+    }
+    .Some(.RegConstraint)
+}
+
+/// Closed, target-safe constraint bytes for templates with an unescaped `%`: modifiers, `,`,
+/// matching digits, register-only letters, and numeric-only `n`. `.MemConstraint` adds `m`, still
+/// guarded against `weakref` and `#pragma clang attribute` (LLVM 16-20 `MCSymbol::print` omits `\`
+/// escaping inside quoted symbol names).
+priv fn local_asm_subst_constraint_byte_ok(b: u8) -> bool {
+    np_is_c_digit(b)
+        || b == '=' || b == '+' || b == '&' || b == '%' || b == ','
+        || b == 'r' || b == 'q' || b == 'a' || b == 'b' || b == 'c' || b == 'd' || b == 'D'
+        || b == 'x' || b == 'v' || b == 'w' || b == 'n'
+}
+
+/// Consume one or more concatenated plain, escape-free constraint or clobber string literals,
+/// setting `saw_mem` when a `.MemConstraint` contains `m`.
+priv fn skip_local_asm_plain_str(bytes: [u8], mut i: u64, kind: LocalAsmStrKind, mut saw_mem: bool) -> bool {
+    let n = bytes.len()
+    if i >= n || bytes[i] != '"' { return false }
+    while i < n && bytes[i] == '"' {
+        i += 1
+        while i < n && bytes[i] != '"' {
+            let b = bytes[i]
+            let ok = match kind {
+                .Constraint => np_is_c_ident_cont(b) || b == '%' || b == '=' || b == '+' || b == '&' || b == ','
+                .RegConstraint => local_asm_subst_constraint_byte_ok(b)
+                .MemConstraint => b == 'm' || local_asm_subst_constraint_byte_ok(b)
+                .Clobber => np_is_c_ident_cont(b) || b == '%' || b == '(' || b == ')'
+            }
+            if !ok { return false }
+            if kind is .MemConstraint && b == 'm' { saw_mem = true }
+            i += 1
+        }
+        if i >= n { return false }
+        i += 1
+        if !skip_local_asm_ws(bytes, mut i) { return false }
+    }
+    true
+}
+
+priv fn local_asm_expr_punct_ok(b: u8) -> bool {
+    np_is_c_digit(b)
+        || b == '[' || b == ']' || b == '.' || b == '+' || b == '-' || b == '*'
+        || b == '/' || b == '%' || b == '&' || b == '|' || b == '^' || b == '~'
+        || b == '!' || b == '<' || b == '>' || b == '=' || b == ','
+}
+
+/// Consume one C identifier starting at `i` (rejecting inline-assembly keywords).
+priv fn skip_local_asm_ident(bytes: [u8], mut i: u64) -> bool {
+    let n = bytes.len()
+    if i >= n || !np_is_c_ident_start(bytes[i]) { return false }
+    let end = i + 1
+    while end < n && np_is_c_ident_cont(bytes[end]) { end += 1 }
+    let .Some(tok) = np_ascii_str(bytes[i..end]) else { return false }
+    if token_is_asm_keyword(tok) { return false }
+    i = end
+    true
+}
+
+/// Consume one balanced `(expr)` C operand in a local `asm(...)` statement. Rejects quotes (no
+/// string/char/raw literals), braces (including `<%`/`%>` digraphs), backslashes, `?` (trigraphs),
+/// comments, `%:` digraphs, non-ASCII bytes, and nested `asm` keywords.
+priv fn skip_local_asm_operand_expr(bytes: [u8], mut i: u64) -> bool {
+    let n = bytes.len()
+    if i >= n || bytes[i] != '(' { return false }
+    i += 1
+    let depth: u64 = 1
+    let saw_tok = false
+    while skip_local_asm_ws(bytes, mut i) && i < n {
+        let b = bytes[i]
+        if b == ')' {
+            depth -= 1
+            i += 1
+            if depth == 0 { return saw_tok && skip_local_asm_ws(bytes, mut i) }
+            continue
+        }
+        if b == '(' {
+            depth += 1
+            i += 1
+        } else if np_is_c_ident_start(b) {
+            if !skip_local_asm_ident(bytes, mut i) { return false }
+        } else if local_asm_expr_punct_ok(b) {
+            let nxt: u8 = if i + 1 < n { bytes[i + 1] } else { 0 }
+            if (b == '/' && (nxt == '/' || nxt == '*'))
+                || (b == '%' && (nxt == ':' || nxt == '>'))
+                || (b == '<' && nxt == '%') {
+                return false
+            }
+            i += 1
+        } else {
+            return false
+        }
+        saw_tok = true
+    }
+    false
+}
+
+/// Consume an optional comma-separated operand (`[name] "constraint" (expr)`) or clobber list.
+priv fn skip_local_asm_section(bytes: [u8], mut i: u64, kind: LocalAsmStrKind, mut saw_mem: bool) -> bool {
+    let n = bytes.len()
+    let is_operand = !(kind is .Clobber)
+    if i >= n || bytes[i] == ')' || (is_operand && bytes[i] == ':') { return true }
+    loop {
+        if is_operand && i < n && bytes[i] == '[' {
+            i += 1
+            if !skip_local_asm_ws(bytes, mut i) || !skip_local_asm_ident(bytes, mut i)
+                || !skip_local_asm_ws(bytes, mut i) || i >= n || bytes[i] != ']' {
+                return false
+            }
+            i += 1
+            if !skip_local_asm_ws(bytes, mut i) { return false }
+        }
+        if !skip_local_asm_plain_str(bytes, mut i, kind, mut saw_mem) { return false }
+        if is_operand && !skip_local_asm_operand_expr(bytes, mut i) { return false }
+        if i >= n || bytes[i] != ',' { return true }
+        i += 1
+        if !skip_local_asm_ws(bytes, mut i) { return false }
+    }
+}
+
+/// Skip a local-source GNU inline assembly statement that cannot read another file, starting just
+/// after `asm` / `__asm` / `__asm__` (`after_kw`), and answer the index just past its closing `)`.
+/// Accepts optional `volatile`/`inline` qualifiers (not `goto`), single- or multi-line
+/// concatenated plain string literals that pass [[skip_local_asm_template]], `# <digit>`
+/// linemarkers between tokens, and up to three `: outputs : inputs : clobbers` sections.
+/// Applies the constraint policy returned by [[skip_local_asm_template]] and sets `saw_mem` when
+/// `.MemConstraint` uses `m`. Multi-line statements return past the caller's line end so the outer
+/// scanner still checks later lines; rejecting nested `asm` keywords keeps scanning linear.
+priv fn skip_safe_local_asm(bytes: [u8], after_kw: u64, mut saw_mem: bool) -> Option<u64> {
+    let n = bytes.len()
+    let i = after_kw
+    if !skip_local_asm_ws(bytes, mut i) { return .None }
+    while i < n {
+        let end = i
+        while end < n && np_is_c_ident_cont(bytes[end]) { end += 1 }
+        if end == i { break }
+        let is_qual = np_ascii_str(bytes[i..end]) is .Some(q)
+            && (q == "volatile" || q == "__volatile" || q == "__volatile__"
+                || q == "inline" || q == "__inline" || q == "__inline__")
+        if !is_qual { break }
+        i = end
+        if !skip_local_asm_ws(bytes, mut i) { return .None }
+    }
+    if i >= n || bytes[i] != '(' { return .None }
+    i += 1
+    if !skip_local_asm_ws(bytes, mut i) { return .None }
+    let .Some(ckind) = skip_local_asm_template(bytes, mut i) else { return .None }
+    let sections: [LocalAsmStrKind; 3] = [ckind, ckind, .Clobber]
+    for kind in sections {
+        if i >= n || bytes[i] != ':' { break }
+        i += 1
+        if !skip_local_asm_ws(bytes, mut i) || !skip_local_asm_section(bytes, mut i, kind, mut saw_mem) {
+            return .None
+        }
+    }
+    if i < n && bytes[i] == ')' { .Some(i + 1) } else { .None }
+}
+
+/// Whether the tail after `#pragma` opens `clang attribute`, whose arguments `clang -E` leaves
+/// unexpanded without `-fms-extensions` so a macro could hide `weakref` until `clang -c`.
+priv fn pragma_is_clang_attribute(rest: [u8]) -> bool {
+    let n = rest.len()
+    let (i, u1) = np_skip_hws_block_nul(rest, 0, n)
+    if u1 { return true }
+    let .Some(after_clang) = np_match_bytes_at(rest, i, b"clang") else { return false }
+    let (j, u2) = np_skip_hws_block_nul(rest, after_clang, n)
+    if u2 { return true }
+    if j == after_clang { return false }
+    let .Some(end) = np_match_bytes_at(rest, j, b"attribute") else { return false }
+    end == n || !np_is_c_ident_cont(rest[end])
+}
+
 /// Scan one non-directive line of preprocessed C/ObjC output. When `allow_digsep` is true, C23
 /// digit separators (`'`) inside numeric tokens are consumed and reported in the first returned
 /// flag. When `allow_p_exp` is false (C89/C90/GNU89/GNU90/`-ansi`), `[pP][+-]` splits before
@@ -113,6 +384,8 @@ priv fn np_scan_c_line_no_asm(
     allow_digsep: bool,
     allow_p_exp: bool,
     allow_unterm: bool,
+    policy: AsmScanPolicy,
+    mut saw_mem_asm: bool,
 ) -> (Option<str>, bool, bool) {
     let i = start_i
     let saw_digsep = false
@@ -214,7 +487,13 @@ priv fn np_scan_c_line_no_asm(
             i += 1
             while i < le && np_is_c_ident_cont(bytes[i]) { i += 1 }
             if np_ascii_str(bytes[start..i]) is .Some(tok) {
-                if tok == "__asm" || tok == "_asm" || tok == "asm" || tok == "__asm__" {
+                if token_is_asm_keyword(tok) {
+                    if policy is .AllowSafeLocal && tok != "_asm" {
+                        if skip_safe_local_asm(bytes, i, mut saw_mem_asm) is .Some(after) {
+                            i = after
+                            continue
+                        }
+                    }
                     return (Option.Some("inline assembly keyword `$tok` is not allowed on MSVC x86 targets"), saw_digsep, saw_p_exp)
                 }
                 if i < le && bytes[i] == '"' && (tok == "R" || tok == "LR" || tok == "uR" || tok == "UR" || tok == "u8R") {
@@ -278,9 +557,15 @@ priv fn np_digsep_mode(flags: Vec<str>) -> NpDigsepMode {
     mode
 }
 
-priv fn np_scan_preprocessed_no_asm_mode(bytes: [u8], mode: NpDigsepMode) -> Option<str> {
+priv fn np_scan_preprocessed_no_asm_mode(
+    bytes: [u8],
+    mode: NpDigsepMode,
+    policy: AsmScanPolicy = .Strict,
+) -> Option<str> {
     let n = bytes.len()
     let pos: u64 = 0
+    let saw_mem_asm = false
+    let saw_pragma_attr = false
     while pos < n {
         let ls = pos
         while pos < n && bytes[pos] != '\n' && bytes[pos] != '\r' { pos += 1 }
@@ -298,37 +583,43 @@ priv fn np_scan_preprocessed_no_asm_mode(bytes: [u8], mode: NpDigsepMode) -> Opt
             if np_line_ends_with_splice(bytes, i, le) {
                 return .Some("unexpected line splice in preprocessed directive")
             }
-            if i + 2 < le && bytes[i + 1] == ' ' && bytes[i + 2] >= '0' && bytes[i + 2] <= '9' {
+            if line_is_linemarker(bytes, i, le) {
                 continue
             }
             if i + 7 <= le && (np_ascii_str(bytes[i..(i + 7)]) is .Some(pg) && pg == "#pragma")
                 && (i + 7 == le || np_is_hws(bytes[i + 7])) {
+                if policy is .AllowSafeLocal && !saw_pragma_attr && pragma_is_clang_attribute(bytes[(i + 7)..le]) {
+                    saw_pragma_attr = true
+                }
                 continue
             }
             return .Some("unexpected preprocessor directive in preprocessed output")
         }
         if mode is NpDigsepMode.C89 {
-            let (err, _, _) = np_scan_c_line_no_asm(bytes, i, le, false, false, false)
+            let (err, _, _) = np_scan_c_line_no_asm(bytes, i, le, false, false, false, policy, mut saw_mem_asm)
             if err is .Some(why) { return .Some(why) }
         } else if mode is NpDigsepMode.PreC23 {
-            let (err, _, _) = np_scan_c_line_no_asm(bytes, i, le, false, true, false)
+            let (err, _, _) = np_scan_c_line_no_asm(bytes, i, le, false, true, false, policy, mut saw_mem_asm)
             if err is .Some(why) { return .Some(why) }
         } else {
-            let (err, saw_digsep, saw_p_exp) = np_scan_c_line_no_asm(bytes, i, le, true, true, false)
+            let (err, saw_digsep, saw_p_exp) = np_scan_c_line_no_asm(bytes, i, le, true, true, false, policy, mut saw_mem_asm)
             if err is .Some(why) { return .Some(why) }
             if mode is NpDigsepMode.Both {
                 let need_c89 = saw_p_exp
                 if saw_digsep {
-                    let (err2, _, saw_p_exp2) = np_scan_c_line_no_asm(bytes, i, le, false, true, true)
+                    let (err2, _, saw_p_exp2) = np_scan_c_line_no_asm(bytes, i, le, false, true, true, policy, mut saw_mem_asm)
                     if err2 is .Some(why) { return .Some(why) }
                     need_c89 = saw_p_exp2
                 }
                 if need_c89 {
-                    let (err3, _, _) = np_scan_c_line_no_asm(bytes, i, le, false, false, saw_digsep)
+                    let (err3, _, _) = np_scan_c_line_no_asm(bytes, i, le, false, false, saw_digsep, policy, mut saw_mem_asm)
                     if err3 is .Some(why) { return .Some(why) }
                 }
             }
         }
+    }
+    if saw_mem_asm && (saw_pragma_attr || np_has_slice(bytes, b"weakref")) {
+        return .Some("local inline assembly with memory operand cannot be cached alongside `weakref` or `#pragma clang attribute`")
     }
     .None
 }
@@ -340,8 +631,172 @@ priv fn np_scan_preprocessed_no_asm_mode(bytes: [u8], mode: NpDigsepMode) -> Opt
 /// any preprocessor directive other than strict `# <digit>...` linemarkers or `#pragma`, `%:`
 /// digraphs, and raw backslashes / `??=` / `??/` outside string/char literals (since
 /// `clang -x cpp-output` still executes `#include` and `%:include`).
-priv fn np_scan_preprocessed_no_asm_for(bytes: [u8], flags: Vec<str>) -> Option<str> {
-    np_scan_preprocessed_no_asm_mode(bytes, np_digsep_mode(flags))
+priv fn np_scan_preprocessed_no_asm_for(
+    bytes: [u8],
+    flags: Vec<str>,
+    policy: AsmScanPolicy = .Strict,
+) -> Option<str> {
+    np_scan_preprocessed_no_asm_mode(bytes, np_digsep_mode(flags), policy)
+}
+
+/// Whether a preprocessor flag selects comment retention, a preprocessed input, or traditional
+/// preprocessing, any of which can hide a local assembly read from the `-MD` depfile scan.
+priv fn local_cpp_override_flag(f: str) -> bool {
+    f == "-C" || f == "-CC" || f == "-fpreprocessed"
+        || f == "-traditional-cpp" || f == "-traditional"
+        || f == "-frewrite-includes" || f == "-frewrite-imports" || f == "-fdirectives-only"
+        || f == "-Eonly" || f == "-fsyntax-only"
+        || f == "-dM" || f == "-dD" || f == "-dN" || f == "-dI"
+}
+
+/// Max preprocessed local `.i` size read for the asm scan; larger files fail closed as
+/// uncacheable so huge `#embed` or macro expansions cannot spike memory.
+priv const LOCAL_PP_SCAN_MAX_BYTES: u64 = 64 * 1024 * 1024
+
+/// Which local flag hazard a scan checks: cache-denylisted flags, Clang module flags, or flags
+/// that suppress or hide the probe's `[-Wdate-time]` / `[-Wpch-date-time]` diagnostic marker.
+@derive(Copy)
+priv enum LocalFlagCheck {
+    Uncacheable
+    Module
+    DateTimeMute
+}
+
+priv fn local_uncacheable_flag(f: str) -> bool {
+    f.starts_with("-x") || f == "--language" || f.starts_with("--language=")
+        || local_cpp_override_flag(f)
+        || f == "-load" || f == "-plugin" || f == "-add-plugin"
+        || f == "-Xassembler" || f.starts_with("-Wa,")
+        || f == "-no-integrated-as" || f == "-fno-integrated-as"
+}
+
+/// Flags that suppress or reformat `[-Wdate-time]` even when placed before the probe's trailing
+/// `NATIVE_DATE_TIME_FLAGS` (both directly and when forwarded).
+priv fn local_date_time_mute_flag(f: str) -> bool {
+    f == "-w" || f == "--no-warnings"
+        || (f.starts_with("-fdiagnostics-show-category") && f != "-fdiagnostics-show-category=none")
+        || (f.starts_with("-fdiagnostics-format") && f != "-fdiagnostics-format=clang")
+        || f.starts_with("--warning-suppression-mappings")
+        || f.starts_with("-warning-suppression-mappings")
+        || f == "-verify" || f.starts_with("-verify=")
+        || f.starts_with("-verify-ignore-unexpected")
+        || f == "-fdirectives-only"
+}
+
+/// Flags overridden by the probe's trailing `NATIVE_DATE_TIME_FLAGS` at driver top level, but able
+/// to silence or drop `[-Wdate-time]` when forwarded to `-cc1` or the preprocessor.
+priv fn local_forwarded_date_time_mute_flag(f: str) -> bool {
+    f == "-Wno-date-time" || f == "-Wno-pch-date-time" || f == "-Wno-everything"
+        || f == "-fno-diagnostics-show-option"
+}
+
+priv fn local_flag_matches(f: str, check: LocalFlagCheck) -> bool {
+    match check {
+        .Uncacheable => local_uncacheable_flag(f)
+        .Module => np_is_module_flag(f)
+        .DateTimeMute => local_date_time_mute_flag(f)
+    }
+}
+
+priv fn local_forwarded_flag_matches(f: str, check: LocalFlagCheck) -> bool {
+    if local_flag_matches(f, check) { return true }
+    check is .DateTimeMute && local_forwarded_date_time_mute_flag(f)
+}
+
+priv fn local_wp_matches(raw: str, check: LocalFlagCheck) -> bool {
+    for seg in raw[4..raw.len()].clone().split(",") {
+        if np_is_cc_forwarder(seg) || seg.starts_with("-Xclang=") {
+            return true
+        }
+        if local_forwarded_flag_matches(seg, check) { return true }
+    }
+    false
+}
+
+priv fn local_forwarded_arg_matches(arg: str, check: LocalFlagCheck) -> bool {
+    if np_is_cc_forwarder(arg) || arg.starts_with("-Xclang=") { return true }
+    if arg.starts_with("-Wp,") { return local_wp_matches(arg, check) }
+    local_forwarded_flag_matches(arg, check)
+}
+
+priv fn local_wp_all_embed_dirs(raw: str) -> bool {
+    for seg in raw[4..raw.len()].clone().split(",") {
+        if !seg.starts_with(NP_EMBED_DIR_EQ) { return false }
+    }
+    true
+}
+
+/// Whether any direct or forwarded flag in `flags` matches `check`, skipping
+/// compiler-emitted `-Xclang -target-feature -Xclang <feat>` tuples only while the forwarded
+/// `-cc1` stream is still known to be aligned (no prior non-`--embed-dir=` forwarded token that
+/// could consume `-target-feature` as an operand and promote `<feat>` into a live `-cc1` flag).
+priv fn local_flags_match(flags: Vec<str>, check: LocalFlagCheck) -> bool {
+    let i: u64 = 0
+    let xclang_aligned = true
+    while i < flags.len() {
+        if xclang_aligned && cc_xclang_target_feature_at(flags, i) is .Some {
+            i += 4
+            continue
+        }
+        match np_decode_fwd_at(flags, i) {
+            .MissingArg { .. } => return true
+            .Separate { arg, .. } => {
+                if local_forwarded_arg_matches(arg, check) { return true }
+                if !arg.starts_with(NP_EMBED_DIR_EQ) { xclang_aligned = false }
+                i += 2
+                continue
+            }
+            .JoinedEq { arg } => {
+                if local_forwarded_arg_matches(arg, check) { return true }
+                if !arg.starts_with(NP_EMBED_DIR_EQ) { xclang_aligned = false }
+                i += 1
+                continue
+            }
+            .Wp { raw } => {
+                if local_wp_matches(raw, check) { return true }
+                if !local_wp_all_embed_dirs(raw) { xclang_aligned = false }
+                i += 1
+                continue
+            }
+            .None => ()
+        }
+        let f = flags[i]
+        if local_flag_matches(f, check) { return true }
+        if np_flag_takes_next_arg(f) && i + 1 < flags.len() {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether a local source's warm-cache entry is eligible for probing and preprocessed asm scanning:
+/// lowercase `.c`/`.m` sources with no denylisted language, preprocessor, plugin, or
+/// assembler-override flag (direct or forwarded via `np_decode_fwd_at`, while skipping
+/// compiler-emitted `-Xclang -target-feature -Xclang <feat>` tuples).
+priv fn local_source_cacheable(src_path: str, flags: Vec<str>) -> bool {
+    np_has_external_c_ext(src_path) && !local_flags_match(flags, .Uncacheable)
+}
+
+/// Whether a local source's preprocessed output at `pp_path` carries inline assembly or another
+/// scanned hazard under the safe-local policy; fails closed on module flags (`np_is_module_flag`,
+/// since Clang modules hide modular-header inline asm behind module imports), when `pp_path`
+/// exceeds `LOCAL_PP_SCAN_MAX_BYTES`, or when it cannot be read.
+priv fn local_preprocessed_has_unsafe_asm(
+    mut disk: blood.drive_core.Disk,
+    pp_path: str,
+    flags: Vec<str>,
+) -> bool needs { std.os.Libc } {
+    if local_flags_match(flags, .Module) { return true }
+    let bytes = try {
+        np_disk_read_regular_bounded(mut disk, pp_path, LOCAL_PP_SCAN_MAX_BYTES)?
+    } catch {
+        NotFound { .. } => return true
+        blood.drive_core.IoFailed { .. } => return true
+    }
+    if bytes.len() == 0 { return true }
+    np_scan_preprocessed_no_asm_for(bytes.view_of(), flags, .AllowSafeLocal) is .Some
 }
 
 priv fn np_check_external_preprocessed(

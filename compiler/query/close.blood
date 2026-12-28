@@ -37,9 +37,10 @@ pub struct CloseTarget {
     state: Option<blood_core.DefId> = Option<blood_core.DefId>.None
 }
 
-/// Whether a link root is a binary entry or a function cone inspected by `profile --prove`.
+/// Whether a link root is a binary entry, a function cone inspected by `profile --prove`, or a
+/// hot-reload image (`--emit dylib`).
 @derive(Copy, bind.Pack)
-pub enum LinkRootMode { BinaryEntry, FunctionCone }
+pub enum LinkRootMode { BinaryEntry, FunctionCone, HotImage }
 
 /// Whether this target closes library/export roots rather than one program or test entry.
 pub fn CloseTarget.library(t: CloseTarget) -> bool { t.exports.len() != 0 }
@@ -82,6 +83,28 @@ fn close_target<R: blood_core.Reads>(mut ctx: R) -> CloseTarget fails { blood_co
     target
 }
 
+/// Active OS bitmask (`blood.TARGET_OS_WORDS`) for `target.triple`, or `255` (all OSes) when the
+/// triple is empty or unrecognized. Never reads the host OS.
+priv fn close_target_mask(target: CloseTarget) -> u8 {
+    let .Some(llvm) = compiler.target_from_triple(target.triple) else { return 255u8 }
+    let bit = blood.target_os_bit(compiler.target_os_tag(llvm))
+    if bit == 0u8 { 255u8 } else { bit }
+}
+
+/// Active OS bitmask from `wave`'s pinned `CloseTarget` parameter, or `255` when absent/malformed.
+priv fn wave_close_target_mask(wave: Wave) -> u8 {
+    let .Some(bytes) = wave.parameters.get_view(close_target_key()) else { return 255u8 }
+    let .Some(target) = (try blood_core.unpacked<CloseTarget>(bytes.view_of())).ok() else { return 255u8 }
+    close_target_mask(target)
+}
+
+/// Whether a call edge with `call_mask` (`blood.TARGET_OS_WORDS` bits, `255` = all OSes) is
+/// followed under `target_mask` (`255` = unfiltered / all OSes, including `call_mask == 0`).
+@inline
+priv fn call_live_on(call_mask: u8, target_mask: u8) -> bool {
+    target_mask == 255u8 || (call_mask & target_mask) != 0u8
+}
+
 fn close_key(p: blood_core.Product) -> DevKey fails { blood_core.ReadFault } {
     let .Member(id) = p.subject else { fail blood_core.ReadFault.Inconsistent }
     DevKey { id, specialization: p.specialization }
@@ -114,6 +137,8 @@ struct CloseCone {
     // `(cone.units index, key, spec, call list)` entries moved from `ClosePredecoded` so a retry or
     // post-walk seed failure restores them without re-decoding.
     used_pre: Vec<(u64, DevKey, Option<blood.Hash>, Vec<UnitCall>)> = []
+    // 1-hop target-dead callees emitted as ABI-preserving trap stubs (never in `LinkInputs.units`).
+    stubs: Vec<UnitCall> = []
 }
 
 /// A unit's checked body and call list, decoded before a close pass from the settled rows that
@@ -162,6 +187,10 @@ struct Frontier {
     bakes: Vec<blood_core.DefId> = []
     // Each specialized definition's linked name, read once per walk (`close_unit_symbol`).
     names: Map<blood_core.DefId, CloseUnitName> = Map.new()
+    // 1-hop target-dead callees seen from live units, deduplicated by `call.id`; any promoted to
+    // live by a later caller or `extra` root is skipped in `close_emit_dead_stubs`.
+    priv dead_calls: Vec<UnitCall> = []
+    priv dead_seen: Map<blood.Hash, DevKey> = Map.new()
 }
 
 /// A definition's qualified linked name, and whether the trusted `std` package owns it.
@@ -208,8 +237,98 @@ fn qualified_name_in<R: blood_core.Reads>(mut rows: SigsView, mut ctx: R, name: 
 }
 
 fn close_symbol(key: DevKey, qualified: str, hash: blood.Hash) -> compiler.SymbolName {
-    if key.specialization is .Some(_) { return compiler.public_symbol("$qualified#${hash.hex()}") }
+    if key.specialization is .Some(_) { return compiler.SymbolName.Public { qualified: compiler.symbol_spec_name(qualified, hash), inst: .None } }
     compiler.public_symbol(qualified)
+}
+
+/// Whether a namespace match may strip one `~priv:<path>:` segment right after the namespace
+/// prefix (for a private `DefName.label` joined by `display_name`).
+@derive(Copy)
+priv enum PrivLabel { Allow, Reject }
+
+@inline
+priv fn is_lower_hex_span(bytes: [u8], lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    for i in lo..hi {
+        if !std.enc.is_lower_hex_byte(bytes[i]) { return false }
+    }
+    true
+}
+
+/// Validates a non-empty member suffix `bytes[lo..hi]` with no `:` and an optional trailing
+/// `#<lower-hex>` specialization matching [[close_symbol]] / `Hash.hex`.
+priv fn valid_uncounted_member(bytes: [u8], lo: u64, hi: u64) -> bool {
+    if lo >= hi || bytes[lo] == '#' { return false }
+    for i in lo..hi {
+        let b = bytes[i]
+        if b == ':' { return false }
+        if b == '#' { return is_lower_hex_span(bytes, i + 1, hi) }
+    }
+    true
+}
+
+/// Matches `exact` or `exact#<lower-hex>` in `bytes[lo..hi]`.
+@inline
+priv fn matches_exact_or_spec(bytes: [u8], lo: u64, hi: u64, exact: str) -> bool {
+    if !std.bytes.starts_with(bytes[lo..hi], exact) { return false }
+    let plen = exact.len()
+    if hi - lo == plen { return true }
+    bytes[lo + plen] == '#' && is_lower_hex_span(bytes, lo + plen + 1, hi)
+}
+
+/// Matches `<prefix><member>` in `bytes[lo..hi]`. Under `PrivLabel.Allow`, also accepts a single
+/// `~priv:<non-empty-path>:<member>` segment right after `<prefix>`, split through
+/// `blood.ingest.vis_bytes_split`. Because `pkg_name_fault` forbids `~` in package names, no
+/// `<pkg>:` prefix can match it.
+priv fn matches_uncounted_ns(
+    bytes: [u8],
+    lo: u64,
+    hi: u64,
+    prefix: str,
+    priv_label: PrivLabel,
+) -> bool {
+    if !std.bytes.starts_with(bytes[lo..hi], prefix) { return false }
+    let rest = lo + prefix.len()
+    if priv_label is .Allow && blood.ingest.vis_bytes_private(bytes, rest, hi) {
+        let .Some((path_lo, colon)) = blood.ingest.vis_bytes_split(bytes, rest, hi) else {
+            return false
+        }
+        if colon <= path_lo { return false }
+        return valid_uncounted_member(bytes, colon + 1, hi)
+    }
+    valid_uncounted_member(bytes, rest, hi)
+}
+
+/// Whether `sym` names a root-vouched `std` runtime, synchronization, or task-scheduler body (plus
+/// the single-field `std.ffi.{CFn.raw,Ptr.raw,CNfds.from_u64}` wrappers) whose own instructions run
+/// without step-budget checks inside a `@budget(max_steps)` cone.
+///
+/// Only the root-vouched `std` package links a bare `std.*` name in [[qualified_name]]; every
+/// other package, including an unvouched `std` or a dotted local package such as `std.rt.local`,
+/// carries a `<pkg>:` prefix. Private keys are split through `blood.ingest.vis_bytes_split`
+/// (requiring a non-empty encoded path, where literal colons are `%3A`), and any remaining `:` is
+/// rejected. Optional `#<hex>` suffixes must be non-empty lower-case ASCII hex. Unlike
+/// `compiler.unit_name_is_step_uncounted`, callers still traverse outgoing call and closure edges
+/// and do not require `@cold`.
+pub fn symbol_is_rt_step_uncounted(sym: compiler.SymbolName) -> bool {
+    let .Public { qualified, .. } = sym else { return false }
+    let bytes: [u8] = qualified
+    let n = qualified.len()
+    let (lo, priv_label) = if blood.ingest.vis_bytes_private(bytes, 0, n) {
+        let .Some((path_lo, colon)) = blood.ingest.vis_bytes_split(bytes, 0, n) else {
+            return false
+        }
+        if colon <= path_lo { return false }
+        (colon + 1, PrivLabel.Reject)
+    } else {
+        (0u64, PrivLabel.Allow)
+    }
+    matches_uncounted_ns(bytes, lo, n, "std.rt.", priv_label)
+        || matches_uncounted_ns(bytes, lo, n, "std.sync.", priv_label)
+        || matches_uncounted_ns(bytes, lo, n, "std.tasks.", priv_label)
+        || matches_exact_or_spec(bytes, lo, n, "std.ffi.CFn.raw")
+        || matches_exact_or_spec(bytes, lo, n, "std.ffi.Ptr.raw")
+        || matches_exact_or_spec(bytes, lo, n, "std.ffi.CNfds.from_u64")
 }
 
 /// `close_symbol` for a walked unit, pushing its hash to `cone.std_syms` when the trusted `std`
@@ -219,7 +338,7 @@ fn close_symbol(key: DevKey, qualified: str, hash: blood.Hash) -> compiler.Symbo
 priv fn close_unit_symbol<R: blood_core.Reads + FrontReads>(mut ctx: R, mut f: Frontier, mut cone: CloseCone, key: DevKey, hash: blood.Hash) -> compiler.SymbolName fails { blood_core.ReadFault } {
     let specialized = key.specialization is .Some(_)
     if specialized && cone.units.len() != 0 && f.names.get_view(key.id) is .Some(hit) {
-        let symbol = compiler.SymbolName.Public { qualified: "${hit.qualified}#${hash.hex()}", inst: .None }
+        let symbol = compiler.SymbolName.Public { qualified: compiler.symbol_spec_name(hit.qualified, hash), inst: .None }
         if hit.is_std { cone.std_syms.push(compiler.symbol_hash(symbol)) }
         return symbol
     }
@@ -229,7 +348,7 @@ priv fn close_unit_symbol<R: blood_core.Reads + FrontReads>(mut ctx: R, mut f: F
     let is_std = name.pkg == "std" && f.rows.is_std_trusted(mut ctx)?
     // Built in place: `public_symbol` would copy the freshly formatted name once more.
     let symbol = if specialized {
-        let named = compiler.SymbolName.Public { qualified: "$qualified#${hash.hex()}", inst: .None }
+        let named = compiler.SymbolName.Public { qualified: compiler.symbol_spec_name(qualified, hash), inst: .None }
         f.names.insert(key.id, CloseUnitName { qualified: move qualified, is_std })
         named
     } else { compiler.SymbolName.Public { qualified: move qualified, inst: .None } }
@@ -271,7 +390,69 @@ fn close_nominals<R: blood_core.Reads + FrontReads>(mut ctx: R, mut rows: SigsVi
     if waiting is .Some(fault) { fail fault }
 }
 
-fn close_step<R: blood_core.Reads + FrontReads>(mut ctx: R, mut f: Frontier, mut cone: CloseCone, mut pre: ClosePredecoded, call: UnitCall) fails { blood_core.ReadFault } {
+/// Replace a VM-intercepted string allocator's native body with a trap stub during const baking,
+/// keeping the exact symbol and ABI that `blood.eval.fibers_new` matches (the same
+/// `vm_string_allocator` predicate that sets `UNIT_FLAG_VM_STRING_ALLOC` in `prepare_unit`).
+/// The BIR VM always intercepts calls to these units before entering their body, so const baking
+/// need not walk or link their native TLS/allocator callees, constants, or nominal layouts.
+priv fn stub_bake_vm_string_allocator(symbol: compiler.SymbolName, mut answer: InstanceBody) -> bool {
+    let .Public { qualified, inst: .None } = symbol else { return false }
+    // Cheap name pre-filter before decoding the body; `vm_string_allocator` below is authoritative.
+    if !blood.eval.is_vm_string_allocator_name(qualified) { return false }
+    let .Some(func) = (try blood.link.decode_unit_parts(answer.id, answer.unit, answer.refs, answer.unit.body)).ok() else {
+        return false
+    }
+    if !vm_string_allocator(blood.link.unit_id_name(symbol), func, answer.unit.types) { return false }
+    // `vm_string_allocator` proved every param is `Str` or `U64` and the return is `Str` or `Unit`.
+    let types: Vec<compiler.BirTypeNode> = [.Str, .Scalar { scalar: .U64 }, .Unit]
+    let params = Vec.with_capacity<compiler.BirParam>(func.params.len())
+    let slots = Vec.with_capacity<compiler.BirSlot>(func.params.len())
+    for i in 0..func.params.len() {
+        let p = func.params[i]
+        let slot_idx = p.slot.to_u64()
+        if slot_idx >= func.slots.len() { return false }
+        let kind = func.slots[slot_idx].kind
+        if !(kind is .ParamValue | .ParamSink | .ParamBorrow | .ParamInout) { return false }
+        let ty: u32 = if answer.unit.types[p.ty.to_u64()] is .Str { 0 } else { 1 }
+        let id = i.to_u32()
+        slots.push(compiler.BirSlot { id, name: p.name.clone(), ty, kind })
+        params.push(compiler.BirParam { name: p.name.clone(), slot: id, ty, convention: p.convention })
+    }
+    let ret_ty: u32 = if answer.unit.types[func.return_type.to_u64()] is .Str { 0 } else { 2 }
+    let self_ref = answer.unit.refs[func.def.to_u64()].clone()
+    let slot_count = slots.len()
+    let stub = blood.eval.meta_host_stub_function(0, params, slots, ret_ty)
+    // `meta_host_stub_function` runs post-link for derivers and marks slots `.Uninit`;
+    // `close_step` feeds `blood.link`, where `verify_bir_own` requires `.Init` on param slots.
+    let plain = compiler.RcFlags { borrowed: false, needs_zero: false }
+    stub.counted = .Some(compiler.FnOwnership {
+        regs: [],
+        slots: Vec.filled(slot_count, plain),
+        blocks: [compiler.BlockOwnership { dead_on_entry: [], entry: Vec.filled(slot_count, .Init), insts: [] }],
+    })
+    stub.inline_never = true
+    let strings: Vec<str> = []
+    let idx = blood.link.string_index(strings)
+    let .Some(raw) = (try blood.link.write_function_indexed(stub, mut strings, mut idx, compiler.WIRE_VERSION)).ok() else {
+        return false
+    }
+    answer.unit.strings = move strings
+    answer.unit.types = move types
+    answer.unit.refs = [self_ref]
+    answer.unit.body = move raw
+    answer.refs = [.Some(answer.id)]
+    answer.nominals = []
+    true
+}
+
+fn close_step<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut f: Frontier,
+    mut cone: CloseCone,
+    mut pre: ClosePredecoded,
+    at: u64,
+) fails { blood_core.ReadFault } {
+    let call = f.reach.units[at]
     let key = call.key
     let product = key.instance()
     // A pre-decoded entry stands in for the two reads below, at the same points of the step.
@@ -292,41 +473,45 @@ fn close_step<R: blood_core.Reads + FrontReads>(mut ctx: R, mut f: Frontier, mut
         if call.id != answer.id || answer.refs.len() != answer.unit.refs.len() { fail blood_core.ReadFault.Inconsistent }
         let symbol = close_unit_symbol(mut ctx, mut f, mut cone, key, answer.spec ?? answer.id)?
         let _ = SigsView.row(mut f.rows, mut ctx, key.id)?
-        if from_pre {
-            pre.reads += 1
-            if pre.track_reads { pre.read_calls.push(key) }
-            for child in saved_calls {
-                f.reach.add(child)?
-                if f.reach.overflow is .Some(_) { break }
-            }
-        } else {
-            for child in instance_calls(mut ctx, product)? {
-                f.reach.add(child)?
-                if f.reach.overflow is .Some(_) { break }
-            }
-        }
-        if f.reach.overflow is .None {
-            // The entry graph omits constants used only by runtime helpers.
-            let waiting: Option<blood_core.ReadFault> = .None
-            for i in 0..answer.refs.len() {
-                let .Some(h) = answer.refs[i] else { continue }
-                if answer.unit.refs[i] is .QuoteDef { .. } { continue }
-                if blood.ingest.slot_handle_lineage(h) is .Some(lin) {
-                    let id = as_id(lin)
-                    if f.baking == .Some(id) { cone.cyclic = true }
-                    let bake = try { close_const(mut ctx, mut f.rows, mut f.data, mut cone.constants, id, f.baking is .Some(_))? } catch {
-                        fault => { record_need(mut ctx, mut waiting, fault)?; continue }
-                    }
-                    if bake {
-                        f.reach.add(UnitCall.root(id))?
-                        f.bakes.push(id)
-                        if f.reach.overflow is .Some(_) { break }
-                    }
+        let vm_stubbed = f.baking is .Some(_) && !from_pre && key.specialization is .None &&
+            stub_bake_vm_string_allocator(symbol, mut answer)
+        if !vm_stubbed {
+            if from_pre {
+                pre.reads += 1
+                if pre.track_reads { pre.read_calls.push(key) }
+                for child in saved_calls {
+                    frontier_add_child(mut ctx, mut f, at, child)?
+                    if f.reach.overflow is .Some(_) { break }
+                }
+            } else {
+                for child in instance_calls(mut ctx, product)? {
+                    frontier_add_child(mut ctx, mut f, at, child)?
+                    if f.reach.overflow is .Some(_) { break }
                 }
             }
-            if waiting is .Some(fault) { fail fault }
             if f.reach.overflow is .None {
-                close_nominals(mut ctx, mut f.rows, answer.nominals)?
+                // The entry graph omits constants used only by runtime helpers.
+                let waiting: Option<blood_core.ReadFault> = .None
+                for i in 0..answer.refs.len() {
+                    let .Some(h) = answer.refs[i] else { continue }
+                    if answer.unit.refs[i] is .QuoteDef { .. } { continue }
+                    if blood.ingest.slot_handle_lineage(h) is .Some(lin) {
+                        let id = as_id(lin)
+                        if f.baking == .Some(id) { cone.cyclic = true }
+                        let bake = try { close_const(mut ctx, mut f.rows, mut f.data, mut cone.constants, id, f.baking is .Some(_))? } catch {
+                            fault => { record_need(mut ctx, mut waiting, fault)?; continue }
+                        }
+                        if bake {
+                            f.reach.add(UnitCall.root(id))?
+                            f.bakes.push(id)
+                            if f.reach.overflow is .Some(_) { break }
+                        }
+                    }
+                }
+                if waiting is .Some(fault) { fail fault }
+                if f.reach.overflow is .None {
+                    close_nominals(mut ctx, mut f.rows, answer.nominals)?
+                }
             }
         }
         symbol
@@ -343,8 +528,78 @@ fn close_step<R: blood_core.Reads + FrontReads>(mut ctx: R, mut f: Frontier, mut
     if from_pre { cone.used_pre.push((cone.units.len(), key, answer.spec, move saved_calls)) }
     cone.units.push(blood.link.LinkUnit {
         id: answer.id, unit: answer.unit, refs: answer.refs, nominals: answer.nominals
-        origin: close_origin_owned(move answer.origin), symbol: .Some(symbol), inst_digest: answer.inst_digest
+        origin: close_origin_owned(move answer.origin), symbol: .Some(symbol),
+        inst_digest: answer.inst_digest, cond_rt_bits: answer.cond_rt_bits,
     })
+}
+
+priv fn frontier_add_child<R: blood_core.Reads>(
+    mut ctx: R,
+    mut f: Frontier,
+    parent: u64,
+    call: UnitCall,
+) fails { blood_core.ReadFault } {
+    if call_live_on(call.target_mask, f.reach.target_mask) {
+        reach_add_child(mut ctx, mut f.reach, parent, call)?
+        return
+    }
+    if f.reach.seen.get_cloned(call.id) is .Some(prev) {
+        if prev != call.key { fail blood_core.ReadFault.Inconsistent }
+        return
+    }
+    if f.dead_seen.get_cloned(call.id) is .Some(prev) {
+        if prev != call.key { fail blood_core.ReadFault.Inconsistent }
+        return
+    }
+    f.dead_seen.insert(call.id, call.key)
+    f.dead_calls.push(call)
+}
+
+priv fn close_dead_stub_step<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut f: Frontier,
+    mut cone: CloseCone,
+    call: UnitCall,
+) fails { blood_core.ReadFault } {
+    let key = call.key
+    let product = key.instance()
+    let answer = decode_instance_body(required(mut ctx, .Output(output_key(product, .CheckedUnit)))?)?
+    if call.id != answer.id || answer.refs.len() != answer.unit.refs.len() {
+        fail blood_core.ReadFault.Inconsistent
+    }
+    let symbol = close_unit_symbol(mut ctx, mut f, mut cone, key, answer.spec ?? answer.id)?
+    let _ = SigsView.row(mut f.rows, mut ctx, key.id)?
+    let raw = blood.link.LinkUnit {
+        id: answer.id, unit: move answer.unit, refs: move answer.refs,
+        nominals: move answer.nominals, origin: close_origin_owned(move answer.origin),
+        symbol: .Some(symbol), inst_digest: answer.inst_digest,
+    }
+    let stub = (try blood.link.target_dead_stub_unit(move raw)).ok()
+        ?? fail blood_core.ReadFault.Inconsistent
+    close_nominals(mut ctx, mut f.rows, stub.nominals)?
+    cone.stubs.push(call)
+    cone.units.push(move stub)
+}
+
+/// Emit ABI-preserving trap stubs for every 1-hop target-dead callee not promoted to live by
+/// another caller or `extra` root, draining all missing reads in one batch before failing.
+priv fn close_emit_dead_stubs<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut f: Frontier,
+    mut cone: CloseCone,
+) fails { blood_core.ReadFault } {
+    let dead = std.mem.take(mut f.dead_calls)
+    let waiting: Option<blood_core.ReadFault> = .None
+    for call in dead {
+        if f.reach.seen.get_cloned(call.id) is .Some(prev) {
+            if prev != call.key { fail blood_core.ReadFault.Inconsistent }
+            continue
+        }
+        try { close_dead_stub_step(mut ctx, mut f, mut cone, call)? } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
 }
 
 priv fn close_restore_predecoded(mut pre: ClosePredecoded, mut cone: CloseCone) {
@@ -356,11 +611,12 @@ priv fn close_restore_predecoded(mut pre: ClosePredecoded, mut cone: CloseCone) 
         if cone.units.len() != idx + 1 { continue }
         let lu = (try cone.units.pop()).ok() ?? break
         let inst_digest = lu.inst_digest
+        let cond_rt_bits = lu.cond_rt_bits
         pre.put_back(key, PredecodedUnit {
             body: InstanceBody {
                 id: lu.id, unit: move lu.unit, refs: move lu.refs
                 nominals: move lu.nominals, origin: close_origin_wire_owned(move lu.origin)
-                spec, inst_digest
+                spec, inst_digest, cond_rt_bits
             }
             calls: move calls
         })
@@ -378,44 +634,81 @@ fn link_members(roots: RootSpec, target: CloseTarget) -> Vec<blood_core.DefId> {
     }
 }
 
-/// Which signature rows a close walk names: none for a program, bake or deriver; `std.Tape`
-/// plus nominal type rows referenced by test roots for test dispatch; every laid-out row for a
-/// library's C header.
+/// Which signature rows a close walk names: none for a bake or deriver; declared `fails` error
+/// types for a fallible program entry; `std.Tape` plus nominal type rows referenced by test roots
+/// for test dispatch; every laid-out row for a library's C header.
 @derive(Copy)
-enum RowNames { None, Dispatch, Header }
+enum RowNames { None, EntryErrors, Dispatch, Header }
 
 /// A bake walks its own const's initializer: that const is the value being asked for, never a
 /// baked input of itself, so its own data row is marked as already taken and the walk never
 /// demands the very answer it is producing. Every other non-literal const it reaches is a further
 /// request (`CloseCone.bakes`) that `bake_walk` links as its own settled bake, unless the walk
 /// reached this const again (`CloseCone.cyclic`).
-fn close_walk_baking<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, target: CloseTarget) -> CloseCone fails { blood_core.ReadFault, InstBudgetExceeded } {
+fn close_walk_baking<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    id: blood_core.DefId,
+    target: CloseTarget,
+) -> CloseCone fails { blood_core.ReadFault, InstLimit } {
     close_walk_from(mut ctx, [id], target, .Some(id), .None, .None)?
 }
 
-/// `names` is `.Header` only for the library link itself (`conduct_close_full`) and `.Dispatch`
-/// only for tests (naming nominal type rows referenced by test roots so failing tests print the
-/// error type's name instead of `unknown`): a program, bake or deriver walked during a
-/// `--cdylib`/`--staticlib` build prints no header and dispatches no tests, so its receipt reads
-/// no laid-out row bindings.
-fn close_walk_from<R: blood_core.Reads + FrontReads>(mut ctx: R, members: Vec<blood_core.DefId>, target: CloseTarget, baking: Option<blood_core.DefId>, state: Option<blood_core.DefId>, names: RowNames) -> CloseCone fails { blood_core.ReadFault, InstBudgetExceeded } {
-    close_walk_with_extra(mut ctx, members, [], target, baking, state, names)?
+/// `names` is `.Header` only for the library link itself (`conduct_close_full`), `.Dispatch`
+/// only for tests (naming nominal type rows referenced by test roots), and `.EntryErrors` only
+/// for program links (naming a fallible entry's declared `fails` types so uncaught failures print
+/// the error type's name instead of `unknown`). An infallible program, bake, or deriver reads no
+/// laid-out row bindings.
+fn close_walk_from<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    members: Vec<blood_core.DefId>,
+    target: CloseTarget,
+    baking: Option<blood_core.DefId>,
+    state: Option<blood_core.DefId>,
+    names: RowNames,
+) -> CloseCone fails { blood_core.ReadFault, InstLimit } {
+    // Bakes and deriver expansion (`stage_deriver`) stay unfiltered across OSes.
+    close_walk_with_extra(mut ctx, members, [], target, baking, state, names, .Unfiltered)?
 }
 
-fn close_walk_with_extra<R: blood_core.Reads + FrontReads>(mut ctx: R, members: Vec<blood_core.DefId>, extra: Vec<blood_core.DefId>, target: CloseTarget, baking: Option<blood_core.DefId>, state: Option<blood_core.DefId>, names: RowNames) -> CloseCone fails { blood_core.ReadFault, InstBudgetExceeded } {
+/// Whether [[close_walk_with_extra]] prunes target-dead calls; `baking is .Some(_)` keeps all OSes.
+@derive(Copy, Eq)
+pub enum CloseTargetPrune { ForTarget, Unfiltered }
+
+pub fn close_walk_with_extra<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    members: Vec<blood_core.DefId>,
+    extra: Vec<blood_core.DefId>,
+    target: CloseTarget,
+    baking: Option<blood_core.DefId>,
+    state: Option<blood_core.DefId>,
+    names: RowNames,
+    prune: CloseTargetPrune = .ForTarget,
+) -> CloseCone fails { blood_core.ReadFault, InstLimit } {
     let none = ClosePredecoded {}
-    close_walk_with_predecoded(mut ctx, members, extra, target, baking, state, names, mut none)?
+    let target_mask = if baking is .Some(_) || prune is .Unfiltered { 255u8 } else { close_target_mask(target) }
+    close_walk_with_predecoded_budget(mut ctx, members, extra, target, baking, state, names, mut none, INST_BUDGET, .Check, target_mask)?
 }
 
-/// `close_walk_with_extra`, taking unit bodies from `pre` where it holds them (`ClosePredecoded`).
-/// On any failure, every consumed `PredecodedUnit` is restored to its slot so retries reuse it.
-fn close_walk_with_predecoded<R: blood_core.Reads + FrontReads>(mut ctx: R, members: Vec<blood_core.DefId>, extra: Vec<blood_core.DefId>, target: CloseTarget, baking: Option<blood_core.DefId>, state: Option<blood_core.DefId>, names: RowNames, mut pre: ClosePredecoded) -> CloseCone fails { blood_core.ReadFault, InstBudgetExceeded } {
-    close_walk_with_predecoded_budget(mut ctx, members, extra, target, baking, state, names, mut pre, INST_BUDGET)?
-}
-
-/// `close_walk_with_predecoded` capped at `budget` distinct reachable units (lowered in tests).
-fn close_walk_with_predecoded_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, members: Vec<blood_core.DefId>, extra: Vec<blood_core.DefId>, target: CloseTarget, baking: Option<blood_core.DefId>, state: Option<blood_core.DefId>, names: RowNames, mut pre: ClosePredecoded, budget: u64) -> CloseCone fails { blood_core.ReadFault, InstBudgetExceeded } {
-    let f = Frontier { rows: SigsView { dispatch_names: names is .Dispatch }, reach: Reach { budget }, baking }
+/// `close_walk_with_extra` taking unit bodies from `pre` where present (restoring consumed slots
+/// on failure) and capped at `budget` distinct reachable units (lowered in tests).
+priv fn close_walk_with_predecoded_budget<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    members: Vec<blood_core.DefId>,
+    extra: Vec<blood_core.DefId>,
+    target: CloseTarget,
+    baking: Option<blood_core.DefId>,
+    state: Option<blood_core.DefId>,
+    names: RowNames,
+    mut pre: ClosePredecoded,
+    budget: u64,
+    provider_guard: ProviderGuard = .Check,
+    target_mask: u8 = 255,
+) -> CloseCone fails { blood_core.ReadFault, InstLimit } {
+    let f = Frontier {
+        rows: SigsView { dispatch_names: names is .Dispatch },
+        reach: Reach { budget, provider_guard, target_mask },
+        baking,
+    }
     let cone = CloseCone {}
     // A predecoded close walks about one unit per `pre` entry: size its tables once rather than
     // doubling them from empty.
@@ -427,12 +720,13 @@ fn close_walk_with_predecoded_budget<R: blood_core.Reads + FrontReads>(mut ctx: 
         cone.units = Vec.with_capacity(hint); cone.used_pre = Vec.with_capacity(hint)
     }
     let read_err: Option<blood_core.ReadFault> = .None
-    let over_err: Option<InstBudgetExceeded> = .None
+    let over_err: Option<InstLimit> = .None
     try { close_walk_body(mut ctx, mut f, mut cone, mut pre, members, extra, target, baking, state, names)? } catch {
         blood_core.ReadFault.Need(p) => read_err = .Some(.Need(p))
         blood_core.ReadFault.Unavailable => read_err = .Some(.Unavailable)
         blood_core.ReadFault.Inconsistent => read_err = .Some(.Inconsistent)
-        InstBudgetExceeded { call, budget: b } => over_err = .Some(InstBudgetExceeded { call, budget: b })
+        InstLimit.Budget { call, budget: b } => over_err = .Some(.Budget { call, budget: b })
+        InstLimit.ProviderCycle { call } => over_err = .Some(.ProviderCycle { call })
     }
     if read_err is .Some(error) {
         close_restore_predecoded(mut pre, mut cone)
@@ -448,43 +742,58 @@ fn close_walk_with_predecoded_budget<R: blood_core.Reads + FrontReads>(mut ctx: 
 /// One missing row must not stop the pass: every step records its own demands on the recorder, so
 /// the loop drains the whole frontier level and fails once, which turns a link cone of M units
 /// from M producer restarts into one restart per depth.
-priv fn close_drain_frontier<R: blood_core.Reads + FrontReads>(mut ctx: R, mut f: Frontier, mut cone: CloseCone, mut pre: ClosePredecoded, start: u64) -> u64 fails { blood_core.ReadFault, InstBudgetExceeded } {
+priv fn close_drain_frontier<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut f: Frontier,
+    mut cone: CloseCone,
+    mut pre: ClosePredecoded,
+    start: u64,
+) -> u64 fails { blood_core.ReadFault, InstLimit } {
     let cursor = start
     let waiting: Option<blood_core.ReadFault> = .None
     while cursor < f.reach.units.len() {
-        let call = f.reach.units[cursor]
-        try { close_step(mut ctx, mut f, mut cone, mut pre, call)? } catch {
+        try { close_step(mut ctx, mut f, mut cone, mut pre, cursor)? } catch {
             fault => record_need(mut ctx, mut waiting, fault)?
         }
         if f.reach.overflow is .Some(_) { break }
         cursor += 1
     }
     if waiting is .Some(fault) { fail fault }
-    if f.reach.overflow is .Some(call) { fail InstBudgetExceeded { call, budget: f.reach.budget } }
+    reach_check_overflow(mut f.reach)?
     cursor
 }
 
-priv fn close_walk_body<R: blood_core.Reads + FrontReads>(mut ctx: R, mut f: Frontier, mut cone: CloseCone, mut pre: ClosePredecoded, members: Vec<blood_core.DefId>, extra: Vec<blood_core.DefId>, target: CloseTarget, baking: Option<blood_core.DefId>, state: Option<blood_core.DefId>, names: RowNames) fails { blood_core.ReadFault, InstBudgetExceeded } {
+priv fn close_walk_body<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut f: Frontier,
+    mut cone: CloseCone,
+    mut pre: ClosePredecoded,
+    members: Vec<blood_core.DefId>,
+    extra: Vec<blood_core.DefId>,
+    target: CloseTarget,
+    baking: Option<blood_core.DefId>,
+    state: Option<blood_core.DefId>,
+    names: RowNames,
+) fails { blood_core.ReadFault, InstLimit } {
     if baking is .Some(id) { let _ = f.data.insert(id) }
     for id in members {
         f.reach.add(UnitCall.root(id))?
-        if f.reach.overflow is .Some(call) { fail InstBudgetExceeded { call, budget: f.reach.budget } }
+        reach_check_overflow(mut f.reach)?
     }
     if state is .Some(id) { let _ = SigsView.row(mut f.rows, mut ctx, id)? }
     if f.reach.units.len() == 0 { fail blood_core.ReadFault.Inconsistent }
     cone.bindings = Vec.with_capacity(target.runtime.len())
     for rt in target.runtime {
         f.reach.add(UnitCall.root(rt.id))?
-        if f.reach.overflow is .Some(call) { fail InstBudgetExceeded { call, budget: f.reach.budget } }
+        reach_check_overflow(mut f.reach)?
         cone.bindings.push(blood.link.RtBinding { name: rt.name.clone(), id: close_identity(rt.id) })
     }
     let cursor: u64 = 0
     if baking is .Some(_) {
         // The initializer's own checked unit is mandatory. Don't walk a
         // runtime closure on a pass which cannot reach even that root.
-        let root = f.reach.units[0]
-        close_step(mut ctx, mut f, mut cone, mut pre, root)?
-        if f.reach.overflow is .Some(call) { fail InstBudgetExceeded { call, budget: f.reach.budget } }
+        close_step(mut ctx, mut f, mut cone, mut pre, 0)?
+        reach_check_overflow(mut f.reach)?
         cursor = 1
     }
     cursor = close_drain_frontier(mut ctx, mut f, mut cone, mut pre, cursor)?
@@ -494,14 +803,19 @@ priv fn close_walk_body<R: blood_core.Reads + FrontReads>(mut ctx: R, mut f: Fro
     if baking is .None && extra.len() != 0 {
         for id in close_sort_ids(extra) {
             f.reach.add(UnitCall.root(id))?
-            if f.reach.overflow is .Some(call) { fail InstBudgetExceeded { call, budget: f.reach.budget } }
+            reach_check_overflow(mut f.reach)?
         }
         cursor = close_drain_frontier(mut ctx, mut f, mut cone, mut pre, cursor)?
+    }
+    close_bind_reached_task_box(mut cone)
+    if f.dead_calls.len() != 0 {
+        close_emit_dead_stubs(mut ctx, mut f, mut cone)?
     }
     SigsView.complete(mut f.rows, mut ctx)?
     match names {
         .Header => close_row_names(mut ctx, mut f.rows)?
         .Dispatch => close_dispatch_row_names(mut ctx, mut f.rows, members, cone.units)?
+        .EntryErrors => close_entry_error_names(mut ctx, mut f.rows, members)?
         .None => {}
     }
     let env = SigsView.finish(move f.rows)
@@ -510,6 +824,21 @@ priv fn close_walk_body<R: blood_core.Reads + FrontReads>(mut ctx: R, mut f: Fro
     cone.sigs = env
     cone.bakes = move f.bakes
     f.bakes = []
+}
+
+priv fn close_bind_reached_task_box(mut cone: CloseCone) {
+    let found: Vec<blood.link.RtBinding> = []
+    for lu in cone.units {
+        let .Some(sym) = lu.symbol else { continue }
+        let .Public { qualified, inst: .None } = sym else { continue }
+        if !blood.link.rt_is_task_box_helper(qualified) { continue }
+        if !cone.std_syms.contains(compiler.symbol_hash(sym)) { continue }
+        if cone.bindings.any(|b: blood.link.RtBinding| -> bool { b.name == qualified }) { continue }
+        found.push(blood.link.RtBinding { name: qualified.clone(), id: lu.id })
+    }
+    if found.len() == 0 { return }
+    found.sort_by_key(|b: blood.link.RtBinding| -> str { b.name.clone() })
+    cone.bindings.append_move(move found)
 }
 
 /// Populate `v.env.names` for every unnamed definition row. A library's C header prints its rows
@@ -536,6 +865,40 @@ priv fn close_dispatch_row_names<R: blood_core.Reads + FrontReads>(
         if !root_ids.contains(lu.id) { continue }
         for r in lu.refs {
             if r is Option.Some(h) { let _ = wanted.insert(h) }
+        }
+    }
+    if wanted.is_empty() { return }
+    close_row_names_filtered(mut ctx, mut v, .Some(move wanted))?
+}
+
+/// Populate `v.env.names` for the error types declared in a fallible program entry's `fails`
+/// clause, so an uncaught `main` failure prints the error type's name without reading bindings
+/// for infallible programs or unrelated rows.
+priv fn close_entry_error_names<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut v: SigsView,
+    members: Vec<blood_core.DefId>,
+) fails { blood_core.ReadFault } {
+    let wanted = Set.new<blood.Hash>()
+    for id in members {
+        let .Some(row_u32) = v.at.get_cloned(id) else { continue }
+        let row = row_u32.to_u64()
+        if row >= v.env.sig_count() { continue }
+        let fails: Vec<blood.SlotPath> = {
+            let sig = v.env.sig_view(row)
+            match sig.node {
+                .Fn { fails, .. } => fails.clone()
+                _ => []
+            }
+        }
+        for err_slot in fails {
+            if err_slot.forwarded { continue }
+            if (try blood.link.nominal_target(row, err_slot, v.env)).ok() is .Some(at)
+                && at < v.env.lineages.len()
+                && v.env.lineages[at] is .Definition { hi, lo }
+            {
+                let _ = wanted.insert(close_identity(blood_core.DefId { hi, lo }))
+            }
         }
     }
     if wanted.is_empty() { return }
@@ -609,8 +972,13 @@ fn close_roots<R: blood_core.Reads>(mut ctx: R, product: blood_core.Product, tar
 /// instances; this budget refuses it in about 19 waves instead.
 pub const INST_BUDGET: u64 = 524_288
 
-/// Raised when a close walk reaches more than `budget` distinct units.
-pub struct InstBudgetExceeded { call: UnitCall, budget: u64 }
+/// Why a close or reach walk stopped expanding reachable instances.
+pub enum InstLimit {
+    /// Distinct reachable units exceeded `budget`.
+    Budget { call: UnitCall, budget: u64 }
+    /// A service-need provider chain grew strictly along an ancestor path.
+    ProviderCycle { call: UnitCall }
+}
 
 fn close_budget_reason(budget: u64) -> str {
     "instance budget exceeded (more than $budget instances); polymorphic recursion grows a generic's type arguments without bound"
@@ -625,6 +993,27 @@ fn close_budget_item<R: blood_core.Reads + FrontReads>(mut ctx: R, call: UnitCal
 
 fn close_budget_refused<R: blood_core.Reads + FrontReads>(mut ctx: R, call: UnitCall, budget: u64) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
     close_refused(close_budget_item(mut ctx, call)?, close_budget_reason(budget))
+}
+
+priv fn close_provider_cycle_refused<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    call: UnitCall,
+) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+    let item = close_budget_item(mut ctx, call)?
+    let fault = blood.drive_core.build_fault_word(
+        .Lower, item, provider_cycle_reason(), .ProviderCycle,
+    )
+    [blood_core.Output { facet: .Diagnostics, answer: .Rejected(blood_core.packed(fault)) }]
+}
+
+priv fn close_limit_refused<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    limit: InstLimit,
+) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+    match limit {
+        .Budget { call, budget } => close_budget_refused(mut ctx, call, budget)?
+        .ProviderCycle { call } => close_provider_cycle_refused(mut ctx, call)?
+    }
 }
 
 fn close_refused(item: str, reason: str) -> Vec<blood_core.Output> {
@@ -652,6 +1041,12 @@ pub fn test_cohort_param_key(digest: blood_core.ContentDigest) -> blood_core.Inp
     blood_core.InputKey { subject: .Group(digest), kind: .Parameter, argument: .Some(digest) }
 }
 
+/// Whether `Reach` checks transitive specialized edges for growing delegating `provide` chains.
+/// Post-link `conduct_close_full` passes `.Skip` because `stage_link` already validated the cone,
+/// keeping cold closes and `close-cache` snapshots free of `.Parameters` reads.
+@derive(Copy, Eq)
+priv enum ProviderGuard { Check, Skip }
+
 /// Reachability sees only edges. Resolve the budget cone after the full
 /// graph is known, so indirect calls and recursive components agree with
 /// the direct linker. No unit is projected until its mode is settled.
@@ -661,28 +1056,60 @@ struct Reach {
     /// (or past the end) for a unit no step read, so `reach_edges` decodes `.Calls` again only
     /// then. `.Some([])` is a unit with no callees.
     calls: Vec<Option<Vec<blood.Hash>>> = []
+    /// BFS discovery parent index in `units` (`.None` for roots); empty under `.Skip`.
+    parents: Vec<Option<u64>> = []
     seen: Map<blood.Hash, DevKey> = Map.new()
     steps: Map<blood.link.UnitId, blood.link.UnitEdges> = Map.new()
     any_limit: bool = false
     budget: u64 = INST_BUDGET
-    overflow: Option<UnitCall> = .None
+    priv provider_guard: ProviderGuard = .Check
+    priv target_mask: u8 = 255
+    overflow: Option<InstLimit> = .None
+}
+
+priv fn reach_check_overflow(mut reach: Reach) fails { InstLimit } {
+    if std.mem.replace(mut reach.overflow, .None) is .Some(limit) { fail limit }
+}
+
+priv fn reach_can_admit(
+    mut reach: Reach,
+    call: UnitCall,
+) -> bool fails { blood_core.ReadFault } {
+    if reach.overflow is .Some(_) { return false }
+    if reach.seen.get_cloned(call.id) is .Some(prev) {
+        if prev != call.key { fail blood_core.ReadFault.Inconsistent }
+        return false
+    }
+    if reach.seen.len() >= reach.budget {
+        reach.overflow = .Some(.Budget { call, budget: reach.budget })
+        return false
+    }
+    true
+}
+
+priv fn reach_push(mut reach: Reach, call: UnitCall, parent: Option<u64>) {
+    reach.seen.insert(call.id, call.key)
+    reach.units.push(call)
+    reach.calls.push(.None)
+    if reach.provider_guard is .Check { reach.parents.push(parent) }
 }
 
 fn Reach.add(mut reach: Reach, call: UnitCall) fails { blood_core.ReadFault } {
-    if reach.overflow is .Some(_) { return }
-    let before = reach.seen.len()
-    let i = reach.seen.ensure(call.id, call.key)
-    if reach.seen.len() == before {
-        if reach.seen.values[i] != call.key { fail blood_core.ReadFault.Inconsistent }
+    if reach_can_admit(mut reach, call)? { reach_push(mut reach, call, .None) }
+}
+
+priv fn reach_add_child<R: blood_core.Reads>(
+    mut ctx: R,
+    mut reach: Reach,
+    parent: u64,
+    call: UnitCall,
+) fails { blood_core.ReadFault } {
+    if !reach_can_admit(mut reach, call)? { return }
+    if reach.provider_guard is .Check && reach_provider_grows(mut ctx, reach, parent, call.key)? {
+        reach.overflow = .Some(.ProviderCycle { call })
         return
     }
-    if reach.seen.len() > reach.budget {
-        let _ = reach.seen.remove(call.id)
-        reach.overflow = .Some(call)
-        return
-    }
-    reach.units.push(call)
-    reach.calls.push(.None)
+    reach_push(mut reach, call, .Some(parent))
 }
 
 /// Remember `units[at]`'s callee memo ids so later edge walks skip decoding its `.Calls`.
@@ -697,8 +1124,9 @@ fn reach_step<R: blood_core.Reads>(mut ctx: R, mut reach: Reach, at: u64, dev_im
     let children = instance_calls(mut ctx, p)?
     let ids: Vec<blood.Hash> = Vec.with_capacity(children.len())
     for child in children {
+        if !call_live_on(child.target_mask, reach.target_mask) { continue }
         ids.push(child.id)
-        reach.add(child)?
+        reach_add_child(mut ctx, mut reach, at, child)?
         if reach.overflow is .Some(_) { return }
     }
     reach.cache_calls(at, move ids)
@@ -937,6 +1365,7 @@ fn reach_edges<R: blood_core.Reads>(mut ctx: R, reach: Reach, idx_by_memo: Map<b
             }
         }
         for child in instance_calls(mut ctx, reach.units[u].key.instance())? {
+            if !call_live_on(child.target_mask, reach.target_mask) { continue }
             if idx_by_memo.get_cloned(child.id) is .Some(j) { fwd[u].push(j); rev[j].push(u) }
         }
     }
@@ -951,7 +1380,7 @@ fn close_track_steps(target: CloseTarget, roots: RootSpec) -> bool {
 }
 
 fn link_reach<R: blood_core.Reads + FrontReads>(mut ctx: R, roots: RootSpec, target: CloseTarget, budget: u64) -> Reach fails { blood_core.ReadFault } {
-    let reach = Reach { budget }
+    let reach = Reach { budget, target_mask: close_target_mask(target) }
     for id in link_members(roots, target) {
         reach.add(UnitCall.root(id))?
         if reach.overflow is .Some(_) { return reach }
@@ -987,30 +1416,6 @@ fn close_apply_rt_summaries(mut summaries: Map<CloseNode, UnitSummary>, target: 
             summary_add_concrete(mut summaries, .Member { def: as_lineage(target.runtime[ri].id) }, rt_extra[ri])
         }
     }
-}
-
-fn close_append_memo_edges(mut out: Map<blood.Hash, Vec<blood.Hash>>, from_id: blood_core.DefId, targets: Vec<blood_core.DefId>) {
-    if targets.len() == 0 { return }
-    let from = close_identity(from_id)
-    let i = out.ensure_default<blood.Hash, Vec<blood.Hash>>(from)
-    for id in close_sort_ids(targets) {
-        let h = close_identity(id)
-        let present = for prior in out.values[i] { if prior == h { break true } } else { false }
-        if !present { out.push_at(i, h) }
-    }
-}
-
-/// Extra `@c_symbol` memo edges for `linked_vm_flags*` -> `vm_case_flags`.
-/// `rt_extra` edges on `target.runtime[ri]` are omitted because all callers pass `.Test` roots
-/// and `vm_case_flags` skips every child in `target.runtime`.
-fn close_extra_memo_edges(anchors: Vec<blood_core.DefId>, anchor_extra: Vec<Vec<blood_core.DefId>>) -> Map<blood.Hash, Vec<blood.Hash>> {
-    let any = for xs in anchor_extra { if xs.len() != 0 { break true } } else { false }
-    let out = Map.new<blood.Hash, Vec<blood.Hash>>()
-    if !any { return out }
-    for i in 0..anchors.len() {
-        close_append_memo_edges(mut out, anchors[i], anchor_extra[i])
-    }
-    out
 }
 
 fn close_add_adj_edges(idx_by_memo: Map<blood.Hash, u64>, mut fwd: Vec<Vec<u64>>, mut rev: Vec<Vec<u64>>, target: CloseTarget, rt_extra: Vec<Vec<blood_core.DefId>>, root_groups: Vec<Vec<blood_core.DefId>>, root_extra: Vec<Vec<blood_core.DefId>>) {
@@ -1189,7 +1594,6 @@ priv struct RtSymbolClosure {
     priv held_pkgs: Set<str>
     priv sym_owners: Map<str, Vec<u64>>
     priv addrs: Vec<str>
-    priv has_addrs: bool
     priv nonroot_csym: Vec<u64>
     priv reaches_nonroot_csym: Vec<bool>
 }
@@ -1239,8 +1643,7 @@ priv fn build_rt_symbol_closure(
         addrs_raw.push(move sym)
     }
     let addrs = close_sort_strs_owned(move addrs_raw)
-    let has_addrs = addrs.len() != 0
-    let nonroot_csym: Vec<u64> = if has_addrs {
+    let nonroot_csym: Vec<u64> = if !addrs.is_empty() {
         [u for u in csym_seeds if mask[u] && !root_mask[u]]
     } else { [] }
     let reaches_nonroot_csym: Vec<bool> = []
@@ -1249,7 +1652,7 @@ priv fn build_rt_symbol_closure(
         for u in cohort_bfs_delta(rev, root_mask, nonroot_csym, nu) { m[u] = true }
         reaches_nonroot_csym = move m
     }
-    RtSymbolClosure { seeds, root_mask, mask, has_csym, held, held_pkgs, sym_owners, addrs, has_addrs, nonroot_csym, reaches_nonroot_csym }
+    RtSymbolClosure { seeds, root_mask, mask, has_csym, held, held_pkgs, sym_owners, addrs, nonroot_csym, reaches_nonroot_csym }
 }
 
 priv fn resolve_c_symbols_group<R: blood_core.Reads + FrontReads>(
@@ -1350,17 +1753,17 @@ priv fn resolve_c_symbols_group<R: blood_core.Reads + FrontReads>(
             }
         }
     }
-    if extra_addrs.len() == 0 && !rc.has_addrs { return (Map.new(), Map.new(), [], []) }
+    if extra_addrs.len() == 0 && rc.addrs.is_empty() { return (Map.new(), Map.new(), [], []) }
     let merged_addrs: Vec<str> = if extra_addrs.len() == 0 {
         []
-    } else if !rc.has_addrs {
+    } else if rc.addrs.is_empty() {
         close_sort_strs_owned(move extra_addrs)
     } else {
         extra_addrs.reserve(rc.addrs.len())
         for sym in rc.addrs { extra_addrs.push(sym.clone()) }
         close_sort_strs_owned(move extra_addrs)
     }
-    let need_shared = rc_nr != 0 && (rc.has_addrs || !s_owners.is_empty())
+    let need_shared = rc_nr != 0 && (!rc.addrs.is_empty() || !s_owners.is_empty())
     let resolved = try {
         if merged_addrs.len() == 0 {
             if has_split_rt {
@@ -1504,7 +1907,7 @@ fn resolve_c_symbols<R: blood_core.Reads + FrontReads>(
     let added: Vec<blood_core.DefId> = []
     let rt_reach_cache: Vec<Vec<bool>> = [Vec.new<bool>() for _ in 0..nr]
     if active_groups == 0 {
-        if full_rt.has_csym && nr != 0 && full_rt.has_addrs {
+        if full_rt.has_csym && nr != 0 && !full_rt.addrs.is_empty() {
             let resolved = close_c_symbol_resolve(mut ctx, full_rt.held, full_rt.held_pkgs, full_rt.addrs, false, full_rt.held)?
             for hit in resolved {
                 if full_rt.sym_owners.get_view(hit.name) is .Some(owners) {
@@ -1638,7 +2041,9 @@ const COHORT_DECODE_PAR_MAX: u64 = 24u64
 /// `raw[slice]` unpacked as `UnitRecord`s in order, `.None` where a row does not decode.
 fn cohort_decode_slice(raw: [Vec<u8>], slice: WorkSlice) -> Vec<Option<UnitRecord>> {
     let out: Vec<Option<UnitRecord>> = Vec.with_capacity(slice.hi - slice.lo)
-    for i in slice.lo..slice.hi { out.push((try blood_core.unpacked<UnitRecord>(raw[i].view_of())).ok()) }
+    for i in slice.lo..slice.hi {
+        out.push((try decode_answer<UnitRecord>(raw[i].view_of())).ok())
+    }
     out
 }
 
@@ -1915,7 +2320,7 @@ priv fn root_reaches_vm_host_op<R: blood_core.Reads>(mut ctx: R, root: blood.Has
 /// `std.sort` and `std.slice` that guard raw pointer ops behind `std.perf.steps() == 0` are never
 /// rejected here. Audited `AUDITED_VM_HOST_OP_SYMS` (`is_audited_vm_host_op_helper`) bypass the
 /// intra-procedural body check while their callees remain traversed.
-fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, target: CloseTarget, roots: Vec<blood.Hash>, want_vm_safe: Vec<bool>, extra: Map<blood.Hash, Vec<blood.Hash>>) -> Vec<VmCaseFlags> fails { blood_core.ReadFault } {
+fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, target: CloseTarget, roots: Vec<blood.Hash>, want_vm_safe: Vec<bool>) -> Vec<VmCaseFlags> fails { blood_core.ReadFault } {
     if want_vm_safe.len() != roots.len() { fail blood_core.ReadFault.Inconsistent }
     let has_fiber = for row in units { if fiber_hook(row.id) { break true } } else { false }
     let has_tape = for w in want_vm_safe { if w { break true } } else { false }
@@ -1929,6 +2334,7 @@ fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, sum
         let _ = runtime.insert(h)
         if is_host_runtime_root(rt.name) { let _ = host_runtime.insert(h) }
     }
+    let target_mask = close_target_mask(target)
     let nodes = Map.with_capacity<blood.Hash, FiberNode>(units.len())
     let host_op_keys = Map.new<blood.Hash, DevKey>()
     for row in units {
@@ -1941,13 +2347,8 @@ fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, sum
         }
         let ccall = summary.flags.bits & UNIT_FLAG_CCALL != 0
         let calls = instance_calls(mut ctx, row.key.instance())?
-        let extra_idx: Option<u64> = if extra.is_empty() { .None } else { extra.index_of_opt(row.memo) }
-        let extra_len: u64 = if extra_idx is .Some(ei) { extra.values[ei].len() } else { 0u64 }
-        let callees: Vec<blood.Hash> = Vec.with_capacity(calls.len() + extra_len)
-        for c in calls { callees.push(c.id) }
-        if extra_idx is .Some(ei) {
-            for h in extra.values[ei] { callees.push(h) }
-        }
+        let callees = Vec.with_capacity<blood.Hash>(calls.len())
+        for c in calls { if call_live_on(c.target_mask, target_mask) { callees.push(c.id) } }
         nodes.insert(row.memo, FiberNode { id: row.id, ccall, callees })
         if has_tape && !ccall && (summary.flags.bits & UNIT_FLAG_PROCESS) != 0u8 &&
             !runtime.contains(row.memo) && !(row.id is .Symbol { sym } && (is_vm_safe_boundary(sym) || is_audited_vm_host_op_helper(sym))) {
@@ -1970,9 +2371,9 @@ fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, sum
     out
 }
 
-fn linked_vm_flags<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, target: CloseTarget, has_tape: bool, extra: Map<blood.Hash, Vec<blood.Hash>>) -> VmCaseFlags fails { blood_core.ReadFault } {
+fn linked_vm_flags<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, target: CloseTarget, has_tape: bool) -> VmCaseFlags fails { blood_core.ReadFault } {
     if units.len() == 0 { return VmCaseFlags {} }
-    let flags = linked_vm_flags_many(mut ctx, units, summaries, target, [units[0].memo], [has_tape], extra)?
+    let flags = linked_vm_flags_many(mut ctx, units, summaries, target, [units[0].memo], [has_tape])?
     if flags.len() > 0 { flags[0] } else { VmCaseFlags {} }
 }
 
@@ -1986,6 +2387,20 @@ fn close_test_process(graph: Vec<ClosedNodeEntry>, proc_ids: Set<blood.link.Unit
         if is_rt_process_boundary(s.id) { .Boundary }
         else if proc_ids.contains(s.id) { .Source }
         else { .Follow }
+    })
+}
+
+/// Per-test `engine_bound` bit over `graph`: true when a test reaches any
+/// `UNIT_FLAG_ENGINE_BOUND` unit (such as `std.Vec.cap`), matching `close_build_test_cones`
+/// reachability so `Auto` picks one stable engine and never cuts over across engines.
+priv fn close_test_engine_bound(graph: Vec<ClosedNodeEntry>, lins: Vec<blood.ingest.Lineage>) -> Vec<bool> {
+    if graph.len() == 0 || lins.len() == 0 { return Vec.filled(lins.len(), false) }
+    let any = for e in graph {
+        if (e.summary.flags.bits & UNIT_FLAG_ENGINE_BOUND) != 0u8 { break true }
+    } else { false }
+    if !any { return Vec.filled(lins.len(), false) }
+    close_test_reaches(graph, lins, |s: UnitSummary| -> TestReach {
+        if (s.flags.bits & UNIT_FLAG_ENGINE_BOUND) != 0u8 { .Source } else { .Follow }
     })
 }
 
@@ -2131,20 +2546,26 @@ fn cohort_step_cone_masked(
         if steps.get_view(uid_of[u]) is .Some(e) { todo.push(e.id) }
     }
     if todo.len() == 0 { return (Set.new<blood.link.UnitId>(), false) }
-    let seen = Set.with_capacity<blood.link.UnitId>(todo.len() * 2)
+    let visited = Set.with_capacity<blood.link.UnitId>(todo.len() * 2)
+    let counted = Set.with_capacity<blood.link.UnitId>(todo.len() * 2)
     let indirect_expanded = false
     loop {
         let cur = todo.pop() ?? break
-        if steps.get_view(cur) is .Some(e) && e.step_budget is blood.link.UnitStepBudget.Excluded { continue }
-        if !seen.insert(cur) { continue }
-        let Option.Some(v) = idx_by_uid.get_cloned(cur) else { continue }
+        if steps.get_view(cur) is .Some(e) && e.step_budget is .Excluded { continue }
+        if !visited.insert(cur) { continue }
+        let .Some(v) = idx_by_uid.get_cloned(cur) else {
+            let _ = counted.insert(cur)
+            continue
+        }
         if !(rt_mask[v] || (extra_gen != 0u32 && visit_gen[v] == extra_gen)) {
             if record_boundary { let _ = boundary.insert(v) }
+            let _ = counted.insert(cur)
             continue
         }
         if steps.get_view(cur) is .Some(e) {
+            if !(e.step_budget is .UncountedBody) { let _ = counted.insert(cur) }
             for c in e.callees { todo.push(c) }
-            if !indirect_expanded && e.indirect_calls is blood.link.IndirectCallUse.CallsClosures {
+            if !indirect_expanded && e.indirect_calls is .CallsClosures {
                 indirect_expanded = true
                 for u in rt_make_fns {
                     if steps.get_view(uid_of[u]) is .Some(mf) {
@@ -2157,24 +2578,34 @@ fn cohort_step_cone_masked(
                     }
                 }
             }
+        } else {
+            let _ = counted.insert(cur)
         }
         continue
     }
-    (seen, indirect_expanded)
+    (counted, indirect_expanded)
 }
 
 /// Lazily resolves the five `RT_PROP_HELPERS` from trusted `std` when a test link contains at
 /// least one taped test, returning only those not already bound in `target.runtime` (sorted by
 /// name). Returns empty when `std` is untrusted or when any helper is absent from the store so
 /// minimal `std` fixtures stay unaffected (native emission fails closed if they emit a taped test).
-priv fn resolve_prop_runtime<R: blood_core.Reads + FrontReads>(mut ctx: R, target: CloseTarget) -> Vec<RuntimeRoot> fails { blood_core.ReadFault } {
+priv fn resolve_prop_runtime<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, target: CloseTarget,
+) -> Vec<RuntimeRoot> fails { blood_core.ReadFault } {
+    resolve_std_rt_helpers(mut ctx, target.runtime.view_of(), blood.link.RT_PROP_HELPERS)?
+}
+
+priv fn resolve_std_rt_helpers<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, existing: [RuntimeRoot], names: [str],
+) -> Vec<RuntimeRoot> fails { blood_core.ReadFault } {
     if !(FrontReads.pkg_meta(mut ctx, "std")? is .Some(meta) && meta.trust is .Std) { return [] }
-    let have = Set.with_capacity<str>(target.runtime.len())
-    for rt in target.runtime { let _ = have.insert(rt.name.clone()) }
+    let have = Set.with_capacity<str>(existing.len())
+    for rt in existing { let _ = have.insert(rt.name.clone()) }
     let pending: Vec<(str, blood_core.DefName, blood_core.DefId)> = []
     let missing = false
     let waiting: Option<blood_core.ReadFault> = .None
-    for full in blood.link.RT_PROP_HELPERS {
+    for full in names {
         if have.contains(full) { continue }
         let label = std.text.strip_prefix(full, "std.rt.") ?? fail blood_core.ReadFault.Inconsistent
         let name = blood.store_v2.named("std", "std.rt", label)
@@ -2268,11 +2699,12 @@ struct CohortGroupEval {
     rows: Vec<TestManifestRow>
 }
 
-priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core.DefId>, g_lins: Vec<blood.ingest.Lineage>, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, proc_ids: Set<blood.link.UnitId>, plans: Map<blood_core.DefId, TestCasePlan>, target: CloseTarget, gid: u32, extra_edges: Map<blood.Hash, Vec<blood.Hash>>, g_split_rt: Vec<Vec<(u64, blood_core.DefId)>>, prop_runtime: Vec<RuntimeRoot> = [], test_uses_prop: Vec<bool> = []) -> CohortGroupEval fails { blood_core.ReadFault } {
+priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core.DefId>, g_lins: Vec<blood.ingest.Lineage>, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, proc_ids: Set<blood.link.UnitId>, plans: Map<blood_core.DefId, TestCasePlan>, target: CloseTarget, gid: u32, g_split_rt: Vec<Vec<(u64, blood_core.DefId)>>, prop_runtime: Vec<RuntimeRoot> = [], test_uses_prop: Vec<bool> = []) -> CohortGroupEval fails { blood_core.ReadFault } {
     let roots = RootSpec.Tests { tests: g_lins.clone() }
     let (cone_graph, raw_cones) = close_cold_walk(roots, target.triple, summaries, Map.new())
     if cone_graph.len() == 0 || raw_cones.len() != g_ids.len() || g_split_rt.len() != g_ids.len() { fail blood_core.ReadFault.Inconsistent }
     let procs = close_test_process(cone_graph, proc_ids, g_lins)
+    let engine_bounds = close_test_engine_bound(cone_graph, g_lins)
     let has_prop = prop_runtime.len() != 0
     if has_prop && test_uses_prop.len() != g_ids.len() { fail blood_core.ReadFault.Inconsistent }
     let rt_nodes: Vec<CloseNode> = [.Member { def: as_lineage(rt.id) } for rt in target.runtime]
@@ -2337,6 +2769,9 @@ priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core
             let k_procs = close_test_process(k_graph, proc_ids, [lin])
             if k_procs.len() != 1 { fail blood_core.ReadFault.Inconsistent }
             procs[k] = k_procs[0]
+            let k_eb = close_test_engine_bound(k_graph, [lin])
+            if k_eb.len() != 1 { fail blood_core.ReadFault.Inconsistent }
+            engine_bounds[k] = k_eb[0]
         }
     }
     let graph = if !has_split { move cone_graph } else {
@@ -2383,7 +2818,7 @@ priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core
         let p = plans.get_view(id) ?? fail blood_core.ReadFault.Inconsistent
         want_vm_safe.push(p.has_tape)
     }
-    let vm_flags = linked_vm_flags_many(mut ctx, units, summaries, target, memos, want_vm_safe, extra_edges)?
+    let vm_flags = linked_vm_flags_many(mut ctx, units, summaries, target, memos, want_vm_safe)?
     let cones: Vec<TestConeSpec> = Vec.with_capacity(g_ids.len())
     let cases: Vec<TestCasePlanRow> = Vec.with_capacity(g_ids.len())
     let rows: Vec<TestManifestRow> = Vec.with_capacity(g_ids.len())
@@ -2395,6 +2830,7 @@ priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core
         let plan = plans.get_cloned(id) ?? fail blood_core.ReadFault.Inconsistent
         plan.uses_fibers = vm_flags[k].uses_fibers
         plan.vm_safe = plan.has_tape && vm_flags[k].vm_safe
+        plan.engine_bound = engine_bounds[k]
         let k_rt_digest = if g_split_rt[k].len() == 0 {
             if use_prop { prop_rt_digest } else { rt_digest }
         } else {
@@ -2887,9 +3323,9 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
     let lins: Vec<blood.ingest.Lineage> = [as_lineage(id) for id in roster]
     let roster_set = Set.with_capacity<blood_core.DefId>(n)
     for id in roster { let _ = roster_set.insert(id) }
-    FrontReads.follow_calls(mut ctx, budget)
+    FrontReads.follow_calls(mut ctx, budget, close_target_mask(target))
     let reach = link_reach(mut ctx, RootSpec.Tests { tests: lins.clone() }, target, budget)?
-    if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
+    if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
     let base_rt_len = target.runtime.len()
     let eff_target = target.clone()
     let prop_runtime: Vec<RuntimeRoot> = []
@@ -2912,7 +3348,7 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
             let (tapes, any_tape) = cohort_collect_taped_tests(cached, n)?
             if any_tape && attach_prop_runtime(mut ctx, mut reach, mut eff_target, mut rt_extra, mut prop_runtime)? {
                 rt_scope = .Some(RuntimeRootScope { base_len: base_rt_len, group_uses_extra: move tapes })
-                if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
+                if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
                 continue
             }
         }
@@ -2931,7 +3367,7 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
         // stage_link_group always serves RootSpec.Tests cohorts.
         else if added.len() != 0 {
             reach_extend(mut ctx, mut reach, added, true)?
-            if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
+            if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
         }
     }
     if !reach.any_limit {
@@ -2964,10 +3400,9 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
             }
         }
         cohort_sort_units(mut units)
-        let extra_edges = close_extra_memo_edges(roster, test_extra)
         let (native_roots, native_set) = close_native_unit_ids(native_cb_ids, native_cb_all, summaries, units.view_of(), .WithClosure)?
         let use_props: Vec<bool> = match rt_scope { .Some(sc) => sc.group_uses_extra.clone(), .None => [] }
-        let eval = cohort_eval_group(mut ctx, roster, lins, units, summaries, proc_ids, plans, target, 0, extra_edges, split_rt_extra, prop_runtime.clone(), use_props)?
+        let eval = cohort_eval_group(mut ctx, roster, lins, units, summaries, proc_ids, plans, target, 0, split_rt_extra, prop_runtime.clone(), use_props)?
         let runtime: Vec<blood.link.UnitId> = [row.id for row in units if eval.rt_ids.contains(row.id)]
         let native_units: Vec<blood.link.UnitId> = if native_set.is_empty() { [] } else { [row.id for row in units if native_set.contains(row.id)] }
         let prop_runtime_units: Vec<blood.link.UnitId> = [row.id for row in units if eval.prop_rt_ids.contains(row.id) && !eval.rt_ids.contains(row.id)]
@@ -2990,7 +3425,7 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
         let (tapes, any_tape) = cohort_collect_taped_tests(cached, n)?
         if any_tape && attach_prop_runtime(mut ctx, mut reach, mut eff_target, mut rt_extra, mut prop_runtime)? {
             rt_scope = .Some(RuntimeRootScope { base_len: base_rt_len, group_uses_extra: move tapes })
-            if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
+            if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
         }
     }
     let test_has_tape: Vec<bool> = match rt_scope { .Some(sc) => sc.group_uses_extra.clone(), .None => Vec.filled<bool>(n, false) }
@@ -3011,6 +3446,7 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
                 limit_seeds.push(u)
             }
             for child in instance_calls(mut ctx, call.key.instance())? {
+                if !call_live_on(child.target_mask, reach.target_mask) { continue }
                 if idx_by_memo.get_cloned(child.id) is .Some(j) {
                     fwd[u].push(j)
                     rev[j].push(u)
@@ -3138,7 +3574,7 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
         }
         if added.len() != 0 {
             reach_extend(mut ctx, mut reach, added, true)?
-            if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
+            if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
         }
     }
     let ng = group_counted.len()
@@ -3196,13 +3632,12 @@ priv fn stage_link_group<R: blood_core.Reads + FrontReads>(mut ctx: R, product: 
             }
         }
         cohort_sort_units(mut g_units)
-        let extra_edges = close_extra_memo_edges(g_ids, g_extra)
         let g_split_rt: Vec<Vec<(u64, blood_core.DefId)>> = Vec.with_capacity(g_ids.len())
         for ti in group_tests[g] {
             g_split_rt.push(std.mem.replace<Vec<(u64, blood_core.DefId)>>(mut split_rt_extra[ti], []))
         }
         let g_use_props: Vec<bool> = if g_has_tape { [test_has_tape[ti] for ti in group_tests[g]] } else { [] }
-        let eval = cohort_eval_group(mut ctx, g_ids, g_lins, g_units, g_summaries, g_proc, g_plans, target, g.to_u32(), extra_edges, g_split_rt, if g_has_tape { prop_runtime.clone() } else { [] }, g_use_props)?
+        let eval = cohort_eval_group(mut ctx, g_ids, g_lins, g_units, g_summaries, g_proc, g_plans, target, g.to_u32(), g_split_rt, if g_has_tape { prop_runtime.clone() } else { [] }, g_use_props)?
         let k = group_tests[g].len()
         while k > 0 {
             k -= 1
@@ -3296,9 +3731,9 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
             return close_refused(display_name(close_name(mut ctx, id)?), reason)
         }
     }
-    FrontReads.follow_calls(mut ctx, budget)
+    FrontReads.follow_calls(mut ctx, budget, close_target_mask(target))
     let reach = link_reach(mut ctx, roots, target, budget)?
-    if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
+    if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
     let members = link_members(roots, target)
     let primary_member: Option<blood_core.DefId> = if members.len() != 0 { .Some(members[0]) } else { .None }
     let root_groups: Vec<Vec<blood_core.DefId>> = [move members]
@@ -3313,8 +3748,11 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     let native_cb_all: Vec<blood_core.DefId> = []
     let cb_scope: NativeCallbackScope = if roots is .Tests { .. } { .SingletonTest } else { .Program }
     let counted = Set.new<blood.link.UnitId>()
+    let step_visited = Set.new<blood.link.UnitId>()
     loop {
-        counted = blood.link.step_cone_ids(reach.steps)
+        let (ct, sv) = blood.link.step_cone_with_reach(reach.steps)
+        counted = move ct
+        step_visited = move sv
         let nu = reach.units.len()
         let reqs: Vec<(u64, bool)> = [(u, counted.contains(blood.link.unit_id_content(reach.units[u].id))) for u in 0..nu]
         cohort_ensure_dev_rows(mut ctx, reach, mut cached, reqs)?
@@ -3324,7 +3762,7 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
             let rec = cached.get_view(test_key) ?? fail blood_core.ReadFault.Inconsistent
             let has_tape = rec.plan is .Some(p) && p.has_tape
             if has_tape && attach_prop_runtime(mut ctx, mut reach, mut eff_target, mut rt_extra, mut prop_runtime)? {
-                if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
+                if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
                 continue
             }
         }
@@ -3369,18 +3807,21 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         }
         if added.len() != 0 {
             reach_extend(mut ctx, mut reach, added, track_added_steps)?
-            if reach.overflow is .Some(call) { return close_budget_refused(mut ctx, call, reach.budget)? }
+            if reach.overflow is .Some(limit) { return close_limit_refused(mut ctx, limit)? }
         }
     }
     let user_extra = group_extra.pop() ?? []
+    let step_impure = blood.link.step_impure_ids(reach.steps, counted, step_visited)
     let units: Vec<DevRow> = Vec.with_capacity(reach.units.len())
     let summaries = Map.with_capacity<CloseNode, UnitSummary>(reach.units.len())
     let cases: Vec<TestCasePlanRow> = Vec.with_capacity(if roots is .Tests { 1 } else { 0 })
     for i in 0..reach.units.len() {
         let call = reach.units[i]
-        let is_ct = counted.contains(blood.link.unit_id_content(call.id))
+        let uid = blood.link.unit_id_content(call.id)
+        let is_ct = counted.contains(uid)
         let record = cached.remove((i, is_ct)) ?? fail blood_core.ReadFault.Inconsistent
         let UnitRecord { row, summary, data, plan, .. } = move record
+        row.step_impure = is_ct || step_impure.contains(uid)
         if roots is .Tests && call.key == (DevKey { id: root }) {
             let .Some(p) = move plan else { fail blood_core.ReadFault.Inconsistent }
             cases.push(TestCasePlanRow { test_def: as_lineage(root), plan: move p })
@@ -3407,11 +3848,12 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     if graph.len() == 0 { fail blood_core.ReadFault.Inconsistent }
     if roots is .Tests {
         if cases.len() != 1 || cones.len() != 1 { fail blood_core.ReadFault.Inconsistent }
-        let anchors: Vec<blood_core.DefId> = if primary_member is .Some(m) { [m] } else { [] }
-        let extra_edges = close_extra_memo_edges(anchors, [user_extra])
-        let vm_flags = linked_vm_flags(mut ctx, units, summaries, target, cases[0].plan.has_tape, extra_edges)?
+        let vm_flags = linked_vm_flags(mut ctx, units, summaries, target, cases[0].plan.has_tape)?
         cases[0].plan.uses_fibers = vm_flags.uses_fibers
         cases[0].plan.vm_safe = cases[0].plan.has_tape && vm_flags.vm_safe
+        let eb = close_test_engine_bound(graph, [cases[0].test_def])
+        if eb.len() != 1 { fail blood_core.ReadFault.Inconsistent }
+        cases[0].plan.engine_bound = eb[0]
         // Include private helpers and constants, even for an implicit runtime call.
         let runtime: Vec<CloseNode> = [.Member { def: as_lineage(rt.id) } for rt in eff_target.runtime]
         let runtime_reach = close_reach(runtime, summaries)
@@ -3509,12 +3951,13 @@ pub fn conduct_close_full<R: blood_core.Reads + FrontReads>(mut ctx: R, ready: L
 /// reads.
 pub fn conduct_close_full_predecoded<R: blood_core.Reads + FrontReads>(mut ctx: R, ready: LinkInputs, mut pre: ClosePredecoded) -> ClosedBundle from {} fails { blood_core.ReadFault } {
     let empty: Map<blood.Hash, VerifiedUnitDigest> = Map.new()
-    conduct_close_full_predecoded_with_digests(mut ctx, ready, mut pre, empty)?
+    let (program, _, _) = conduct_close_full_predecoded_with_digests(mut ctx, ready, mut pre, empty, .Skip)?
+    program
 }
 
-/// `conduct_close_full_predecoded`, passing verified `known_digests` into
-/// `finish_closed_program_with_digests`.
-priv fn conduct_close_full_predecoded_with_digests<R: blood_core.Reads + FrontReads>(mut ctx: R, ready: LinkInputs, mut pre: ClosePredecoded, known_digests: Map<blood.Hash, VerifiedUnitDigest>) -> ClosedBundle from {} fails { blood_core.ReadFault } {
+/// `conduct_close_full_predecoded`, passing verified `known_digests` and `digest_mode` into
+/// `finish_closed_program_with_nominal_digests`, and returning emitted 1-hop target-dead stubs.
+priv fn conduct_close_full_predecoded_with_digests<R: blood_core.Reads + FrontReads>(mut ctx: R, ready: LinkInputs, mut pre: ClosePredecoded, known_digests: Map<blood.Hash, VerifiedUnitDigest>, digest_mode: NominalDigestMode) -> (ClosedBundle, Vec<blood_core.ContentDigest>, Vec<UnitCall>) fails { blood_core.ReadFault } {
     let roots = ready.request.roots
     let target = close_target(mut ctx)?
     let library = target.library()
@@ -3522,17 +3965,22 @@ priv fn conduct_close_full_predecoded_with_digests<R: blood_core.Reads + FrontRe
         if !(roots is .Tests) { fail blood_core.ReadFault.Inconsistent }
         close_append_prop_runtime(mut target, ready.prop_runtime.view_of())?
     }
-    if ready.request.state != target.state || ready.request.exports != [as_lineage(id) for id in target.exports] {
+    if !close_request_matches_state_and_exports(ready.request, target) {
         fail blood_core.ReadFault.Inconsistent
     }
-    let names: RowNames = if library { .Header } else if roots is .Tests { .Dispatch } else { .None }
+    let names: RowNames = if library { .Header } else if roots is .Tests { .Dispatch } else { .EntryErrors }
     let extra_ids = close_sort_ids([row.key.id for row in ready.units if row.key.specialization is .None])
-    let cone = try { close_walk_with_predecoded(mut ctx, link_members(roots, target), extra_ids, target, .None, target.state, names, mut pre)? } catch {
+    let cone = try {
+        close_walk_with_predecoded_budget(
+            mut ctx, link_members(roots, target), extra_ids, target,
+            .None, target.state, names, mut pre, INST_BUDGET, .Skip, close_target_mask(target),
+        )?
+    } catch {
         blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
         blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
         blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
-        // `stage_link` already validated this cone under the same `INST_BUDGET` (non-baking walks add no const roots).
-        InstBudgetExceeded { .. } => fail blood_core.ReadFault.Inconsistent
+        // `stage_link` already validated this cone under the same `InstLimit` rules.
+        InstLimit.Budget | InstLimit.ProviderCycle => fail blood_core.ReadFault.Inconsistent
     }
     let entry_res: Result<CloseEntrySeed, blood_core.ReadFault> = try {
         if library {
@@ -3553,12 +4001,12 @@ priv fn conduct_close_full_predecoded_with_digests<R: blood_core.Reads + FrontRe
     }
     // `close_step` names every unit it pushes and no symbol is counted twice, so the finish
     // never reads a base table: an empty one skips a name copy per unit.
-    let program = finish_closed_program_with_digests(target.triple, entry, move cone.units, move cone.sigs, PureSymbolTable.empty(), move cone.constants, cone.bindings, known_digests) ?? fail blood_core.ReadFault.Inconsistent
+    let (program, nominal_key_digests) = finish_closed_program_with_nominal_digests(target.triple, entry, move cone.units, move cone.sigs, PureSymbolTable.empty(), move cone.constants, cone.bindings, known_digests, digest_mode) ?? fail blood_core.ReadFault.Inconsistent
     program.graph_nodes = ready.graph.clone()
     program.native_roots = ready.native_roots.clone()
     if roots is .Tests {
         program.test_cones = ready.cones.clone()
         program.test_case_plans = ready.cases.clone()
     }
-    program
+    (program, move nominal_key_digests, move cone.stubs)
 }

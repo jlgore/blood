@@ -5,7 +5,7 @@
 namespace blood.dev_x64;
 
 pub const WORKER_FLAG: str = "--internal-x64-worker"
-priv const LISTENER: i32 = 3
+priv const LISTENER: i32 = blood.dev.WORKER_LISTENER_FD
 priv const FIRST_CLIENT_MS: i32 = blood.dev.WORKER_FIRST_CLIENT_MS
 priv const MAX_POOL_WORKERS: u64 = 8
 priv const EVICT_TERM_MS: u64 = 200
@@ -249,12 +249,17 @@ priv fn remove_stale_socket_sidecars(path: str) needs { std.os.Libc } fails { bl
 /// `own_ino`, leaving sidecar cleanup to the lock holder or the next `pool.lock` sweep.
 priv fn retire_own_endpoint(path: str, own_ino: u64) needs { std.os.Libc, std.sys.Fs } {
     if !std.os.linux() { return }
-    match (try open_private_lock("$path.lock", "worker lock")) {
-        .Ok(lfd) => {
-            defer { std.sys.Fs.close(move lfd) ?? () }
-            if (try std.sys.Fs.lock(lfd, .ExclusiveNonBlocking)).is_ok() {
-                remove_worker_sidecars(path, own_ino)
-                return
+    match (try open_private_stage_parent("$path.lock", "worker lock")) {
+        .Ok((stage, leaf)) => {
+            defer blood.host.StageDir.close(move stage)
+            let opts = blood.host.Lock.Options { ownership: .Private, mode: PRIVATE_FILE_MODE }
+            match (try stage.try_lock(leaf, opts)) {
+                .Ok(.Some(lock)) => {
+                    defer blood.host.Lock.release(move lock)
+                    remove_worker_sidecars(path, own_ino)
+                    return
+                }
+                .Ok(.None) | .Err(_) => ()
             }
         }
         .Err(_) => ()
@@ -399,12 +404,14 @@ fn try_evict_idle(entry: PoolEntry, uid: u32, sid: i32) -> bool needs { std.os.L
 
 priv fn try_evict_with_signaler(entry: PoolEntry, uid: u32, sid: i32, term_ms: u64, kill_ms: u64) -> EvictOutcome needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys, EvictSignals } {
     if !std.os.linux() { return .Failed }
-    let (dir_fd, leaf) = open_private_parent(entry.sock, "worker busy") ?? return .Failed
-    defer std.os.DirFd.close_quiet(move dir_fd)
+    let (stage, leaf) = open_private_stage_parent(entry.sock, "worker busy") ?? return .Failed
+    defer blood.host.StageDir.close(move stage)
     let busy_name = "$leaf.busy"
-    let busy = match (try open_private_rw_at(dir_fd, busy_name, .Existing, "worker busy")) {
-        .Ok(.Some(fd)) => move fd
-        .Ok(.None) => {
+    let exist = blood.host.Lock.Options { create: .Existing, ownership: .Private }
+    let busy = match (try stage.try_lock(busy_name, exist)) {
+        .Ok(.Some(lock)) => move lock
+        .Ok(.None) => return .Busy
+        .Err(blood.host.FsError { kind: .NotFound | .IdentityChanged, .. }) => {
             // A missing `.busy` is a dead/stale endpoint or a live pre-`.busy` fixture. Sweep dead
             // endpoints without creating an empty `.busy`; only create it for a live fixture.
             match check_worker_live(entry.sock, entry.meta, uid, sid) {
@@ -412,18 +419,16 @@ priv fn try_evict_with_signaler(entry: PoolEntry, uid: u32, sid: i32, term_ms: u
                 .Gone => { retire_stale_endpoint(entry.sock, entry.meta.socket_ino); return .Evicted }
                 .Unknown => return .Failed
             }
-            open_private_lock_at(dir_fd, busy_name, "worker busy") ?? return .Failed
+            let mk = blood.host.Lock.Options { ownership: .Private, mode: PRIVATE_FILE_MODE }
+            match (try stage.try_lock(busy_name, mk)) {
+                .Ok(.Some(lock)) => move lock
+                .Ok(.None) => return .Busy
+                .Err(_) => return .Failed
+            }
         }
         .Err(_) => return .Failed
     }
-    defer { std.sys.Fs.close(move busy) ?? () }
-    match (try std.sys.Fs.lock(busy, .ExclusiveNonBlocking)) {
-        .Ok(_) => ()
-        .Err(err) => {
-            if err.kind is std.sys.IoKind.WouldBlock { return .Busy }
-            return .Failed
-        }
-    }
+    defer blood.host.Lock.release(move busy)
     // Guard against pid <= 1 (kill(0, sig) targets the caller's process group, pid 1 is init; pidfd_open(0, 0) yields EINVAL) so EINVAL/ENOENT below unambiguously means a non-leader TID.
     if entry.meta.pid <= 1u32 || entry.meta.pid > 2147483647u32 {
         retire_stale_endpoint(entry.sock, entry.meta.socket_ino)
@@ -840,89 +845,7 @@ fn spawn_worker(listener: i32, exe: str, image: Image, path: str, idle_ms: i32) 
     // after installing its environment. Forward only `BLOOD_WORKER_IDLE_MS` (test children
     // call `clearenv()` before installing `cmd.env`).
     let env: Vec<str> = ["BLOOD_BACKTRACE=0", "BLOOD_WORKER_IDLE_MS=$idle_ms", "BLOOD_WORKER_INO=${std.sys.stat_ino(bound_st)}"]
-    let pid = blood.dev.spawn_isolated_worker(exe, argv, env, [(listener, LISTENER)], 4i32)?
-    // `worker_main` forks the resident supervisor into its own process group and exits
-    // immediately. Reap that intermediate child here so long-lived callers never accumulate
-    // zombies when resident workers later retire on idle expiry or LRU eviction.
-    let status = reap_child(pid)?
-    if std.sys.wait_exit(status) != .Code(0) { fail decline("worker detach failed") }
-}
-
-/// Wait up to 5 s for one child process to exit, retrying `EINTR`, and return its raw wait status.
-fn reap_child(pid: i32) -> i32 needs { std.sys.ProcSys } fails { blood.dev.Fallback } {
-    if std.os.target_os() > 1u8 { fail decline("POSIX worker") }
-    if pid <= 0 { fail decline("invalid worker pid") }
-    blood.dev.reap_pid_bounded(pid, 5_000u64) ?? fail decline("wait worker")
-}
-
-/// Accept one client connection. Returns `-1i32` on transient accept failures
-/// (`ECONNABORTED`, `EAGAIN`, `EINTR`, `ECONNRESET` via `blood.dev.accept_error_is_transient`);
-/// callers must check `fd < 0` before reading.
-fn accept_client(listener: i32) -> i32 needs { std.os.Libc } fails { blood.dev.Fallback } {
-    if !std.os.linux() { fail decline("Linux worker") }
-    let socket: std.os.Fd = std.os.from_raw(listener)
-    defer { let _ = std.os.into_raw(move socket) }
-    let accepted: std.os.Fd = match (try std.os.unix_accept(socket)) {
-        .Ok(fd) => fd
-        .Err(err) => {
-            // Guarded to Linux above, so the Darwin `EINVAL` streak never increments here.
-            let einval_streak: u64 = 0u64
-            if blood.dev.accept_error_is_transient(err.code, mut einval_streak) {
-                return -1
-            }
-            fail decline("accept worker connection")
-        }
-    }
-    std.os.into_raw(move accepted)
-}
-
-priv enum DialAttempt {
-    Connected(i32),
-    Absent,
-    Busy,
-    Failed(str),
-}
-
-priv fn dial_attempt(path: str) -> DialAttempt needs { std.os.Libc, LocalSys } {
-    if !std.os.linux() { return .Failed("Linux worker") }
-    match (try std.os.unix_connect_nonblocking(path)) {
-        .Ok(socket) => {
-            let fd: i32 = std.os.into_raw(move socket)
-            if (try std.os.fcntl_nonblocking(fd, false)).is_err() {
-                std.sys.close_raw(fd)
-                return .Failed("worker socket blocking")
-            }
-            if worker_peer(fd) is .None { std.sys.close_raw(fd); return .Failed("worker identity") }
-            .Connected(fd)
-        }
-        .Err(err) => {
-            if err.code == std.os.ENOENT || err.code == std.os.ECONNREFUSED { .Absent }
-            else if err.code == std.os.EAGAIN || err.code == std.os.EINPROGRESS { .Busy }
-            else { .Failed("connect worker: errno ${err.code}") }
-        }
-    }
-}
-
-priv fn dial_with_backoff(path: str) -> DialAttempt needs { std.os.Libc, LocalSys } {
-    if !std.os.linux() { return .Failed("Linux worker") }
-    let delays: [i32; 8] = [2, 4, 8, 16, 25, 25, 25, 25]
-    let attempt = dial_attempt(path)
-    if !(attempt is .Busy) { return attempt }
-    for d in delays {
-        let _ = blood.dev.readable(-1, d)
-        let next = dial_attempt(path)
-        if !(next is .Busy) { return next }
-    }
-    .Busy
-}
-
-fn dial(path: str) -> i32 needs { std.os.Libc, LocalSys } fails { blood.dev.Fallback } {
-    match dial_attempt(path) {
-        .Connected(fd) => fd
-        .Absent => fail decline("connect worker")
-        .Busy => fail decline("worker socket busy")
-        .Failed(why) => fail decline(why)
-    }
+    blood.dev.spawn_detached_worker(exe, argv, env, listener)?
 }
 
 @derive(Copy)
@@ -935,33 +858,23 @@ priv fn connect_in(dir: str, image: Image, mode: DialMode, cap: u64, idle_ms: i3
     let path = endpoint_in(dir, exe, image.root, image.provider)?
     // Reject a bad path before unlinking a stale endpoint.
     if path.len == 0u64 || path.len > std.os.UNIX_PATH_MAX || path.contains("\0") { fail decline("worker socket path") }
-    if mode is .Fast && dial_attempt(path) is .Connected(fd) { return fd }
+    if mode is .Fast && blood.dev.dial_worker_attempt(path) is .Connected(fd) { return fd }
     // Serialize only the initial bind and pool eviction, never execution or user I/O.
     // Lock order is strictly `<path>.lock` -> `<dir>/pool.lock`.
     // Only unlink and respawn on ENOENT/ECONNREFUSED; a backlog-full EAGAIN belongs to a live worker.
-    let (dir_fd, leaf) = open_private_parent(path, "worker lock")?
-    defer std.os.DirFd.close_quiet(move dir_fd)
-    let lock = open_private_lock_at(dir_fd, "$leaf.lock", "worker lock")?
-    defer { std.sys.Fs.close(move lock) ?? () }
-    match blood.dev.lock_exclusive_bounded(lock, PATH_LOCK_WAIT_MS) {
-        .Acquired => ()
-        .TimedOut => fail decline("worker lock timeout")
-        .Failed(_) => fail decline("worker lock")
-    }
-    match dial_with_backoff(path) {
+    let (stage, leaf) = open_private_stage_parent(path, "worker lock")?
+    defer blood.host.StageDir.close(move stage)
+    let lock = lock_private_within(stage, "$leaf.lock", PATH_LOCK_WAIT_MS, "worker lock")?
+    defer blood.host.Lock.release(move lock)
+    match blood.dev.dial_worker_with_backoff(path) {
         .Connected(fd) => return fd
         .Absent => ()
         .Busy => fail decline("worker socket busy")
         .Failed(why) => fail decline(why)
     }
-    let pool_lock = open_private_lock_at(dir_fd, "pool.lock", "worker pool lock")?
-    defer { std.sys.Fs.close(move pool_lock) ?? () }
-    match blood.dev.lock_exclusive_bounded(pool_lock, POOL_LOCK_WAIT_MS) {
-        .Acquired => ()
-        .TimedOut => fail decline("worker pool lock timeout")
-        .Failed(_) => fail decline("worker pool lock")
-    }
-    match dial_with_backoff(path) {
+    let pool_lock = lock_private_within(stage, "pool.lock", POOL_LOCK_WAIT_MS, "worker pool lock")?
+    defer blood.host.Lock.release(move pool_lock)
+    match blood.dev.dial_worker_with_backoff(path) {
         .Connected(fd) => return fd
         .Absent => ()
         .Busy => fail decline("worker socket busy")
@@ -982,7 +895,7 @@ priv fn connect_in(dir: str, image: Image, mode: DialMode, cap: u64, idle_ms: i3
     try { provide { std.sys.ProcSys } { spawn_worker(listener, exe, image, path, idle_ms)? } } catch {
         e => { remove_stale_socket_sidecars(path) ?? (); fail e }
     }
-    dial(path)?
+    blood.dev.dial_worker(path)?
 }
 
 priv fn connect(image: Image, mode: DialMode, idle_ms: i32) -> i32 needs { std.os.Libc, LocalSys, std.sys.Fs } fails { blood.dev.Fallback } {

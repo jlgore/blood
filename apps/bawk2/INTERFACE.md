@@ -28,7 +28,7 @@ Binding-power table (lowest to highest): assign `(2,1)` right, ternary `(4,3)` r
   - Before calling `concat_ids(..., consume_lhs: true)`, the caller **must** extract `let lhs = move_slot(mut dst)` so `dst` holds `Val.uninit()`. Write the returned `StrId` into `dst` without calling `replace_slot`'s release on `dst`.
   - On `RuntimeError`, `concat_ids` releases `lhs_id` iff `consume_lhs && lhs_bytes_opt is .None && lhs_id.is_dyn()`.
   - Fast in-place append runs iff `owns_lhs_dyn && refs[lhs_id] == 1 && !same_dyn`, using `std.mem.replace` to borrow `rhs_buf` without aliasing `bufs[lhs_id]`.
-- **Immortal saturation:** `refs[id] == u32.MAX` pins the slot (`immortal_count += 1` once). `assert_str_pool_balanced` permits `reachable[id] >= 0` for saturated slots when `allow_immortal` is `true`, and requires exact `refs[id] == reachable[id]` otherwise.
+- **Immortal saturation:** `refs[id] == u32.MAX` pins the slot (`immortal_count += 1` once). `assert_str_pool_balanced` (test helper in `spine_tests.blood`) permits `reachable[id] >= 0` for saturated slots when `allow_immortal` is `true`, and requires exact `refs[id] == reachable[id]` otherwise.
 
 ### `AwkArray` & `active_iters` (`array.blood`)
 - `AwkArray` owns **no** string pool; `str_id_pages` holds `StrId`s owned by `Vm.str_pool`. Every write/delete/clear accepts `mut pool: StrPool` and hashes with `Vm.sip_key` (`SipKey.hash13`).

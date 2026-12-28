@@ -114,7 +114,7 @@ results; `Vm.run_all` and `Vm.run_all_with_host` convert every result.
   precision of 100,000. For finite binary64 floats it computes up to 768 exact significant decimal
   digits (covering the 767-digit worst case across all finite IEEE-754 doubles, including
   subnormals) and zero-pads beyond that. `%s` calls `tostring` (matching Lua 5.2+ convenience) and
-  `string.gsub` rejects a lone trailing `%` and back-references to position captures.
+  `string.gsub` rejects a lone trailing `%` in replacement strings.
 - `table.insert` and `table.remove` validate integer position bounds strictly (rather than writing
   to arbitrary indices). `error(msg, level)` ignores `level` and does not prepend file/line
   prefixes. `assert()` raises `bad argument #1 to 'assert' (value expected)`, `assert(false, nil)`

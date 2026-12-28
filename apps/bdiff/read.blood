@@ -360,18 +360,49 @@ priv fn materialize(f: File) -> std.bytes.Bytes
     read_operand(f.path)?
 }
 
-priv fn trusted_len(fd: std.os.Fd) -> Option<u64> needs { std.os.Libc } {
-    let st = try { fd.fstat()? } catch { std.os.Errno { .. } => return .None }
+/// On macOS, `/dev/fd` lives on `devfs`: `stat` on `/dev/fd/N`, `/dev/std*`, or any symlink to
+/// them reports that `devfs` device while `open` duplicates the caller's open file description.
+priv fn macos_devfs_dev() -> Option<u64> needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .None }
+    try { .Some(std.sys.stat_dev(std.os.stat_bytes(b"/dev/fd")?)) } catch { std.os.Errno { .. } => .None }
+}
+
+priv fn fd_is_linux_kernfs(raw: i32) -> bool needs { std.os.Libc } {
+    let dir = std.os.DirFd.from_raw(raw)
+    let kern = dir.is_linux_kernfs()
+    let _ = std.os.DirFd.into_raw(move dir)
+    kern
+}
+
+@derive(Copy)
+priv struct RegularProbe {
+    /// `fstat` identity and `SEEK_CUR` when `fd` is a seekable regular file.
+    priv at: Option<(Identity, u64)> = .None
+    /// Length when `fd` is safe for positioned `scan` from byte 0 (offset 0, matching `inspect`
+    /// device on POSIX, and not a Linux zero-block kernel pseudo-file).
+    priv scan_len: Option<u64> = .None
+}
+
+priv fn probe_regular(fd: std.os.Fd, expected_dev: u64) -> RegularProbe needs { std.os.Libc } {
+    let st = try { fd.fstat()? } catch { std.os.Errno { .. } => return RegularProbe {} }
     let info = std.sys.stat_meta(st)
-    if info.kind != .File { return .None }
-    if std.sys.stat_blocks(st) <= 0 && std.os.linux() {
-        // A procfs file can be nonempty with st_size zero.
-        let dir = std.os.DirFd.from_raw(fd.borrow().raw_fd())
-        let trusted = !dir.is_linux_kernfs()
-        let _ = std.os.DirFd.into_raw(move dir)
-        if !trusted { return .None }
+    if info.kind != .File { return RegularProbe {} }
+    // Positioned reads and mmap always start at byte 0; a non-zero or unseekable
+    // cursor (such as a shared open file description) must stream sequentially.
+    let pos = try { fd.lseek(0i64, std.os.SEEK_CUR)? } catch { std.os.Errno { .. } => return RegularProbe {} }
+    let id = Identity { device: info.dev, inode: info.inode }
+    let at: Option<(Identity, u64)> = .Some((id, pos))
+    if pos != 0u64 { return RegularProbe { at } }
+    // On macOS, stat on /dev/fd/N (including via a symlink) reports the devfs device while fstat
+    // reports the underlying file's device; stream sequentially so the shared cursor advances.
+    if !std.os.windows() && expected_dev != 0u64 && id.device != expected_dev {
+        return RegularProbe { at }
     }
-    .Some(info.len)
+    // A Linux procfs file can be nonempty with st_size zero.
+    if std.sys.stat_blocks(st) <= 0 && std.os.linux() && fd_is_linux_kernfs(fd.borrow().raw_fd()) {
+        return RegularProbe { at }
+    }
+    RegularProbe { at, scan_len: .Some(info.len) }
 }
 
 priv fn fill(fd: std.os.Fd, file: File, at: u64, n: u64, mut buf: std.bytes.Bytes) -> bool
@@ -547,11 +578,28 @@ priv fn compare_files(o: Options, pair: Pair) -> u8
         let b = materialize(pair.b)?
         return loaded(a, b, o, pair)?
     }
-    if !o.stat && o.style != .Columns && pair.a.id == pair.b.id { return 0 }
+    let same_id = pair.a.id == pair.b.id
+    let brief_diff_len = o.brief && !o.ignores() && pair.a.len != pair.b.len
+        && pair.a.allocated && pair.b.allocated
+        && pair.a.kind == .File && pair.b.kind == .File
+    // Only macOS devfs (/dev/fd/N, /dev/std*, and symlinks to them) duplicates an existing open
+    // file description on open; Linux creates a fresh offset-0 OFD for regular files. Non-regular
+    // files (pipes/FIFOs) keep the pre-open same-inode shortcut on every platform.
+    let devfs: Option<u64> = if std.os.target() is .MacOs
+        && ((same_id && pair.a.kind == .File && pair.b.kind == .File) || brief_diff_len) {
+        macos_devfs_dev()
+    } else {
+        .None
+    }
+    let shared_file = devfs is .Some(d)
+        && ((pair.a.kind == .File && pair.a.id.device == d)
+            || (pair.b.kind == .File && pair.b.id.device == d))
+    let same_path = pair.a.path.eq_bytes(pair.b.path.view_of())
+    if same_id && (!shared_file || same_path) && !o.stat && o.style != .Columns { return 0 }
     // The size of an allocated regular file is useful even if it cannot
-    // be opened. Zero-block entries may still be kernel pseudo-files.
-    if o.brief && !o.ignores() && pair.a.len != pair.b.len && pair.a.allocated && pair.b.allocated
-        && pair.a.kind == .File && pair.b.kind == .File {
+    // be opened. Zero-block entries may still be kernel pseudo-files, and
+    // macOS devfs descriptor entries may share an offset past byte zero.
+    if brief_diff_len && !shared_file {
         return differ(o, pair)?
     }
     let fd_a = match open_input(pair.a) {
@@ -570,14 +618,30 @@ priv fn compare_files(o: Options, pair: Pair) -> u8
         .None => return 2,
     }
     defer { let _ = try std.sys.Fs.close(move fd_b) }
-    let len_a = trusted_len(fd_a)
-    let len_b = trusted_len(fd_b)
-    if len_a is .Some(na) && len_b is .Some(nb) {
+    compare_open_files(o, pair, fd_a, fd_b)?
+}
+
+priv fn compare_open_files(o: Options, pair: Pair, fd_a: std.os.Fd, fd_b: std.os.Fd) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let pa = probe_regular(fd_a, pair.a.id.device)
+    let pb = probe_regular(fd_b, pair.b.id.device)
+    if pa.scan_len is .Some(na) && pb.scan_len is .Some(nb) {
         if scan(fd_a, fd_b, na, nb, o, pair)? is .Some(status) { return status }
     }
+    // Two un-scannable regular descriptors at the same (dev, ino) and SEEK_CUR may alias one
+    // shared OFD (e.g. macOS /dev/stdin vs /dev/fd/0, 4<&3, or -y/--stat on /dev/fd/3 twice).
+    // Avoid draining fd_a and reading EOF from fd_b; match the `- -` branch for --stat/-y.
+    if pa.scan_len is .None && pb.scan_len is .None
+        && pa.at is .Some((id_a, pos_a)) && pb.at is .Some((id_b, pos_b))
+        && id_a == id_b && pos_a == pos_b {
+        if !o.stat && o.style != .Columns { return 0 }
+        let input = read_full_fd(fd_a, pair.a.path.to_str_lossy(), 0)?
+        return loaded(input, input, o, pair)?
+    }
     if o.brief && !o.ignores() { return brief_streams(o, pair, .Some(fd_a.borrow()), .Some(fd_b.borrow()))? }
-    let a = read_full_fd(fd_a, pair.a.path.to_str_lossy(), len_a ?? 0)?
-    let b = read_full_fd(fd_b, pair.b.path.to_str_lossy(), len_b ?? 0)?
+    let a = read_full_fd(fd_a, pair.a.path.to_str_lossy(), pa.scan_len ?? 0)?
+    let b = read_full_fd(fd_b, pair.b.path.to_str_lossy(), pb.scan_len ?? 0)?
     loaded(a, b, o, pair)?
 }
 

@@ -8,9 +8,9 @@ and `diagnostics: Vec<str>` containing sorted compact rendered diagnostic string
 manifest failures) return a host refusal object with `route: "query-v2"`, `ok: false`,
 `error: "workspace_refused"`, and `message` (exit 1, no `diagnostics`). Earlier refusals exit 2
 with smaller shapes: outside a project under default store selection (`--db` absent, `$BLOOD_DB`
-unset or empty, and no existing `.blood/` store), `blood --json check` (and other store-opening
+unset or empty; an existing `.blood/` is ignored), `blood --json check` (and other store-opening
 verbs except `load` and standalone `--profdata` profiles) emits
-`{"ok":false,"error":"no_project","message":"..."}` (no `route`); past that check, `blood --json build`
+`{"ok":false,"error":"no_project","message":"..."}` (no `route`; same shape for `no_store` and workspace-store errors in [traps.md](traps.md)); past that check, `blood --json build`
 without `ENTRY` reads the nearest enclosing `package.blood` first and returns only
 `{"ok":false,"error":"..."}` on failures such as a missing, unreadable, or malformed manifest or
 missing `entry:`. The table follows `compiler/ir/codes.blood` in declaration order.
@@ -46,7 +46,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `region_escape_assign` | a slice assigned to a name outside its `Arena` block | bind it inside the block |
 | `region_escape_loop_control` | a slice carried out of a loop by `break` or `continue`, or a `break` / `continue` inside a closure or inline closure trying to leave an enclosing loop | carry an owned value, or move the `break` / `continue` out of the closure |
 | `worker_violation` | a thread worker takes or returns something that cannot cross a thread | pass scalars or owned values |
-| `totality_violation` | a function that may not return does | make every path diverge or return |
+| `totality_violation` | a `requires`, `ensures` or `where` rule calls a function the compiler cannot show always returns | keep the helper pure and bounded: no recursion, closures, failing or mutating calls, or loops other than `for x in xs` and `for i in a..b` |
 | `contract_violation_static` | a trivially broken unsigned `requires` literal/widening bound, a disjoint unsigned `where` range, or a `mut`/`move` use inside a contract clause | fix the law or the call |
 | `loop_arity_mismatch` | `continue(..)` passes a different number of state values than the loop holds | pass every state value, in order |
 | `loop_break_type_mismatch` | `break` values of different types in one loop | make every `break` one type |
@@ -76,13 +76,13 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `derive_attr` | a `@derive` the deriver refuses for this type | read the message; remove only `Clone` or `std.Clone` (keep valid `Copy`; explicit `impl std.Clone` is refused), and follow the diagnostic for other cases |
 | `type_argument` | a generic call whose type arguments are missing or ambiguous | write them at the call, or give the value a typed slot |
 | `dot_call` | a `.method()` no companion or trait provides | find the method's owner with `blood map --sig` |
-| `second_class_closure` | a closure kept in a local or a field | pass the literal directly as a call argument |
+| `second_class_closure` | a closure parameter (`T -> R`) stored or returned, or a function whose `needs`, `fails` or `requires` the place can't take | declare the parameter as `fn(T) -> R`; for a function, read the message |
 | `extern_signature` | an `extern` declaration whose signature the ABI refuses | match the C shape |
 | `refutable_let` | a `let` pattern that can miss, with no `else` | add `else`, or use `match` |
 | `let_else_falls_through` | a `let ... else` block that does not diverge | end it in `fail`, `break` or `continue` |
 | `unbound_name` | a name nothing declares, or a private name outside its home | fix the spelling or the full path |
 | `unclosed_delimiter` | a `(`, `[` or `{` with no partner | close it |
-| `old_syntax` | a form Blood replaced (e.g. an `as` cast) | write the form the message names |
+| `old_syntax` | a form Blood replaced (e.g. an `as` cast) | write the form the message names; for supported legacy forms, see `blood rewrite` and `blood guide upgrading` |
 | `unterminated_string` | a string literal with no closing quote | close it |
 | `duplicate_definition` | one name declared twice in a scope | rename or delete one |
 | `not_built_yet` | a construct that parses but is not implemented | use the shape the message names |
@@ -114,3 +114,4 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `privacy_violation` | code outside a type's package, namespace or realm constructs, matches or calls a `priv` or `linear` sealed member | use a `pub` constructor or helper in the type's own home namespace |
 | `sealed_field_read` | a private field read without the declaring package's authority or the std/compiler bridge | read it through a `pub` method in the type's namespace |
 | `dbg_in_external` | an external dependency calls `dbg` or `std.dbg` | remove the debug call, or accept `needs { std.Log }` and log through `std.Log` |
+| `undeclared_dep` | a direct reference names a package missing from `deps` (or `test_deps` for tests), or `std` names another package | add `Dep { name: "..." }` to `deps` or `test_deps` in `package.blood` (include `source`/`caps` for external deps; remove any prior `Grant` when promoting a transitive dep) |

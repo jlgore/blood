@@ -31,8 +31,8 @@ No capabilities required, no FFI (`caps: []`).
 - **Arrays & Builders:** `Array`, `NullArray`, `BooleanArray`, `PrimitiveArray`, `BinaryArray`,
   `FixedSizeBinaryArray`, `ListArray`, `FixedSizeListArray`, `StructArray`, `DictionaryArray`,
   `PrimitiveView`, `BoolView`, `BinaryView`, `FixedSizeBinaryView`, typed builders
-  (`Int8Builder`, `Int16Builder`, `Int32Builder`, `Int64Builder`, `UInt8Builder`, `UInt16Builder`,
-  `UInt32Builder`, `UInt64Builder`, `Float32Builder`, `Float64Builder`, `BooleanBuilder`,
+  (`PrimitiveBuilder<T: Primitive + std.Storable>` over the sealed `Primitive` trait for
+  `i8`..`i64`, `u8`..`u64`, `f32`, and `f64`, plus `BooleanBuilder`,
   `StringBuilder`, `LargeStringBuilder`, `BinaryBuilder`, `FixedSizeBinaryBuilder`) and bulk
   `Array.from_*` constructors
 - **Compute Kernels:** `sum_i64`, `sum_i64_view`, `sum_i32`, `sum_i32_view`,

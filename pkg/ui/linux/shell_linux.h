@@ -34,14 +34,8 @@
 #include <wayland-client.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
-#if !defined(UI_LINUX_HAS_XRANDR) && defined(__has_include)
-#  if __has_include(<xcb/randr.h>)
-#    define UI_LINUX_HAS_XRANDR 1
-#    include <xcb/randr.h>
-#  endif
-#endif
-#ifndef UI_LINUX_HAS_XRANDR
-#  define UI_LINUX_HAS_XRANDR 0
+#if UI_LINUX_HAS_XRANDR
+#  include <xcb/randr.h>
 #endif
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-compose.h>
@@ -125,6 +119,8 @@ typedef struct LinuxShell {
     char          png_buf[1024];
     int           script_step;
     int           script_len;
+    // Finite poll limit from --frames N in silent headless mode (0 = unlimited).
+    int           max_frames;
     // Live windowed --frames N limit (0 = unlimited).
     int           live_frame_limit;
     uint32_t      live_frames_presented;
@@ -149,13 +145,14 @@ typedef struct LinuxShell {
     uint32_t              cur_kind;
     uint32_t              ptr_serial;
     bool                  ptr_inside;
-    bool                  ptr_down;
+    uint8_t               ptr_buttons; // bit 0 left, bit 1 right, bit 2 middle
     struct wl_output     *wl_out[MAX_OUTPUTS];
     int32_t               out_x[MAX_OUTPUTS];
     int32_t               out_y[MAX_OUTPUTS];
     int32_t               out_w_px[MAX_OUTPUTS];
     int32_t               out_h_px[MAX_OUTPUTS];
     int32_t               out_scale[MAX_OUTPUTS];
+    int32_t               out_transform[MAX_OUTPUTS];
     uint32_t              out_name[MAX_OUTPUTS];
     bool                  out_shows[MAX_OUTPUTS]; // the window is on this output
     uint32_t              out_n;
@@ -169,12 +166,11 @@ typedef struct LinuxShell {
     struct zwp_text_input_v3         *ti;
     bool                              ti_pending_preedit;
     bool                              ti_pending_commit;
-    char                              ti_preedit_pend[UI_IME_BUF_CAP];
-    uint32_t                          ti_preedit_pend_len;
+    bool                              ti_commit_failed;
+    UiImeBuf                          ti_preedit_pend;
     int32_t                           ti_preedit_pend_begin;
     int32_t                           ti_preedit_pend_end;
-    char                              ti_commit_pend[UI_IME_BUF_CAP];
-    uint32_t                          ti_commit_pend_len;
+    UiImeBuf                          ti_commit_pend;
 #endif
     struct wl_callback   *frame_cb;
     bool                  frame_skipped;
@@ -220,6 +216,8 @@ typedef struct LinuxShell {
     bool              x11_xkb_shifted_caps_only;
     uint8_t           x11_xkb_ev;
     uint8_t           x11_xkb_core_dev;
+    uint8_t           x11_xkb_raw_mods;
+    uint32_t          x11_last_mods;
     xcb_atom_t        xkb_rules_names;
     xcb_keysym_t     *x11_syms;
     uint8_t           x11_min_kc;
@@ -237,6 +235,18 @@ typedef struct LinuxShell {
     uint64_t          x11_mod_kc_bits[4];
     char             *x11_xkb_names;
     uint16_t          x11_xkb_names_len;
+    xcb_font_t        x11_cursor_font;
+    bool              x11_cursor_font_failed;
+    xcb_cursor_t      x11_cursors[UI_CURSOR_RESIZE_NS + 1u];
+    xcb_atom_t        wm_state;
+    xcb_atom_t        net_sticky;
+    uint64_t          x11_withdraw_deadline_ns;
+    uint32_t          x11_withdraw_seq;
+    uint32_t          x11_map_seq;
+    uint8_t           x11_above_mode;     // 0 = default (panel/override-redirect), 1 = off, 2 = on
+    uint8_t           x11_withdraw_state; // 0 = idle, 1 = pending, 2 = show pending
+    bool              x11_mapped;         // non-synthetic MapNotify seen since open or last hide
+    bool              x11_acked_full;     // last WM-observed _NET_WM_STATE_FULLSCREEN while mapped
 
     pthread_mutex_t mu;
     bool            mu_init;
@@ -255,8 +265,7 @@ typedef struct LinuxShell {
     UiLinuxA11y *a11y;
 #endif
 #if UI_LINUX_HAS_TEXT_INPUT
-    char         ime_preedit[UI_IME_BUF_CAP];
-    uint32_t     ime_preedit_len;
+    UiImeBuf         ime_preedit;
     UiImeCommitQueue ime_commits;
 #endif
 
@@ -285,6 +294,7 @@ static inline void ui_linux_scrub(uint8_t *buf, size_t len) {
 
 // Core dispatcher helpers (shell_linux.c).
 UI_LINUX_INTERNAL uint64_t mono_ns(void);
+UI_LINUX_INTERNAL int      ms_until(uint64_t when, uint64_t now);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
 #endif
@@ -301,13 +311,18 @@ UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, float es, ui
 UI_LINUX_INTERNAL void     resize_gpu_for_shell(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
 UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
+UI_LINUX_INTERNAL uint64_t ui_linux_borrow_shell_ptr(LinuxShell *target);
+UI_LINUX_INTERNAL void     ui_linux_end_borrow_shell(uint64_t handle);
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
 UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
 #if UI_LINUX_HAS_TEXT_INPUT
-UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts);
+UI_LINUX_INTERNAL bool     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes,
+                                                            uint32_t len, bool composed,
+                                                            uint64_t ts);
+UI_LINUX_INTERNAL void     ui_linux_ti_clear_pending_locked(LinuxShell *s);
 #endif
 
 // Wayland backend (wayland_linux.c).
@@ -341,6 +356,7 @@ UI_LINUX_INTERNAL void     x11_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     x11_set_title(LinuxShell *s);
+UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind);
 UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out);
 
 #endif // UI_LINUX_HAS_SHELL

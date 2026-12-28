@@ -71,18 +71,7 @@ priv layer UrTestApp: App {
 }
 
 priv fn ur_probe_available(listener: std.os.Fd) -> bool needs { std.sys.Net } {
-    if !std.os.linux() { return false }
-    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
-        .Some { value: nat } => std.sys.Uring.open(nat),
-        .None => Option.None,
-    }
-    match move opened {
-        .Some(r) => {
-            std.sys.Uring.close(move r)
-            true
-        },
-        .None => false,
-    }
+    probe_uring_backend(listener, .Plain) is .Uring
 }
 
 priv fn ur_compile_test_router() -> Router needs { App } {
@@ -1076,4 +1065,391 @@ test "uring: timeout cancel stays live until matching timeout CQE completes" {
     ur_on_timeout_cqe(mut st, 7u64)
     assert !st.timeout_armed && !st.timeout_cancel_pending && !ur_timeout_cancel_live(st, target)
     assert ur_request_timeout_cancel(mut st) is Option.None
+}
+
+priv fn serve_uring_until_stop(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    drain_ms: u64,
+    linger_ms: u64,
+) -> Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Clock } {
+    provide { UrTestApp } {
+        let router: Router = ur_compile_test_router()
+        let config = Config { idle_ms: 10_000, linger_ms }
+        let options = ServeOptions {
+            config,
+            max_conns: 16,
+            tick_ms: .Some(2),
+            drain_ms,
+        }
+        try {
+            let outcome = try_serve_router_uring(
+                listener,
+                router,
+                options,
+                { _ms =>
+                    if std.sync.Atomic.load(stop, .Acquire) { .Stop } else { .Continue }
+                },
+            )?
+            if outcome != .Stopped {
+                fail std.sys.io(.Invalid, "expected UringRunOutcome.Stopped")
+            }
+        }
+    }
+}
+
+test "uring: drain answers first request on accepted connections and closes idle keep-alive" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0)
+        let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        if !ur_probe_available(listener) { return }
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Atomic.new<bool>(false)
+        let idle_closed = std.sync.Atomic.new<bool>(false)
+        let fresh_ok = std.sync.Atomic.new<bool>(false)
+        let pipelined_ok = std.sync.Atomic.new<bool>(false)
+        let partial_ok = std.sync.Atomic.new<bool>(false)
+        let result: Result<(), std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(stop, true, .Release)
+                    let deadline: u64 = read_deadline(std.sys.Clock.now(), 5_000)
+                    // Connect unanswered sockets before keepalive so FIFO accept guarantees all
+                    // three are in slots once keepalive completes its first request.
+                    let fresh: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move fresh) ?? () }
+                    let pipelined: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move pipelined) ?? () }
+                    let partial: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move partial) ?? () }
+                    let keepalive: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move keepalive) ?? () }
+
+                    let warm = std.bytes.Bytes.new()
+                    std.sys.Net.send(keepalive, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                    let warmed = ur_test_read_until(keepalive, mut warm, "\r\n\r\nworld", deadline)?
+                    let draining = if warmed {
+                        std.sync.Atomic.store(stop, true, .Release)
+                        let close_deadline: u64 = read_deadline(std.sys.Clock.now(), 3_000)
+                        ur_test_expect_closed(keepalive, close_deadline)?
+                    } else {
+                        false
+                    }
+                    if draining {
+                        std.sync.Atomic.store(idle_closed, true, .Release)
+
+                        // Send the first half of partial before driving fresh and pipelined so the
+                        // reactor takes turns with partial incomplete, without sleeping.
+                        std.sys.Net.send(partial, b"GET /items/5 HTTP/1.1\r\n")?
+
+                        std.sys.Net.send(fresh, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        let fresh_bytes = std.bytes.Bytes.new()
+                        if ur_test_read_to_eof(fresh, mut fresh_bytes, deadline)? {
+                            let text: str = std.bytes.to_str(fresh_bytes.view_of()) ?? ""
+                            if text.starts_with("HTTP/1.1 200 ")
+                                && text.contains("Connection: close\r\n")
+                                && text.ends_with("\r\n\r\nworld")
+                            {
+                                std.sync.Atomic.store(fresh_ok, true, .Release)
+                            }
+                        }
+
+                        let burst = std.bytes.Bytes.new()
+                        burst.push_str("GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+                        burst.push_str("GET /items/2 HTTP/1.1\r\nHost: x\r\n\r\n")
+                        std.sys.Net.send(pipelined, burst.view_of())?
+                        let pipe_bytes = std.bytes.Bytes.new()
+                        if ur_test_read_to_eof(pipelined, mut pipe_bytes, deadline)? {
+                            let text: str = std.bytes.to_str(pipe_bytes.view_of()) ?? ""
+                            if text.starts_with("HTTP/1.1 200 ")
+                                && text.contains("Connection: close\r\n")
+                                && text.ends_with("\r\n\r\nworld")
+                                && !text.contains("item:2")
+                            {
+                                std.sync.Atomic.store(pipelined_ok, true, .Release)
+                            }
+                        }
+
+                        std.sys.Net.send(partial, b"Host: x\r\n\r\n")?
+                        let part_bytes = std.bytes.Bytes.new()
+                        if ur_test_read_to_eof(partial, mut part_bytes, deadline)? {
+                            let text: str = std.bytes.to_str(part_bytes.view_of()) ?? ""
+                            if text.starts_with("HTTP/1.1 200 ")
+                                && text.contains("Connection: close\r\n")
+                                && text.ends_with("\r\n\r\nitem:5")
+                            {
+                                std.sync.Atomic.store(partial_ok, true, .Release)
+                            }
+                        }
+                    }
+                }
+                let server = serve_uring_until_stop(listener, stop, 5_000, 100)
+                let joined = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if server is .Err(error) { fail error }
+                if joined is .Err(error) { fail error }
+            }
+        }
+        let _ = std.sync.Atomic.into_inner<bool>(move stop)
+        let got_idle = std.sync.Atomic.into_inner<bool>(move idle_closed)
+        let got_fresh = std.sync.Atomic.into_inner<bool>(move fresh_ok)
+        let got_pipelined = std.sync.Atomic.into_inner<bool>(move pipelined_ok)
+        let got_partial = std.sync.Atomic.into_inner<bool>(move partial_ok)
+        if result is .Err(error) { fail error }
+        assert got_idle
+        assert got_fresh
+        assert got_pipelined
+        assert got_partial
+    }
+}
+
+test "uring: drain closes silent and stalled unanswered connections at drain_ms and on zero drain" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0)
+        let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        if !ur_probe_available(listener) { return }
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Atomic.new<bool>(false)
+        let silent_closed = std.sync.Atomic.new<bool>(false)
+        let stalled_closed = std.sync.Atomic.new<bool>(false)
+        let result: Result<(), std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(stop, true, .Release)
+                    let deadline: u64 = read_deadline(std.sys.Clock.now(), 5_000)
+                    let silent: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move silent) ?? () }
+                    let stalled: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move stalled) ?? () }
+                    let keepalive: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move keepalive) ?? () }
+
+                    let warm = std.bytes.Bytes.new()
+                    std.sys.Net.send(keepalive, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                    let warmed = ur_test_read_until(keepalive, mut warm, "\r\n\r\nworld", deadline)?
+                    let close_deadline: u64 = read_deadline(std.sys.Clock.now(), 3_000)
+                    let draining = if warmed {
+                        std.sync.Atomic.store(stop, true, .Release)
+                        ur_test_expect_closed(keepalive, close_deadline)?
+                    } else {
+                        false
+                    }
+                    if draining {
+                        // A first byte mid-drain must not extend the 150 ms drain to idle_ms.
+                        if (try { std.sys.Net.send(stalled, b"G")? }) is .Err(error)
+                            && !ur_test_is_peer_closed(error)
+                        {
+                            fail error
+                        }
+                        if ur_test_expect_closed(silent, close_deadline)? {
+                            std.sync.Atomic.store(silent_closed, true, .Release)
+                        }
+                        if ur_test_expect_closed(stalled, close_deadline)? {
+                            std.sync.Atomic.store(stalled_closed, true, .Release)
+                        }
+                    }
+                }
+                let server = serve_uring_until_stop(listener, stop, 150, 50)
+                let joined = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if server is .Err(error) { fail error }
+                if joined is .Err(error) { fail error }
+            }
+        }
+        let _ = std.sync.Atomic.into_inner<bool>(move stop)
+        let got_silent = std.sync.Atomic.into_inner<bool>(move silent_closed)
+        let got_stalled = std.sync.Atomic.into_inner<bool>(move stalled_closed)
+        if result is .Err(error) { fail error }
+        assert got_silent
+        assert got_stalled
+
+        let zero_stop = std.sync.Atomic.new<bool>(false)
+        let zero_closed = std.sync.Atomic.new<bool>(false)
+        let zero_result: Result<(), std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(zero_stop, true, .Release)
+                    let deadline: u64 = read_deadline(std.sys.Clock.now(), 5_000)
+                    let fresh: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move fresh) ?? () }
+                    let keepalive: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move keepalive) ?? () }
+
+                    let warm = std.bytes.Bytes.new()
+                    std.sys.Net.send(keepalive, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                    if ur_test_read_until(keepalive, mut warm, "\r\n\r\nworld", deadline)? {
+                        std.sync.Atomic.store(zero_stop, true, .Release)
+                        let close_deadline: u64 = read_deadline(std.sys.Clock.now(), 3_000)
+                        if ur_test_expect_closed(fresh, close_deadline)? {
+                            std.sync.Atomic.store(zero_closed, true, .Release)
+                        }
+                    }
+                }
+                let server = serve_uring_until_stop(listener, zero_stop, 0, 50)
+                let joined = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if server is .Err(error) { fail error }
+                if joined is .Err(error) { fail error }
+            }
+        }
+        let _ = std.sync.Atomic.into_inner<bool>(move zero_stop)
+        let got_zero = std.sync.Atomic.into_inner<bool>(move zero_closed)
+        if zero_result is .Err(error) { fail error }
+        assert got_zero
+    }
+}
+
+@timeout(ms: 5000)
+test "uring: keep-alive follow-up EAGAIN drain recycles rx into rx_pool" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, UrTestApp, NoHeadGateOps, AppDispatchOps } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0u16)
+        let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        if !ur_probe_available(listener) { return }
+        let lraw = listener.borrow().raw_fd()
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = Config {}
+        let router = ur_compile_test_router()
+        let client = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move client)
+        let srv = std.sys.Net.accept_nonblocking(listener)?
+        let .Some(ring) = open_uring(lraw) else {
+            std.sys.Net.close_quiet(move srv)
+            fail std.sys.io(.Invalid, "open_uring returned None after probe succeeded")
+        }
+        let st = new_uring_state(cfg, 8u64, 1u64)
+        // Keep listener acceptance owned by the test so wait_uring_turn cannot steal later connects.
+        st.accept_paused_until = .Some(std.u64.MAX)
+        let dc = DateCache.new()
+        let cur = dc.now()
+        let conn = Conn.open(cfg, cur.ms)
+        conn.state.flags = conn.state.flags | STATE_POOL_RX
+        st.slots.push(UrSlot { fd: std.os.into_raw(move srv), gen: 1, conn_gen: 1, conn: move conn, kind: .Http })
+        st.open = 1
+        assert (try std.sys.Net.send(client, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")) is .Ok
+        assert ur_test_wait_readable(st.slots[0].fd)
+        ur_drain_slot(mut ring, mut st, router, 0u64, cur)
+        assert st.slots[0].poll_ready && st.slots[0].tx_inflight
+        assert st.slots[0].conn.rx.cap() <= IDLE_CAP && st.rx_pool.len() == 1
+        let no_wake = OffloadWake.none()
+        defer no_wake.release()
+        let owned: Option<std.os.Fd> = .None
+        defer drop_owned_listener(move owned)
+        let turns: u64 = 0u64
+        while st.slots[0].tx_inflight && turns < 16u64 {
+            let next_tick_ms = sat_add_ms(dc.now().ms, 50u64)
+            let .Some(tcur) = wait_uring_turn(mut ring, mut st, lraw, router, mut dc, .Some(50u64), next_tick_ms, no_wake) else { break }
+            let _ = reap_uring_turn(mut ring, mut st, mut owned, lraw, router, tcur, no_wake)
+            turns += 1u64
+        }
+        assert !st.slots[0].tx_inflight
+        // Run the follow-up EAGAIN drain queued because poll_ready stayed set during SEND.
+        ur_flush_pending(mut ring, mut st, router, mut dc)
+        assert st.slots[0].fd >= 0 && !st.slots[0].closing && !st.slots[0].poll_ready
+        assert st.slots[0].conn.rx.len() == 0 && st.slots[0].conn.rx.cap() <= IDLE_CAP && st.rx_pool.len() == 1
+        // A partial pipelined/next request keeps its unread bytes in the popped pooled buffer
+        // without growing past SERVE_READ on the follow-up EAGAIN read.
+        assert (try std.sys.Net.send(client, b"GET /hel")) is .Ok
+        assert ur_test_wait_readable(st.slots[0].fd)
+        ur_drain_slot(mut ring, mut st, router, 0u64, dc.now())
+        assert st.slots[0].conn.rx.len() == 8 && st.slots[0].conn.owed() && st.rx_pool.len() == 0
+        assert st.slots[0].conn.rx.cap() == SERVE_READ
+        // A tick-triggered 408 recycles that <= SERVE_READ rx while the 408 SEND is in flight.
+        let .Some(due_ms) = st.slots[0].conn.phase().deadline() else {
+            teardown_uring(move ring, mut st)
+            fail std.sys.io(.Invalid, "expected reading deadline on partial request")
+        }
+        ur_expire_timers_and_drain(mut ring, mut st, Now { ms: due_ms, date: cur.date })
+        assert st.slots[0].conn.phase() is .Writing
+        assert st.slots[0].tx_inflight
+        assert st.slots[0].conn.rx.len() == 0
+        assert st.slots[0].conn.rx.cap() == 0
+        assert st.rx_pool.len() == 1
+        // A partial small Content-Length body (both 0 body bytes and 2/5 body bytes) also stays
+        // within SERVE_READ without seeding rx, and recycles on 408.
+        let body_cases: [[u8]; 2] = [
+            b"POST /hello HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n",
+            b"POST /hello HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhi",
+        ]
+        assert !st.accept_armed
+        for chunk in body_cases {
+            let c2 = try { ur_test_connect(port)? } catch { e => { teardown_uring(move ring, mut st); fail e } }
+            defer std.sys.Net.close_quiet(move c2)
+            let s2 = try { std.sys.Net.accept_nonblocking(listener)? } catch { e => { teardown_uring(move ring, mut st); fail e } }
+            let now2 = dc.now()
+            let conn2 = Conn.open(cfg, now2.ms)
+            conn2.state.flags = conn2.state.flags | STATE_POOL_RX
+            let slot_i = st.slots.len()
+            st.slots.push(UrSlot { fd: std.os.into_raw(move s2), gen: 1, conn_gen: 1, conn: move conn2, kind: .Http })
+            st.open += 1
+            assert (try std.sys.Net.send(c2, chunk)) is .Ok
+            assert ur_test_wait_readable(st.slots[slot_i].fd)
+            ur_drain_slot(mut ring, mut st, router, slot_i, now2)
+            assert st.slots[slot_i].conn.rx.len() == chunk.len()
+            assert st.slots[slot_i].conn.rx.cap() == SERVE_READ
+            assert st.rx_pool.len() == 0
+            let .Some(due2) = st.slots[slot_i].conn.phase().deadline() else {
+                teardown_uring(move ring, mut st)
+                fail std.sys.io(.Invalid, "expected reading deadline on partial body")
+            }
+            ur_expire_timers_and_drain(mut ring, mut st, Now { ms: due2, date: cur.date })
+            assert st.slots[slot_i].conn.phase() is .Writing
+            assert st.slots[slot_i].conn.rx.cap() == 0
+            assert st.rx_pool.len() == 1
+        }
+        teardown_uring(move ring, mut st)
+    }
+}
+
+test "arm_sse_close and uring_arm_stream_close recycle drained rx while tx is pending" {
+    let cfg = Config {}
+    let st = new_uring_state(cfg, 4, 1)
+    let paused = SseSlot {
+        max_queue_bytes: 4096,
+        heartbeat_ms: 0,
+        next_heartbeat: .None,
+        write_timeout_ms: 500,
+        write_deadline: .None,
+        pause_reads: true,
+    }
+    let c0 = Conn.open(cfg, 0)
+    c0.state.flags = c0.state.flags | STATE_POOL_RX
+    c0.rx.reserve(SERVE_READ)
+    c0.rx.push_str("pipelined-secret")
+    c0.tx.push_str("data: hi\n\n")
+    st.slots.push(UrSlot { fd: -1, gen: 1, conn_gen: 1, conn: move c0, kind: .Stream(paused) })
+    let armed = uring_arm_stream_close(mut st, 0, paused, .Close(.Closed))
+    assert armed.finish is .Close(.Closed)
+    assert wants_wipe_rx(st.slots[0].conn)
+    assert st.slots[0].conn.rx.len() == 0
+    assert st.slots[0].conn.rx.cap() == 0
+    assert st.slots[0].conn.tx.len() == 10
+    assert st.rx_pool.len() == 1
+
+    // Unmarked drained rx recycles; unmarked rx with unread bytes stays put.
+    let plain = SseSlot { pause_reads: false, ..paused }
+    let c1 = Conn.open(cfg, 0)
+    c1.rx.reserve(SERVE_READ)
+    let _ = arm_sse_close(mut st.rx_pool, mut c1, plain, .Close(.Closed))
+    assert !wants_wipe_rx(c1)
+    assert c1.rx.cap() == 0
+    assert st.rx_pool.len() == 2
+
+    let c2 = Conn.open(cfg, 0)
+    c2.rx.reserve(SERVE_READ)
+    c2.rx.push_str("keep")
+    let _ = arm_sse_close(mut st.rx_pool, mut c2, plain, .Close(.Closed))
+    assert c2.owed()
+    assert st.rx_pool.len() == 2
 }

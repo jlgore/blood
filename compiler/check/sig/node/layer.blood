@@ -589,6 +589,47 @@ priv fn sn_push_src(s: std.meta.ForSource, lp: bool, mut w: Vec<(u64, bool)>) {
 priv fn sn_push_item(it: std.meta.ListItem, lp: bool, mut w: Vec<(u64, bool)>) {
     match it { std.meta.ListItem.Value { expr } => w.push((expr.id, lp)), std.meta.ListItem.Keyed { key, value } => for x in [key, value] { w.push((x.id, lp)) } }
 }
+priv fn sn_push_quote_name(name: std.meta.QuoteName, lp: bool, mut work: Vec<(u64, bool)>) {
+    match name {
+        .Ident => ()
+        .Splice { expr } => work.push((expr.id, lp))
+    }
+}
+/// Push every host `Expr` spliced into `tree` onto `work`, matching `quote_tree_in`'s depth cap
+/// (128). Returns `false` when `tree` exceeds that depth so callers can fail closed.
+priv fn sn_push_quote_children(tree: std.meta.QuoteTree, lp: bool, depth: u64, mut work: Vec<(u64, bool)>) -> bool {
+    if depth > 128 { return false }
+    let next = depth + 1
+    match tree {
+        .Splice { expr } => { work.push((expr.id, lp)); true }
+        .Lit | .Local => true
+        .Binary { lhs, rhs, .. } => {
+            sn_push_quote_children(lhs, lp, next, mut work)
+                && sn_push_quote_children(rhs, lp, next, mut work)
+        }
+        .Field { base, field } => {
+            sn_push_quote_name(field, lp, mut work)
+            sn_push_quote_children(base, lp, next, mut work)
+        }
+        .Method { base, member, args } => {
+            sn_push_quote_name(member, lp, mut work)
+            work.push((args.id, lp))
+            sn_push_quote_children(base, lp, next, mut work)
+        }
+        .Call { callee, args } => { work.push((callee.id, lp)); work.push((args.id, lp)); true }
+        .Record { ty, fields } => { work.push((ty.id, lp)); work.push((fields.id, lp)); true }
+        .Block { stmts } => { work.push((stmts.id, lp)); true }
+        .Match { scrutinee, arms } => {
+            work.push((arms.id, lp))
+            sn_push_quote_children(scrutinee, lp, next, mut work)
+        }
+        .Let { ty, value, body, .. } => {
+            work.push((ty.id, lp))
+            sn_push_quote_children(value, lp, next, mut work)
+                && sn_push_quote_children(body, lp, next, mut work)
+        }
+    }
+}
 pub fn sn_push_children(node: std.meta.ExprNode, lp: bool, mut work: Vec<(u64, bool)>) {
     match node {
         std.meta.ExprNode.TailLoop { inits, body } => { for x in inits { work.push((x.value.id, lp)) }; work.push((body.id, true)) }
@@ -615,32 +656,66 @@ pub fn sn_push_children(node: std.meta.ExprNode, lp: bool, mut work: Vec<(u64, b
         _ => ()
     }
 }
-/// Per-parameter `InlineBlockUse` for `@inline` fns/ops; rejects `>= 2` call sites at sig time.
-priv fn sn_inline_uses_at(d: blood.Def, func: blood.DefFn, param_base: u64) -> Vec<blood.InlineBlockUse> fails { blood.Rejected } {
+/// Whether `e` directly names one of the closure parameters flagged in `is_cl` (matching
+/// `callback_local`: `Param` when `param_base == 0`, `Local` when layer params/state precede it).
+priv fn sn_is_closure_param(d: blood.Def, e: std.meta.Expr, param_base: u64, is_cl: Vec<bool>) -> bool {
+    if e.id >= d.exprs.len() { return false }
+    let end = param_base + is_cl.len()
+    let raw = match d.exprs[e.id] {
+        std.meta.ExprNode.Param { index } => index.to_u64()
+        std.meta.ExprNode.Local { name } => blood.codec.expr_level(name, param_base, end)
+        _ => return false
+    }
+    raw >= param_base && raw < end && is_cl[raw - param_base]
+}
+
+/// Per-parameter `InlineBlockUse` for `@inline` fns/ops, or `.None` when not `@inline` or when a
+/// callback formal is forwarded directly as a call argument (keeping the call out of line while
+/// leaving `DefFn`'s codegen inline hint intact). Rejects `>= 2` direct call sites at sig time
+/// when the body remains splice-eligible.
+priv fn sn_inline_uses_at(d: blood.Def, func: blood.DefFn, param_base: u64) -> Option<Vec<blood.InlineBlockUse>> fails { blood.Rejected } {
+    if !(func.always_inline || func.inline_hint) { return .None }
     let n = func.params.len()
-    if !(func.always_inline || func.inline_hint) || n == 0 || func.body.id >= d.exprs.len() { return [] }
+    if n == 0 || func.body.id >= d.exprs.len() { return .Some([]) }
     let is_cl: Vec<bool> = [sn_param_ty(p).id < d.types.len() && (d.types[sn_param_ty(p).id] is std.meta.TyNode.Closure || d.types[sn_param_ty(p).id] is std.meta.TyNode.ClosureFrom) for p in func.params]
-    if !(for b in is_cl { if b { break true } } else { false }) { return [] }
-    let seen = Vec.filled(d.exprs.len(), false); let counts = Vec.filled(n, 0u32)
-    let uses = Vec.filled(n, blood.InlineBlockUse.None); let work: Vec<(u64, bool)> = [(func.body.id, false)]
+    if !(for b in is_cl { if b { break true } } else { false }) { return .Some([]) }
+    let seen = Vec.filled(d.exprs.len(), false)
+    let counts = Vec.filled(n, 0u32)
+    let uses = Vec.filled(n, blood.InlineBlockUse.None)
+    let work: Vec<(u64, bool)> = [(func.body.id, false)]
+    let multi_site: Option<u64> = .None
     while work.len() != 0 {
         let (id, lp) = work.pop() ?? break
         if id >= d.exprs.len() || seen[id] { continue }
         seen[id] = true
-        if d.exprs[id] is std.meta.ExprNode.CallClosure { closure, .. } {
-            let raw = blood.codec.expr_level(closure, param_base, param_base + n)
-            if raw >= param_base && raw < param_base + n {
-                let p = raw - param_base
-                if is_cl[p] {
-                    counts[p] += 1u32
-                    if counts[p] >= 2u32 { fail blood.Rejected { diags: [blood.Diag { site: blood.Site.Expr { id: id.to_u32() }, code: blood.Code.BlockExpand, args: [blood.DiagArg.Word { text: "remove @inline to pass a multi-site stack closure, or factor the call into one place" }] }] } }
-                    uses[p] = if lp { blood.InlineBlockUse.Loop } else { blood.InlineBlockUse.Once }
+        match d.exprs[id] {
+            std.meta.ExprNode.CallClosure { closure, args } => {
+                for a in args {
+                    if sn_is_closure_param(d, a.value, param_base, is_cl) { return .None }
+                }
+                let raw = blood.codec.expr_level(closure, param_base, param_base + n)
+                if raw >= param_base && raw < param_base + n {
+                    let p = raw - param_base
+                    if is_cl[p] {
+                        counts[p] += 1u32
+                        if counts[p] >= 2u32 && multi_site is .None { multi_site = .Some(id) }
+                        uses[p] = if lp { blood.InlineBlockUse.Loop } else { blood.InlineBlockUse.Once }
+                    }
                 }
             }
+            std.meta.ExprNode.Call { args, .. } => {
+                for a in args {
+                    if sn_is_closure_param(d, a.value, param_base, is_cl) { return .None }
+                }
+            }
+            _ => ()
         }
         sn_push_children(d.exprs[id], lp, mut work)
     }
-    uses
+    if multi_site is .Some(id) {
+        fail blood.Rejected { diags: [blood.Diag { site: blood.Site.Expr { id: id.to_u32() }, code: blood.Code.BlockExpand, args: [blood.DiagArg.Word { text: "remove @inline to pass a multi-site stack closure, or factor the call into one place" }] }] }
+    }
+    .Some(uses)
 }
 
 /// The first reference in `root` to any layer constructor parameter `p` with `flagged[p]`,
@@ -846,15 +921,18 @@ pub fn layer_step_gap(
             let ix = type_interner_new()
             let values: Vec<blood.SigValue> = []
             let wants: Vec<blood.SlotPath> = []
-            let out = try {
-                sn_step_call(
+            let out: Option<StepCall> = try {
+                .Some(sn_step_call(
                     d, deps, open, patches, e, sig_params, made, .Diagnose,
                     mut moved, mut types, mut ix, mut values, mut wants,
-                )?
+                )?)
             } catch {
-                blood.Rejected { .. } | blood.Unsupported { .. } => .Other
+                blood.Rejected { .. } | blood.Unsupported { .. } => .None
             }
-            if out is .NestedCall && wants.len() == 0 { blood.LAYER_STEP_NESTED_CALL } else { 0 }
+            if wants.len() != 0 { 0 }
+            else if out is .Some(.NestedCall) { blood.LAYER_STEP_NESTED_CALL }
+            else if out is .Some(.Other) { blood.LAYER_STEP_EXPR }
+            else { 0 }
         }
         _ => 0
     }
@@ -863,10 +941,12 @@ pub fn layer_step_gap(
 
 priv fn sn_op_inline_entry(d: blood.Def, ops: Vec<blood.DefOp>, found: Option<u64>, base: u64) -> blood.SigOpInline fails { blood.Rejected } {
     match found {
-        Option.Some(k) => blood.SigOpInline {
-            inline: ops[k].func.always_inline || ops[k].func.inline_hint,
-            uses: sn_inline_uses_at(d, ops[k].func, base)?,
-            has_requires: ops[k].func.pre.len() != 0,
+        Option.Some(k) => {
+            let has_requires = ops[k].func.pre.len() != 0
+            match sn_inline_uses_at(d, ops[k].func, base)? {
+                .Some(uses) => blood.SigOpInline { inline: true, uses, has_requires }
+                .None => blood.SigOpInline { inline: false, uses: [], has_requires }
+            }
         }
         Option.None => blood.SigOpInline { inline: false, uses: [], has_requires: false }
     }
@@ -912,7 +992,7 @@ priv fn sn_layer_routes(d: blood.Def, deps: blood.Sigs, targets: Vec<blood.SlotP
                 if ops[k].name == declared[i].name { break .Some(k) }
             } else { .None }
             if source is .Some(k) {
-                let inline_uses: Option<Vec<blood.InlineBlockUse>> = if ops[k].func.always_inline || ops[k].func.inline_hint { .Some(sn_inline_uses_at(d, ops[k].func, base)?) } else { .None }
+                let inline_uses = sn_inline_uses_at(d, ops[k].func, base)?
                 routes.push(.Written { member: k.to_u32(), body: blood.Ordinal.of(written), inline_uses, has_requires: ops[k].func.pre.len() != 0 })
                 written += 1
             } else if outer is .Some(need) && !declared[i].private {

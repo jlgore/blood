@@ -230,6 +230,76 @@ test "rt_linux_lib_symbol and wait-mode/pidfd caches guard non-Linux, drain dler
     let psaved = std.rt.atomic_load_at<u32>(pslot, .Acquire)
     defer std.rt.atomic_store_at<u32>(pslot, psaved, .Release)
     assert_linux_pidfd_cache_and_latch(pslot)
+
+    // Exercise the 2-bit CAS protocol on an isolated word (never fabricating ALLOWED in RtRoot).
+    let cell = std.rt.cell_alloc_aligned(8, 8)
+    assert cell != 0
+    defer std.rt.cell_free_aligned(cell, 8)
+    assert_linux_syscall_gate_cas(cell)
+
+    // Force all three gates unavailable in RtRoot and verify every entry point falls back cleanly.
+    let gslot = root_at(ROOT_LINUX_SYSCALL_GATE)
+    let gsaved = std.rt.atomic_load_at<u32>(gslot, .Acquire)
+    defer std.rt.atomic_store_at<u32>(gslot, gsaved, .Release)
+    let all_off = LINUX_SYSCALL_GATE_UNAVAILABLE
+        | (LINUX_SYSCALL_GATE_UNAVAILABLE << 2)
+        | (LINUX_SYSCALL_GATE_UNAVAILABLE << 4)
+    std.rt.atomic_store_at<u32>(gslot, all_off, .Release)
+    assert_linux_syscall_gate_fallbacks()
+}
+
+/// Verifies independent 2-bit slot caching, invalid-tag rejection, and CAS-loss retries on `cell`.
+priv fn assert_linux_syscall_gate_cas(cell: u64) {
+    std.rt.atomic_store_at<u32>(cell, LINUX_SYSCALL_GATE_UNSET, .Release)
+    // Only tags 1 and 2 latch; 0, 3, and 5 fail closed without writing.
+    assert rt_linux_syscall_gate_cached_at(cell, 0, { => 0 }) == LINUX_SYSCALL_GATE_UNSET
+    assert rt_linux_syscall_gate_cached_at(cell, 0, { => 3 }) == LINUX_SYSCALL_GATE_UNSET
+    assert rt_linux_syscall_gate_cached_at(cell, 0, { => 5 }) == LINUX_SYSCALL_GATE_UNSET
+    assert std.rt.atomic_load_at<u32>(cell, .Acquire) == 0
+
+    // Concurrent neighbor-slot write during probe forces a CAS retry without clobbering slot 1.
+    let probes: u64 = 0
+    let s0 = rt_linux_syscall_gate_cached_at(cell, 0, { =>
+        probes += 1
+        std.rt.atomic_store_at<u32>(cell, LINUX_SYSCALL_GATE_UNAVAILABLE << 2, .Release)
+        LINUX_SYSCALL_GATE_ALLOWED
+    })
+    assert s0 == LINUX_SYSCALL_GATE_ALLOWED
+    let s0_again = rt_linux_syscall_gate_cached_at(cell, 0, { =>
+        probes += 1
+        LINUX_SYSCALL_GATE_UNAVAILABLE
+    })
+    assert s0_again == LINUX_SYSCALL_GATE_ALLOWED
+    let s1 = rt_linux_syscall_gate_cached_at(cell, 2, { =>
+        probes += 1
+        LINUX_SYSCALL_GATE_ALLOWED
+    })
+    assert s1 == LINUX_SYSCALL_GATE_UNAVAILABLE
+    assert probes == 1
+
+    // Concurrent same-slot write during probe: first non-zero writer wins.
+    let s2 = rt_linux_syscall_gate_cached_at(cell, 4, { =>
+        let cur = std.rt.atomic_load_at<u32>(cell, .Acquire)
+        std.rt.atomic_store_at<u32>(cell, cur | (LINUX_SYSCALL_GATE_UNAVAILABLE << 4), .Release)
+        LINUX_SYSCALL_GATE_ALLOWED
+    })
+    assert s2 == LINUX_SYSCALL_GATE_UNAVAILABLE
+
+    // Top 2-bit slot (shift 30, including bit 31) persists and preserves lower slots.
+    let s15 = rt_linux_syscall_gate_cached_at(cell, 30, { => LINUX_SYSCALL_GATE_UNAVAILABLE })
+    assert s15 == LINUX_SYSCALL_GATE_UNAVAILABLE
+    let word = std.rt.atomic_load_at<u32>(cell, .Acquire)
+    assert (word >> 30) == LINUX_SYSCALL_GATE_UNAVAILABLE
+    let s15_again = rt_linux_syscall_gate_cached_at(cell, 30, { =>
+        probes += 1
+        LINUX_SYSCALL_GATE_ALLOWED
+    })
+    assert s15_again == LINUX_SYSCALL_GATE_UNAVAILABLE
+    assert probes == 1
+    let want_low = LINUX_SYSCALL_GATE_ALLOWED
+        | (LINUX_SYSCALL_GATE_UNAVAILABLE << 2)
+        | (LINUX_SYSCALL_GATE_UNAVAILABLE << 4)
+    assert (word & 0x3f) == want_low
 }
 
 namespace std;
@@ -243,4 +313,38 @@ priv fn std.rt.assert_linux_pidfd_cache_and_latch(pslot: u64) {
     linux_pidfd_disable()
     assert linux_pidfd_cached({ => probes += 1; LINUX_PIDFD_ALLOWED }) == LINUX_PIDFD_UNAVAILABLE
     assert probes == 1
+}
+
+/// Verifies gated `Caps.Live`, `statx_cpath_raw`, and `uring_try_setup` return before `syscall(2)`.
+priv fn std.rt.assert_linux_syscall_gate_fallbacks() {
+    assert !linux_io_uring_allowed()
+    assert !linux_membarrier_allowed()
+    assert !linux_statx_allowed()
+    if std.os.linux() {
+        provide { std.os.Libc } {
+            provide { std.sys.Caps.Live } {
+                assert std.sys.Caps.query(.IoUring) == .No
+                assert std.sys.Caps.query(.IoUringDeferTaskrun) == .No
+                assert std.sys.Caps.query(.IoUringNoSqarray) == .No
+                assert std.sys.Caps.query(.MembarrierPrivateExpedited) == .No
+            }
+        }
+        // Dummy fd -1 and null path would fail EBADF/EFAULT if the gate did not short-circuit.
+        let stx = std.os.zero_statx()
+        let code = try {
+            statx_cpath_raw(-1, mk_raw_cpath(0), 0, std.os.STATX_INO, mut stx)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert code == std.os.ENOSYS
+        assert_linux_uring_gate_off()
+    }
+}
+
+namespace std.sys
+
+/// Verifies `uring_try_setup` returns `-ENOSYS` before touching `params_addr` when gated off.
+priv fn std.assert_linux_uring_gate_off() {
+    assert uring_try_setup(0, 1, 0) == -std.os.ENOSYS
 }

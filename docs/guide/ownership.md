@@ -29,7 +29,7 @@ Write read param: `cannot_mutate_immutable_borrow`; move out: `moved_read_param`
 10. Arena slice confined to its `provide { std.mem.Arena }` block (`region_escape_return`).
 11. `view T` field keeps lender live through holder move/clone.
 12. `Vec<view str>` accepted (`std.text.split_views`); `Vec<str>` never views.
-13. Closures second-class: pass literals directly (`second_class_closure`).
+13. Capturing closures go straight into calls (`T -> R`); only functions and other closures can be stored, as `fn(T) -> R` (`unsupported:closure`, `second_class_closure`).
 14. View cannot outlive its lender's block.
 
 ## Zero-RC buffers

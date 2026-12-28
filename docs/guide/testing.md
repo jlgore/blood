@@ -10,8 +10,9 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 - Tests in `*_tests.blood` allow `provide` and `?`.
 - Attributes: `@tag("slow")`, `@skip("why")`, `@timeout(ms: 500)`,
   `@target(os: "macos")` (or `linux`, `windows`, `wasm`).
-- `(seed: u64)` runs seeds 0..7. `mut t: std.Tape` enables VM shrinking; native
-  replays `std.tape.fresh(seed)` by seed.
+- `(seed: u64)` runs seeds 0 to 7. `(seed: u64, mut t: std.Tape)` draws its input from `t`
+  (`t.pick(100)`): it runs only in the VM, which prints a `--replay` token for a failure and
+  tries to shrink a failed `assert`.
 - `assert` uses the built-in check in tests or with `std.test.Asserts` via `needs` or lexical
   `provide`; otherwise it traps. `==` can show both values. `Asserts.check` calls its layer.
 - Helpers: `std.test.assert_eq(label, got, want)`, `fail_msg(label)`.

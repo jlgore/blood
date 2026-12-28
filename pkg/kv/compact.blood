@@ -150,27 +150,52 @@ priv fn pick_level_compaction(st: ManifestState, opts: Config) -> Option<Compact
 priv fn persist_built_sst(dir: str, id: u32, level: u8, move built: BuiltSst) -> (SstFileMeta, OpenTable) needs { std.sys.Fs } fails { Error } {
     let path: str = sst_file_path(dir, id)
     let BuiltSst { output, meta, entries, min_seq, max_seq, min_key, max_key, seal } = built
-    let file_size: u64 = match output {
-        SstOutput.Bytes { bytes } => {
+    let (file_size, meta_bytes) = match output {
+        .Bytes { bytes } => {
             fs_write_durable(path, bytes.view_of())?
-            bytes.len()
+            (bytes.len(), std.bytes.Bytes.new())
         }
-        SstOutput.File { file } => {
-            try { std.sys.Fs.rename(file.tmp_path, file.target_path)? } catch { _ => { fs_remove_quiet(file.tmp_path); fail Error.Io } }
+        .File { file } => {
+            let SstWrittenFile { tmp_path, target_path, meta_bytes: mb } = move file
+            if target_path != path {
+                fs_remove_quiet(tmp_path)
+                fail .InvalidOption
+            }
+            try { std.sys.Fs.rename(tmp_path, target_path)? } catch { _ => { fs_remove_quiet(tmp_path); fail .Io } }
             // No manifest names the table yet: a failure past the rename removes it again.
             if (try fs_sync_dir(dir)) is .Err(error) { fs_remove_quiet(path); fail error }
-            meta.file_len
+            (meta.file_len, mb)
         }
     }
     let tb: TableBacking = match (try open_pread_backing(path)) {
         .Ok(value) => value
         .Err(error) => { fs_remove_quiet(path); fail error }
     }
+    if backing_len(tb) != meta.file_len {
+        let _ = (try backing_close(move tb)).ok()
+        fs_remove_quiet(path)
+        fail .Corrupt
+    }
     let fm: SstFileMeta = SstFileMeta {
         id, level, file_size, entries, min_seq, max_seq,
         min_key: move min_key, max_key: move max_key, seal,
     }
-    (fm, OpenTable { id, backing: move tb, meta, bit_off: 0u64 })
+    (fm, OpenTable { id, backing: move tb, meta, bit_off: 0, meta_bytes })
+}
+
+/// Maps a newly installed output table when `mode` is `.Mapped` (keeping `Pread` on `Error.Io`)
+/// so its retained `meta_bytes` tail and descriptor drop right away. Always pushes the table into
+/// `dst` before failing so the caller's abort path closes it without leaking.
+priv fn push_installed_table(
+    mut dst: Vec<OpenTable>, move ot: OpenTable, mode: BackingMode, verify: VerifyMode,
+) needs { std.sys.Fs } fails { Error } {
+    if mode is .Mapped {
+        let (next_t, err) = map_one_table(move ot, verify, .KeepPread)
+        dst.push_linear(move next_t)
+        if err is .Some(e) { fail e }
+        return
+    }
+    dst.push_linear(move ot)
 }
 
 priv fn append_open_tables(mut dst: Vec<OpenTable>, move src: Vec<OpenTable>) {
@@ -254,14 +279,14 @@ priv fn sst_heap_refresh_root(mut heap: Vec<u64>, cursors: [SstCursor]) {
 
 priv fn merge_tables_vec(
     dir: str, opts: Config, mut st: ManifestState, tables_vec: Vec<OpenTable>,
-    in_ids_vec: Vec<u32>, dst_level: u8, oldest_snap: u64, is_bottom: bool,
+    in_ids_vec: Vec<u32>, dst_level: u8, oldest_snap: u64, is_bottom: bool, mode: BackingMode,
 ) -> (Vec<SstFileMeta>, Vec<OpenTable>) needs { std.sys.Fs } fails { Error } {
-    merge_tables_into(dir, opts, mut st, tables_vec.view_linear(), in_ids_vec.view_of(), dst_level, oldest_snap, is_bottom)?
+    merge_tables_into(dir, opts, mut st, tables_vec.view_linear(), in_ids_vec.view_of(), dst_level, oldest_snap, is_bottom, mode)?
 }
 
 priv fn merge_tables_into(
     dir: str, opts: Config, mut st: ManifestState, tables: [OpenTable],
-    in_ids: [u32], dst_level: u8, oldest_snap: u64, is_bottom: bool,
+    in_ids: [u32], dst_level: u8, oldest_snap: u64, is_bottom: bool, mode: BackingMode,
 ) -> (Vec<SstFileMeta>, Vec<OpenTable>) needs { std.sys.Fs } fails { Error } {
     let cursors: Vec<SstCursor> = Vec.with_capacity<SstCursor>(in_ids.len)
     let total_in_bytes: u64 = 0u64
@@ -304,7 +329,9 @@ priv fn merge_tables_into(
                     match out.install_if_entries(dir, fid, dst_level)? {
                         .Some((fm, ot)) => {
                             out_metas.push(move fm)
-                            out_tables.push_linear(move ot)
+                            push_installed_table(
+                                mut out_tables, move ot, mode, opts.verify_on_open,
+                            )?
                         }
                         .None => ()
                     }
@@ -320,7 +347,7 @@ priv fn merge_tables_into(
         match out.install_if_entries(dir, fid, dst_level)? {
             .Some((fm, ot)) => {
                 out_metas.push(move fm)
-                out_tables.push_linear(move ot)
+                push_installed_table(mut out_tables, move ot, mode, opts.verify_on_open)?
             }
             .None => ()
         }
@@ -371,7 +398,7 @@ priv fn commit_manifest_next(dir: str, mut st: ManifestState, move next_st: Mani
 
 priv fn run_compact_step_tracked(
     dir: str, opts: Config, mut st: ManifestState, mut tables: Vec<OpenTable>, oldest_snap: u64,
-    mut current_dirty: bool,
+    mode: BackingMode, mut current_dirty: bool,
 ) -> bool needs { std.sys.Fs } fails { Error } {
     let .Some(pick) = pick_level_compaction(st, opts) else { return false }
     let next_st: ManifestState = dup_manifest(st)
@@ -404,7 +431,7 @@ priv fn run_compact_step_tracked(
         if std.bytes.cmp(dhi.view_of(), merge_hi.view_of()) is std.Ordering.Greater { merge_hi = dhi }
     }
     let is_bottom: bool = is_bottom_for_range(next_st, pick.dst_level, merge_lo.view_of(), merge_hi.view_of())
-    let (new_metas, new_tables) = merge_tables_vec(dir, opts, mut next_st, tables, in_ids, pick.dst_level.to_u8(), oldest_snap, is_bottom)?
+    let (new_metas, new_tables) = merge_tables_vec(dir, opts, mut next_st, tables, in_ids, pick.dst_level.to_u8(), oldest_snap, is_bottom, mode)?
     let new_ids: Vec<u32> = Vec.with_capacity<u32>(new_metas.len())
     for i in 0u64..new_metas.len() { new_ids.push(new_metas[i].id) }
     let src_set: std.Set<u32> = build_id_set(pick.src_ids.view_of())
@@ -444,17 +471,9 @@ priv fn run_compact_step_tracked(
 }
 
 /// Compacts every SSTable across `L0..L4` into `target_level` (`Zstd` at `L3+`).
-priv fn run_compact_all(
-    dir: str, opts: Config, mut st: ManifestState, mut tables: Vec<OpenTable>,
-    target_level: u8, oldest_snap: u64,
-) needs { std.sys.Fs } fails { Error } {
-    let dirty: bool = false
-    run_compact_all_tracked(dir, opts, mut st, mut tables, target_level, oldest_snap, mut dirty)?
-}
-
 priv fn run_compact_all_tracked(
     dir: str, opts: Config, mut st: ManifestState, mut tables: Vec<OpenTable>,
-    target_level: u8, oldest_snap: u64, mut current_dirty: bool,
+    target_level: u8, oldest_snap: u64, mode: BackingMode, mut current_dirty: bool,
 ) needs { std.sys.Fs } fails { Error } {
     if target_level.to_u64() >= NUM_LEVELS { fail Error.InvalidOption }
     if st.total_sst_count() == 0u64 { return }
@@ -476,7 +495,7 @@ priv fn run_compact_all_tracked(
         for i in 0u64..st.levels[l].len() { in_ids.push(st.levels[l][i].id) }
     }
     let next_st: ManifestState = dup_manifest(st)
-    let (new_metas, new_tables) = merge_tables_vec(dir, opts, mut next_st, tables, in_ids, target_level, oldest_snap, true)?
+    let (new_metas, new_tables) = merge_tables_vec(dir, opts, mut next_st, tables, in_ids, target_level, oldest_snap, true, mode)?
     let new_ids: Vec<u32> = Vec.with_capacity<u32>(new_metas.len())
     for i in 0u64..new_metas.len() { new_ids.push(new_metas[i].id) }
     for l in 0u64..NUM_LEVELS { next_st.levels[l] = Vec.new<SstFileMeta>() }

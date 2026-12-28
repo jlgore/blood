@@ -27,29 +27,6 @@
 #include "blood_sqlite.h"
 #include "bsqlite_ext.h"
 
-extern int32_t bsqlite_trusted_schema(uint64_t db, int32_t val, uint32_t force_expire, uint32_t *out);
-extern int32_t bsqlite_prepare_next_quiet(uint64_t db, const uint8_t *sql_ptr, size_t sql_len,
-                                          uint32_t expire, uint64_t *stmt, uint64_t *tail,
-                                          uint32_t *is_empty);
-extern int32_t bsqlite_drain_rows(uint64_t stmt, uint32_t ncol, uint32_t max_rows, uint32_t advance,
-                                  uint8_t *tags_ptr, size_t tags_len,
-                                  uint64_t *vals_ptr, size_t vals_len,
-                                  uint8_t *bytes_ptr, size_t bytes_len,
-                                  uint32_t *out_rows, uint32_t *out_bytes, int32_t *out_status);
-extern int32_t bsqlite_bind_and_step(uint64_t stmt, uint32_t flags,
-                                     const uint8_t *binds_ptr, size_t binds_len,
-                                     uint32_t *out_applied);
-extern int32_t bsqlite_bind_and_step_batch(uint64_t stmt, uint32_t flags,
-                                           const uint8_t *binds_ptr, size_t binds_len,
-                                           uint32_t shape,
-                                           uint8_t *tags_ptr, size_t tags_len,
-                                           uint64_t *vals_ptr, size_t vals_len,
-                                           uint8_t *bytes_ptr, size_t bytes_len,
-                                           uint32_t *out_applied, uint64_t *out_batch);
-extern int32_t bsqlite_reenter_reader(uint64_t stmt);
-extern int32_t bsqlite_format_real(uint64_t bits, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
-extern int32_t bsqlite_parse_real(const uint8_t *bytes_ptr, size_t bytes_len, double *out);
-
 #ifdef BS_TEST_TRAP
 extern void *bs_test_calloc(size_t nmemb, size_t size);
 #define BS_CALLOC(n, s) bs_test_calloc((n), (s))
@@ -63,134 +40,8 @@ extern void *bs_test_calloc(size_t nmemb, size_t size);
 #define BS_COLD        __attribute__((cold, noinline))
 #define BS_NOINLINE    __attribute__((noinline))
 
-#define BS_SQLITE_VERSION        "3.55.0"
-#define BS_SQLITE_VERSION_NUMBER 3055000
-#define BS_SQLITE_SOURCE_ID      "bsqlite-compat 3.55.0"
-
-#ifndef SQLITE3_H
-typedef struct sqlite3 sqlite3;
-typedef struct sqlite3_stmt sqlite3_stmt;
-typedef struct sqlite3_value sqlite3_value;
-typedef struct sqlite3_context sqlite3_context;
-typedef struct sqlite3_mutex sqlite3_mutex;
-typedef struct sqlite3_backup sqlite3_backup;
-typedef struct sqlite3_blob sqlite3_blob;
-typedef struct sqlite3_vfs sqlite3_vfs;
-typedef struct sqlite3_module sqlite3_module;
-typedef const char *sqlite3_filename;
-typedef long long int sqlite3_int64;
-typedef unsigned long long int sqlite3_uint64;
-typedef int (*sqlite3_callback)(void *, int, char **, char **);
-typedef void (*sqlite3_destructor_type)(void *);
-
-#define SQLITE_STATIC    ((sqlite3_destructor_type)0)
-#define SQLITE_TRANSIENT ((sqlite3_destructor_type)-1)
-
-#define SQLITE_OK         0
-#define SQLITE_ERROR      1
-#define SQLITE_INTERNAL   2
-#define SQLITE_PERM       3
-#define SQLITE_ABORT      4
-#define SQLITE_BUSY       5
-#define SQLITE_LOCKED     6
-#define SQLITE_NOMEM      7
-#define SQLITE_READONLY   8
-#define SQLITE_INTERRUPT  9
-#define SQLITE_IOERR      10
-#define SQLITE_CORRUPT    11
-#define SQLITE_NOTFOUND   12
-#define SQLITE_FULL       13
-#define SQLITE_CANTOPEN   14
-#define SQLITE_PROTOCOL   15
-#define SQLITE_EMPTY      16
-#define SQLITE_SCHEMA     17
-#define SQLITE_TOOBIG     18
-#define SQLITE_CONSTRAINT 19
-#define SQLITE_MISMATCH   20
-#define SQLITE_MISUSE     21
-#define SQLITE_NOLFS      22
-#define SQLITE_AUTH       23
-#define SQLITE_FORMAT     24
-#define SQLITE_RANGE      25
-#define SQLITE_NOTADB     26
-#define SQLITE_NOTICE     27
-#define SQLITE_WARNING    28
-#define SQLITE_ROW        100
-#define SQLITE_DONE       101
-
-#define SQLITE_OPEN_READONLY     0x00000001
-#define SQLITE_OPEN_READWRITE    0x00000002
-#define SQLITE_OPEN_CREATE       0x00000004
-#define SQLITE_OPEN_URI          0x00000040
-#define SQLITE_OPEN_MEMORY       0x00000080
-#define SQLITE_OPEN_NOMUTEX      0x00008000
-#define SQLITE_OPEN_FULLMUTEX    0x00010000
-#define SQLITE_OPEN_SHAREDCACHE  0x00020000
-#define SQLITE_OPEN_PRIVATECACHE 0x00040000
-#define SQLITE_OPEN_NOFOLLOW     0x01000000
-#define SQLITE_OPEN_EXRESCODE    0x02000000
-
-#define SQLITE_INTEGER 1
-#define SQLITE_FLOAT   2
-#define SQLITE_TEXT    3
-#define SQLITE_BLOB    4
-#define SQLITE_NULL    5
-
-#define SQLITE_UTF8    1
-#define SQLITE_UTF16LE 2
-#define SQLITE_UTF16BE 3
-#define SQLITE_UTF16   4
-
-#define SQLITE_TXN_NONE  0
-#define SQLITE_TXN_READ  1
-#define SQLITE_TXN_WRITE 2
-
-#define SQLITE_CHECKPOINT_PASSIVE  0
-#define SQLITE_CHECKPOINT_FULL     1
-#define SQLITE_CHECKPOINT_RESTART  2
-#define SQLITE_CHECKPOINT_TRUNCATE 3
-
-#define SQLITE_SERIALIZE_NOCOPY 0x001
-
-#define SQLITE_DESERIALIZE_FREEONCLOSE 1
-#define SQLITE_DESERIALIZE_RESIZEABLE  2
-#define SQLITE_DESERIALIZE_READONLY    4
-
-#define SQLITE_MUTEX_FAST        0
-#define SQLITE_MUTEX_RECURSIVE   1
-#define SQLITE_MUTEX_STATIC_MAIN 2
-#define SQLITE_MUTEX_STATIC_VFS3 13
-
-#define SQLITE_CONFIG_SINGLETHREAD 1
-#define SQLITE_CONFIG_MULTITHREAD  2
-#define SQLITE_CONFIG_SERIALIZED   3
-#define SQLITE_CONFIG_MEMSTATUS    9
-#define SQLITE_CONFIG_LOG          16
-
-#define SQLITE_DBCONFIG_MAINDBNAME            1000
-#define SQLITE_DBCONFIG_LOOKASIDE             1001
-#define SQLITE_DBCONFIG_ENABLE_FKEY           1002
-#define SQLITE_DBCONFIG_ENABLE_TRIGGER        1003
-#define SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION 1005
-#define SQLITE_DBCONFIG_DEFENSIVE             1010
-#define SQLITE_DBCONFIG_DQS_DML               1013
-#define SQLITE_DBCONFIG_DQS_DDL               1014
-#define SQLITE_DBCONFIG_ENABLE_VIEW           1015
-#define SQLITE_DBCONFIG_TRUSTED_SCHEMA        1017
-
-#define SQLITE_LIMIT_LENGTH              0
-#define SQLITE_LIMIT_SQL_LENGTH          1
-#define SQLITE_LIMIT_COLUMN              2
-#define SQLITE_LIMIT_EXPR_DEPTH          3
-#define SQLITE_LIMIT_COMPOUND_SELECT     4
-#define SQLITE_LIMIT_VDBE_OP             5
-#define SQLITE_LIMIT_FUNCTION_ARG        6
-#define SQLITE_LIMIT_ATTACHED            7
-#define SQLITE_LIMIT_LIKE_PATTERN_LENGTH 8
-#define SQLITE_LIMIT_VARIABLE_NUMBER     9
-#define SQLITE_LIMIT_TRIGGER_DEPTH       10
-#define SQLITE_LIMIT_WORKER_THREADS      11
-#endif /* SQLITE3_H */
+#define SQLITE_API BS_EXPORT
+#include "sqlite3.h"
 
 #define BS_INLINE_COLS   8
 #define BS_INLINE_BINDS  4
@@ -470,30 +321,6 @@ static void __attribute__((constructor)) bs_shim_init(void) {
     }
 #endif
 }
-
-/* Forward declarations for internal callers. */
-BS_EXPORT const char *sqlite3_errstr(int rc);
-BS_EXPORT void *sqlite3_malloc64(sqlite3_uint64 n);
-BS_EXPORT void sqlite3_free(void *p);
-BS_EXPORT int sqlite3_prepare_v2(sqlite3 *db, const char *zSql, int nByte,
-                                 sqlite3_stmt **ppStmt, const char **pzTail);
-BS_EXPORT int sqlite3_step(sqlite3_stmt *stmt);
-BS_EXPORT int sqlite3_finalize(sqlite3_stmt *stmt);
-BS_EXPORT int sqlite3_column_count(sqlite3_stmt *stmt);
-BS_EXPORT const unsigned char *sqlite3_column_text(sqlite3_stmt *stmt, int iCol);
-BS_EXPORT const char *sqlite3_column_name(sqlite3_stmt *stmt, int N);
-BS_EXPORT int sqlite3_column_type(sqlite3_stmt *stmt, int iCol);
-BS_EXPORT int sqlite3_column_int(sqlite3_stmt *stmt, int iCol);
-BS_EXPORT sqlite3_int64 sqlite3_column_int64(sqlite3_stmt *stmt, int iCol);
-BS_EXPORT double sqlite3_column_double(sqlite3_stmt *stmt, int iCol);
-BS_EXPORT const void *sqlite3_column_blob(sqlite3_stmt *stmt, int iCol);
-BS_EXPORT int sqlite3_column_bytes(sqlite3_stmt *stmt, int iCol);
-BS_EXPORT int sqlite3_exec(sqlite3 *db, const char *sql, sqlite3_callback xCallback,
-                           void *pArg, char **pzErrMsg);
-BS_EXPORT int sqlite3_stricmp(const char *zLeft, const char *zRight);
-BS_EXPORT int sqlite3_strnicmp(const char *zLeft, const char *zRight, int N);
-
-BS_EXPORT const char *sqlite3_sql(sqlite3_stmt *stmt);
 
 static inline uint8_t bs_fast_flags(const sqlite3 *db) {
     return atomic_load_explicit(&db->fast_flags, memory_order_relaxed);
@@ -1234,15 +1061,15 @@ BS_EXPORT int sqlite3_threadsafe(void) {
 }
 
 BS_EXPORT const char *sqlite3_libversion(void) {
-    return BS_SQLITE_VERSION;
+    return SQLITE_VERSION;
 }
 
 BS_EXPORT int sqlite3_libversion_number(void) {
-    return BS_SQLITE_VERSION_NUMBER;
+    return SQLITE_VERSION_NUMBER;
 }
 
 BS_EXPORT const char *sqlite3_sourceid(void) {
-    return BS_SQLITE_SOURCE_ID;
+    return SQLITE_SOURCE_ID;
 }
 
 /* ---------- Allocator (16-byte aligned size header) ---------- */
@@ -2758,6 +2585,7 @@ static inline int bs_pbind_try_bytes(sqlite3_stmt *stmt, int idx, const void *da
     return 1;
 }
 
+BS_COLD static int bs_sync_dirty_meta_on_err(sqlite3_stmt *stmt, int32_t rc);
 BS_COLD static int bs_step_err(sqlite3_stmt *stmt, int32_t rc);
 
 static inline int bs_step_finish_locked(sqlite3_stmt *stmt, uint8_t prev_on, int32_t rc,
@@ -2790,6 +2618,9 @@ static inline int32_t bs_step_bas_locked(sqlite3_stmt *stmt, uint32_t *out_appli
         stmt->db->reset_epoch++;
         *out_bad = bs_step_one_bad(stmt, "invalid step result");
         return rc;
+    }
+    if (BS_UNLIKELY(rc != BSQLITE_TRAP && rc < BSQLITE_ROW)) {
+        bs_latch_rebound(stmt, applied);
     }
     return rc;
 }
@@ -2946,7 +2777,27 @@ BS_NOINLINE static int bs_step_pending_fast(sqlite3_stmt *stmt, uint8_t on) {
         return bs_set_simple_err(db, SQLITE_INTERNAL, "invalid step result");
     }
     if (rc != BSQLITE_BUSY) stmt->step_state = BS_STEP_OTHER;
+    bs_latch_rebound(stmt, out_applied);
+    if (BS_UNLIKELY(stmt->meta_state == BS_META_DIRTY) && bs_sync_dirty_meta_on_err(stmt, rc)) {
+        return SQLITE_INTERNAL;
+    }
     return bs_record_err(db, stmt->handle, rc);
+}
+
+BS_COLD static int bs_sync_dirty_meta_on_err(sqlite3_stmt *stmt, int32_t rc) {
+    if (stmt->meta_state != BS_META_DIRTY || rc == BSQLITE_TRAP ||
+        stmt->handle == 0 || stmt->db->trapped) {
+        return 0;
+    }
+    /* Best-effort: bsqlite_stmt_info is read-only and does not touch the
+     * statement's recorded error info (a failed info call transiently records
+     * on db before the caller records rc). Keep BS_META_DIRTY latched on
+     * failure; on success re-arm unconditionally because pre-step errors
+     * (such as BSQLITE_FILE_BUSY) can leave the statement ready. */
+    (void)bs_refresh_stmt_meta_locked(stmt);
+    if (stmt->db->trapped) return 1;
+    bs_arm_meta_refresh(stmt);
+    return 0;
 }
 
 BS_COLD static int bs_step_err(sqlite3_stmt *stmt, int32_t rc) {
@@ -2957,6 +2808,9 @@ BS_COLD static int bs_step_err(sqlite3_stmt *stmt, int32_t rc) {
     bs_flush_col_dirty(stmt);
     if (stmt->handle == 0 && rc == BSQLITE_MISUSE) {
         return bs_set_simple_err(stmt->db, SQLITE_SCHEMA, "database schema has changed");
+    }
+    if (BS_UNLIKELY(stmt->meta_state == BS_META_DIRTY) && bs_sync_dirty_meta_on_err(stmt, rc)) {
+        return SQLITE_INTERNAL;
     }
     return bs_record_err(stmt->db, stmt->handle, rc);
 }
@@ -3045,6 +2899,10 @@ BS_NOINLINE static int bs_step_slow(sqlite3_stmt *stmt) {
         if (BS_LIKELY(rc != BSQLITE_FILE_BUSY) || !db->busy_handler || stmt->on_row ||
             busy_count == INT_MAX) {
             break;
+        }
+        if (BS_UNLIKELY(stmt->meta_state == BS_META_DIRTY) && bs_sync_dirty_meta_on_err(stmt, rc)) {
+            if (locked) (void)pthread_mutex_unlock(&db->db_mtx.mtx);
+            return SQLITE_INTERNAL;
         }
         int (*bh)(void *, int) = db->busy_handler;
         void *ba = db->busy_arg;
