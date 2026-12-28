@@ -36,6 +36,11 @@ function Get-PinnedSeed {
 }
 
 $pinned = Get-PinnedSeed
+$releaseRepo = $env:BLOOD_RELEASE_REPO
+if ([string]::IsNullOrWhiteSpace($releaseRepo)) { $releaseRepo = $env:GITHUB_REPOSITORY }
+if ($Mode -ne 'resolve' -and [string]::IsNullOrWhiteSpace($releaseRepo)) {
+  throw 'BLOOD_RELEASE_REPO or GITHUB_REPOSITORY is required for seed downloads.'
+}
 
 switch ($Mode) {
   'resolve' {
@@ -51,10 +56,7 @@ switch ($Mode) {
     if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
       throw 'GH_TOKEN is required for -Mode preflight.'
     }
-    if ([string]::IsNullOrWhiteSpace($env:GITHUB_REPOSITORY)) {
-      throw 'GITHUB_REPOSITORY is required for -Mode preflight.'
-    }
-    $apiPath = "repos/$($env:GITHUB_REPOSITORY)/releases/tags/$($pinned.Tag)"
+    $apiPath = "repos/$releaseRepo/releases/tags/$($pinned.Tag)"
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $rawOut = & gh api $apiPath 2>&1
@@ -77,9 +79,6 @@ switch ($Mode) {
     if ([string]::IsNullOrWhiteSpace($env:GITHUB_ENV)) {
       throw 'GITHUB_ENV is required for -Mode install.'
     }
-    if ([string]::IsNullOrWhiteSpace($env:GITHUB_REPOSITORY)) {
-      throw 'GITHUB_REPOSITORY is required for -Mode install.'
-    }
     $b0Root = "C:\blood-ci-tools\b0-$($pinned.Tag)"
     if ($env:RESTORE_OUTCOME -eq 'failure' -and (Test-Path -LiteralPath $b0Root)) {
       Remove-Item -LiteralPath $b0Root -Recurse -Force
@@ -90,7 +89,7 @@ switch ($Mode) {
       if (Test-Path -LiteralPath $dlDir) { Remove-Item -LiteralPath $dlDir -Recurse -Force }
       New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
       try {
-        & gh release download $pinned.Tag --repo $env:GITHUB_REPOSITORY --pattern $pinned.ZipName --pattern 'SHA256SUMS.txt' --dir $dlDir --clobber
+        & gh release download $pinned.Tag --repo $releaseRepo --pattern $pinned.ZipName --pattern 'SHA256SUMS.txt' --dir $dlDir --clobber
         if ($LASTEXITCODE -ne 0) {
           throw "Failed to download B0 seed $($pinned.Tag) via gh ($LASTEXITCODE)"
         }
