@@ -994,7 +994,36 @@ grep -q "^AUDIT op=socket_create decision=denied access=unknown errno=-1 cgid=$g
 grep -q "^AUDIT op=socket_bind decision=denied access=unknown errno=-1 cgid=$g21_wok " /gate21.out && { cat /gate21.out; fail "unexpected socket_bind denial in allowlisted Wire scope"; }
 grep -q "^AUDIT op=socket_bind decision=denied access=unknown errno=-1 cgid=$g21_wno .* target=127.0.0.1:0$" /gate21.out || { cat /gate21.out; fail "missing Wire-scope IP socket_bind audit"; }
 
-echo "RESULT: PASS rung1+2+3+4+5+6+hardening+dropin17 (all 21 gates verified on Linux $(uname -r))"
+echo "# gate 22 (Milestone 3: Blood-native LSM harness MVP - bxdp lsm-run enforce + observe + scope cleanup)"
+mkdir -p /harness_secret /harness_pub || fail "cannot create gate22 dirs"
+echo top_secret_flag > /harness_secret/flag
+echo public_ok > /harness_pub/hello
+
+set +e
+bxdp lsm-run /bee_lsm.o --cgroup-root /sys/fs/cgroup --scope-name g22_enforce \
+  --mode enforce --fs-rule subtree:deny:/harness_secret \
+  -- /bin/sh -c 'cat /harness_pub/hello && cat /harness_secret/flag' >/gate22_enf.out 2>&1
+g22_enf_rc=$?
+bxdp lsm-run /bee_lsm.o --cgroup-root /sys/fs/cgroup --scope-name g22_observe \
+  --mode observe --fs-rule subtree:deny:/harness_secret \
+  -- /bin/cat /harness_secret/flag >/gate22_obs.out 2>&1
+g22_obs_rc=$?
+set -e
+cat /gate22_enf.out
+cat /gate22_obs.out
+[ "$g22_enf_rc" -ne 0 ] || fail "gate22 enforce expected non-zero child exit (got 0)"
+grep -q "^public_ok$" /gate22_enf.out || fail "gate22 enforce did not allow /harness_pub/hello"
+grep -q "^AUDIT op=file_open decision=denied access=read errno=-13 cgid=[0-9].* target=/harness_secret/flag$" /gate22_enf.out || fail "gate22 enforce missing denied audit"
+grep -q "^HARNESS cgid=[0-9].* exit=code(1) audited=1 denied=1 observed=0 scope_removed=1$" /gate22_enf.out || fail "gate22 enforce HARNESS summary wrong"
+[ ! -d /sys/fs/cgroup/g22_enforce ] || fail "gate22 enforce cgroup directory was not removed"
+
+[ "$g22_obs_rc" -eq 0 ] || fail "gate22 observe expected exit 0 (got $g22_obs_rc)"
+grep -q "^top_secret_flag$" /gate22_obs.out || fail "gate22 observe did not allow reading /harness_secret/flag"
+grep -q "^AUDIT op=file_open decision=observed access=read errno=0 cgid=[0-9].* target=/harness_secret/flag$" /gate22_obs.out || fail "gate22 observe missing observed audit"
+grep -q "^HARNESS cgid=[0-9].* exit=code(0) audited=1 denied=0 observed=1 scope_removed=1$" /gate22_obs.out || fail "gate22 observe HARNESS summary wrong"
+[ ! -d /sys/fs/cgroup/g22_observe ] || fail "gate22 observe cgroup directory was not removed"
+
+echo "RESULT: PASS rung1+2+3+4+5+6+hardening+dropin17+harness (all 22 gates verified on Linux $(uname -r))"
 poweroff -f
 INIT
 chmod +x "$R/init"
