@@ -1006,7 +1006,15 @@ bxdp lsm-run /bee_lsm.o --cgroup-root /sys/fs/cgroup --scope-name g22_enforce \
 g22_enf_rc=$?
 bxdp lsm-run /bee_lsm.o --cgroup-root /sys/fs/cgroup --scope-name g22_observe \
   --mode observe --fs-rule subtree:deny:/harness_secret \
-  -- /bin/cat /harness_secret/flag >/gate22_obs.out 2>&1
+  -- /bin/sh -c '
+    cat /harness_secret/flag || exit 1
+    # The observed audit must reach stdout before this child returns.
+    for attempt in 1 2 3 4 5; do
+        grep -q "^AUDIT .*decision=observed .*target=/harness_secret/flag$" /gate22_obs.out && exit 0
+        sleep 1
+    done
+    exit 2
+  ' >/gate22_obs.out 2>&1
 g22_obs_rc=$?
 set -e
 cat /gate22_enf.out

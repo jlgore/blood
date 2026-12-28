@@ -457,3 +457,24 @@ runs `blood check` and all 100 eBPF/CO-RE/differential/`bxdp` tests, builds the
 branch compiler and `bxdp`, compiles all example eBPF objects (`bpfel` and
 `bpfeb`), executes the VM demos, and runs the 74-case upstream Linux v6.12
 CO-RE operand conformance suite for both byte orders.
+
+## Run one command under the LSM policy
+
+On Linux with BPF LSM enabled, use the [LSM conformance build](conformance/lsm/README.md)
+to produce `bee_lsm.o`. The caller needs BPF attach privileges and a writable cgroup v2 root.
+
+```sh
+bxdp lsm-run bee_lsm.o --mode observe --fs-rule subtree:deny:/private -- /bin/cat /private/example
+```
+
+The child joins a new scope before exec. Observe mode reports policy denials while
+allowing the operation. Enforce mode is the default. Use `--exec-allow PATH` for a
+subtree or `--exec-allow pin:PATH` for an inode pin. An empty network allowlist
+with `--enforce-net` denies egress. Wire interface indices must be positive signed
+32-bit integers.
+
+Audit lines stream during execution. Captured child output follows at exit.
+The HARNESS counts describe records received for this scope. A full kernel ring
+can lose records. A stalled audit pipe times out after 250 ms of waiting for
+writability. On supervision failure the runner aborts its owned child group.
+The runner reports cleanup errors, including scopes still populated by descendants.
