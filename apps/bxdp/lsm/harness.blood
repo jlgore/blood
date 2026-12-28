@@ -92,11 +92,13 @@ priv fn join_scope_path(root: str, name: str) -> str fails { std.sys.IoError } {
     if root.ends_with("/") { "${root}${name}" } else { "${root}/${name}" }
 }
 
+priv const SCOPE_DIR_MODE: u32 = 493 // 0755
+
 /// Real Linux cgroup v2 layer backed purely by `std.sys.Fs` (no ambient libc).
 pub layer CgroupScope.Sysfs: CgroupScope needs { std.sys.Fs, std.sys.Stdio } {
     fn create_scope(root: str, name: str) -> ScopeHandle fails { std.sys.IoError } {
         let path = join_scope_path(root, name)?
-        std.sys.Fs.create_dir_mode(path, 493u32)?
+        std.sys.Fs.create_dir_mode(path, SCOPE_DIR_MODE)?
         errdefer {
             if (try std.sys.Fs.remove(path)) is .Err(err) { report_cleanup_error(err) }
         }
@@ -112,34 +114,64 @@ pub layer CgroupScope.Sysfs: CgroupScope needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn report_cleanup_error(error: std.sys.IoError) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bxdp: scope cleanup failed: $error")
+    std.sys.Stdio.write_err_bytes_no_sigpipe("bxdp: scope cleanup failed: $error\n") ?? ()
 }
 
-// An audit line fits in PIPE_BUF. Wait for space before issuing a single write
-// so a stalled pipe reader cannot keep a scoped child running indefinitely.
-priv fn wait_for_audit_reader() needs { std.sys.Poll } fails { std.sys.IoError } {
-    let poller = std.sys.Poll.open()?
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    std.sys.Poll.register(mut poller, 1i32, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
-    let events: Vec<std.sys.PollEvent> = []
-    if std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000u64))? == 0 {
-        fail std.sys.io(.TimedOut, "audit stdout")
-    }
-}
+priv const STDOUT_FD: i32 = 1
+priv const S_IFMT: u16 = 0xf000
+priv const S_IFIFO: u16 = 0x1000
+priv const S_IFSOCK: u16 = 0xc000
 
 @derive(Copy)
-priv enum AuditOutput { Direct, Poll }
+priv enum AuditOutput { Direct, Poll, Socket }
 
-priv fn audit_output() -> AuditOutput needs { std.sys.Fs } fails { std.sys.IoError } {
-    let mode = std.sys.Fs.stat("/proc/self/fd/1")?.mode & 0xf000u16
-    // Linux FIFO and socket descriptors support poll. Regular files do not.
-    if mode == 0x1000u16 || mode == 0xc000u16 { .Poll } else { .Direct }
+// Follow std.sys.stdin_stat's ownership pattern. The caller keeps stdout open.
+priv fn audit_output() -> AuditOutput needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let stdout = std.os.from_raw(STDOUT_FD)
+    defer { let _ = std.os.into_raw(move stdout) }
+    let mode = std.sys.Fs.stat_fd(stdout)?.mode & S_IFMT
+    if mode == S_IFSOCK { return .Socket }
+    if mode == S_IFIFO || std.sys.Stdio.is_tty(STDOUT_FD) { .Poll } else { .Direct }
 }
 
-priv layer AuditSink.Stdout(output: AuditOutput): AuditSink needs { std.sys.Stdio, std.sys.Poll } {
+priv fn wait_for_audit_reader(mut poller: std.sys.Poller)
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.millis(250).ns.to_u64()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? == 0 {
+            if poller.was_interrupted() { continue }
+            break
+        }
+        for event in events {
+            if event.error || event.hangup { fail std.sys.io(.BrokenPipe, "audit stdout") }
+            if event.writable { return }
+        }
+    }
+    fail std.sys.io(.TimedOut, "audit stdout")
+}
+
+priv layer AuditSink.Stdout(
+    output: AuditOutput,
+    queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>,
+    signals: std.sys.SignalWatcher,
+): AuditSink
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Signals, Output } {
     fn emit(rec: DecodedAuditRecord) fails { std.sys.IoError } {
-        if output is .Poll { wait_for_audit_reader()? }
-        std.sys.Stdio.write_out("${format_audit_record(rec)}\n")?
+        check_shutdown(signals)?
+        let line = "${format_audit_record(rec)}\n"
+        if !(output is .Direct) {
+            let ready = queue.with_mutex { poller => try wait_for_audit_reader(mut poller) }
+            ready?
+        }
+        // Socket readiness need not cover the whole record. Never block on the remainder.
+        if output is .Socket {
+            if Output.offer(STDOUT_FD, line) != 1 { fail std.sys.io(.BrokenPipe, "audit stdout") }
+        } else {
+            std.sys.Stdio.write_out_no_sigpipe(line)?
+        }
     }
 }
 
@@ -180,7 +212,6 @@ priv fn seed_group_policy(group: ebpf_linux.TracingGroup, cgid: u64, policy: Har
 /// Drain and decode all pending 304-byte records from `AUDIT_RB` on `group`.
 priv fn drain_group_audit(group: ebpf_linux.TracingGroup) -> Vec<DecodedAuditRecord>
     needs { ebpf_linux.Sys } fails { ebpf.Error, SampleMismatch } {
-    if !group.wait_ring("AUDIT_RB", std.time.millis(0))? { return [] }
     let raws = group.ringbuf_drain_raw("AUDIT_RB", AUDIT_RECORD_SIZE)?
     [decode_audit_record(raw.view_of())? for raw in raws]
 }
@@ -209,9 +240,10 @@ pub struct AuditCounts {
     pub observed: u64 = 0
 }
 
-priv fn emit_pending(cgid: u64, mut counts: AuditCounts)
+priv fn emit_pending(cgid: u64, mut counts: AuditCounts) -> bool
     needs { LsmEnforcer, AuditSink } fails { ebpf.Error, SampleMismatch, std.sys.IoError } {
-    for rec in LsmEnforcer.drain_audit()? {
+    let records = LsmEnforcer.drain_audit()?
+    for rec in records {
         if rec.cgroup_id != cgid { continue }
         AuditSink.emit(rec)?
         match rec.decision {
@@ -219,6 +251,7 @@ priv fn emit_pending(cgid: u64, mut counts: AuditCounts)
             .Observed => counts.observed += 1
         }
     }
+    !records.is_empty()
 }
 
 /// Supervise the child while the caller owns its scope and the BPF links.
@@ -227,28 +260,33 @@ pub service ScopedProcess {
         fails { std.sys.IoError, ebpf.Error, SampleMismatch }
 }
 
-pub layer ScopedProcess.Live: ScopedProcess needs { std.sys.Process, LsmEnforcer, AuditSink } {
+pub layer ScopedProcess.Live(signals: std.sys.SignalWatcher): ScopedProcess needs { std.sys.Process, std.sys.Signals, LsmEnforcer, AuditSink } {
     fn run(cmd: std.sys.Command, cgid: u64, mut counts: AuditCounts) -> std.sys.Output
         fails { std.sys.IoError, ebpf.Error, SampleMismatch } {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Inherit, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
         })?
-        let finished = wait_scoped(move child, cgid, mut counts)?
+        let finished = wait_scoped(move child, signals, cgid, mut counts)?
         std.sys.IoChild.close(move finished)?
+    }
+}
+
+priv fn check_shutdown(signals: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError } {
+    if std.tasks.scope_cancelled() || shutdown_requested(signals)? {
+        fail std.sys.io_of(std.os.EINTR, "scoped child")
     }
 }
 
 // wait_within pumps both output pipes. Ownership transfers to close only after
 // the last successful wait, so a failed close cannot also abort the child.
-priv fn wait_scoped(move child: std.sys.IoChild, cgid: u64, mut counts: AuditCounts) -> std.sys.IoChild
-    needs { std.sys.Process, LsmEnforcer, AuditSink }
+priv fn wait_scoped(move child: std.sys.IoChild, signals: std.sys.SignalWatcher, cgid: u64, mut counts: AuditCounts) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Signals, LsmEnforcer, AuditSink }
     fails { std.sys.IoError, ebpf.Error, SampleMismatch } {
     errdefer std.sys.IoChild.abort(move child)
-    while child.wait_within(5_000_000u64)? is .None {
-        if std.tasks.scope_cancelled() {
-            fail SampleMismatch { reason: "scoped child cancelled" }
-        }
-        emit_pending(cgid, mut counts)?
+    let interval = std.time.millis(5).ns.to_u64()
+    while child.wait_within(interval)? is .None {
+        check_shutdown(signals)?
+        let _ = emit_pending(cgid, mut counts)?
     }
     move child
 }
@@ -284,7 +322,13 @@ priv fn run_in_scope(move handle: ScopeHandle, policy: HarnessPolicy, argv: Vec<
     let cmd = build_scoped_command(handle.path, argv)?
     let counts = AuditCounts {}
     let output = ScopedProcess.run(cmd, cgid, mut counts)?
-    emit_pending(cgid, mut counts)?
+    // The owned ring holds fewer than 841 records. Allow partial drains, but
+    // never let an active descendant keep shutdown spinning indefinitely.
+    for _ in 0..16u64 {
+        if !emit_pending(cgid, mut counts)? { break }
+    } else {
+        fail SampleMismatch { reason: "audit ring did not quiesce after child exit" }
+    }
     let summary = HarnessRunResult {
         cgid,
         scope_path: handle.path.clone(),
@@ -327,28 +371,37 @@ priv fn lsm_run(
     policy: HarnessPolicy,
     argv: Vec<str>,
 ) -> u8
-    needs { std.sys.Fs, ebpf_linux.BtfSource, std.sys.Stdio, std.sys.Process, ebpf_linux.Sys }
+    needs { std.sys.Fs, ebpf_linux.BtfSource, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, Output, ebpf_linux.Sys }
     fails { ebpf.Error, std.sys.IoError, SampleMismatch } {
-    let group = ebpf_linux.load_lsm_multi_elf(elf, loader)?
-    defer ebpf_linux.TracingGroup.close(move group)
-    let links = group.attach_all()?
-    defer ebpf_linux.TracingGroup.detach_all(move links)
     let effective_name = if scope_name != "" {
         scope_name.clone()
     } else {
         "bxdp_run_${std.sys.Process.pid()}"
     }
-    let output = audit_output()?
     let res = provide { std.sys.Poll.Live } {
-        provide { CgroupScope.Sysfs, AuditSink.Stdout(output), LsmEnforcer.Live(group) } {
-            provide { ScopedProcess.Live } {
+        let output = audit_output()?
+        let poller = std.sys.Poll.open()?
+        if !(output is .Direct) {
+            errdefer { std.sys.Poll.close(mut poller) ?? () }
+            std.sys.Poll.register(mut poller, STDOUT_FD, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        }
+        let queue = std.sync.Shared.new_mutex<std.sys.Poller>(poller)
+        defer std.sync.Shared.release_mutex_with(move queue, |move p: std.sys.Poller| { std.sys.Poll.close(mut p) ?? () })
+        let signals = open_shutdown_signals()?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let group = ebpf_linux.load_lsm_multi_elf(elf, loader)?
+        defer ebpf_linux.TracingGroup.close(move group)
+        let links = group.attach_all()?
+        defer ebpf_linux.TracingGroup.detach_all(move links)
+        provide { CgroupScope.Sysfs, AuditSink.Stdout(output, queue, signals), LsmEnforcer.Live(group) } {
+            provide { ScopedProcess.Live(signals) } {
                 run_scoped_command(cgroup_root, effective_name, policy, argv)?
             }
         }
     }
-    if res.stdout != "" { std.sys.Stdio.write_out(res.stdout)? }
-    if res.stderr != "" { std.sys.Stdio.write_err_bytes(std.bytes.of_str(res.stderr).view_of())? }
-    std.sys.Stdio.write_out(
+    if res.stdout != "" { std.sys.Stdio.write_out_no_sigpipe(res.stdout)? }
+    if res.stderr != "" { std.sys.Stdio.write_err_bytes_no_sigpipe(res.stderr)? }
+    std.sys.Stdio.write_out_no_sigpipe(
         "HARNESS cgid=${res.cgid} exit=${res.exit} audited=${res.audit_count} denied=${res.denied_count} observed=${res.observed_count} scope_removed=1\n"
     )?
     exit_to_u8(res.exit)

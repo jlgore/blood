@@ -10,7 +10,8 @@ priv struct FakeHarnessState {
     installed_cgids: Vec<u64>
     installed_modes: Vec<u8>
     installed_flags: Vec<u8>
-    scripted_records: Vec<DecodedAuditRecord>
+    batches: Vec<Vec<DecodedAuditRecord>>
+    fail_drain: bool = false
     emitted_records: Vec<DecodedAuditRecord>
     commands: Vec<std.sys.Command>
     next_output: std.sys.Output
@@ -27,7 +28,7 @@ priv fn fake_harness_state(next_cgid: u64) -> FakeHarnessState {
         installed_cgids: [],
         installed_modes: [],
         installed_flags: [],
-        scripted_records: [],
+        batches: [],
         emitted_records: [],
         commands: [],
         next_output: std.sys.Output { status: .Code { code: 0u8 }, stdout: "", stderr: "" },
@@ -39,10 +40,11 @@ priv fn fake_harness_state(next_cgid: u64) -> FakeHarnessState {
 
 priv service FakeHarnessControl {
     fn set_next_cgid(cgid: u64)
-    fn set_scripted_records(recs: Vec<DecodedAuditRecord>)
+    fn queue_records(recs: Vec<DecodedAuditRecord>)
     fn set_next_output(out: std.sys.Output)
     fn set_faults(fail_create: bool, fail_install: bool, fail_spawn: bool)
     fn fail_sink()
+    fn fail_drain()
     fn fail_removal()
     fn cleanup_errors() -> u64
     fn created_count() -> u64
@@ -71,6 +73,7 @@ priv layer FakeHarness: CgroupScope, LsmEnforcer, AuditSink, ScopedProcess, Fake
             h
         }
     }
+    fn fail_drain() { state.with_mutex { st => st.fail_drain = true } }
     fn fail_sink() { state.with_mutex { st => st.fail_sink = true } }
     fn fail_removal() { state.with_mutex { st => st.fail_remove = true } }
     fn cleanup_errors() -> u64 { state.with_mutex { st => st.cleanup_errors } }
@@ -90,7 +93,8 @@ priv layer FakeHarness: CgroupScope, LsmEnforcer, AuditSink, ScopedProcess, Fake
         }
     }
     fn drain_audit() -> Vec<DecodedAuditRecord> fails { ebpf.Error, SampleMismatch } {
-        state.with_mutex { st => std.mem.take(mut st.scripted_records) }
+        if (state.with_mutex { st => st.fail_drain }) { fail ebpf.Error.MissingMap { name: "AUDIT_RB" } }
+        state.with_mutex { st => st.batches.remove(0) ?? [] }
     }
     fn emit(rec: DecodedAuditRecord) fails { std.sys.IoError } {
         if (state.with_mutex { st => st.fail_sink }) { fail std.sys.io(.BrokenPipe, "audit") }
@@ -107,8 +111,8 @@ priv layer FakeHarness: CgroupScope, LsmEnforcer, AuditSink, ScopedProcess, Fake
     fn set_next_cgid(cgid: u64) {
         state.with_mutex { st => st.next_cgid = cgid }
     }
-    fn set_scripted_records(recs: Vec<DecodedAuditRecord>) {
-        state.with_mutex { st => st.scripted_records = recs.clone() }
+    fn queue_records(recs: Vec<DecodedAuditRecord>) {
+        state.with_mutex { st => st.batches.push(recs.clone()) }
     }
     fn set_next_output(out: std.sys.Output) {
         state.with_mutex { st => st.next_output = out.clone() }
@@ -198,7 +202,7 @@ test "run_scoped_command enforces policy, filters audits by cgid, emits via Audi
     }
     provide { FakeHarness } {
         FakeHarnessControl.set_next_cgid(777u64)
-        FakeHarnessControl.set_scripted_records([
+        FakeHarnessControl.queue_records([
             fake_record(777u64, .FileOpen, .Denied, "/secret/flag"),
             fake_record(999u64, .FileOpen, .Denied, "/other_scope/ignored"),
             fake_record(777u64, .Connect, .Observed, "127.0.0.1:9999"),
@@ -345,18 +349,20 @@ test "policy encoders preserve wire layout and normalize subtree before ranking"
 
 test "live child supervision emits a burst before the final drain" {
     if !std.os.linux() { return }
-    provide { FakeHarness, std.sys.SystemProcess } {
+    provide { FakeHarness, std.sys.SystemProcess, std.sys.Signals.Test } {
+        let signals = open_shutdown_signals()?
+        defer { std.sys.Signals.close(move signals) ?? () }
         let records = [fake_record(42, .FileOpen, .Observed, "/test") for _ in 0u64..901u64]
-        FakeHarnessControl.set_scripted_records(records)
+        FakeHarnessControl.queue_records(records)
         let cmd = std.sys.command("sh")
         std.sys.arg(mut cmd, "-c")
         std.sys.arg(mut cmd, "echo ready; sleep 0.1; echo done >&2")
         let counts = AuditCounts {}
-        let output = provide { ScopedProcess.Live } { ScopedProcess.run(cmd, 42, mut counts)? }
+        let output = provide { ScopedProcess.Live(signals) } { ScopedProcess.run(cmd, 42, mut counts)? }
         assert output.status is .Code(0)
         assert output.stdout == "ready\n" && output.stderr == "done\n"
         assert counts.observed == 901 && FakeHarnessControl.emitted_records().len() == 901
-        emit_pending(42, mut counts)?
+        assert !emit_pending(42, mut counts)?
         assert counts.observed == 901
     }
 }
@@ -364,7 +370,7 @@ test "live child supervision emits a burst before the final drain" {
 test "audit sink failure still releases the scope" {
     provide { FakeHarness } {
         FakeHarnessControl.fail_sink()
-        FakeHarnessControl.set_scripted_records([fake_record(1, .Exec, .Denied, "/app")])
+        FakeHarnessControl.queue_records([fake_record(1, .Exec, .Denied, "/app")])
         let failed = try {
             let _ = run_scoped_command("/cg", "sink", HarnessPolicy {}, ["true"])?
             false
@@ -376,8 +382,143 @@ test "audit sink failure still releases the scope" {
     }
 }
 
-test "stalled audit pipe times out before writing" {
-    provide { std.sys.Poll.Test } {
-        assert (try wait_for_audit_reader()) is .Err(std.sys.IoError { kind: .TimedOut, .. })
+test "audit pipe accepts writable events and rejects errors even when writable" {
+    provide { std.sys.Poll.Test, std.sys.Clock.Live } {
+        let p = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut p) ?? () }
+        std.sys.Poll.register(mut p, STDOUT_FD, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        assert (try wait_for_audit_reader(mut p)) is .Err(std.sys.IoError { kind: .TimedOut, .. })
+        std.sys.test_poll_ready(mut p, STDOUT_FD, std.sys.ReadySet.of(.Writable))?
+        wait_for_audit_reader(mut p)?
+        for flag in [std.sys.Ready.Failed, std.sys.Ready.Hangup] {
+            std.sys.test_poll_ready(mut p, STDOUT_FD, std.sys.ReadySet.of(.Writable).with(flag))?
+            assert (try wait_for_audit_reader(mut p)) is .Err(std.sys.IoError { kind: .BrokenPipe, .. })
+        }
+    }
+}
+
+test "shutdown signals interrupt a live scoped child" {
+    if !std.os.linux() { return }
+    for sig in [std.sys.Signal.Int, std.sys.Signal.Term] {
+        provide { FakeHarness, std.sys.SystemProcess, std.sys.Signals.Test } {
+            let signals = open_shutdown_signals()?
+            defer { std.sys.Signals.close(move signals) ?? () }
+            std.sys.Signals.Test.inject(sig)
+            let cmd = std.sys.command("sleep")
+            std.sys.arg(mut cmd, "5")
+            let counts = AuditCounts {}
+            let interrupted = provide { ScopedProcess.Live(signals) } {
+                try {
+                    let _ = ScopedProcess.run(cmd, 42, mut counts)?
+                    false
+                } catch {
+                    std.sys.IoError { kind: .Other(code), .. } => code == std.os.EINTR
+                    other => fail other
+                }
+            }
+            assert interrupted
+        }
+    }
+}
+
+test "signaled child exits use the shell status convention" {
+    assert exit_to_u8(.Signal(15)) == 143
+    assert exit_to_u8(.Signal(128)) == 255
+}
+
+test "final drain reads successive batches including a foreign scope" {
+    provide { FakeHarness } {
+        for id in [1u64, 2u64, 1u64] {
+            FakeHarnessControl.queue_records([fake_record(id, .Exec, .Observed, "/app")])
+        }
+        let result = run_scoped_command("/cg", "partial", HarnessPolicy {}, ["true"])?
+        assert result.observed_count == 2 && FakeHarnessControl.emitted_records().len() == 2
+    }
+}
+
+test "final drain failure still removes the scope once" {
+    provide { FakeHarness } {
+        FakeHarnessControl.fail_drain()
+        let failed = try {
+            let _ = run_scoped_command("/cg", "drain", HarnessPolicy {}, ["true"])?
+            false
+        } catch {
+            ebpf.Error.MissingMap { name } => name == "AUDIT_RB"
+            other => fail other
+        }
+        assert failed && FakeHarnessControl.removed_paths() == ["/cg/drain"]
+    }
+}
+
+test "failed scope stat rolls back only the newly created directory" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null } {
+        // mkdir succeeds, then stat fails on the second metadata operation.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: 2 })
+        provide { CgroupScope.Sysfs } {
+            let failed = try {
+                let handle = CgroupScope.create_scope("/", "rollback")?
+                CgroupScope.remove_scope(move handle)?
+                false
+            } catch {
+                std.sys.IoError { kind: .Other(code), .. } => code == std.os.EIO
+                other => fail other
+            }
+            assert failed && !std.sys.Fs.exists("/rollback")?
+        }
+    }
+}
+
+test "existing and populated scope directories survive cleanup failures" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        provide { CgroupScope.Sysfs } {
+            std.sys.Fs.make_dir_all("/owned")?
+            let exists = try {
+                let duplicate = CgroupScope.create_scope("/", "owned")?
+                CgroupScope.remove_scope(move duplicate)?
+                false
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => true
+                other => fail other
+            }
+            assert exists && std.sys.Fs.exists("/owned")?
+            let handle = CgroupScope.create_scope("/", "populated")?
+            let written = try std.sys.Fs.write("/populated/member", [1u8])
+            let removed = try CgroupScope.remove_scope(move handle)
+            assert written.is_ok() && removed is .Err(std.sys.IoError { kind: .NotEmpty, .. })
+            assert std.sys.Fs.exists("/populated/member")?
+        }
+    }
+}
+
+priv layer InterruptOnce: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if !p.was_interrupted() {
+            std.sys.test_poll_set_interrupted(mut p, true)?
+            return 0
+        }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "interrupted audit wait retries before its deadline" {
+    provide { std.sys.Poll.Test, std.sys.Clock.Live } {
+        let p = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut p) ?? () }
+        std.sys.Poll.register(mut p, STDOUT_FD, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        std.sys.test_poll_ready(mut p, STDOUT_FD, std.sys.ReadySet.of(.Writable))?
+        provide { InterruptOnce } { wait_for_audit_reader(mut p)? }
+        assert std.sys.test_poll_waits(p) == 1
+    }
+}
+
+test "cancelled task scopes interrupt supervision without an OS signal" {
+    provide { std.tasks.PoolTasks, std.sys.Signals.Test } {
+        let signals = open_shutdown_signals()?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        scope {
+            std.tasks.scope_token().cancel()
+            assert (try check_shutdown(signals)) is .Err(std.sys.IoError { kind: .Other(code), .. }) && code == std.os.EINTR
+        }
     }
 }

@@ -473,8 +473,14 @@ subtree or `--exec-allow pin:PATH` for an inode pin. An empty network allowlist
 with `--enforce-net` denies egress. Wire interface indices must be positive signed
 32-bit integers.
 
-Audit lines stream during execution. Captured child output follows at exit.
-The HARNESS counts describe records received for this scope. A full kernel ring
-can lose records. A stalled audit pipe times out after 250 ms of waiting for
-writability. On supervision failure the runner aborts its owned child group.
-The runner reports cleanup errors, including scopes still populated by descendants.
+Audit lines stream during execution. The runner checks for records between
+child waits of up to 5 ms and drains again at exit. The 256 KiB ring holds
+about 840 records including headers. Faster bursts can overflow it. The
+HARNESS counts cover only records received for this scope.
+
+The runner aborts its child group on SIGINT, SIGTERM or an audit write error.
+It waits up to 250 ms for pipes, sockets and terminals to become writable.
+A short socket send fails the run. Files use direct writes. After removing the
+scope and detaching the hooks, the runner prints captured child output and
+the HARNESS summary. It reports cleanup errors, including scopes still
+populated by descendants.
