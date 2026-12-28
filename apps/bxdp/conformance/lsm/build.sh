@@ -51,9 +51,9 @@ blood build --dev bxdp.main -o "$out/bxdp"
 "$out/blood-bpf" build bxdp.path_rename_match_fs --target "$target" --bpf-section lsm/path_rename --bpf-license GPL -o "$out/pathrename.o"
 # Rung 5a (`ScopeMeta` observe/enforce + 304B `AuditRecord` `RingBuf`): multi-scope audited `lsm/file_open`.
 "$out/blood-bpf" build bxdp.file_open_audit --target "$target" --bpf-section lsm/file_open --bpf-license GPL -o "$out/fsaudit.o"
-# Rung 5b/6 (multi-hook unified ELF): all 15/15 bee LSM hooks sharing ONE set of 11 maps in one `.bpf.o`.
+# Rung 5b/6/7 (multi-hook unified ELF): all 17/17 bee LSM hooks with exact bee symbol & uppercase map names in one `.bpf.o`.
 "$out/blood-bpf" build bxdp.lsm_bundle_anchor --target "$target" \
-  --bpf-section "lsm/file_open=bundle_file_open,lsm/socket_connect=bundle_socket_connect,lsm/socket_sendmsg=bundle_socket_sendmsg,lsm/bprm_check_security=bundle_bprm_check_security,lsm/path_unlink=bundle_path_unlink,lsm/path_rmdir=bundle_path_rmdir,lsm/path_mkdir=bundle_path_mkdir,lsm/path_mknod=bundle_path_mknod,lsm/path_symlink=bundle_path_symlink,lsm/path_truncate=bundle_path_truncate,lsm/file_truncate=bundle_file_truncate,lsm/path_chmod=bundle_path_chmod,lsm/path_chown=bundle_path_chown,lsm/path_rename=bundle_path_rename,lsm/path_link=bundle_path_link" \
+  --bpf-section "lsm/socket_create=socket_create,lsm/socket_bind=socket_bind,lsm/socket_connect=socket_connect,lsm/socket_sendmsg=socket_sendmsg,lsm/file_open=file_open,lsm/bprm_check_security=bprm_check_security,lsm/path_unlink=path_unlink,lsm/path_rmdir=path_rmdir,lsm/path_mkdir=path_mkdir,lsm/path_mknod=path_mknod,lsm/path_symlink=path_symlink,lsm/path_truncate=path_truncate,lsm/file_truncate=file_truncate,lsm/path_chmod=path_chmod,lsm/path_chown=path_chown,lsm/path_rename=path_rename,lsm/path_link=path_link" \
   --bpf-license GPL -o "$out/bee_lsm.o"
 
 cp "$here/guest.sh" "$out/"
