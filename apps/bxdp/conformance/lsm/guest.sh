@@ -543,7 +543,7 @@ if [ -f bee_lsm.o ] && [ -d /sys/fs/cgroup ]; then
     pid16=$!; exec 3>"$hold16"
     _w=0
     while [ $_w -lt 30 ]; do
-      grep -q "^attached 15 hooks" "$out16" 2>/dev/null && break
+      grep -q "^attached 17 hooks" "$out16" 2>/dev/null && break
       kill -0 "$pid16" 2>/dev/null || { cat "$out16"; echo "FAIL: rung5b bee_lsm.o exited" >&2; exit 1; }
       sleep 1; _w=$((_w + 1))
     done
@@ -594,7 +594,7 @@ if [ -f bee_lsm.o ] && [ -d /sys/fs/cgroup ]; then
     pid19=$!; exec 4>"$hold19"
     _w=0
     while [ $_w -lt 30 ]; do
-      grep -q "^attached 15 hooks" "$out19" 2>/dev/null && break
+      grep -q "^attached 17 hooks" "$out19" 2>/dev/null && break
       kill -0 "$pid19" 2>/dev/null || { cat "$out19"; echo "FAIL: rung6 bee_lsm.o exited" >&2; exit 1; }
       sleep 1; _w=$((_w + 1))
     done

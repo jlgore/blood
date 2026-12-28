@@ -24,9 +24,21 @@ interp=$(readelf -l "$out/bxdp" | sed -n 's/.*program interpreter: \(.*\)\]/\1/p
 [[ -n $interp && -f $interp ]] || { echo "could not resolve bxdp interpreter ($interp)" >&2; exit 2; }
 libdir=$(dirname "$interp")
 
+# Host-side ELF ABI check: verify bee_lsm.o exports all 17 exact `bee-lsm` hook symbols + uppercase maps.
+_syms=$(readelf -sW "$out/bee_lsm.o" 2>/dev/null)
+for _h in socket_create socket_bind socket_connect socket_sendmsg file_open bprm_check_security \
+          path_unlink path_rmdir path_mkdir path_mknod path_symlink path_truncate file_truncate \
+          path_chmod path_chown path_rename path_link; do
+    echo "$_syms" | grep -Eq "[[:space:]]${_h}$" || { echo "run-local-vm.sh: bee_lsm.o missing bee hook symbol '$_h'" >&2; exit 1; }
+done
+for _m in SCOPES FS_DENY NET_ALLOW WIRE_IFACE EXEC_ALLOW EXFIL_SENSITIVE EXFIL_TAINT AUDIT_RB; do
+    echo "$_syms" | grep -Eq "[[:space:]]${_m}$" || { echo "run-local-vm.sh: bee_lsm.o missing bee map symbol '$_m'" >&2; exit 1; }
+done
+echo "host ABI check: bee_lsm.o exports all 17/17 bee hook symbols + 8/8 uppercase bee maps"
+
 R="$out/root"; rm -rf "$R"; mkdir -p "$R"/{bin,proc,sys,dev} "$R$libdir"
 cp "$busybox" "$R/bin/busybox"
-for a in sh mount umount mkdir cat echo sleep kill ls uname poweroff dmesg head grep mkfifo stat ip cp ln mv rm chmod chown mknod truncate rmdir true diff sed sort wc; do ln -sf busybox "$R/bin/$a"; done
+for a in sh mount umount mkdir cat echo sleep kill ls uname poweroff dmesg head grep mkfifo stat ip cp ln mv rm chmod chown mknod truncate rmdir true diff sed sort wc ping arping; do ln -sf busybox "$R/bin/$a"; done
 cp "$out/bxdp" "$R/bin/bxdp"
 cp -L "$interp" "$R$interp"
 cp -L "$libdir/libc.so.6" "$R$libdir/libc.so.6"
@@ -566,11 +578,11 @@ bxdp lsm-attach /bee_lsm.o --drain-audit \
 exec 7>/hold16
 _w=0
 while [ $_w -lt 30 ]; do
-  grep -q "^attached 15 hooks" /bundle.out 2>/dev/null && break
+  grep -q "^attached 17 hooks" /bundle.out 2>/dev/null && break
   kill -0 "$pid16" 2>/dev/null || { cat /bundle.out; fail "rung5b bee_lsm.o load/attach failed"; }
   sleep 1; _w=$((_w + 1))
 done
-grep -q "^attached 15 hooks" /bundle.out || { cat /bundle.out; fail "rung5b did not attach all 7 hooks"; }
+grep -q "^attached 17 hooks" /bundle.out || { cat /bundle.out; fail "rung5b did not attach all 17 hooks"; }
 # Probe all 7 hooks in enforce scope + 1 shadow observe probe.
 bres=$(sh -c '
   r1=$(sh -c "echo \$\$ > /sys/fs/cgroup/rung5b_enf/cgroup.procs
@@ -636,11 +648,11 @@ bxdp lsm-attach /bee_lsm.o --drain-audit \
 exec 6>/hold17a
 _w=0
 while [ $_w -lt 25 ]; do
-  grep -q "^attached 15 hooks" /shadow_enf.out 2>/dev/null && break
+  grep -q "^attached 17 hooks" /shadow_enf.out 2>/dev/null && break
   kill -0 "$pid17a" 2>/dev/null || { cat /shadow_enf.out; fail "rung5c shadow-enforce load/attach failed"; }
   sleep 1; _w=$((_w + 1))
 done
-grep -q "^attached 15 hooks" /shadow_enf.out || { cat /shadow_enf.out; fail "rung5c shadow-enforce did not attach"; }
+grep -q "^attached 17 hooks" /shadow_enf.out || { cat /shadow_enf.out; fail "rung5c shadow-enforce did not attach"; }
 
 bxdp lsm-attach /bee_lsm.o --drain-audit \
   --scope "$scgid":observe:3 \
@@ -656,11 +668,11 @@ bxdp lsm-attach /bee_lsm.o --drain-audit \
 exec 7>/hold17b
 _w=0
 while [ $_w -lt 25 ]; do
-  grep -q "^attached 15 hooks" /shadow_obs.out 2>/dev/null && break
+  grep -q "^attached 17 hooks" /shadow_obs.out 2>/dev/null && break
   kill -0 "$pid17b" 2>/dev/null || { cat /shadow_obs.out; fail "rung5c shadow-observe load/attach failed"; }
   sleep 1; _w=$((_w + 1))
 done
-grep -q "^attached 15 hooks" /shadow_obs.out || { cat /shadow_obs.out; fail "rung5c shadow-observe did not attach"; }
+grep -q "^attached 17 hooks" /shadow_obs.out || { cat /shadow_obs.out; fail "rung5c shadow-observe did not attach"; }
 
 s_fs_res=$(sh -c 'echo $$ > /sys/fs/cgroup/rung5c_stack/cgroup.procs
   if echo x > /s_work/ok; then v1=ALLOW; else v1=DENY; fi
@@ -741,11 +753,11 @@ if [ -x /bin/bee-shadow-oracle ] && [ -f /bee-rust-lsm ]; then
   exec 7>/hold18b
   _w=0
   while [ $_w -lt 25 ]; do
-    grep -q "^attached 15 hooks" /rust_blood_obs.out 2>/dev/null && break
+    grep -q "^attached 17 hooks" /rust_blood_obs.out 2>/dev/null && break
     kill -0 "$pid18b" 2>/dev/null || { cat /rust_blood_obs.out; fail "rung5c Blood observe failed"; }
     sleep 1; _w=$((_w + 1))
   done
-  grep -q "^attached 15 hooks" /rust_blood_obs.out || { cat /rust_blood_obs.out; fail "rung5c Blood observe did not attach"; }
+  grep -q "^attached 17 hooks" /rust_blood_obs.out || { cat /rust_blood_obs.out; fail "rung5c Blood observe did not attach"; }
 
   rnet=$(sh -c 'echo $$ > /sys/fs/cgroup/rung5c_rust/cgroup.procs
     v1=$(bxdp connect-probe 127.0.0.1:18080)
@@ -797,11 +809,11 @@ bxdp lsm-attach /bee_lsm.o --drain-audit \
 exec 7>/hold19
 _w=0
 while [ $_w -lt 30 ]; do
-  grep -q "^attached 15 hooks" /rung6.out 2>/dev/null && break
+  grep -q "^attached 17 hooks" /rung6.out 2>/dev/null && break
   kill -0 "$pid19" 2>/dev/null || { cat /rung6.out; fail "rung6 bee_lsm.o load/attach failed"; }
   sleep 1; _w=$((_w + 1))
 done
-grep -q "^attached 15 hooks" /rung6.out || { cat /rung6.out; fail "rung6 did not attach all 15 hooks"; }
+grep -q "^attached 17 hooks" /rung6.out || { cat /rung6.out; fail "rung6 did not attach all 17 hooks"; }
 
 # Open /x_work/ro/f read-write as fd 3 BEFORE entering the cgroup so we can test `lsm/file_truncate`
 # live via `bxdp ftruncate-probe fd:3` completely independently of `lsm/file_open`.
@@ -888,11 +900,11 @@ bxdp lsm-attach /bee_lsm.o --drain-audit \
 exec 7>/hold20
 _w=0
 while [ $_w -lt 30 ]; do
-  grep -q "^attached 15 hooks" /gate20.out 2>/dev/null && break
+  grep -q "^attached 17 hooks" /gate20.out 2>/dev/null && break
   kill -0 "$pid20" 2>/dev/null || { cat /gate20.out; fail "gate20 bee_lsm.o load/attach failed"; }
   sleep 1; _w=$((_w + 1))
 done
-grep -q "^attached 15 hooks" /gate20.out || { cat /gate20.out; fail "gate20 did not attach all 15 hooks"; }
+grep -q "^attached 17 hooks" /gate20.out || { cat /gate20.out; fail "gate20 did not attach all 17 hooks"; }
 
 g20res=$(D20="$d20" DTRAP="$d_trap" D52="$d52" sh -c '
   r_enf=$(sh -c "echo \$\$ > /sys/fs/cgroup/rung6_sec_enf/cgroup.procs
@@ -924,7 +936,94 @@ grep -q "^AUDIT op=path_link decision=denied access=write errno=-13 cgid=$s_enf 
 grep -q "^AUDIT op=path_mknod decision=observed access=unknown errno=0 cgid=$s_obs " /gate20.out || { cat /gate20.out; fail "missing observe unevaluated path_mknod audit"; }
 grep -q "cgid=$s_net " /gate20.out && { cat /gate20.out; fail "unexpected FS audit in network-only scope"; }
 
-echo "RESULT: PASS rung1+2+3+4+5+6+hardening (all 20 gates verified on Linux $(uname -r))"
+echo "# gate 21 (17/17 bee drop-in: socket_create, socket_bind, WIRE_IFACE, FLAG_WIRE_SCOPE)"
+mkdir -p /sys/fs/cgroup/g21_ord /sys/fs/cgroup/g21_wire_ok /sys/fs/cgroup/g21_wire_no || fail "cannot create gate21 cgroups"
+g21_ord=$(stat -c %i /sys/fs/cgroup/g21_ord)
+g21_wok=$(stat -c %i /sys/fs/cgroup/g21_wire_ok)
+g21_wno=$(stat -c %i /sys/fs/cgroup/g21_wire_no)
+lo_ifi=$(cat /sys/class/net/lo/ifindex)
+echo "gate21 loopback interface: lo (ifindex=$lo_ifi)"
+
+mkfifo /hold21
+bxdp lsm-attach /bee_lsm.o --drain-audit \
+  --scope "$g21_ord":enforce:1 \
+  --scope-net "$g21_ord":127.0.0.1:18090 \
+  --scope "$g21_wok":enforce:8 \
+  --scope-net "$g21_wok":127.0.0.1:0 \
+  --scope-wire-iface "$g21_wok":"$lo_ifi" \
+  --scope "$g21_wno":enforce:8 \
+  --scope-wire-iface "$g21_wno":999 \
+  </hold21 >/gate21.out 2>&1 & pid21=$!
+exec 7>/hold21
+_w=0
+while [ $_w -lt 30 ]; do
+  grep -q "^attached 17 hooks" /gate21.out 2>/dev/null && break
+  kill -0 "$pid21" 2>/dev/null || { cat /gate21.out; fail "gate21 bee_lsm.o load/attach failed"; }
+  sleep 1; _w=$((_w + 1))
+done
+grep -q "^attached 17 hooks" /gate21.out || { cat /gate21.out; fail "gate21 did not attach all 17 hooks"; }
+
+g21res=$(sh -c '
+  r_ord=$(sh -c "echo \$\$ > /sys/fs/cgroup/g21_ord/cgroup.procs
+    if ping -c 1 -w 1 127.0.0.1 >/dev/null 2>&1; then p1=ALLOW; else p1=DENY; fi
+    if arping -U -c 1 -w 1 -I lo -s 127.0.0.1 127.0.0.1 >/dev/null 2>&1; then a1=ALLOW; else a1=DENY; fi
+    b1=\$(bxdp bind-probe 127.0.0.1:18090)
+    echo \"ORD_PING=\$p1 ORD_ARP=\$a1 ORD_UDP=\$b1\"")
+  r_wok=$(sh -c "echo \$\$ > /sys/fs/cgroup/g21_wire_ok/cgroup.procs
+    if ping -I 127.0.0.1 -c 1 -w 1 127.0.0.1 >/dev/null 2>&1; then p2=ALLOW; else p2=DENY; fi
+    b2=\$(bxdp bind-probe 127.0.0.1:18091)
+    echo \"WOK_PING=\$p2 WOK_UDP=\$b2\"")
+  r_wno=$(sh -c "echo \$\$ > /sys/fs/cgroup/g21_wire_no/cgroup.procs
+    if ping -I 127.0.0.1 -c 1 -w 1 127.0.0.1 >/dev/null 2>&1; then p3=ALLOW; else p3=DENY; fi
+    echo \"WNO_PING=\$p3\"")
+  echo "$r_ord $r_wok $r_wno"')
+echo "gate21 17-hook Wire verdicts: $g21res"
+echo x >&7; exec 7>&-
+_w=0
+while [ $_w -lt 10 ]; do
+  kill -0 "$pid21" 2>/dev/null || break
+  sleep 1; _w=$((_w + 1))
+done
+kill -0 "$pid21" 2>/dev/null && kill "$pid21" 2>/dev/null
+grep "^AUDIT " /gate21.out || true
+g21want="ORD_PING=DENY ORD_ARP=DENY ORD_UDP=ALLOW WOK_PING=ALLOW WOK_UDP=SOCK_DENY WNO_PING=DENY"
+[ "$g21res" = "$g21want" ] || fail "gate21 Wire verdicts wrong (got '$g21res', want '$g21want')"
+grep -q "^AUDIT op=socket_create decision=denied access=unknown errno=-1 cgid=$g21_ord .* target=fam=2:type=3$" /gate21.out || { cat /gate21.out; fail "missing ordinary-scope ping socket_create audit"; }
+grep -q "^AUDIT op=socket_create decision=denied access=unknown errno=-1 cgid=$g21_ord .* target=fam=17:type=2$" /gate21.out || { cat /gate21.out; fail "missing ordinary-scope arping socket_create audit"; }
+grep -q "^AUDIT op=socket_create decision=denied access=unknown errno=-1 cgid=$g21_wok .* target=fam=2:type=2$" /gate21.out || { cat /gate21.out; fail "missing Wire-scope UDP socket_create audit"; }
+grep -q "^AUDIT op=socket_bind decision=denied access=unknown errno=-1 cgid=$g21_wok " /gate21.out && { cat /gate21.out; fail "unexpected socket_bind denial in allowlisted Wire scope"; }
+grep -q "^AUDIT op=socket_bind decision=denied access=unknown errno=-1 cgid=$g21_wno .* target=127.0.0.1:0$" /gate21.out || { cat /gate21.out; fail "missing Wire-scope IP socket_bind audit"; }
+
+echo "# gate 22 (Milestone 3: Blood-native LSM harness MVP - bxdp lsm-run enforce + observe + scope cleanup)"
+mkdir -p /harness_secret /harness_pub || fail "cannot create gate22 dirs"
+echo top_secret_flag > /harness_secret/flag
+echo public_ok > /harness_pub/hello
+
+set +e
+bxdp lsm-run /bee_lsm.o --cgroup-root /sys/fs/cgroup --scope-name g22_enforce \
+  --mode enforce --fs-rule subtree:deny:/harness_secret \
+  -- /bin/sh -c 'cat /harness_pub/hello && cat /harness_secret/flag' >/gate22_enf.out 2>&1
+g22_enf_rc=$?
+bxdp lsm-run /bee_lsm.o --cgroup-root /sys/fs/cgroup --scope-name g22_observe \
+  --mode observe --fs-rule subtree:deny:/harness_secret \
+  -- /bin/cat /harness_secret/flag >/gate22_obs.out 2>&1
+g22_obs_rc=$?
+set -e
+cat /gate22_enf.out
+cat /gate22_obs.out
+[ "$g22_enf_rc" -ne 0 ] || fail "gate22 enforce expected non-zero child exit (got 0)"
+grep -q "^public_ok$" /gate22_enf.out || fail "gate22 enforce did not allow /harness_pub/hello"
+grep -q "^AUDIT op=file_open decision=denied access=read errno=-13 cgid=[0-9].* target=/harness_secret/flag$" /gate22_enf.out || fail "gate22 enforce missing denied audit"
+grep -q "^HARNESS cgid=[0-9].* exit=code(1) audited=1 denied=1 observed=0 scope_removed=1$" /gate22_enf.out || fail "gate22 enforce HARNESS summary wrong"
+[ ! -d /sys/fs/cgroup/g22_enforce ] || fail "gate22 enforce cgroup directory was not removed"
+
+[ "$g22_obs_rc" -eq 0 ] || fail "gate22 observe expected exit 0 (got $g22_obs_rc)"
+grep -q "^top_secret_flag$" /gate22_obs.out || fail "gate22 observe did not allow reading /harness_secret/flag"
+grep -q "^AUDIT op=file_open decision=observed access=read errno=0 cgid=[0-9].* target=/harness_secret/flag$" /gate22_obs.out || fail "gate22 observe missing observed audit"
+grep -q "^HARNESS cgid=[0-9].* exit=code(0) audited=1 denied=0 observed=1 scope_removed=1$" /gate22_obs.out || fail "gate22 observe HARNESS summary wrong"
+[ ! -d /sys/fs/cgroup/g22_observe ] || fail "gate22 observe cgroup directory was not removed"
+
+echo "RESULT: PASS rung1+2+3+4+5+6+hardening+dropin17+harness (all 22 gates verified on Linux $(uname -r))"
 poweroff -f
 INIT
 chmod +x "$R/init"

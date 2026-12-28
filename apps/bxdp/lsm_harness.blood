@@ -1,0 +1,275 @@
+namespace bxdp
+
+/// Scope enforcement mode for the Blood-native LSM harness (`bxdp lsm-run`).
+@derive(Copy, Eq, Show, cli.Value)
+pub enum HarnessMode {
+    Enforce,
+    Observe,
+}
+
+/// Declarative per-scope LSM policy installed by the Blood harness into a loaded `bee_lsm.o`.
+pub struct HarnessPolicy {
+    pub mode: HarnessMode = .Enforce
+    pub write_default_deny: bool = false
+    pub enforce_net: bool = false
+    pub wire_scope: bool = false
+    pub fs_rules: Vec<FsRuleSpec> = []
+    pub net_allows: Vec<std.sys.SocketAddr> = []
+    pub exec_allows: Vec<ExecRuleSpec> = []
+    pub exfil_rules: Vec<FsRuleSpec> = []
+    pub wire_ifaces: Vec<u32> = []
+}
+
+/// Wire byte encoding of `HarnessMode` for `SCOPES[cgid].mode` (`0 = Enforce`, `1 = Observe`).
+pub fn HarnessPolicy.mode_byte(p: HarnessPolicy) -> u8 {
+    match p.mode {
+        .Enforce => 0u8,
+        .Observe => 1u8,
+    }
+}
+
+/// Compute `SCOPES[cgid].flags` bitmask matching `bee::ScopeMeta`:
+/// bit 0 = `NET_ENFORCED`, bit 1 = `FS_WRITE_DEFAULT_DENY`,
+/// bit 2 = `EXFIL_ENFORCED`, bit 3 = `WIRE_SCOPE`.
+pub fn HarnessPolicy.flags(p: HarnessPolicy) -> u8 {
+    let f = 0u8
+    if p.enforce_net || p.net_allows.len() > 0u64 { f = f | 1u8 }
+    if p.write_default_deny { f = f | 2u8 }
+    if p.exfil_rules.len() > 0u64 { f = f | 4u8 }
+    if p.wire_scope || p.wire_ifaces.len() > 0u64 { f = f | 8u8 }
+    f
+}
+
+/// Created cgroup v2 scope directory and its kernel `get_current_cgroup_id` inode identifier.
+@derive(Eq, Show)
+pub struct ScopeHandle {
+    pub path: str
+    pub cgid: u64
+}
+
+/// Summary returned by [[run_scoped_command]].
+@derive(Eq, Show)
+pub struct HarnessRunResult {
+    pub cgid: u64
+    pub scope_path: str
+    pub exit: std.sys.Exit
+    pub stdout: str
+    pub stderr: str
+    pub audit_count: u64
+    pub denied_count: u64
+    pub observed_count: u64
+}
+
+/// Effect service managing cgroup v2 scope lifecycle (`create_scope` / `remove_scope`).
+pub service CgroupScope {
+    fn create_scope(root: str, name: str) -> ScopeHandle fails { std.sys.IoError }
+    fn remove_scope(path: str) fails { std.sys.IoError }
+}
+
+/// Effect service installing policy into an attached LSM bundle and draining `AUDIT_RB`.
+pub service LsmEnforcer {
+    fn install_policy(cgid: u64, policy: HarnessPolicy) fails { ebpf.Error, std.sys.IoError, SampleMismatch }
+    fn drain_audit() -> Vec<DecodedAuditRecord> fails { ebpf.Error, SampleMismatch }
+}
+
+/// Effect service receiving decoded 304-byte LSM audit records.
+pub service AuditSink {
+    fn emit(rec: DecodedAuditRecord) fails { std.sys.IoError }
+}
+
+priv fn join_scope_path(root: str, name: str) -> str fails { std.sys.IoError } {
+    if root == "" || name == "" || name.contains("/") || name == "." || name == ".." {
+        fail std.sys.io(.Invalid, name)
+    }
+    if root.ends_with("/") { "${root}${name}" } else { "${root}/${name}" }
+}
+
+/// Real Linux cgroup v2 layer backed purely by `std.sys.Fs` (no ambient libc).
+pub layer CgroupScope.Sysfs: CgroupScope needs { std.sys.Fs } {
+    fn create_scope(root: str, name: str) -> ScopeHandle fails { std.sys.IoError } {
+        let path = join_scope_path(root, name)?
+        std.sys.Fs.create_dir_mode(path, 493u32)?
+        let st = std.sys.Fs.stat(path)?
+        ScopeHandle { path, cgid: st.inode }
+    }
+
+    fn remove_scope(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(path)?
+    }
+}
+
+/// Default audit sink writing formatted `AUDIT ...` lines to stdout.
+pub layer AuditSink.Stdout: AuditSink needs { std.sys.Stdio } {
+    fn emit(rec: DecodedAuditRecord) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out("${format_audit_record(rec)}\n")?
+    }
+}
+
+/// Seed every active policy map for `cgid` on a live loaded `TracingGroup`.
+priv fn seed_group_policy(group: ebpf_linux.TracingGroup, cgid: u64, policy: HarnessPolicy)
+    needs { std.sys.Fs, ebpf_linux.Sys } fails { ebpf.Error, std.sys.IoError, SampleMismatch } {
+    let key = ebpf.Struct.to_ebpf_bytes(cgid)
+    let meta = encode_scope_meta(policy.mode_byte(), policy.flags())
+    group.map_insert_raw("SCOPES", key.view_of(), meta.view_of())?
+    if policy.fs_rules.len() > 0u64 {
+        let list = encode_deny_list(policy.fs_rules)?
+        group.map_insert_raw("FS_DENY", key.view_of(), list.view_of())?
+    }
+    if policy.net_allows.len() > 0u64 {
+        let one: Vec<u8> = [1u8]
+        for addr in policy.net_allows {
+            let nkey = encode_net_key(cgid, addr)
+            group.map_insert_raw("NET_ALLOW", nkey.view_of(), one.view_of())?
+        }
+    }
+    if policy.wire_ifaces.len() > 0u64 {
+        let one: Vec<u8> = [1u8]
+        for ifi in policy.wire_ifaces {
+            let wkey = encode_wire_iface_key(cgid, ifi)
+            group.map_insert_raw("WIRE_IFACE", wkey.view_of(), one.view_of())?
+        }
+    }
+    if policy.exec_allows.len() > 0u64 {
+        let elist = encode_exec_allow_list(policy.exec_allows)?
+        group.map_insert_raw("EXEC_ALLOW", key.view_of(), elist.view_of())?
+    }
+    if policy.exfil_rules.len() > 0u64 {
+        let xlist = encode_deny_list(policy.exfil_rules)?
+        group.map_insert_raw("EXFIL_SENSITIVE", key.view_of(), xlist.view_of())?
+    }
+}
+
+/// Drain and decode all pending 304-byte records from `AUDIT_RB` on `group`.
+priv fn drain_group_audit(group: ebpf_linux.TracingGroup) -> Vec<DecodedAuditRecord>
+    needs { ebpf_linux.Sys } fails { ebpf.Error, SampleMismatch } {
+    let raws = group.ringbuf_drain_raw("AUDIT_RB", AUDIT_RECORD_SIZE)?
+    let out: Vec<DecodedAuditRecord> = Vec.with_capacity<DecodedAuditRecord>(raws.len())
+    for raw in raws {
+        out.push(decode_audit_record(raw.view_of())?)
+    }
+    out
+}
+
+/// Build the race-free scoped child command: the child moves its own PID into
+/// `<scope_path>/cgroup.procs` before `exec`ing `argv[0]`, passing all words as
+/// positional parameters to avoid shell interpolation.
+pub fn build_scoped_command(scope_path: str, argv: Vec<str>) -> std.sys.Command fails { SampleMismatch } {
+    if argv.len() == 0u64 {
+        fail SampleMismatch { reason: "lsm-run requires a target command after --" }
+    }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "echo $$$$ > \"$$1/cgroup.procs\" && shift && exec \"$$@\"")
+    std.sys.arg(mut cmd, "bxdp-scope")
+    std.sys.arg(mut cmd, scope_path)
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd
+}
+
+/// Pure, effect-polymorphic LSM harness runner: creates a fresh cgroup v2 scope (cleaned up via
+/// `defer` on every exit path), installs `policy`, runs `argv` inside the scope, drains and emits
+/// matching 304B audit records through [[AuditSink]], and returns the structured run summary.
+pub fn run_scoped_command(
+    cgroup_root: str,
+    scope_name: str,
+    policy: HarnessPolicy,
+    argv: Vec<str>,
+) -> HarnessRunResult
+    needs { CgroupScope, LsmEnforcer, AuditSink, std.sys.Process }
+    fails { std.sys.IoError, ebpf.Error, SampleMismatch } {
+    if argv.len() == 0u64 {
+        fail SampleMismatch { reason: "lsm-run requires a target command after --" }
+    }
+    let handle = CgroupScope.create_scope(cgroup_root, scope_name)?
+    let scope_path = handle.path.clone()
+    let cgid = handle.cgid
+    defer {
+        let _ = try CgroupScope.remove_scope(scope_path)
+    }
+    LsmEnforcer.install_policy(cgid, policy)?
+    let cmd = build_scoped_command(scope_path, argv)?
+    let output = std.sys.Process.run_status(cmd)?
+    let records = LsmEnforcer.drain_audit()?
+    let audit_count = 0u64
+    let denied_count = 0u64
+    let observed_count = 0u64
+    for rec in records {
+        if rec.cgroup_id == cgid {
+            audit_count += 1u64
+            if rec.decision == 0u8 { denied_count += 1u64 } else { observed_count += 1u64 }
+            AuditSink.emit(rec)?
+        }
+    }
+    HarnessRunResult {
+        cgid,
+        scope_path: scope_path.clone(),
+        exit: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+        audit_count,
+        denied_count,
+        observed_count,
+    }
+}
+
+priv fn exit_to_u8(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => if number <= 127u8 { 128u8 + number } else { 255u8 },
+        .Unknown => 1u8,
+    }
+}
+
+/// Live Linux `LsmEnforcer` layer backed by an already-loaded `ebpf_linux.TracingGroup`.
+priv layer LiveLsmEnforcer(group: ebpf_linux.TracingGroup): LsmEnforcer needs { std.sys.Fs, ebpf_linux.Sys } {
+    fn install_policy(cgid: u64, pol: HarnessPolicy) fails { ebpf.Error, std.sys.IoError, SampleMismatch } {
+        seed_group_policy(group, cgid, pol)?
+    }
+    fn drain_audit() -> Vec<DecodedAuditRecord> fails { ebpf.Error, SampleMismatch } {
+        drain_group_audit(group)?
+    }
+}
+
+/// Live Linux entry point for `bxdp lsm-run`: loads `bee_lsm.o`, attaches all hooks under linear
+/// `defer` ownership, runs `run_scoped_command` with real sysfs/BPF/stdout layers, prints captured
+/// output + a `HARNESS` summary line, and returns the child's exit code.
+priv fn lsm_run(
+    elf: [u8],
+    loader: ebpf.Loader,
+    cgroup_root: str,
+    scope_name: str,
+    policy: HarnessPolicy,
+    argv: Vec<str>,
+) -> u8
+    needs { std.sys.Fs, ebpf_linux.BtfSource, std.sys.Stdio, std.sys.Process, ebpf_linux.Sys }
+    fails { ebpf.Error, std.sys.IoError, SampleMismatch } {
+    let group = ebpf_linux.load_lsm_multi_elf(elf, loader)?
+    defer ebpf_linux.TracingGroup.close(move group)
+    let links = group.attach_all()?
+    defer ebpf_linux.TracingGroup.detach_all(move links)
+    let effective_name = if scope_name != "" {
+        scope_name.clone()
+    } else {
+        "bxdp_run_${std.sys.Process.pid()}"
+    }
+    let res = provide {
+        CgroupScope.Sysfs,
+        AuditSink.Stdout,
+        LiveLsmEnforcer(group),
+    } {
+        run_scoped_command(cgroup_root, effective_name, policy, argv)?
+    }
+    if res.stdout != "" { std.sys.Stdio.write_out(res.stdout)? }
+    if res.stderr != "" { std.sys.Stdio.write_err_bytes(std.bytes.of_str(res.stderr).view_of())? }
+    let still_exists: bool = try { std.sys.Fs.exists(res.scope_path)? } catch {
+        std.sys.IoError { .. } => true,
+    }
+    let removed = !still_exists
+    let rem_flag = if removed { 1u64 } else { 0u64 }
+    std.sys.Stdio.write_out(
+        "HARNESS cgid=${res.cgid} exit=${res.exit} audited=${res.audit_count} denied=${res.denied_count} observed=${res.observed_count} scope_removed=${rem_flag}\n"
+    )?
+    exit_to_u8(res.exit)
+}
