@@ -1,8 +1,10 @@
 /// `startxref`, classic xref tables, XRef streams, and trailer dictionary loading.
 namespace pdf
 
-priv fn find_startxref(data: [u8]) -> u64 fails { Error } {
-    let tail_start = if data.len() > 4096 { data.len() - 4096 } else { 0 }
+priv fn find_startxref(data: [u8], min_off: u64 = 0) -> u64 fails { Error } {
+    let window_start = if data.len() > 4096 { data.len() - 4096 } else { 0 }
+    let tail_start = std.num.max<u64>(window_start, min_off)
+    if tail_start >= data.len() { fail .MissingStartXref }
     let .Some(eof_rel) = std.bytes.rfind(data[tail_start..data.len()], "%%EOF") else {
         fail .MissingStartXref
     }
@@ -35,22 +37,60 @@ priv fn ensure_xref_len(mut xref: Vec<XrefEntry>, want: u64) fails { Error } {
     }
 }
 
+@derive(Copy)
+priv struct OffsetBase {
+    priv shift: u64,
+    priv floor: u64,
+}
+
+@inline(always)
+priv fn shift_offset(off: u64, base: OffsetBase, limit: u64) -> Option<u64> {
+    if base.shift > limit || off >= limit - base.shift { return .None }
+    let shifted = off + base.shift
+    if shifted < base.floor { .None } else { .Some(shifted) }
+}
+
+priv fn shift_prev_offset(
+    raw: Option<u64>,
+    base: OffsetBase,
+    limit: u64,
+) -> Option<u64> fails { Error } {
+    let .Some(off) = raw else { return .None }
+    let .Some(shifted) = shift_offset(off, base, limit) else { fail .InvalidTrailer }
+    .Some(shifted)
+}
+
+/// Returns true when `pos` starts a non-whitespace, non-comment token on a PDF token boundary.
+priv fn is_xref_start(data: [u8], pos: u64) -> bool {
+    if pos >= data.len() { return false }
+    let b = data[pos]
+    if is_pdf_ws(b) || b == '%' { return false }
+    if pos == 0 { return true }
+    let prev = data[pos - 1]
+    is_pdf_ws(prev) || prev == '>' || prev == ')' || prev == ']' || prev == '}'
+}
+
 priv fn load_xref_section(
     data: [u8],
     mut doc: Doc,
     off: u64,
     is_primary: bool,
+    base: OffsetBase,
     mut seen: Vec<u64>,
     mut decode_budget: u64,
-) -> Option<u64> fails { Error } {
+) -> (Option<u64>, u64) fails { Error } {
     let lex = Lexer.new(off, data.len())
     let first = peek_token(data, lex) catch { _ => fail .InvalidXref { at: off } }
     if first.kind is .Kw && tok_eq(data, first, "xref") {
         let _ = next_token(data, mut lex)?
-        return load_classic_xref(data, mut doc, mut lex, is_primary, mut seen, mut decode_budget)?
+        return load_classic_xref(
+            data, mut doc, mut lex, is_primary, base, mut seen, mut decode_budget,
+        )?
     }
     if first.kind is .Int(_) {
-        return load_xref_stream(data, mut doc, off, is_primary, mut decode_budget)?
+        let (raw_prev, sec_end) =
+            load_xref_stream(data, mut doc, off, is_primary, mut decode_budget)?
+        return (shift_prev_offset(raw_prev, base, data.len())?, sec_end)
     }
     fail .InvalidXref { at: off }
 }
@@ -60,9 +100,10 @@ priv fn load_classic_xref(
     mut doc: Doc,
     mut lex: Lexer,
     is_primary: bool,
+    base: OffsetBase,
     mut seen: Vec<u64>,
     mut decode_budget: u64,
-) -> Option<u64> fails { Error } {
+) -> (Option<u64>, u64) fails { Error } {
     while true {
         let tok = next_token(data, mut lex) catch { _ => fail .InvalidXref { at: lex.pos } }
         if tok.kind is .Kw && tok_eq(data, tok, "trailer") {
@@ -156,16 +197,20 @@ priv fn load_classic_xref(
         lex.pos = p
     }
     let tr_id = parse_value(data, doc.objstm_pool.view_of(), .Main, mut lex, mut doc.arena, 0)?
+    let trailer_end = lex.pos
     if !(arena_get(doc.arena, tr_id) is .Dict { .. }) {
         fail .InvalidTrailer
     }
-    let prev = apply_trailer_dict(data, mut doc, tr_id, is_primary)?
+    let raw_prev = apply_trailer_dict(data, mut doc, tr_id, is_primary)?
+    let prev = shift_prev_offset(raw_prev, base, data.len())?
     // Hybrid-reference PDF: optional /XRefStm loaded with lower precedence than this classic table.
     let xstm_opt = dict_get(data, doc.arena, doc.objstm_pool.view_of(), tr_id, "XRefStm")
     if xstm_opt is .Some(xid) {
         let .Int(xoff_i) = arena_get(doc.arena, xid) else { fail .InvalidTrailer }
-        if xoff_i < 0 || xoff_i.to_u64() >= data.len() { fail .InvalidTrailer }
-        let xoff = xoff_i.to_u64()
+        if xoff_i < 0 { fail .InvalidTrailer }
+        let .Some(xoff) = shift_offset(xoff_i.to_u64(), base, data.len()) else {
+            fail .InvalidTrailer
+        }
         let already = false
         for i in 0..seen.len() {
             if seen[i] == xoff { already = true }
@@ -176,10 +221,11 @@ priv fn load_classic_xref(
             }
             doc.xref_count += 1
             seen.push(xoff)
-            let _ = load_xref_stream(data, mut doc, xoff, false, mut decode_budget)?
+            let (xprev, _) = load_xref_stream(data, mut doc, xoff, false, mut decode_budget)?
+            let _ = shift_prev_offset(xprev, base, data.len())?
         }
     }
-    prev
+    (prev, trailer_end)
 }
 
 @cold
@@ -225,7 +271,13 @@ priv fn parse_fixed_digits(data: [u8], at: u64, count: u64) -> u64 fails { Error
     acc
 }
 
-priv fn load_xref_stream(data: [u8], mut doc: Doc, off: u64, is_primary: bool, mut decode_budget: u64) -> Option<u64> fails { Error } {
+priv fn load_xref_stream(
+    data: [u8],
+    mut doc: Doc,
+    off: u64,
+    is_primary: bool,
+    mut decode_budget: u64,
+) -> (Option<u64>, u64) fails { Error } {
     let lex = Lexer.new(off, data.len())
     let n_tok = next_token(data, mut lex) catch { _ => fail .InvalidXref { at: off } }
     let g_tok = next_token(data, mut lex) catch { _ => fail .InvalidXref { at: off } }
@@ -327,7 +379,7 @@ priv fn load_xref_stream(data: [u8], mut doc: Doc, off: u64, is_primary: bool, m
         let xr: [XrefEntry] = doc.xref.slice_mut(first, first + count)
         pos = unpack_xref_stream(dv, pos, mut xr, w1, w2, w3, first >= prev_len)
     }
-    prev
+    (prev, st_start + slen)
 }
 
 priv fn expect_small_width(a: ObjArena, id: ObjId, at: u64) -> u64 fails { Error } {

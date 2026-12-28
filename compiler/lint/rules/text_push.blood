@@ -5,11 +5,13 @@
 ///
 /// This rule proves a call's byte argument is `< 128` from what the source says — an ASCII
 /// literal, a `const`, `(x & 127)`, an `if b < 128` / `if b >= 'A' && b <= 'Z'` / `if b == '+' ||
-/// b == 'h'` branch, a `match`
+/// b == 'h'` or `if std.text.is_ascii_*(b)` branch, an ASCII literal (or `|`) pattern in `match`,
+/// `is`, or `let ... else`, a `match`
 /// whose arms are all ASCII, a `requires b < 128` parameter, a `std.text.Ascii` parameter — with a
 /// small range analysis over `u8` values (arithmetic, `&`, `|`, `%`, `>>`, widenings, `to_u8`,
-/// ASCII case folding), and flags every call that is not proven. Bytes copied in slice runs with
-/// `push`, `replace_ascii_byte` or `push_char` never reach this check.
+/// ASCII case folding), and flags every call that is not proven. UTF-8 slice runs copied with
+/// `push` or `replace_ascii_byte`, raw bytes collected in `std.bytes.Bytes`, and decoded scalars
+/// appended with `push_char` never reach this check.
 namespace blood.lint;
 
 /// One lexical fact about a local: its proven `u8` range (`[lo, hi]`, both `<= 255`) and whether
@@ -26,6 +28,7 @@ priv struct ByteFact {
     unsigned: bool = false
     byte_sized: bool = false
     text: bool
+    priv cond_binder: bool = false
 }
 
 @derive(Copy)
@@ -113,6 +116,33 @@ priv fn push_facts_shrink(mut facts: Vec<ByteFact>, n: u64) {
     if n < facts.len() { facts.truncate(n) }
 }
 
+/// Remove every local fact pushed at or after `mark` that belongs to a condition-local `is` binder
+/// introduced at or after `mark` (and at or before that fact), keeping enclosing-scope refinements
+/// and invalidations in order with no leftover tombstone.
+priv fn push_drop_cond_locals(mut facts: Vec<ByteFact>, mark: u64) {
+    let n = facts.len()
+    let has_binder = for i in mark..n {
+        if facts[i].cond_binder { break true }
+    } else { false }
+    if !has_binder { return }
+    let bound: Vec<str> = []
+    let w = mark
+    for i in mark..n {
+        if facts[i].cond_binder {
+            bound.push(facts[i].name.clone())
+            continue
+        }
+        let shadowed = !facts[i].param && (for nm in bound {
+            if nm == facts[i].name { break true }
+        } else { false })
+        if !shadowed {
+            if w != i { facts.swap(w, i) }
+            w += 1
+        }
+    }
+    facts.truncate(w)
+}
+
 priv const PUSH_MUT_SPILL: u64 = 8u64
 priv const PUSH_MUT_CACHE_BUDGET: u64 = 16384u64
 
@@ -170,6 +200,20 @@ priv fn push_mutations_has(m: PushMutations, name: str) -> bool {
     if m.name_spilled { return m.name_set.contains(name) }
     for n in m.names { if n == name { return true } }
     false
+}
+
+/// Whether the local or parameter `e` names is written in `m` (or the scan exhausted its fuel).
+priv fn push_mutations_has_key(subject: LintSubject, m: PushMutations, e: std.meta.Expr) -> bool {
+    if m.exhausted || e.id >= subject.def.exprs.len() { return true }
+    match subject.def.exprs[e.id] {
+        .Local { name } => push_mutations_has(m, name)
+        .Param { index } => {
+            if m.param_spilled { return m.param_set.contains(index) }
+            for p in m.params { if p == index { return true } }
+            false
+        }
+        _ => false
+    }
 }
 
 /// Record the variable `e` names, when it names one.
@@ -259,12 +303,12 @@ priv fn push_collect_node(subject: LintSubject, mut idx: PushIndex, mut out: Pus
         std.meta.ExprNode.Quote { .. } => false,
         node => {
             let base = idx.mut_kids.len()
-            push_expr_children(node, mut idx.mut_kids)
+            let kids_ok = blood.push_expr_children_checked(mut idx.mut_kids, node)
             let end = idx.mut_kids.len()
-            let all_ok = for ki in base..end {
+            let all_ok = kids_ok && (for ki in base..end {
                 let kid = std.meta.Expr { id: idx.mut_kids[ki].to_u64() }
                 if !push_collect_child(subject, mut idx, mut sub, kid, next, mut max_child) { break false }
-            } else { true }
+            } else { true })
             idx.mut_kids.truncate(base)
             all_ok
         }
@@ -296,12 +340,6 @@ priv fn push_collect_mutations_cached(subject: LintSubject, mut idx: PushIndex, 
     let _ = push_collect_node(subject, mut idx, mut m, e, fuel)
 }
 
-/// Collect every assignment, `mut` borrow and `recur` inside `e`, nested scopes included: a fact
-/// learned before them says nothing about the variable afterwards, wherever the write went.
-priv fn push_collect_mutations(subject: LintSubject, mut m: PushMutations, e: std.meta.Expr, fuel: u32) {
-    let idx = PushIndex {}
-    let _ = push_collect_node(subject, mut idx, mut m, e, fuel)
-}
 
 /// The mutations of a block's statements and tail.
 priv fn push_collect_block_mutations(subject: LintSubject, mut idx: PushIndex, mut m: PushMutations, stmts: Vec<std.meta.Expr>, has_tail: bool, tail: std.meta.Expr, fuel: u32) {
@@ -326,17 +364,44 @@ priv fn push_invalidate_param(mut facts: Vec<ByteFact>, index: u32) {
     push_fact_unknown_shaped(mut facts, true, index, "", cur.unsigned, cur.byte_sized, cur.text)
 }
 
+/// Drop every proven range in `facts` in place, keeping each binding's `str` and integer-shape
+/// metadata. Reserved for possibly-missed mutations (never guard or pattern-binder budget
+/// exhaustion, which use `push_mask_known_locals` so enclosing scopes survive `push_facts_shrink`).
+priv fn push_invalidate_all(mut facts: Vec<ByteFact>) {
+    for fact in mut facts {
+        fact.lo_known = false
+        fact.hi_known = false
+        fact.lo = 0
+        fact.hi = 255
+    }
+}
+
+/// Push scoped unknown entries (`cond_binder: false`) for every local whose innermost fact
+/// currently carries a proven bound or unsigned/byte-sized shape, preserving `text` so `str`
+/// receivers are still checked. Leaves `Param` facts and all existing entries intact so
+/// `push_facts_shrink` restores enclosing scopes cleanly.
+priv fn push_mask_known_locals(mut facts: Vec<ByteFact>) {
+    let seen: Set<str> = Set.new<str>()
+    let i = facts.len()
+    while i > 0 {
+        i -= 1
+        if facts[i].param || seen.contains(facts[i].name) { continue }
+        let name = facts[i].name.clone()
+        let mask = facts[i].lo_known || facts[i].hi_known || facts[i].unsigned || facts[i].byte_sized
+        if mask {
+            let text = facts[i].text
+            push_fact_unknown(mut facts, false, 0, name, text)
+        }
+        let _ = seen.insert(name)
+    }
+}
+
 /// Push `[0, 255]` for every variable `m` says a branch, block or loop may have written: after a
 /// `push_facts_shrink`, so the unknown fact lands in the enclosing scope and outlives the branch's
 /// own facts, exactly where the stale proof would otherwise be read.
 priv fn push_invalidate_mutations(mut facts: Vec<ByteFact>, m: PushMutations) {
     if m.exhausted {
-        for fact in mut facts {
-            fact.lo_known = false
-            fact.hi_known = false
-            fact.lo = 0u32
-            fact.hi = 255u32
-        }
+        push_invalidate_all(mut facts)
         return
     }
     for name in m.names { push_invalidate_local(mut facts, name) }
@@ -483,6 +548,7 @@ priv struct PushIndex {
     mut_entries: Vec<PushMutEntry> = []
     mut_cached_items: u64 = 0u64
     mut_kids: Vec<u32> = []
+    priv init_orders: Option<blood.InitOrderIndex> = .None
 }
 
 priv fn push_cfg_ty_int_shape(types: blood.Types, ty: blood.TyId) -> (bool, bool) {
@@ -504,7 +570,7 @@ priv fn push_cfg_arg_is_read(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> bool {
 }
 
 priv fn push_cfg_arg_shape(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> (bool, bool) {
-    match copy_arg_ty(g, arg) {
+    match g.arg_ty(arg) {
         .Some(ty) => push_cfg_ty_int_shape(g.types, ty),
         .None => (false, false),
     }
@@ -554,7 +620,7 @@ priv fn push_collect_cfg_in(g: blood.cfg.Cfg, fuel: u32, mut cfg_stamp: u64, mut
                 // while later CFGs (closures / checked ops) are still consulted unless already matched.
                 if !text_recv.contains(span) && !(call_seen.get_cloned(span) is .Some(s) && s == stamp) {
                     call_seen.insert(span, stamp)
-                    if args.len() != 0u64 && copy_arg_ty(g, args[0]) is .Some(ty) && push_cfg_ty_is_str(g.types, ty) {
+                    if args.len() != 0u64 && g.arg_ty(args[0]) is .Some(ty) && push_cfg_ty_is_str(g.types, ty) {
                         let _ = text_recv.insert(span)
                     }
                 }
@@ -621,13 +687,9 @@ priv fn push_ensure_cfg(subject: LintSubject, mut idx: PushIndex) {
     let text_recv = Set.new<u32>()
     let bin_shapes = Map.new<u64, u8>()
     let call_recv_read = Map.new<u32, bool>()
-    push_collect_cfg_in(checked.cfg, 4u32, mut cfg_stamp, mut call_seen, mut text_recv, mut bin_shapes, mut call_recv_read)
-    for op in checked.ops {
-        push_collect_cfg_in(op, 4u32, mut cfg_stamp, mut call_seen, mut text_recv, mut bin_shapes, mut call_recv_read)
-    }
-    if checked.step_cfg is .Some(sc) {
-        push_collect_cfg_in(sc, 4u32, mut cfg_stamp, mut call_seen, mut text_recv, mut bin_shapes, mut call_recv_read)
-    }
+    each_checked_cfg(checked, { g =>
+        push_collect_cfg_in(g, 4u32, mut cfg_stamp, mut call_seen, mut text_recv, mut bin_shapes, mut call_recv_read)
+    })
     idx.text_recv = text_recv
     idx.bin_shapes = bin_shapes
     idx.call_recv_read = call_recv_read
@@ -671,15 +733,11 @@ priv fn push_subject_receiver_is_text(subject: LintSubject, mut idx: PushIndex, 
 }
 
 priv fn push_lit_bound(lit: std.meta.Literal) -> Option<ByteBound> {
-    match lit {
-        std.meta.Literal.U8 { value } => push_bound(value.to_u32(), value.to_u32()),
-        std.meta.Literal.U16 { value } => if value <= 255u16 { push_bound(value.to_u32(), value.to_u32()) } else { Option<ByteBound>.None },
-        std.meta.Literal.U32 { value } => if value <= 255u32 { push_bound(value, value) } else { Option<ByteBound>.None },
-        std.meta.Literal.U64 { value } => if value <= 255u64 { push_bound(value.to_u32(), value.to_u32()) } else { Option<ByteBound>.None },
-        std.meta.Literal.Int { high, low } => if high == 0i64 && low <= 255u64 { push_bound(low.to_u32(), low.to_u32()) } else { Option<ByteBound>.None },
-        std.meta.Literal.Char { code } => if code <= 255u32 { push_bound(code, code) } else { Option<ByteBound>.None },
-        _ => Option<ByteBound>.None,
+    if lit is .Char { code } {
+        return if code <= 255 { push_bound(code, code) } else { .None }
     }
+    let .Some((high, low)) = id_literal_int(lit) else { return .None }
+    if high == 0 && low <= 255 { push_bound(low.to_u32(), low.to_u32()) } else { .None }
 }
 
 /// The one bound a guard's other side can have when it is constant, without walking the tree.
@@ -800,6 +858,64 @@ priv fn push_refine(mut facts: Vec<ByteFact>, subject: LintSubject, e: std.meta.
     }
 }
 
+/// The inclusive `u8` range a literal or or-of-literals pattern proves, or `.None` when any
+/// alternative is unbounded, outside `0..=255`, empty, or exceeds `fuel`/`budget`.
+priv fn push_pat_bound(
+    subject: LintSubject,
+    pat: std.meta.Pat,
+    fuel: u32,
+    mut budget: u32,
+) -> Option<ByteBound> {
+    if fuel == 0 || budget == 0 || pat.id >= subject.def.pats.len() { return .None }
+    budget -= 1
+    let next = fuel - 1
+    match subject.def.pats[pat.id] {
+        .Lit { lit } => push_lit_bound(lit)
+        .U64 { value } => push_lit_bound(.U64 { value })
+        .I64 { value } => push_lit_bound(.I64 { value })
+        .Or { alts } => {
+            if alts.is_empty() { return .None }
+            let acc = push_pat_bound(subject, alts[0], next, mut budget) ?? return .None
+            for i in 1..alts.len() {
+                let cur = push_pat_bound(subject, alts[i], next, mut budget) ?? return .None
+                acc = push_bound_union(.Some(acc), .Some(cur)) ?? return .None
+            }
+            .Some(acc)
+        }
+        // `Range` and `Slice` are rejected by both parser and checker; `Const` is not folded by
+        // `push_const_bound` either, so every remaining pattern form fails closed.
+        .Wildcard | .Bind | .Variant | .Tuple | .Slice | .Bool | .Str | .Bare | .Struct | .Const | .Range => .None
+    }
+}
+
+/// Narrow `target` (when it names a local or parameter) with the range `pat` proves, charging
+/// visited pattern nodes against the caller's `budget`. Returns `true` only when `pat` was fully
+/// proven to be a binder-free literal or or-of-literals pattern and applied to `target`.
+priv fn push_refine_pat_budget(
+    subject: LintSubject,
+    mut facts: Vec<ByteFact>,
+    target: std.meta.Expr,
+    pat: std.meta.Pat,
+    fuel: u32,
+    mut budget: u32,
+) -> bool {
+    if !push_expr_is_key(subject, target) { return false }
+    let .Some(b) = push_pat_bound(subject, pat, fuel, mut budget) else { return false }
+    push_refine(mut facts, subject, target, true, b.lo, true, b.hi)
+    true
+}
+
+priv fn push_refine_pat(
+    subject: LintSubject,
+    mut facts: Vec<ByteFact>,
+    target: std.meta.Expr,
+    pat: std.meta.Pat,
+    fuel: u32,
+) -> bool {
+    let budget = PUSH_GUARD_BUDGET
+    push_refine_pat_budget(subject, mut facts, target, pat, fuel, mut budget)
+}
+
 /// `key <op> c` holding (or failing) narrows `key`. Only supplies a lower bound of `0` when the
 /// operand is proven unsigned (and an upper bound of `255` when proven `u8`), so signed checks
 /// like `n < 128` require a separate non-negativity proof such as `n >= 0`.
@@ -864,6 +980,7 @@ priv fn push_fact_clone(f: ByteFact) -> ByteFact {
         unsigned: f.unsigned,
         byte_sized: f.byte_sized,
         text: f.text,
+        cond_binder: f.cond_binder,
     }
 }
 
@@ -945,6 +1062,7 @@ priv fn push_apply_disjunction(subject: LintSubject, mut facts: Vec<ByteFact>, m
         return
     }
     let fallthrough = push_facts_clone(facts)
+    let ft_mark = fallthrough.len()
     let m0: PushMutations = PushMutations {}
     push_collect_mutations_cached(subject, mut idx, mut m0, arms[0u64], next)
     push_invalidate_mutations(mut fallthrough, m0)
@@ -954,11 +1072,12 @@ priv fn push_apply_disjunction(subject: LintSubject, mut facts: Vec<ByteFact>, m
     if budget > 0u32 {
         let arm0 = push_facts_clone(fallthrough)
         let arm0_mark = arm0.len()
-        push_apply_guard_budget(subject, mut arm0, mut idx, arms[0u64], truth, next, mut budget)
+        let _ = push_apply_guard_budget(subject, mut arm0, mut idx, arms[0], truth, next, mut budget)
+        push_drop_cond_locals(mut arm0, arm0_mark)
         cands = push_collect_arm_candidates(mut arm0, arm0_mark)
     }
     if cands.len() > 0u64 && budget > 0u32 {
-        push_apply_guard_budget(subject, mut fallthrough, mut idx, arms[0u64], !truth, next, mut budget)
+        let _ = push_apply_guard_budget(subject, mut fallthrough, mut idx, arms[0], !truth, next, mut budget)
     }
     for k in 1u64..arms.len() {
         let mk: PushMutations = PushMutations {}
@@ -969,7 +1088,8 @@ priv fn push_apply_disjunction(subject: LintSubject, mut facts: Vec<ByteFact>, m
         if cands.len() == 0u64 { continue }
         if budget == 0u32 { cands.clear(); continue }
         let arm = push_facts_clone(fallthrough)
-        push_apply_guard_budget(subject, mut arm, mut idx, arms[k], truth, next, mut budget)
+        let _ = push_apply_guard_budget(subject, mut arm, mut idx, arms[k], truth, next, mut budget)
+        push_drop_cond_locals(mut arm, ft_mark)
         let next_cands: Vec<ByteFact> = []
         for i in 0..cands.len() {
             let cand = cands[i]
@@ -983,7 +1103,7 @@ priv fn push_apply_disjunction(subject: LintSubject, mut facts: Vec<ByteFact>, m
         }
         cands = move next_cands
         if k + 1u64 < arms.len() && cands.len() > 0u64 && budget > 0u32 {
-            push_apply_guard_budget(subject, mut fallthrough, mut idx, arms[k], !truth, next, mut budget)
+            let _ = push_apply_guard_budget(subject, mut fallthrough, mut idx, arms[k], !truth, next, mut budget)
         }
     }
     for i in 0..cands.len() {
@@ -994,56 +1114,181 @@ priv fn push_apply_disjunction(subject: LintSubject, mut facts: Vec<ByteFact>, m
     }
 }
 
+/// Whether `name` is one of `std.text`'s seven `u8 -> bool` ASCII predicates in
+/// `std/text/case.blood`. Excludes `std.text.is_ascii`, which inspects a `str`.
+pub fn is_std_ascii_pred_name(name: str) -> bool {
+    name == "std.text.is_ascii_space"
+        || name == "std.text.is_ascii_digit"
+        || name == "std.text.is_ascii_upper"
+        || name == "std.text.is_ascii_lower"
+        || name == "std.text.is_ascii_alpha"
+        || name == "std.text.is_ascii_alnum"
+        || name == "std.text.is_ascii_hexdigit"
+}
+
+priv fn push_env_row_trusted_ascii_pred(subject: LintSubject, row: u64) -> bool {
+    for r in subject.env_trusted_ascii_preds {
+        if r == row { return true }
+    }
+    false
+}
+
+/// Whether a non-member call at `eid` resolves through `subject.env` to a trusted public
+/// `std.text` ASCII byte predicate with a non-generic `(u8) -> bool` view-parameter signature.
+/// Fails closed on open dot calls, missing `env` rows, rows absent from `env_trusted_ascii_preds`
+/// (such as private or user-package bindings with the same name), missing signatures, and
+/// non-matching `env.names` entries (never falls back to `presentation.slots`).
+priv fn push_call_is_std_ascii_pred(
+    subject: LintSubject,
+    mut idx: PushIndex,
+    eid: u32,
+    callee: std.meta.Def,
+) -> bool {
+    if subject.env_trusted_ascii_preds.is_empty() { return false }
+    if push_open_member(subject, mut idx, eid).len() != 0 { return false }
+    if callee.id >= subject.def.refs.len() { return false }
+    let .External { slot } = subject.def.refs[callee.id] else { return false }
+    let .Some(row) = def_slot_env_row_in(subject.def, subject.env, slot) else { return false }
+    if !push_env_row_trusted_ascii_pred(subject, row) { return false }
+    if row >= subject.env.names.len() || !is_std_ascii_pred_name(subject.env.names[row]) {
+        return false
+    }
+    if row >= subject.env.sig_count() { return false }
+    let sig = subject.env.sig_view(row)
+    if !sig.generics.is_empty() { return false }
+    let .Fn { params, ret, .. } = sig.node else { return false }
+    if params.len() != 1 || !(params[0].binder is .View) { return false }
+    let p_idx = blood.Ordinal.index(params[0].ty)
+    let r_idx = blood.Ordinal.index(ret)
+    let nodes = sig.types.nodes
+    if p_idx >= nodes.len() || r_idx >= nodes.len() { return false }
+    nodes[p_idx] is .Int { signed: false, bits: 8 } && nodes[r_idx] is .Bool
+}
+
 /// Refine `facts` assuming `e` evaluates to `truth`. Callers (`push_scan_expr`,
 /// `push_scan_arms`, and `push_seed_pre`) must already have invalidated any pre-existing facts for
 /// bindings mutated while evaluating `e`; `push_apply_disjunction` also invalidates each arm's
-/// mutations before refining it. `push_seed_pre` relies on `requires` rejecting mutations on
-/// checked defs.
+/// mutations before refining it.
 priv fn push_apply_guard(subject: LintSubject, mut facts: Vec<ByteFact>, mut idx: PushIndex, e: std.meta.Expr, truth: bool, fuel: u32) {
     let budget: u32 = PUSH_GUARD_BUDGET
-    push_apply_guard_budget(subject, mut facts, mut idx, e, truth, fuel, mut budget)
+    let _ = push_apply_guard_budget(subject, mut facts, mut idx, e, truth, fuel, mut budget)
 }
 
-priv fn push_apply_guard_budget(subject: LintSubject, mut facts: Vec<ByteFact>, mut idx: PushIndex, e: std.meta.Expr, truth: bool, fuel: u32, mut budget: u32) {
-    if fuel == 0u32 || budget == 0u32 || e.id >= subject.def.exprs.len() { return }
+/// Apply `e` assuming `truth` for a scope that receives `e`'s exported `is` binders (`if` `then`
+/// branch and `&&`/`||` RHS). When a binder-exporting position could not be completely walked
+/// (attempted visit with zero budget, failed binder walk, zero fuel, or invalid ID), push scoped
+/// unknown entries for currently-known locals so a possibly-missed binder cannot inherit a stale
+/// range while `Param` facts and enclosing entries before the caller's `mark` stay intact.
+priv fn push_apply_guard_binding(
+    subject: LintSubject,
+    mut facts: Vec<ByteFact>,
+    mut idx: PushIndex,
+    e: std.meta.Expr,
+    truth: bool,
+    fuel: u32,
+) {
+    let budget = PUSH_GUARD_BUDGET
+    if !push_apply_guard_budget(subject, mut facts, mut idx, e, truth, fuel, mut budget) {
+        push_mask_known_locals(mut facts)
+    }
+}
+
+/// Returns `true` iff every binder-exporting position in `e` was completely visited (including
+/// exact-fit walks that consume the final unit of `budget`).
+priv fn push_apply_guard_budget(
+    subject: LintSubject,
+    mut facts: Vec<ByteFact>,
+    mut idx: PushIndex,
+    e: std.meta.Expr,
+    truth: bool,
+    fuel: u32,
+    mut budget: u32,
+) -> bool {
+    // Stop further narrowing once fuel runs out or an id is invalid so a later sibling cannot
+    // refine an `is` binder whose LHS pattern was skipped.
+    if fuel == 0 || e.id >= subject.def.exprs.len() { budget = 0; return false }
+    if budget == 0 { return false }
     budget = budget - 1u32
     let next: u32 = fuel - 1u32
     match subject.def.exprs[e.id] {
-        std.meta.ExprNode.Unary { op: std.meta.UnOp.Not, operand } => push_apply_guard_budget(subject, mut facts, mut idx, operand, !truth, next, mut budget),
+        .Unary { op: .Not, operand } => {
+            let u_mark = facts.len()
+            let ok = push_apply_guard_budget(subject, mut facts, mut idx, operand, !truth, next, mut budget)
+            // Only a directly negated `is` on its false edge exports binders (to a `||` RHS).
+            let in_bounds = operand.id < subject.def.exprs.len()
+            let keep_is = !truth && in_bounds && subject.def.exprs[operand.id] is .Is
+            if !keep_is { push_drop_cond_locals(mut facts, u_mark) }
+            ok || (!keep_is && in_bounds)
+        }
         std.meta.ExprNode.Binary { op, lhs, rhs } => {
             match op {
                 std.meta.BinOp.And => if truth {
-                    push_apply_guard_budget(subject, mut facts, mut idx, lhs, true, next, mut budget)
+                    let lhs_ok = push_apply_guard_budget(subject, mut facts, mut idx, lhs, true, next, mut budget)
                     // `rhs` runs after `lhs`, so writes or `mut` borrows in `rhs` drop `lhs` facts.
                     let m: PushMutations = PushMutations {}
                     push_collect_mutations_cached(subject, mut idx, mut m, rhs, next)
                     push_invalidate_mutations(mut facts, m)
-                    push_apply_guard_budget(subject, mut facts, mut idx, rhs, true, next, mut budget)
+                    let rhs_ok = push_apply_guard_budget(subject, mut facts, mut idx, rhs, true, next, mut budget)
+                    lhs_ok && rhs_ok
                 } else {
                     push_apply_disjunction(subject, mut facts, mut idx, op, e, false, next, mut budget)
+                    true
                 },
                 std.meta.BinOp.Or => if !truth {
-                    push_apply_guard_budget(subject, mut facts, mut idx, lhs, false, next, mut budget)
+                    let lhs_ok = push_apply_guard_budget(subject, mut facts, mut idx, lhs, false, next, mut budget)
                     let m: PushMutations = PushMutations {}
                     push_collect_mutations_cached(subject, mut idx, mut m, rhs, next)
                     push_invalidate_mutations(mut facts, m)
-                    push_apply_guard_budget(subject, mut facts, mut idx, rhs, false, next, mut budget)
+                    let rhs_ok = push_apply_guard_budget(subject, mut facts, mut idx, rhs, false, next, mut budget)
+                    lhs_ok && rhs_ok
                 } else {
                     push_apply_disjunction(subject, mut facts, mut idx, op, e, true, next, mut budget)
+                    true
                 },
                 std.meta.BinOp.Lt | std.meta.BinOp.Le | std.meta.BinOp.Gt | std.meta.BinOp.Ge
                 | std.meta.BinOp.Eq | std.meta.BinOp.Ne => {
                     let .Some(c) = push_const_bound(subject, rhs) else {
-                        let .Some(d) = push_const_bound(subject, lhs) else { return }
+                        let .Some(d) = push_const_bound(subject, lhs) else { return true }
                         push_compare_swapped(mut facts, subject, mut idx, e.id.to_u32(), rhs, op, d, truth, lhs)
-                        return
+                        return true
                     }
                     if push_expr_is_key(subject, lhs) { push_apply_compare(mut facts, subject, mut idx, e.id.to_u32(), lhs, op, c, truth, rhs) }
+                    true
                 },
-                _ => (),
+                _ => true,
             }
         },
-        _ => (),
+        std.meta.ExprNode.Call { callee, type_args, has_member, member, args } => {
+            if truth
+                && !has_member
+                && member.len() == 0
+                && type_args.is_empty()
+                && args.len() == 1
+                && args[0].convention is .Read
+                && e.id <= std.u32.MAX.to_u64()
+                && push_expr_is_key(subject, args[0].value)
+                && push_call_is_std_ascii_pred(subject, mut idx, e.id.to_u32(), callee)
+            {
+                push_refine(mut facts, subject, args[0].value, true, 0, true, 127)
+            }
+            true
+        },
+        .Is { base, pattern } => {
+            if !truth { return true }
+            // Commit the refine walk's budget only on success so a failing refine does not
+            // double-charge the fallback binder walk over the same pattern.
+            let refine_budget = budget
+            if push_refine_pat_budget(subject, mut facts, base, pattern, next, mut refine_budget) {
+                budget = refine_budget
+                true
+            } else if push_bind_pat_unknown_budget(subject, mut facts, pattern, .Cond, next, mut budget) {
+                true
+            } else {
+                budget = 0
+                false
+            }
+        }
+        _ => true,
     }
 }
 
@@ -1128,13 +1373,7 @@ priv fn push_call_bound(subject: LintSubject, callee: std.meta.Def, has_member: 
 /// rather than on the node), or `""` when this call is not a dot call.
 priv fn push_open_member(subject: LintSubject, mut idx: PushIndex, id: u32) -> str {
     if !idx.open_ready {
-        let open_dot = Map.new<u32, str>()
-        for o in subject.open {
-            if o is blood.Open.DotCall { expr, member } && !open_dot.contains(expr) {
-                open_dot.insert(expr, member.clone())
-            }
-        }
-        idx.open_dot = open_dot
+        idx.open_dot = perf_build_open_dot(subject.open)
         idx.open_ready = true
     }
     idx.open_dot.get_cloned(id) ?? ""
@@ -1158,31 +1397,41 @@ priv fn push_is_text_push(subject: LintSubject, mut facts: Vec<ByteFact>, mut id
     }
 }
 
-/// Bind every name a pattern names with no proven range, so a stale fact cannot outlive a
-/// `Destructure` that shadows it.
+@derive(Copy)
+priv enum PatBindScope { Block, Cond }
+
+/// Visit-bounded binder walk delegating to `lint_collect_pat_names`: pushes an unknown fact for
+/// every local binder in `pat` (never `PatNode.Bare`, which is a variant test), marking `.Cond`
+/// entries so `push_drop_cond_locals` can drop them at condition scope boundaries. Returns `false`
+/// (leaving `facts` unchanged) on `fuel`/`MAX_LINT_DEPTH`, `budget`, or bounds exhaustion.
+priv fn push_bind_pat_unknown_budget(
+    subject: LintSubject,
+    mut facts: Vec<ByteFact>,
+    pat: std.meta.Pat,
+    scope: PatBindScope,
+    fuel: u32,
+    mut budget: u32,
+) -> bool {
+    let fuel_u64 = fuel.to_u64()
+    let depth = if fuel_u64 >= MAX_LINT_DEPTH { 0 } else { MAX_LINT_DEPTH - fuel_u64 }
+    let rem = budget.to_u64()
+    let names: Vec<str> = []
+    let ok = lint_collect_pat_names(subject.def.pats, pat, depth, mut rem, mut names)
+    budget = rem.to_u32()
+    if !ok { return false }
+    let cond_binder = scope is .Cond
+    for name in move names {
+        facts.push(ByteFact { param: false, index: 0, name, lo: 0, hi: 255, text: false, cond_binder })
+    }
+    true
+}
+
+/// Bind every name a pattern binds with no proven range, so a stale fact cannot outlive a pattern
+/// that shadows it; on exhaustion, masks currently-known locals within the caller's scope only.
 priv fn push_bind_pat_unknown(subject: LintSubject, mut facts: Vec<ByteFact>, pat: std.meta.Pat, fuel: u32) {
-    if fuel == 0u32 || pat.id >= subject.def.pats.len() { return }
-    let next: u32 = fuel - 1u32
-    match subject.def.pats[pat.id] {
-        std.meta.PatNode.Bind { name } => push_fact_unknown(mut facts, false, 0u32, name, false),
-        std.meta.PatNode.Bare { name } => push_fact_unknown(mut facts, false, 0u32, name, false),
-        std.meta.PatNode.Variant { fields, .. } => {
-            for f in fields { push_bind_pat_unknown(subject, mut facts, f.pat, next) }
-        }
-        std.meta.PatNode.Tuple { items } => {
-            for p in items { push_bind_pat_unknown(subject, mut facts, p, next) }
-        }
-        std.meta.PatNode.Or { alts } => {
-            for p in alts { push_bind_pat_unknown(subject, mut facts, p, next) }
-        }
-        std.meta.PatNode.Slice { prefix, suffix, .. } => {
-            for p in prefix { push_bind_pat_unknown(subject, mut facts, p, next) }
-            for p in suffix { push_bind_pat_unknown(subject, mut facts, p, next) }
-        }
-        std.meta.PatNode.Struct { fields, .. } => {
-            for f in fields { push_bind_pat_unknown(subject, mut facts, f.pat, next) }
-        }
-        _ => (),
+    let budget = PUSH_GUARD_BUDGET
+    if !push_bind_pat_unknown_budget(subject, mut facts, pat, .Block, fuel, mut budget) {
+        push_mask_known_locals(mut facts)
     }
 }
 
@@ -1203,21 +1452,53 @@ priv fn push_seed_binder(mut facts: Vec<ByteFact>, subject: LintSubject, binder:
 /// Whether `e` definitely leaves the block (a `fail`, `return`, `break` or `recur`), so the code
 /// after an `if e { ... }` statement can take the condition's negation as a fact. `?` is not one:
 /// it leaves only when the callee fails and otherwise yields the value it wraps.
+/// Uses a shared visit budget so shared `If` DAGs and cyclic arenas stay bounded.
 priv fn push_expr_diverges(subject: LintSubject, e: std.meta.Expr, fuel: u32) -> bool {
-    if fuel == 0u32 || e.id >= subject.def.exprs.len() { return false }
-    let next: u32 = fuel - 1u32
+    let budget: u64 = 256
+    diverges_within_budget(subject, e, fuel, mut budget)
+}
+
+priv fn diverges_within_budget(subject: LintSubject, e: std.meta.Expr, fuel: u32, mut budget: u64) -> bool {
+    if fuel == 0 || budget == 0 || e.id >= subject.def.exprs.len() { return false }
+    budget -= 1
+    let next = fuel - 1
     match subject.def.exprs[e.id] {
-        std.meta.ExprNode.Fail { .. } | std.meta.ExprNode.Return { .. }
-        | std.meta.ExprNode.Break { .. } | std.meta.ExprNode.Recur { .. } => true,
-        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
-            if has_tail { push_expr_diverges(subject, tail, next) }
-            else if stmts.len() == 0u64 { false }
-            else { push_expr_diverges(subject, stmts[stmts.len() - 1u64], next) }
-        },
-        std.meta.ExprNode.If { then_branch, else_branch, .. } => {
-            push_expr_diverges(subject, then_branch, next) && push_expr_diverges(subject, else_branch, next)
+        .Fail | .Return | .Break | .Recur => true
+        .Block { stmts, has_tail, tail } => {
+            if has_tail { diverges_within_budget(subject, tail, next, mut budget) }
+            else if stmts.len() == 0 { false }
+            else { diverges_within_budget(subject, stmts[stmts.len() - 1], next, mut budget) }
         }
-        _ => false,
+        .Let { value, body, .. } => {
+            diverges_within_budget(subject, body, next, mut budget)
+                || diverges_within_budget(subject, value, next, mut budget)
+        }
+        .Destructure { value, else_body, body, .. } => {
+            if diverges_within_budget(subject, body, next, mut budget) {
+                match else_body {
+                    .Some(eb) => if diverges_within_budget(subject, eb, next, mut budget) { return true }
+                    .None => return true
+                }
+            }
+            diverges_within_budget(subject, value, next, mut budget)
+        }
+        .Defer { body, .. } | .Errdefer { body, .. } => {
+            diverges_within_budget(subject, body, next, mut budget)
+        }
+        .If { then_branch, else_branch, .. } => {
+            if !diverges_within_budget(subject, then_branch, next, mut budget) { return false }
+            diverges_within_budget(subject, else_branch, next, mut budget)
+        }
+        .Match { scrutinee, arms } => {
+            if arms.len() > 0 {
+                let all_div = for arm in arms {
+                    if !diverges_within_budget(subject, arm.body, next, mut budget) { break false }
+                } else { true }
+                if all_div { return true }
+            }
+            diverges_within_budget(subject, scrutinee, next, mut budget)
+        }
+        _ => false
     }
 }
 
@@ -1235,7 +1516,10 @@ priv fn push_scan_isolated(subject: LintSubject, mut out: LintReport, mut facts:
 /// Walk an expression, flagging every `std.text.push_byte` whose byte is not proven `< 128` and
 /// returning the range the expression itself evaluates to.
 priv fn push_scan_expr(subject: LintSubject, mut out: LintReport, mut facts: Vec<ByteFact>, mut idx: PushIndex, e: std.meta.Expr, wrapping: bool, fuel: u32) -> Option<ByteBound> {
-    if fuel == 0u32 || e.id >= subject.def.exprs.len() { return Option<ByteBound>.None }
+    if fuel == 0 || e.id >= subject.def.exprs.len() {
+        push_invalidate_all(mut facts)
+        return .None
+    }
     let next: u32 = fuel - 1u32
 
     match subject.def.exprs[e.id] {
@@ -1288,27 +1572,34 @@ priv fn push_scan_expr(subject: LintSubject, mut out: LintReport, mut facts: Vec
             let me: PushMutations = PushMutations {}
             if !ed { push_collect_mutations_cached(subject, mut idx, mut me, else_branch, next) }
             let mark: u64 = facts.len()
-            push_apply_guard(subject, mut facts, mut idx, cond, true, next)
+            push_apply_guard_binding(subject, mut facts, mut idx, cond, true, next)
             let a = push_scan_expr(subject, mut out, mut facts, mut idx, then_branch, wrapping, next)
             push_facts_shrink(mut facts, mark)
             push_apply_guard(subject, mut facts, mut idx, cond, false, next)
+            push_drop_cond_locals(mut facts, mark)
             let b = push_scan_expr(subject, mut out, mut facts, mut idx, else_branch, wrapping, next)
             push_facts_shrink(mut facts, mark)
             // One diverging branch leaves the surviving branch's entry guard as a fact after the
-            // statement; apply it before invalidating that branch's writes so they override it.
-            if td && !ed { push_apply_guard(subject, mut facts, mut idx, cond, false, next) }
-            else if ed && !td { push_apply_guard(subject, mut facts, mut idx, cond, true, next) }
+            // statement; drop condition-local `is` binders (sibling statements reuse `v<depth>`
+            // names) and apply before invalidating that branch's writes so they override it.
+            if td && !ed {
+                push_apply_guard(subject, mut facts, mut idx, cond, false, next)
+                push_drop_cond_locals(mut facts, mark)
+            } else if ed && !td {
+                push_apply_guard(subject, mut facts, mut idx, cond, true, next)
+                push_drop_cond_locals(mut facts, mark)
+            }
             push_invalidate_mutations(mut facts, mt)
             push_invalidate_mutations(mut facts, me)
             push_bound_union(a, b)
         }
         std.meta.ExprNode.Match { scrutinee, arms } => {
             let _ = push_scan_expr(subject, mut out, mut facts, mut idx, scrutinee, wrapping, next)
-            push_scan_arms(subject, mut out, mut facts, mut idx, arms, wrapping, next)
+            push_scan_arms(subject, mut out, mut facts, mut idx, .Some(scrutinee), arms, wrapping, next)
         }
         std.meta.ExprNode.Try { body, arms, .. } => {
             push_scan_isolated(subject, mut out, mut facts, mut idx, body, wrapping, next)
-            let _ = push_scan_arms(subject, mut out, mut facts, mut idx, arms, wrapping, next)
+            let _ = push_scan_arms(subject, mut out, mut facts, mut idx, .None, arms, wrapping, next)
             Option<ByteBound>.None
         }
         std.meta.ExprNode.Assign { place, value } => {
@@ -1344,7 +1635,7 @@ priv fn push_scan_expr(subject: LintSubject, mut out: LintReport, mut facts: Vec
                 if bad {
                     flag_finding(mut out, RuleId.UnsafeTextPushByte, subject.def_name, blood.Site.Expr { id: e.id.to_u32() },
                         "`std.text.push_byte` gets a byte not proven ASCII; a byte at or past 128 is one byte of a multi-byte UTF-8 scalar and traps its `requires b < 128` check",
-                        "prove the byte `< 128` (a literal, `x & 127`, an `if b < 128` / `if b >= 'A' && b <= 'Z'` branch, `std.text.Ascii`), or append with `std.text.push_char` / copy slice runs with `std.text.replace_ascii_byte`")
+                        "prove the byte `< 128` (a literal, `x & 127`, an `if b < 128` / `if b >= 'A' && b <= 'Z'` branch, `std.text.Ascii`), copy UTF-8 slice runs with `std.text.push` / `std.text.replace_ascii_byte`, collect raw bytes in `std.bytes.Bytes` and call `to_str()?`, or iterate `s.chars()` to pass a decoded scalar (not a raw UTF-8 byte) to `std.text.push_char`")
                 }
             }
             // A `mut` borrow may replace what the local holds, so no range survives the call.
@@ -1404,6 +1695,10 @@ priv fn push_scan_expr(subject: LintSubject, mut out: LintReport, mut facts: Vec
         std.meta.ExprNode.TailLoop { inits, body } => {
             let mark: u64 = facts.len()
             let init_m: PushMutations = PushMutations {}
+            // Every initializer resolves in the enclosing scope, so stage seed facts until all
+            // initializers finish scanning; otherwise a later initializer's binder at the same
+            // `v<depth>` would read an earlier seed's range.
+            let staged: Vec<ByteFact> = []
             for init in inits {
                 let r = push_scan_expr(subject, mut out, mut facts, mut idx, init.value, wrapping, next)
                 push_collect_mutations_cached(subject, mut idx, mut init_m, init.value, next)
@@ -1411,8 +1706,9 @@ priv fn push_scan_expr(subject: LintSubject, mut out: LintReport, mut facts: Vec
                     .Some(b) => (b.lo, b.hi, true),
                     .None => (0u32, 255u32, false),
                 }
-                facts.push(ByteFact { param: false, index: 0u32, name: init.name.clone(), lo_known: known, hi_known: known, lo, hi, text: false })
+                staged.push(ByteFact { param: false, index: 0, name: init.name.clone(), lo_known: known, hi_known: known, lo, hi, text: false })
             }
+            facts.append_move(move staged)
             let m: PushMutations = PushMutations {}
             push_collect_mutations_cached(subject, mut idx, mut m, body, next)
             // A `recur` hands every seed a new value, and a body that assigns a seed replaces it
@@ -1437,7 +1733,10 @@ priv fn push_scan_expr(subject: LintSubject, mut out: LintReport, mut facts: Vec
             let m: PushMutations = PushMutations {}
             push_collect_mutations_cached(subject, mut idx, mut m, body, next)
             let mark: u64 = facts.len()
-            push_bind_pat_unknown(subject, mut facts, pattern, next)
+            let refined = else_body is .Some(eb)
+                && push_expr_diverges(subject, eb, next)
+                && push_refine_pat(subject, mut facts, value, pattern, next)
+            if !refined { push_bind_pat_unknown(subject, mut facts, pattern, next) }
             let res = push_scan_expr(subject, mut out, mut facts, mut idx, body, wrapping, next)
             push_facts_shrink(mut facts, mark)
             push_invalidate_mutations(mut facts, m)
@@ -1466,7 +1765,15 @@ priv fn push_scan_expr(subject: LintSubject, mut out: LintReport, mut facts: Vec
         std.meta.ExprNode.Binary { op, lhs, rhs } => {
             if op is std.meta.BinOp.And | std.meta.BinOp.Or {
                 let _ = push_scan_expr(subject, mut out, mut facts, mut idx, lhs, wrapping, next)
-                push_scan_isolated(subject, mut out, mut facts, mut idx, rhs, wrapping, next)
+                // Install the LHS's taken-edge facts and exported `is` binder masks while scanning
+                // the short-circuited RHS; mask known locals in-scope if the walk exhausts budget.
+                let r_mark = facts.len()
+                push_apply_guard_binding(subject, mut facts, mut idx, lhs, op is .And, next)
+                let _ = push_scan_expr(subject, mut out, mut facts, mut idx, rhs, wrapping, next)
+                push_facts_shrink(mut facts, r_mark)
+                let rm = PushMutations {}
+                push_collect_mutations_cached(subject, mut idx, mut rm, rhs, next)
+                push_invalidate_mutations(mut facts, rm)
                 Option<ByteBound>.None
             } else {
                 let a = push_scan_expr(subject, mut out, mut facts, mut idx, lhs, wrapping, next)
@@ -1586,43 +1893,112 @@ priv fn push_scan_expr(subject: LintSubject, mut out: LintReport, mut facts: Vec
             qm.exhausted = true
             push_invalidate_mutations(mut facts, qm)
             let qkids: Vec<u32> = []
-            push_quote_tree_exprs(quote.tree, 512u64, mut qkids)
+            blood.push_quote_tree_exprs(mut qkids, quote.tree, 512u64)
             for k in qkids {
                 push_scan_isolated(subject, mut out, mut facts, mut idx, std.meta.Expr { id: k.to_u64() }, wrapping, next)
             }
             push_invalidate_mutations(mut facts, qm)
             Option<ByteBound>.None
         }
+        .StructInit { fields, .. } | .EnumInit { fields, .. } => {
+            push_scan_init_fields(subject, mut out, mut facts, mut idx, e, fields, wrapping, next)
+            .None
+        }
+        .StructUpdate { fields, base, .. } => {
+            push_scan_init_fields(subject, mut out, mut facts, mut idx, e, fields, wrapping, next)
+            let _ = push_scan_expr(subject, mut out, mut facts, mut idx, base, wrapping, next)
+            .None
+        }
         node => {
             let kids: Vec<u32> = []
-            push_expr_children(node, mut kids)
+            let kids_ok = blood.push_expr_children_checked(mut kids, node)
+            if !kids_ok { push_invalidate_all(mut facts) }
             for k in kids {
-                let _ = push_scan_expr(subject, mut out, mut facts, mut idx, std.meta.Expr { id: k.to_u64() }, wrapping, next)
+                let kid = std.meta.Expr { id: k.to_u64() }
+                if kids_ok {
+                    let _ = push_scan_expr(subject, mut out, mut facts, mut idx, kid, wrapping, next)
+                } else {
+                    push_scan_isolated(subject, mut out, mut facts, mut idx, kid, wrapping, next)
+                }
             }
+            if !kids_ok { push_invalidate_all(mut facts) }
             Option<ByteBound>.None
         }
     }
 }
 
-priv fn push_scan_arms(subject: LintSubject, mut out: LintReport, mut facts: Vec<ByteFact>, mut idx: PushIndex, arms: Vec<std.meta.MatchArm>, wrapping: bool, fuel: u32) -> Option<ByteBound> {
+/// Scan aggregate initializer fields in written evaluation order (callers scan a `StructUpdate`
+/// base afterward, since it runs after every written field). A malformed `init_orders` row clears
+/// all ranges around isolated stored-order scans so nested `push_byte` calls still fail closed.
+priv fn push_scan_init_fields(
+    subject: LintSubject,
+    mut out: LintReport,
+    mut facts: Vec<ByteFact>,
+    mut idx: PushIndex,
+    e: std.meta.Expr,
+    fields: Vec<std.meta.FieldInit>,
+    wrapping: bool,
+    fuel: u32,
+) {
+    match lint_init_field_order(subject.def, mut idx.init_orders, e, fields.len()) {
+        .Some(seq) if !seq.is_empty() => {
+            for k in seq {
+                let _ = push_scan_expr(subject, mut out, mut facts, mut idx, fields[k].value, wrapping, fuel)
+            }
+        }
+        .Some => {
+            for f in fields {
+                let _ = push_scan_expr(subject, mut out, mut facts, mut idx, f.value, wrapping, fuel)
+            }
+        }
+        .None => {
+            push_invalidate_all(mut facts)
+            for f in fields {
+                push_scan_isolated(subject, mut out, mut facts, mut idx, f.value, wrapping, fuel)
+            }
+            push_invalidate_all(mut facts)
+        }
+    }
+}
+
+priv fn push_scan_arms(
+    subject: LintSubject,
+    mut out: LintReport,
+    mut facts: Vec<ByteFact>,
+    mut idx: PushIndex,
+    scrutinee: Option<std.meta.Expr>,
+    arms: Vec<std.meta.MatchArm>,
+    wrapping: bool,
+    fuel: u32,
+) -> Option<ByteBound> {
     let acc: Option<ByteBound> = Option<ByteBound>.None
     let first: bool = true
     let m: PushMutations = PushMutations {}
+    let live_scrutinee: Option<std.meta.Expr> =
+        if scrutinee is .Some(s) && push_expr_is_key(subject, s) { .Some(s) } else { .None }
     for arm in arms {
         let mark: u64 = facts.len()
-        push_bind_pat_unknown(subject, mut facts, arm.pat, fuel)
+        let refined = live_scrutinee is .Some(scrut)
+            && push_refine_pat(subject, mut facts, scrut, arm.pat, fuel)
+        if !refined { push_bind_pat_unknown(subject, mut facts, arm.pat, fuel) }
         if arm.has_guard {
             let _ = push_scan_expr(subject, mut out, mut facts, mut idx, arm.guard, wrapping, fuel)
+            let g_mark = facts.len()
             push_apply_guard(subject, mut facts, mut idx, arm.guard, true, fuel)
+            push_drop_cond_locals(mut facts, g_mark)
         }
         let r = push_scan_expr(subject, mut out, mut facts, mut idx, arm.body, wrapping, fuel)
         push_facts_shrink(mut facts, mark)
         // A false non-diverging guard still runs before falling through to later arms or past the
-        // match, even if this arm's body diverges.
+        // match, even if this arm's body diverges. If it may write the scrutinee, later arms still
+        // test the staged entry value rather than the binding's new value, so stop refining it.
         if arm.has_guard && !push_expr_diverges(subject, arm.guard, fuel) {
             let gm: PushMutations = PushMutations {}
             push_collect_mutations_cached(subject, mut idx, mut gm, arm.guard, fuel)
             push_invalidate_mutations(mut facts, gm)
+            if live_scrutinee is .Some(scrut) && push_mutations_has_key(subject, gm, scrut) {
+                live_scrutinee = .None
+            }
         }
         // Only an arm that can reach the code after the match changed anything there.
         if !push_expr_diverges(subject, arm.body, fuel) { push_collect_mutations_cached(subject, mut idx, mut m, arm.body, fuel) }
@@ -1654,7 +2030,14 @@ priv fn push_seed_params(subject: LintSubject, mut facts: Vec<ByteFact>, params:
 }
 
 priv fn push_seed_pre(subject: LintSubject, mut facts: Vec<ByteFact>, mut idx: PushIndex, pre: Vec<std.meta.Expr>) {
-    for cond in pre { push_apply_guard(subject, mut facts, mut idx, cond, true, 64u32) }
+    for cond in pre {
+        let m = PushMutations {}
+        push_collect_mutations_cached(subject, mut idx, mut m, cond, 64)
+        push_invalidate_mutations(mut facts, m)
+        let mark = facts.len()
+        push_apply_guard(subject, mut facts, mut idx, cond, true, 64)
+        push_drop_cond_locals(mut facts, mark)
+    }
 }
 
 priv fn push_checked_root_wrapping(subject: LintSubject) -> bool {

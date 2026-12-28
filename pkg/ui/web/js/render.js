@@ -222,12 +222,13 @@ function readClipSlot(clips, clipCount, slot) {
 }
 
 function clip(ctx, [x, y, w, h], radii = null) {
-  if (x === 0 && y === 0 && w === 0 && h === 0) return
+  if (x === 0 && y === 0 && w === 0 && h === 0) return 'none'
   const cw = finiteNonNeg(w)
   const ch = finiteNonNeg(h)
   const safeRadii = sanitizeRadii(radii)
+  const empty = !Number.isFinite(x) || !Number.isFinite(y) || cw === 0 || ch === 0
   ctx.beginPath()
-  if (!Number.isFinite(x) || !Number.isFinite(y) || cw === 0 || ch === 0) {
+  if (empty) {
     ctx.rect(-1, -1, 0, 0)
   } else if (safeRadii) {
     ctx.roundRect(x, y, cw, ch, safeRadii)
@@ -235,6 +236,7 @@ function clip(ctx, [x, y, w, h], radii = null) {
     ctx.rect(x, y, cw, ch)
   }
   ctx.clip()
+  return empty ? 'empty' : 'box'
 }
 
 function readQuadFlags(data, off, clipCount, field, pointerFocus) {
@@ -302,11 +304,34 @@ function scanStrokes(strokes, count, clipCount) {
   return scanBanded(strokes, count, STRIDE.stroke, (data, off) => readStrokeCaps(data, off, clipCount))
 }
 
+function hasRunBox(r) {
+  return Number.isFinite(r.x) && Number.isFinite(r.y) &&
+    Number.isFinite(r.w) && Number.isFinite(r.h) && r.w > 0 && r.h > 0
+}
+
+// Knuth TwoSum rounding residual for s = fl(a + b).
+function sumError(a, b, s) {
+  const v = s - a
+  return (a - (s - v)) + (b - v)
+}
+
+// Returns true when a + aw > b + bw in exact arithmetic, or conservatively on f64 overflow,
+// so cancellation or rounding never hides a parent clip that extends past the run box.
+function endExceeds(a, aw, b, bw) {
+  const ae = a + aw
+  const be = b + bw
+  if (!Number.isFinite(ae) || !Number.isFinite(be)) return true
+  if (ae !== be) return ae > be
+  const aErr = sumError(a, aw, ae)
+  const bErr = sumError(b, bw, be)
+  return !Number.isFinite(aErr) || !Number.isFinite(bErr) || aErr > bErr
+}
+
 function scanRuns(runs, wantOverlay) {
   const info = { count: 0, minBand: 256, maxBand: 0, ordered: true, present: null }
   if (!runs || !runs.length) return info
   for (const r of runs) {
-    if (!!r.overlay !== wantOverlay || !(r.w > 0 && r.h > 0)) continue
+    if (!!r.overlay !== wantOverlay || !hasRunBox(r)) continue
     const b = runBand(r)
     if (b < info.maxBand) info.ordered = false
     else if (b > info.maxBand) info.maxBand = b
@@ -333,7 +358,7 @@ function bucketRunsByBand(runs, wantOverlay, info) {
   const buckets = new Array(Math.max(info.maxBand, 0) + 1)
   if (!runs || !runs.length || !info.count) return buckets
   for (const r of runs) {
-    if (!!r.overlay !== wantOverlay || !(r.w > 0 && r.h > 0)) continue
+    if (!!r.overlay !== wantOverlay || !hasRunBox(r)) continue
     const b = runBand(r)
     if (b > info.maxBand) continue
     ;(buckets[b] ??= []).push(r)
@@ -866,7 +891,7 @@ export async function renderer(back, fail, overlay = null) {
         const overlayInk = targets?.overlayInk ?? null
         const showShapes = targets?.showShapes !== false
         const showLabels = targets?.showLabels !== false
-        const prep = passApi.prepare(frame, w, h, scale)
+        const prep = passApi.prepare(frame, w, h, scale, back.width, back.height)
         const { part, baseFirst, ovFirst, strokePart, strokeBaseFirst, strokeOvFirst } = prep
         const baseShapes = part.baseCount + strokePart.baseCount
         const ovShapes = part.overlayCount + strokePart.overlayCount
@@ -1190,11 +1215,24 @@ export async function renderer(back, fail, overlay = null) {
 }
 
 function paintRun(ink, r, scale) {
+  if (!hasRunBox(r)) return
   const { text, face, size, scaleY = 1, align, ink: fill, x, y, w, h, bounds, radii } = r
   ink.save()
   try {
     reset2dPaintState(ink)
-    clip(ink, bounds, radii)
+    const clipState = clip(ink, bounds, radii)
+    if (clipState === 'empty') return
+    // Intersect with the shifted screen-space run box (before scaleY) instead of passing `w`
+    // as fillText's maxWidth, which horizontally squeezes overflowing text.
+    if (
+      clipState === 'none' ||
+      bounds[0] < x || bounds[1] < y ||
+      endExceeds(bounds[0], bounds[2], x, w) || endExceeds(bounds[1], bounds[3], y, h)
+    ) {
+      ink.beginPath()
+      ink.rect(x, y, w, h)
+      ink.clip()
+    }
     ink.font = (FACES[face] ?? FACES[0]).replace('{s}', String(size))
     ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'
     ink.fillStyle = fill
@@ -1203,9 +1241,9 @@ function paintRun(ink, r, scale) {
     if (scaleY !== 1) {
       ink.translate(0, cy)
       ink.scale(1, scaleY)
-      ink.fillText(text, tx, 0, w)
+      ink.fillText(text, tx, 0)
     } else {
-      ink.fillText(text, tx, cy, w)
+      ink.fillText(text, tx, cy)
     }
   } finally {
     ink.restore()
@@ -1235,7 +1273,7 @@ export function labels(ink, runs, width, height, scale, layer = 'all', clear = t
   for (const wantOverlay of passes) {
     if (wantBand >= 0) {
       for (const r of runs) {
-        if (!!r.overlay !== wantOverlay || !(r.w > 0 && r.h > 0) || runBand(r) !== wantBand) continue
+        if (!!r.overlay !== wantOverlay || runBand(r) !== wantBand) continue
         paint(r)
       }
       continue
@@ -1244,7 +1282,7 @@ export function labels(ink, runs, width, height, scale, layer = 'all', clear = t
     if (!info.count) continue
     if (info.ordered) {
       for (const r of runs) {
-        if (!!r.overlay !== wantOverlay || !(r.w > 0 && r.h > 0)) continue
+        if (!!r.overlay !== wantOverlay) continue
         paint(r)
       }
     } else {
@@ -1268,6 +1306,8 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
     const [x, y, w, h] = new Float32Array(buffer, p + RUN.rect, 4)
     const start = data.getUint32(p + RUN.byteOff, true), length = data.getUint32(p + RUN.byteLen, true)
     if (start + length > nt) throw Error('Invalid text range')
+    const sizeMilli = data.getUint16(p + RUN.sizeMilli, true)
+    if (sizeMilli === 0) continue
     const [red, green, blue, alpha] = new Uint8Array(buffer, p + RUN.rgba, 4)
     const rawAlign = data.getUint8(p + RUN.align)
     const banded = (rawAlign & (RUN_BANDED | RUN_CLIP_INDEX)) === (RUN_BANDED | RUN_CLIP_INDEX)
@@ -1295,7 +1335,7 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
     runs.push({
       x: x + data.getFloat32(p + RUN.shift, true), y: y + data.getFloat32(p + RUN.shift + 4, true), w, h,
       bounds, radii, band,
-      size: (data.getUint16(p + RUN.sizeMilli, true) / 16) * runScale,
+      size: (sizeMilli / 64) * runScale,
       scaleY: runScaleY / runScale,
       face,
       weight: face === 1 ? 500 : face === 2 ? 600 : face === 3 ? 700 : face === 5 ? 300 : 400,
@@ -1334,6 +1374,9 @@ async function shapePass(device, code, format) {
   let quadCap = 128, clipCap = 16, frameIx = 0
   let storage = allocate(quadCap * STRIDE.quad, GPUBufferUsage.STORAGE)
   let clips = allocate(clipCap * STRIDE.clip, GPUBufferUsage.STORAGE)
+  const targetPx = allocate(STRIDE.targetPx, GPUBufferUsage.UNIFORM)
+  const targetPxBuf = new ArrayBuffer(STRIDE.targetPx)
+  const targetPxF32 = new Float32Array(targetPxBuf)
   let staging = new Uint8Array(0)
   const bind = () => device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
@@ -1341,6 +1384,7 @@ async function shapePass(device, code, format) {
       { binding: BINDING.uniforms, resource: { buffer: uniforms } },
       { binding: BINDING.quads, resource: { buffer: storage } },
       { binding: BINDING.clips, resource: { buffer: clips } },
+      { binding: BINDING.targetPx, resource: { buffer: targetPx } },
     ],
   })
   let group = bind()
@@ -1351,10 +1395,11 @@ async function shapePass(device, code, format) {
       { binding: BINDING.uniforms, resource: { buffer: uniforms } },
       { binding: BINDING.clips, resource: { buffer: clips } },
       { binding: BINDING.strokes, resource: { buffer: strokeStorage } },
+      { binding: BINDING.targetPx, resource: { buffer: targetPx } },
     ],
   })
 
-  const prepare = (frame, width, height, scale) => {
+  const prepare = (frame, width, height, scale, pxW, pxH) => {
     const quadCount = validCount(frame.quads, frame.count, STRIDE.quad)
     const strokeCount = validCount(frame.strokes, frame.strokeCount, STRIDE.stroke)
     const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
@@ -1396,6 +1441,9 @@ async function shapePass(device, code, format) {
     uniformF32[2] = scale
     uniformU32[3] = frameIx++ >>> 0
     device.queue.writeBuffer(uniforms, 0, uniformBuf)
+    targetPxF32[0] = pxW
+    targetPxF32[1] = pxH
+    device.queue.writeBuffer(targetPx, 0, targetPxBuf)
 
     const { baseFirst, ovFirst } = buildLayerOffsets(part)
     const { baseFirst: strokeBaseFirst, ovFirst: strokeOvFirst } = buildLayerOffsets(strokePart)
@@ -1493,6 +1541,7 @@ async function shapePass(device, code, format) {
     try { uniforms.destroy?.() } catch {}
     try { storage.destroy?.() } catch {}
     try { clips.destroy?.() } catch {}
+    try { targetPx.destroy?.() } catch {}
     try { strokeStorage?.destroy?.() } catch {}
   }
   return { prepare, encodeLayers, submitLayers, destroy }

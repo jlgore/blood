@@ -100,7 +100,7 @@ markers, or any unexpected/new error still fail the run).
 
 - **`.github/workflows/crypto-ctgrind.yml`** — fast single-config check (`x86-64-v3`, `lto=off`)
   built — including the driver's own `lint-driver` and `test-driver` checks — in a disposable workspace against the checkout's `std` with the pinned Linux seed on path-filtered `push` to `dev` (see the workflow for the full filter), path-filtered `pull_request`
-  (`tools/ctgrind/**`, `std/crypto/**`, `std/bits.blood`, `std/bytes.blood`, `std/hash.blood`, `std/mem.blood`, `std/cli/**`, `pkg/verify/**`, `pkg/tls/**`, the workflow file, and `.github/release/{seed.json,seed.sh,lib.sh}`), and
+  (`tools/ctgrind/**`, `std/crypto/**`, `std/bits.blood`, `std/bytes.blood`, `std/hash.blood`, `std/mem.blood`, `std/mem/zeroable.blood`, `std/cli/**`, `pkg/verify/**`, `pkg/tls/**`, the workflow file, and `.github/release/{seed.json,seed.sh,lib.sh}`), and
   `workflow_dispatch` (selectable `blood_cpu` and `blood_lto`).
 - **`.github/workflows/compiler-release.yml`** — release-only `crypto-ctgrind` 2×3 matrix
   (`cpu: [x86-64-v3, generic]` × `lto: [off, thin, full]`) running against the **newly built shipping
@@ -128,7 +128,7 @@ a violation. Floating-point division (`divsd`/`vdivpd`) is not integer division 
 
 With `--arm64-div` (enabled in `.github/workflows/crypto-ctgrind.yml`) or `--arm64-div-only`,
 the driver also emits `aarch64-unknown-linux-gnu` release LLVM IR shards via `blood build
---release --symbols --target aarch64-unknown-linux-gnu --emit-ir`, validates `MANIFEST.txt`
+--release --target aarch64-unknown-linux-gnu --emit-ir`, validates `MANIFEST.txt`
 (target, `--target=` flag, LTO off, shard names), compiles each shard with `clang -c` using the
 manifest's compiler flags (no ARM64 sysroot or linker required), disassembles every `.o` with
 `llvm-objdump -d --no-show-raw-insn` (falling back to `aarch64-linux-gnu-objdump`), verifies an

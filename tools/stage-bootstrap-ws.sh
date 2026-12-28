@@ -173,8 +173,32 @@ else
     cp -p -- "$root/package.blood" "$dst/package.blood"
 fi
 
+# Skip copying a member when a strict path-prefix ancestor is also listed; otherwise cp would
+# nest child/child (or parent/parent when a child precedes its ancestor).
+has_copied_ancestor() {
+    _target=$1
+    while IFS= read -r _anc || [ -n "$_anc" ]; do
+        [ -n "$_anc" ] || continue
+        case "$_target" in
+            "$_anc"/*) return 0 ;;
+        esac
+    done <<EOF
+${members%"$nl"}
+EOF
+    return 1
+}
+
+ws_members=''
 while IFS= read -r member || [ -n "$member" ]; do
     [ -n "$member" ] || continue
+    if [ -n "$ws_members" ]; then
+        ws_members="$ws_members, \"$member\""
+    else
+        ws_members="\"$member\""
+    fi
+    if has_copied_ancestor "$member"; then
+        continue
+    fi
     mkdir -p -- "$dst/$(dirname -- "$member")"
     if [ "$copy_mode" = reflink ]; then
         cp -a --reflink=auto -- "$root/$member" "$dst/$member"
@@ -186,4 +210,4 @@ while IFS= read -r member || [ -n "$member" ]; do
 done <<EOF
 ${members%"$nl"}
 EOF
-printf 'Workspace { members: ["std", "compiler", "pkg/*"] }\n' > "$dst/workspace.blood"
+printf 'Workspace { members: [%s] }\n' "$ws_members" > "$dst/workspace.blood"

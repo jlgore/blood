@@ -36,7 +36,10 @@ fn k2_std_files(mut cand: blood.ingest.Candidate, shipped: Set<str>) -> Option<V
             if !(cand.records[t.to_u64()].kind is blood.ingest.Kind.Text) { return Option<Vec<StdFile>>.None }
             snippet = cand.records[t.to_u64()].payload.clone()
             if record_at.get_cloned(blood.ingest.sourcemap_key(text_key)) is Option.Some(m) {
-                source_map = Option<blood.ingest.SourceMap>.Some(blood.codec.unpack<blood.ingest.SourceMap>(cand.records[m.to_u64()].payload) ?? return Option<Vec<StdFile>>.None)
+                let sm = blood.codec.unpack_bytes<blood.ingest.SourceMap>(
+                    cand.records[m.to_u64()].payload.view_of()
+                ) ?? return Option<Vec<StdFile>>.None
+                source_map = .Some(sm)
             }
         }
         let slot = rows_by_path.ensure_str<Vec<StdRow>>(b.path, Vec.new<StdRow>())
@@ -334,11 +337,14 @@ priv fn k2_std_work_base_for(orig_id: Option<std.sys.FileId>) -> Option<str> nee
     }
 }
 
-priv fn k2_std_copy_file_at(
+/// Copy and sync a file: `.None` creates `0o600` (no `fchmod`); `.Some(m)` creates `m` and runs
+/// `fchmod` before `sync`. Unlinks `dst_name` on read/write/chmod/sync/close error (earlier wins).
+priv fn copy_fd_synced(
     src_dir: std.os.DirFd,
     src_name: [u8],
     dst_dir: std.os.DirFd,
     dst_name: [u8],
+    mode: Option<u32>,
     mut buf: std.bytes.Bytes,
 ) needs { std.os.Libc } fails { std.os.Errno } {
     if buf.len() == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
@@ -351,7 +357,8 @@ priv fn k2_std_copy_file_at(
     let st = std.sys.stat_meta(src_fd.borrow().fstat()?)
     if !(st.kind is std.sys.FileKind.File) { fail std.os.Errno { code: std.os.EINVAL } }
     let wflags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
-    let dst_fd = dst_dir.open_at_bytes(dst_name, wflags, 384u32)?
+    let dst_fd = dst_dir.open_at_bytes(dst_name, wflags, mode ?? 384u32)?
+    errdefer { let _ = try dst_dir.unlink_at_bytes(dst_name, 0) }
     let cap = buf.len()
     let werr: Option<std.os.Errno> = try {
         loop {
@@ -362,6 +369,7 @@ priv fn k2_std_copy_file_at(
             if n == 0u64 { break }
             std.os.write_all(dst_fd, buf.view_range(0u64, n))?
         }
+        if mode is .Some(m) { std.os.fchmod(dst_fd.borrow().raw_fd(), m)? }
         std.os.sync(dst_fd)?
         Option<std.os.Errno>.None
     } catch {
@@ -370,14 +378,8 @@ priv fn k2_std_copy_file_at(
     let cerr: Option<std.os.Errno> = try { std.os.close(move dst_fd)?; Option<std.os.Errno>.None } catch {
         e => Option<std.os.Errno>.Some(e)
     }
-    if werr is Option.Some(e) {
-        let _ = try dst_dir.unlink_at_bytes(dst_name, 0)
-        fail e
-    }
-    if cerr is Option.Some(e) {
-        let _ = try dst_dir.unlink_at_bytes(dst_name, 0)
-        fail e
-    }
+    if werr is .Some(e) { fail e }
+    if cerr is .Some(e) { fail e }
 }
 
 priv fn k2_std_copy_dir_files_scan(scan: std.os.DirFd, dst_dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
@@ -398,7 +400,7 @@ priv fn k2_std_copy_dir_files_scan(scan: std.os.DirFd, dst_dir: std.os.DirFd) ne
         }
         if !is_file { fail std.os.Errno { code: std.os.EINVAL } }
         let name = dent_buf.view_range(d.name_off, d.name_off + d.name_len)
-        k2_std_copy_file_at(scan, name, dst_dir, name, mut copy_buf)?
+        copy_fd_synced(scan, name, dst_dir, name, .None, mut copy_buf)?
     }
     std.os.DirFd.sync(dst_dir)?
 }
@@ -427,7 +429,7 @@ priv fn k2_std_build_genesis_at_fd(
     if lib.files is .None { return .None }
     let work = std.os.temp_dir(work_root, "genesis") ?? return .None
     defer { let _ = try std.os.remove_all(work) }
-    let (names_raw, sources_raw, backing_raw, meta_env): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = {
+    let (pack, backing_raw, meta_env): (StdNamesPack, Vec<u8>, Vec<u8>) = {
         let .Ok(owner) = qv2_open_writer("$work/k2", blood.query.K2_WRITER, "library") else { return .None }
         let delta = blood.ingest.IngestDelta { pkgs: lib.packages.clone() }
         let pkgs = Map.new<blood.PackageId, str>()
@@ -438,22 +440,42 @@ priv fn k2_std_build_genesis_at_fd(
         let decls: Vec<V2Decl> = []
         let edits = import_query_batch(mut owner, lib, delta, .WhenClean, [], ingest_workers(), pkgs, mut decls, mut sites, mut index, .None) ?? return .None
         let _ = blood.query.ingest_k2(mut owner, move edits) ?? return .None
-        let (n_raw, s_raw) = std_names_bytes(mut owner, decls, index, sites) ?? return .None
-        if n_raw.len() > STD_PACK_LIMIT { return .None }
-        let (b_raw, m_env) = owner.genesis_bytes(lib.key, blood.query.LIBRARY_WRITER, blood_core.digest(STD_NAMES_DOMAIN, n_raw)) ?? return .None
-        (move n_raw, move s_raw, move b_raw, move m_env)
+        let built = std_names_bytes(mut owner, decls, index, sites, .Sealed) ?? return .None
+        if built.names.len() > STD_PACK_LIMIT { return .None }
+        let names_dig = blood_core.digest(STD_NAMES_DOMAIN, built.names)
+        let (b_raw, m_env) = owner.genesis_bytes(
+            lib.key, blood.query.LIBRARY_WRITER, names_dig,
+        ) ?? return .None
+        (move built, move b_raw, move m_env)
     }
-    k2_std_write_new_at(bundle_fd, "std.sources", sources_raw.view_of()) ?? return .None
-    k2_std_write_new_at(bundle_fd, "std.names", names_raw.view_of()) ?? return .None
+    k2_std_write_new_at(bundle_fd, "std.sources", pack.sources.view_of()) ?? return .None
+    k2_std_write_new_at(bundle_fd, "std.catalog", pack.catalog.view_of()) ?? return .None
+    k2_std_write_new_at(bundle_fd, "std.catalog.index", pack.catalog_index.view_of())
+        ?? return .None
+    k2_std_write_new_at(bundle_fd, "std.names", pack.names.view_of()) ?? return .None
     k2_std_write_new_at(bundle_fd, "backing.pack", backing_raw.view_of()) ?? return .None
     k2_std_write_new_at(bundle_fd, "genesis.k2", meta_env.view_of()) ?? return .None
     std.os.DirFd.sync(bundle_fd) ?? return .None
     let g = blood.store_v2.StdGenesis.open_at(bundle_fd, lib.key, blood.query.LIBRARY_WRITER) ?? return .None
     let (_, names) = blood.store_v2.read_bounded_at(bundle_fd, "std.names", STD_PACK_LIMIT) ?? return .None
     let (_, sources) = blood.store_v2.read_bounded_at(bundle_fd, "std.sources", STD_PACK_LIMIT) ?? return .None
+    let (_, cat_raw) = blood.store_v2.read_bounded_at(bundle_fd, "std.catalog", STD_PACK_LIMIT)
+        ?? return .None
+    let (_, idx_raw) = blood.store_v2.read_bounded_at(
+        bundle_fd, "std.catalog.index", STD_PACK_LIMIT,
+    ) ?? return .None
     if blood_core.digest(STD_NAMES_DOMAIN, names.view_of()) != g.catalog() { return .None }
     let table = blood_core.unpacked_within<StdNames>(names, STD_PACK_LIMIT) ?? return .None
     if blood_core.digest(STD_SOURCES_DOMAIN, sources.view_of()) != table.summary.sources { return .None }
+    if table.summary.inline_catalog.len() != 0u64 { return .None }
+    let cat_hdr = catalog_frame_verify(cat_raw.view_of(), STD_PACK_LIMIT, table.summary.catalog)
+        ?? return .None
+    if cat_hdr.base is .Some(_) { return .None }
+    if !catalog_index_frame_ok_trailer(
+        idx_raw.view_of(), table.summary.catalog, .Some(table.summary.catalog_index),
+    ) {
+        return .None
+    }
     .Some((move table, move names, move sources))
 }
 
@@ -643,6 +665,7 @@ fn build_query_std_in(mut disk: blood.drive_core.Disk, src: str, dir: str, env: 
     let std_pkgs: Vec<blood.PkgMeta> = [blood.PkgMeta { id: blood.PackageId.of_root("std"), trust: blood.PackageTrust.Std, allow_ffi: false, root: "std", entry: "", name: "std" }]
     let ops: Vec<blood.ingest.DeltaOp> = []
     let shipped = Set.new<str>()
+    let source_entries: Vec<(str, blood_core.ContentDigest)> = []
     for f in discovered.files {
         if !std_store_ships(f.path) { continue }
         let raw = match ing_read_checkout(mut disk, src, f.path, "${src}/${f.path}", Option<u64>.Some(blood.drive_core.PKG_MANIFEST_MAX_BYTES))? {
@@ -654,10 +677,17 @@ fn build_query_std_in(mut disk: blood.drive_core.Disk, src: str, dir: str, env: 
             Result.Ok(value) => value,
             Result.Err(at) => return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': ${ing_utf8_why(f.path, at)}\n", code: 1u8 },
         }
+        source_entries.push((f.path.clone(), blood.query.as_digest(blood.ingest.source_digest(text))))
         let _ = shipped.insert_str_view(f.path)
         ops.push(blood.ingest.DeltaOp.Upsert { unit: blood.ingest.SourceUnit { path: f.path.clone(), batch: f.batch.clone(), text } })
     }
     if ops.len() == 0 { return blood.diag.Rendered { text: "blood build --std-store: no standard-library sources\n", code: 2u8 } }
+    let pkg_raw = match ing_read_checkout(mut disk, src, "std/package.blood", "${src}/std/package.blood", Option<u64>.Some(blood.drive_core.PKG_MANIFEST_MAX_BYTES))? {
+        CheckoutRead.Bytes { bytes } => bytes
+        CheckoutRead.Missing => return blood.diag.Rendered { text: "blood build --std-store: run from the standard-library source checkout\n", code: 2u8 }
+        CheckoutRead.Refused { why } => fail blood.drive_core.IoFailed { path: "std/package.blood: $why", code: std.os.EINVAL }
+    }
+    let source_tree = std_source_tree_digest(blood_core.input_digest(pkg_raw.view_of()), move source_entries)
     let cand = blood.ingest.stage_projected(blood.ingest.IngestDelta { pkgs: move pkgs, ops }, blood.ingest.CommitRule.WhenClean, ingest_workers())?
     if cand.faults.len() != 0 {
         return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': ${cand.faults.len()} rejection(s) in std/ (first: ${cand.faults[0].path}); run `blood check std/`\n", code: 1u8 }
@@ -691,7 +721,7 @@ fn build_query_std_in(mut disk: blood.drive_core.Disk, src: str, dir: str, env: 
     let bundle = "${staging}/k2-std/$key_hex"
     let path_raw = blood.store_v2.envelope(PATH_DOMAIN, blood_core.packed((key, paths.clone())))
     let pack_digest = blood_core.digest(K2_PACK_DOMAIN, bytes.view_of())
-    let lib = QueryStd { dir: "", packages: std_pkgs.clone(), image: env.identity.image, key, paths: paths.clone(), files: Option<Vec<StdFile>>.Some(files), k2: true, rows, rows_digest, pack_digest, catalog: blood_core.ContentDigest.zero(), sources: blood_core.ContentDigest.zero() }
+    let lib = QueryStd { dir: "", packages: std_pkgs.clone(), image: env.identity.image, key, paths: paths.clone(), files: Option<Vec<StdFile>>.Some(files), k2: true, rows, rows_digest, pack_digest, catalog: blood_core.ContentDigest.zero(), sources: blood_core.ContentDigest.zero(), source_tree }
     let path_count = paths.len()
     let manifest = {
         let work_base = k2_std_work_base_for(orig_id) ?? return blood.diag.Rendered { text: "blood build --std-store: refusing to write or seal '$dir' (temporary scratch directory unavailable or matches std-store destination)\n", code: 1u8 }
@@ -709,7 +739,7 @@ fn build_query_std_in(mut disk: blood.drive_core.Disk, src: str, dir: str, env: 
         let sources_digest = blood_core.digest(STD_SOURCES_DOMAIN, sources.view_of())
         lib.catalog = catalog
         lib.sources = sources_digest
-        let seal = k2_std_key(env.identity.image, std_pkgs, paths, paths.len(), rows, rows_digest, pack_digest, catalog, sources_digest, key)
+        let seal = k2_std_key(env.identity.image, std_pkgs, paths, paths.len(), rows, rows_digest, pack_digest, catalog, sources_digest, key, source_tree)
         // Certify the exact genesis through the same clean library question every project
         // asks, inside a disposable scratch directory outside `clean_dir`, then copy the
         // verified proof files strictly into pinned `bundle_fd`.
@@ -735,7 +765,7 @@ fn build_query_std_in(mut disk: blood.drive_core.Disk, src: str, dir: str, env: 
         }
         K2StdManifest {
             key: seal, row_key: key, image: env.identity.image, packages: move std_pkgs, paths: move paths, files: path_count, rows, rows_digest,
-            pack_digest, catalog, sources: sources_digest,
+            pack_digest, catalog, sources: sources_digest, source_tree,
             form_version: blood.query.FORM_VERSION, wal_format: blood.store_v2.WAL_FORMAT,
             dev_runtime,
         }

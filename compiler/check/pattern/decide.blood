@@ -116,11 +116,21 @@ priv fn pat_read_temp(env: Env, mut s: State, d: DecisionEnv, p: PatPlace, cases
     .Some((temp, v_ty(s, on)))
 }
 
+/// Whether `pat_leaf_binds` records emitted binding `OpId`s as mutually exclusive for range proofs.
+@derive(Copy)
+priv enum PatBindTrack { Record, Skip }
+
+priv fn pat_record_bind_op(mut s: State, local: u32, op: blood.cfg.OpId, track: PatBindTrack) {
+    if track is .Record && !s.b.names_place(blood.Ordinal.of(local.to_u64())) {
+        s.pat_bind_ops.push(PatBindOp { body: s.cur, op })
+    }
+}
+
 /// A leaf's binds, written where it is reached: each bind resolves against the deepest matching
 /// switched value in `cases` (Op.Bind), so nested variant payloads bind into the inner switch
 /// while sibling fields still resolve against the outer switch; anything outside `cases` reads
 /// its place from `d.root`, followed by extracted reads.
-priv fn pat_leaf_binds(env: Env, mut s: State, d: DecisionEnv, leaf: PatLeaf, cases: Vec<PatCase>) fails { blood.Rejected, blood.Unsupported } {
+priv fn pat_leaf_binds(env: Env, mut s: State, d: DecisionEnv, leaf: PatLeaf, cases: Vec<PatCase>, track: PatBindTrack) fails { blood.Rejected, blood.Unsupported } {
     let outside: Vec<PatBindAt> = []
     for b in leaf.binds {
         if s.b.is_dead() { return }
@@ -128,10 +138,13 @@ priv fn pat_leaf_binds(env: Env, mut s: State, d: DecisionEnv, leaf: PatLeaf, ca
             .Some(ci) => {
                 let c = cases[ci]
                 let rel: Vec<VStep> = [b.path[k] for k in c.place.path.len()..b.path.len()]
-                let .Some(place) = v_path(env, mut s, c.whole, rel)? else { return }
+                let .Some(found) = v_path(env, mut s, c.whole, rel)? else { return }
+                let want = known_local_ty(mut s, b.local, site(d.origin))?
+                let place = v_deref_to(env, mut s, found, want)
                 v_at(mut s, d.origin.id.to_u32())
                 let site = s.b.next_use(place, blood.cfg.Use.View)
-                let _ = s.b.emit(blood.cfg.Op.Bind { local: blood.Ordinal.of(b.local.to_u64()), site })?
+                let op = s.b.emit(blood.cfg.Op.Bind { local: blood.Ordinal.of(b.local.to_u64()), site })?
+                pat_record_bind_op(mut s, b.local, op, track)
             }
             .None => outside.push(b.clone())
         }
@@ -139,14 +152,22 @@ priv fn pat_leaf_binds(env: Env, mut s: State, d: DecisionEnv, leaf: PatLeaf, ca
     for b in outside {
         let t = known_local_ty(mut s, b.local, site(d.origin))?
         let value = pat_read(mut s, d, b.path, t)
+        let before = s.b.g.ops.rows.len()
         let ok = if (d.borrow || b.borrow) && ref_linear(env, mut s, t, site(d.origin))? { v_bind_view(env, mut s, b.local, value)? } else { v_bind(env, mut s, b.local, value)? }
         if !ok { return }
+        if s.b.g.ops.rows.len() > before {
+            pat_record_bind_op(mut s, b.local, blood.Ordinal.of(s.b.g.ops.rows.len() - 1), track)
+        }
     }
     for b in leaf.reads {
         let t = known_local_ty(mut s, b.local, site(d.origin))?
         let value = pat_read_place(mut s, d, b.place)
+        let before = s.b.g.ops.rows.len()
         let ok = if (d.borrow || b.place.borrow) && ref_linear(env, mut s, t, site(d.origin))? { v_bind_view(env, mut s, b.local, value)? } else { v_bind(env, mut s, b.local, value)? }
         if !ok { return }
+        if s.b.g.ops.rows.len() > before {
+            pat_record_bind_op(mut s, b.local, blood.Ordinal.of(s.b.g.ops.rows.len() - 1), track)
+        }
     }
 }
 
@@ -333,7 +354,7 @@ priv fn pat_reread_since(
         let oi = blood.Ordinal.index(s.b.uses[i].op)
         if oi < first_op { break }
         if oi >= tree_op && oi <= si_op { continue }
-        if i != si && blood.place.cfg_places_alias(src, s.b.g.place(s.b.uses[i].place)) {
+        if i != si && blood.cfg.places_alias(src, s.b.g.place(s.b.uses[i].place)) {
             return true
         }
     }
@@ -599,7 +620,14 @@ priv fn pat_tree_rows_from(
         }
         if todo[from].tests.len() == 0 {
             // A guard that fails goes on to the rows below it, which read the root again.
-            if !pat_guard_leaf(env, mut s, d, todo[from], reads)? { return }
+            // Rows of one guard stay contiguous; skip recording `guard.views` when a failed guard
+            // can fall through into another row of the same guard and rebind those view locals.
+            let view_track = if todo[from].guard is .Some(g)
+                && from + 1 < todo.len()
+                && todo[from + 1].guard is .Some(ng)
+                && ng.id == g.id
+            { PatBindTrack.Skip } else { PatBindTrack.Record }
+            if !pat_guard_leaf(env, mut s, d, todo[from], reads, view_track)? { return }
             from += 1
             reads = []
             here.split = true
@@ -630,23 +658,55 @@ priv fn pat_tree_rows_from(
     }
 }
 
+/// Pair each guard-view local with the arm-body local bound from the same pattern place so
+/// `cfg_range` carries read-only guard bounds into the arm body (skipping mutated locals).
+priv fn pat_record_guard_aliases(mut s: State, views: PatLeaf, leaf: PatLeaf) {
+    let added = false
+    if views.binds.len() == leaf.binds.len() {
+        for i in 0..views.binds.len() {
+            let vb = views.binds[i]
+            let lb = leaf.binds[i]
+            if vb.local != lb.local && vb.path.len() == lb.path.len()
+                && pat_prefix(vb.path, lb.path)
+            {
+                s.guard_aliases.push(GuardBindAlias { view_local: vb.local, arm_local: lb.local })
+                added = true
+            }
+        }
+    }
+    if views.reads.len() == leaf.reads.len() {
+        for i in 0..views.reads.len() {
+            let vr = views.reads[i]
+            let lr = leaf.reads[i]
+            if vr.local != lr.local && pat_same_local(vr.place.local, lr.place.local)
+                && vr.place.path.len() == lr.place.path.len()
+                && pat_prefix(vr.place.path, lr.place.path)
+            {
+                s.guard_aliases.push(GuardBindAlias { view_local: vr.local, arm_local: lr.local })
+                added = true
+            }
+        }
+    }
+    if added { s.refine_cache = .None }
+}
+
 /// A row's leaf: its binds, then its block, or its guard. True when the guard can fail: the
 /// builder is then where a failed guard goes on to the rows below (pat_tree). The guard reads
 /// views of the row's bindings; the leaf's own binds, which may take what they bind, run only
 /// once it holds, so a failed guard leaves the scrutinee whole. A row below that shares the guard
 /// (another alternative of the same or-pattern) reaches its own copy of it (pat_close_guards), so
 /// the graph stays acyclic.
-pub fn pat_guard_leaf(env: Env, mut s: State, d: DecisionEnv, row: DecisionRow, cases: Vec<PatCase>) -> bool fails { blood.Rejected, blood.Unsupported } {
+priv fn pat_guard_leaf(env: Env, mut s: State, d: DecisionEnv, row: DecisionRow, cases: Vec<PatCase>, view_track: PatBindTrack) -> bool fails { blood.Rejected, blood.Unsupported } {
     let leaf = row.leaf
     let .Some(guard) = row.guard else {
-        pat_leaf_binds(env, mut s, d, leaf, cases)?
+        pat_leaf_binds(env, mut s, d, leaf, cases, .Record)?
         if !s.b.is_dead() {
             v_at(mut s, d.origin.id.to_u32())
             s.b.end(blood.cfg.Term.Goto { to: leaf.to })?
         }
         return false
     }
-    pat_leaf_binds(env, mut s, d, guard.views, cases)?
+    pat_leaf_binds(env, mut s, d, guard.views, cases, view_track)?
     if s.b.is_dead() { return false }
     let gi = guard.id.to_u64()
     // The first leaf runs the guard as written; each later one runs a copy made once the guard's
@@ -659,8 +719,9 @@ pub fn pat_guard_leaf(env: Env, mut s: State, d: DecisionEnv, row: DecisionRow, 
     s.b.enter(exit.yes)?
     // From the root, not the switched value: the rows a failed guard goes on to read the root
     // again, so the switched value only lends, and a bind into it could not be moved.
-    pat_leaf_binds(env, mut s, d, leaf, [])?
+    pat_leaf_binds(env, mut s, d, leaf, [], .Record)?
     if !s.b.is_dead() {
+        pat_record_guard_aliases(mut s, guard.views, leaf)
         v_at(mut s, d.origin.id.to_u32())
         s.b.end(blood.cfg.Term.Goto { to: leaf.to })?
     }
@@ -735,16 +796,69 @@ pub fn v_arm_end(mut s: State, n: u32) -> VArmEnd {
     VArmEnd { at, n }
 }
 
-/// The join of `ends`, each value coerced to `t` as it leaves its block: the value, open when `t`
-/// is (its temp takes the type once it settles).
-pub fn v_join_ends(env: Env, mut s: State, ends: Vec<VArmEnd>, t: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
-    let ty: blood.TyId = if ty_open(mut s, t) { blood.Ordinal.of(0) } else { t }
+/// Outer `TyNode.View` depth of `id` (following bound `Infer` links), its peeled head `TyId`, and
+/// whether that peeled head is still an unbound `TyNode.Infer`.
+priv fn open_view_depth(mut s: State, id: blood.TyId, at: blood.Site) -> (u64, blood.TyId, bool) fails { blood.Unsupported } {
+    let cur = elab_head(mut s, id)
+    let depth = 0u64
+    for _ in 0..s.b.g.types.nodes.len() {
+        match ty_view_elem(s.b.g.types, cur, at)? {
+            .Some(elem) => {
+                depth += 1
+                cur = elab_head(mut s, elem)
+            }
+            .None => break
+        }
+    }
+    let idx = blood.Ordinal.index(cur)
+    let is_infer = idx < s.b.g.types.nodes.len() && s.b.g.types.nodes[idx] is blood.TyNode.Infer
+    (depth, cur, is_infer)
+}
+
+/// Like `v_join_ends`, taking the join's `Rel` so open arms (or arms still open after a later arm
+/// closes `t`) that may differ in outer `view` depth defer `v_value_as` (`CoerceKind.Plain`,
+/// matching `v_feed_scoped`) inside each arm's block before `scope_end(e.locals)`.
+priv fn v_join_ends_rel(env: Env, mut s: State, ends: Vec<VArmEnd>, t: blood.TyId, rel: Rel, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let open = ty_open(mut s, t)
+    let ty: blood.TyId = if open { blood.Ordinal.of(0) } else { t }
+    let at = site(origin)
+    let (t_depth, t_head, t_infer) = open_view_depth(mut s, t, at)?
     let join = s.b.new_join(ty)
     for e in ends {
         s.b.at = e.at
-        if !s.b.is_dead() && !(closed_ty(s, e.n) is .Some(nt) && ty_is_never(s.b.g.types, nt)) { v_feed_scoped(env, mut s, join, e.n, ty, e.locals)? }
+        if !s.b.is_dead() && !v_is_dead(s, e.n) && !open {
+            elab_settle_place_ty(mut s, e.n)?
+        }
+        if !s.b.is_dead() && !(closed_ty(s, e.n) is .Some(nt) && ty_is_never(s.b.g.types, nt)) {
+            let val = if !v_is_dead(s, e.n) {
+                let arm_ty = node_ty(mut s, e.n)?
+                if open || ty_open(mut s, arm_ty) {
+                    let (a_depth, a_head, a_infer) = open_view_depth(mut s, arm_ty, at)?
+                    let may_differ = a_depth != t_depth
+                        || (rel is Rel.Read && (a_infer || t_infer) && a_head != t_head)
+                    if may_differ {
+                        elab_defer_coerce(mut s, e.n, t, .View, .Plain, v_origin(s, e.n))?
+                    } else {
+                        e.n
+                    }
+                } else {
+                    e.n
+                }
+            } else {
+                e.n
+            }
+            v_feed_scoped(env, mut s, join, val, ty, e.locals)?
+        }
         s.b.at = Option.None
     }
     let out = v_join_val(mut s, join, ty, origin)?
+    if open { elab_set_node_ty(mut s, out, t)? }
     v_typed(mut s, out, t)
+}
+
+/// The join of `ends`, each value coerced to `t` as it leaves its block: the value, open when `t`
+/// is. Open joins feed arms through a `Unit` placeholder, then give the result temp `t` itself
+/// (retyped to the closed type once it settles).
+pub fn v_join_ends(env: Env, mut s: State, ends: Vec<VArmEnd>, t: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    v_join_ends_rel(env, mut s, ends, t, Rel.Write, origin)?
 }

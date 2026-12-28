@@ -35,7 +35,7 @@ const worker = cf.workers.Script("site", {
   code: thermite.asset("./dist/worker"),
   main: "index.js",
   assets: thermite.asset("./dist/assets"),
-  assetsConfig: { runWorkerFirst: true },
+  assetsConfig: { runWorkerFirst: true, notFoundHandling: "404-page" },
   compatibilityDate: "2026-10-13",
   bindings: {
     ASSETS: { type: "assets" },

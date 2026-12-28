@@ -35,9 +35,12 @@ capabilities (`caps: []`), and no FFI.
 
 - Every allocating decoder enforces a hard caller-supplied `max_out` cap (`0` admits only empty
   output; on any error, `*_into` helpers restore `out` to its prior length).
-- Raw decoding validates the declared uncompressed length against Snappy's theoretical maximum
-  expansion (`1 + 64 * ((body_len - 2) / 3) + tail`, where `tail` is `0`/`1`/`11` for remainder `0`/`1`/`2`) before allocating, rejecting crafted varint bombs
-  even when `max_out == std.u64.MAX`.
+- Allocating raw decoding validates declared uncompressed lengths above `4,096` bytes against
+  Snappy's theoretical maximum expansion (`1 + 64 * ((body_len - 2) / 3) + tail`, where `tail` is
+  `0`/`1`/`11` for remainder `0`/`1`/`2`) before allocating, rejecting crafted varint bombs even
+  when `max_out == std.u64.MAX`. Declarations of `<= 4,096` bytes skip that pre-check and remain
+  bounded by `max_out` (cold `DecompressScratch` allocates at least `4,096` bytes); framed
+  compressed-chunk header validation applies the same `> 4,096`-byte threshold.
 - Framed decoding enforces `<= 65,536` uncompressed bytes per chunk, skips padding and skippable
   chunks without buffering their payloads in streaming mode, and verifies every chunk's masked
   CRC-32C. Streaming `FrameDecoder` enforces the hard wire-length ceiling (`393,225` bytes) and

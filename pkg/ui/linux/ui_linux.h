@@ -27,24 +27,35 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 // Optional desktop headers: headless Linux hosts without -dev packages compile fail-closed stubs
 // (NULL / 0 / false with errno = ENOSYS) instead of failing the whole batch at C compile time.
 #if defined(__has_include)
-#  if __has_include(<wayland-client.h>) && __has_include(<xcb/xcb.h>) && \
-      __has_include(<xkbcommon/xkbcommon.h>) && __has_include(<xkbcommon/xkbcommon-keysyms.h>)
+#  if !defined(UI_LINUX_HAS_SHELL) && \
+      (!defined(UI_LINUX_HAS_WAYLAND_PROTO) || UI_LINUX_HAS_WAYLAND_PROTO) && \
+      __has_include(<wayland-client.h>) && __has_include(<wayland-util.h>) && \
+      __has_include(<xcb/xcb.h>) && __has_include(<xkbcommon/xkbcommon.h>) && \
+      __has_include(<xkbcommon/xkbcommon-keysyms.h>)
 #    define UI_LINUX_HAS_SHELL 1
 #  endif
-#  if defined(UI_LINUX_HAS_SHELL) && __has_include(<wayland-util.h>)
+#  if !defined(UI_LINUX_HAS_WAYLAND_PROTO) && defined(UI_LINUX_HAS_SHELL) && UI_LINUX_HAS_SHELL && \
+      __has_include(<wayland-util.h>)
 #    define UI_LINUX_HAS_WAYLAND_PROTO 1
 #  endif
-#  if defined(UI_LINUX_HAS_SHELL) && __has_include(<dbus/dbus.h>)
+#  if !defined(UI_LINUX_HAS_ATSPI) && defined(UI_LINUX_HAS_SHELL) && UI_LINUX_HAS_SHELL && \
+      __has_include(<dbus/dbus.h>)
 #    define UI_LINUX_HAS_ATSPI 1
 #  endif
-#  if defined(UI_LINUX_HAS_WAYLAND_PROTO) && __has_include("third_party/text-input-unstable-v3-client-protocol.h")
+#  if !defined(UI_LINUX_HAS_XRANDR) && defined(UI_LINUX_HAS_SHELL) && UI_LINUX_HAS_SHELL && \
+      __has_include(<xcb/randr.h>)
+#    define UI_LINUX_HAS_XRANDR 1
+#  endif
+#  if !defined(UI_LINUX_HAS_TEXT_INPUT) && defined(UI_LINUX_HAS_WAYLAND_PROTO) && \
+      UI_LINUX_HAS_WAYLAND_PROTO && \
+      __has_include("third_party/text-input-unstable-v3-client-protocol.h")
 #    define UI_LINUX_HAS_TEXT_INPUT 1
 #  endif
 #  if !defined(UI_LINUX_HAS_WGPU) && __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
 #    define UI_LINUX_HAS_WGPU 1
 #  endif
-#  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) && \
-      __has_include(<hb.h>) && __has_include(<hb-ft.h>)
+#  if !defined(UI_LINUX_HAS_TEXT) && __has_include(<fontconfig/fontconfig.h>) && \
+      __has_include(<ft2build.h>) && __has_include(<hb.h>) && __has_include(<hb-ft.h>)
 #    define UI_LINUX_HAS_TEXT 1
 #  endif
 #endif
@@ -57,6 +68,9 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #ifndef UI_LINUX_HAS_ATSPI
 #  define UI_LINUX_HAS_ATSPI 0
 #endif
+#ifndef UI_LINUX_HAS_XRANDR
+#  define UI_LINUX_HAS_XRANDR 0
+#endif
 #ifndef UI_LINUX_HAS_TEXT_INPUT
 #  define UI_LINUX_HAS_TEXT_INPUT 0
 #endif
@@ -66,13 +80,19 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #ifndef UI_LINUX_HAS_TEXT
 #  define UI_LINUX_HAS_TEXT 0
 #endif
+#if UI_LINUX_HAS_SHELL && !UI_LINUX_HAS_WAYLAND_PROTO
+#  error "UI_LINUX_HAS_SHELL=1 requires UI_LINUX_HAS_WAYLAND_PROTO=1"
+#endif
 
-// On ELF (Clang or GCC), emit SHT_LLVM_DEPENDENT_LIBRARIES (0x6fff4c04) records only when the
-// matching system headers were present above, so headless links never require desktop -dev libs.
-// Numeric `%0x6fff4c04` is portable across x86_64, aarch64, and 32-bit ARM gas.
+// On ELF (Clang or GCC), emit NUL-terminated `.blood.deplibs` records only when the matching
+// system headers were present above, so headless links never require desktop -dev libs. Using a
+// data section avoids inline asm, keeping external `-fno-gnu-inline-asm` builds working.
 #if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
+#  define UI_LINUX_DEP_CAT_(a, b) a##b
+#  define UI_LINUX_DEP_CAT(a, b) UI_LINUX_DEP_CAT_(a, b)
 #  define UI_LINUX_DEP_LIB(lib) \
-     __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
+     static const char UI_LINUX_DEP_CAT(ui_linux_deplib_, __LINE__)[] \
+       __attribute__((used, section(".blood.deplibs"), aligned(1))) = lib
 #else
 #  define UI_LINUX_DEP_LIB(lib) extern int ui_linux_deplib_unused(void)
 #endif
@@ -208,6 +228,8 @@ UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height
 uint32_t ui_gpu_max_dim(const UiGpu *g);
 // Called once after the native backend chooses an alpha-capable window, before first present.
 void     ui_gpu_enable_transparency(UiGpu *g);
+// Sets the opaque background clear theme (false = dark, true = light), matching macOS content_bg.
+void     ui_gpu_set_theme(UiGpu *g, bool light);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
 // The next frame builds a new swapchain, even at the same size.
 void     ui_gpu_retire_swapchain(UiGpu *g);

@@ -1,5 +1,27 @@
 namespace blood.drive;
 
+priv fn catalog_frame_from_parts(runtime: [u8], decls: [u8]) -> (blood_core.ContentDigest, Vec<u8>) {
+    let (decls_digest, table) = catalog_decls_hash(decls, true)
+    let hdr = CatalogFrameHeader {
+        runtime_len: runtime.len(),
+        decls_len: decls.len(),
+        runtime_digest: blood_core.digest(CATALOG_RUNTIME_DOMAIN, runtime),
+        decls_digest,
+    }
+    let out_buf = catalog_header_encode(hdr, CATALOG_HEADER_LEN + runtime.len() + decls.len() + table.len())
+    let key = blood_core.digest(CATALOG_DOMAIN, out_buf.view_of()[0u64..CATALOG_HEADER_LEN])
+    let out = out_buf.into_vec()
+    out.push_bytes(runtime)
+    out.push_bytes(decls)
+    out.push_bytes(table.view_of())
+    (key, move out)
+}
+
+priv fn catalog_frame_from_body(body: [u8]) -> Option<(blood_core.ContentDigest, Vec<u8>)> {
+    let split = checkout_runtime_end(body) ?? return .None
+    .Some(catalog_frame_from_parts(body[0u64..split], body[split..body.len()]))
+}
+
 priv fn st_def(pkg: str, label: str) -> blood_core.DefName {
     blood_core.DefName { pkg: pkg.clone(), ns: pkg.clone(), label: label.clone() }
 }
@@ -293,6 +315,135 @@ test "qv2_checkout_observed and checkout_state enforce digest, exact length, ord
             let capped = CheckoutFile { path: "/cache/tiny", limit: 3u64 }
             let over = capped.save_slice([1u8, 2u8, 3u8, 4u8])
             assert over.written == 0u64 && over.miss is .Some(_)
+        }
+    }
+}
+
+test "checkout_index: Selection policy ignores build entry, rejects non-Build, and tags index" {
+    provide { std.os.Libc } {
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 31, b: 32, c: 33, d: 34 }, "")?
+        let pid = blood.PackageId.of_root(".")
+        let meta = blood.PkgMeta {
+            id: pid, trust: .User, allow_ffi: false, is_root: true, root: ".", entry: "",
+        }
+        let names = Map.new<blood.PackageId, str>()
+        names.insert(pid, "app")
+        let src = "namespace app;\npub fn a() -> u8 { 1u8 }\npub fn b() -> u8 { 2u8 }\n"
+        let dig = blood.query.as_digest(blood.ingest.source_digest(src))
+        let delta = blood.ingest.IngestDelta {
+            pkgs: [meta],
+            ops: [.Upsert {
+                unit: blood.ingest.SourceUnit { path: "a.blood", batch: "app", text: src },
+            }],
+        }
+        let files: Vec<blood.drive_core.ManifestFile> = [
+            blood.drive_core.ManifestFile { path: "a.blood", batch: "app", is_test: false },
+        ]
+        let back1 = blood_core.digest("st.backing", [1u8])
+        let back2 = blood_core.digest("st.backing", [2u8])
+        let cmd_a = Command.Build { entry: "app.a", out: "a.bin" }
+        let cmd_b = Command.Build { entry: "app.b", out: "b.bin" }
+        let req_a = qv2_request("/db", cmd_a, id)
+        req_a.index = .Selection
+        let req_b = qv2_request("/db", cmd_b, id)
+        req_b.index = .Selection
+        let ix_a = checkout_index(back1, delta, [dig], files.view_of(), names, req_a, cmd_a, "")
+            ?? fail NotFound {}
+        let ix_b = checkout_index(back1, delta, [dig], files.view_of(), names, req_b, cmd_b, "")
+            ?? fail NotFound {}
+        assert ix_a.policy == ix_b.policy
+        assert ix_a.layout == ix_b.layout
+        assert checkout_digest(ix_a) == checkout_digest(ix_b)
+        assert checkout_alignment(ix_a, ix_b) is .Some(_)
+
+        let chk = Command.Check { names: [] }
+        assert checkout_index(back1, delta, [dig], files.view_of(), names, req_a, chk, "") is .None
+
+        // Identical scope/coverage still separates .Selection from .BranchGreen via the index tag.
+        let sel_def = blood.query.QueryRequest { scope: .Default([]), ..req_a.clone() }
+        let bg_def = blood.query.QueryRequest {
+            index: .BranchGreen, scope: .Default([]), ..req_a.clone()
+        }
+        let ix_sel = checkout_index(back1, delta, [dig], files.view_of(), names, sel_def, cmd_a, "")
+            ?? fail NotFound {}
+        let ix_bg = checkout_index(back1, delta, [dig], files.view_of(), names, bg_def, cmd_a, "")
+            ?? fail NotFound {}
+        assert ix_sel.policy != ix_bg.policy
+
+        // Backing and CloseTarget.dev_image remain bound in policy.
+        let ix_back = checkout_index(back2, delta, [dig], files.view_of(), names, req_a, cmd_a, "")
+            ?? fail NotFound {}
+        assert ix_back.policy != ix_a.policy
+        let dev_target = blood.query.CloseTarget {
+            dev_image: true, triple: qv2_target_triple(cmd_a),
+        }
+        req_a.parameters.insert(blood.query.close_target_key(), blood_core.packed(dev_target))
+        let ix_dev = checkout_index(back1, delta, [dig], files.view_of(), names, req_a, cmd_a, "")
+            ?? fail NotFound {}
+        assert ix_dev.policy != ix_a.policy
+    }
+}
+
+priv fn assert_selection_reused(prof: blood.drive_core.RunProfile) needs { std.test.Asserts } {
+    assert prof.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0
+    let .Some(q) = prof.query else { assert false; return }
+    assert q.fallback is .NoFallback
+}
+
+test "checkout_index: alternating Selection build entries avoid LayoutChanged" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") == "1" { return }
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "qv2-sel-alt-entry")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        std.sys.Fs.write("$root/package.blood", b"Package { name: \"app\", version: \"0.1.0\" }\n")?
+        std.sys.Fs.write("$root/src/b.blood", b"namespace app;\npub fn b() -> u8 { 22u8 }\n")?
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 41, b: 42, c: 43, d: 44 }, "")?
+        for is_dev in [true, false] {
+            std.sys.Fs.write("$root/src/a.blood", b"namespace app;\npub fn a() -> u8 { 11u8 }\n")?
+            let tag = if is_dev { "dev" } else { "rel" }
+            let db = "$dir/db-$tag"
+            let out = "$dir/out-$tag.bin"
+            let inv_a = CliInvocation {
+                db: db.clone(), branch: "main", format: .Compact,
+                cmd: .Build { entry: "app.a", out: out.clone(), dev: is_dev },
+            }
+            let inv_b = CliInvocation {
+                db: db.clone(), branch: "main", format: .Compact,
+                cmd: .Build { entry: "app.b", out: out.clone(), dev: is_dev },
+            }
+            let lib = QueryStd {}
+            let p0 = qv2_test_profile()
+            assert qv2_run(inv_a, root, mut lib, id, mut p0)?.code == 0u8
+            let leaf = if qv2_native(inv_a.cmd, qv2_target_triple(inv_a.cmd)) {
+                "image"
+            } else { "build" }
+            assert std.sys.Fs.exists("$db/k2-cache/$leaf/selection.index")?
+            let r0 = std.sys.Process.run_status(std.sys.argv_command([out.clone()]))?
+            assert blood.drive_core.exit_code(r0.status) == 11
+
+            // Switching to app.b on the same output path reuses the .Selection checkout.
+            let p1 = qv2_test_profile()
+            assert qv2_run(inv_b, root, mut lib, id, mut p1)?.code == 0u8
+            assert_selection_reused(p1)
+            let r1 = std.sys.Process.run_status(std.sys.argv_command([out.clone()]))?
+            assert blood.drive_core.exit_code(r1.status) == 22
+
+            // Editing app.a and switching back and forth keeps zero FallbackFullStage.
+            std.sys.Fs.write("$root/src/a.blood", b"namespace app;\npub fn a() -> u8 { 13u8 }\n")?
+            let p2 = qv2_test_profile()
+            assert qv2_run(inv_a, root, mut lib, id, mut p2)?.code == 0u8
+            assert_selection_reused(p2)
+            let r2 = std.sys.Process.run_status(std.sys.argv_command([out.clone()]))?
+            assert blood.drive_core.exit_code(r2.status) == 13
+
+            let p3 = qv2_test_profile()
+            assert qv2_run(inv_b, root, mut lib, id, mut p3)?.code == 0u8
+            assert_selection_reused(p3)
+            let r3 = std.sys.Process.run_status(std.sys.argv_command([out]))?
+            assert blood.drive_core.exit_code(r3.status) == 22
         }
     }
 }

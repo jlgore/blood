@@ -87,9 +87,10 @@ test "the button adds one" {
 
 ## Key files
 
-- `color.blood`, `id.blood` — 4-byte packed `Color` and SplitMix64 hierarchical `Id` (`NO_ID`, `ROOT_ID`)
-- `style.blood`, `theme.blood` — typed whole-cell `Sizing`, `Align`, `Justify`, `TextAlign`, `Anchor`, `Axis`, `Border`, `Insets`, `Style`, `Box`, `Scroll`, `Overlay`, leaf `*Options`, and pre-resolved non-`Copy` `Theme` (`InkPen`)
+- `color.blood`, `id.blood` — `to_term_style` (over `ui.tokens.PackedColor`) and SplitMix64 hierarchical `Id` (`NO_ID`, `ROOT_ID`)
+- `style.blood`, `theme.blood` — typed whole-cell `Sizing`, `Align`, `Justify`, `Anchor`, `Axis`, `Border`, `Insets`, `Style`, `Box`, `Scroll`, `Overlay`, leaf `*Options`, and pre-resolved non-`Copy` `Theme` (`InkPen`)
 - `view.blood`, `leaves.blood` — declarative `View<Msg>` builder with `defer`-scoped trailing-brace containers (transparent unkeyed `box`, `row`, `col`, explicit `box_keyed`, `row_keyed`, `col_keyed`, `scroll`, `overlay`, `rich`, `keyed`, `indexed`, `with_theme`), flat labeled options with full domain field names (`width`, `height`, `foreground`, `background`, `padding`, `border_color`), linear `Group`/`IdScope`, `RichGroup`, and `()`-returning leaves (including `canvas` and `input_box`; read `v.last_id()` when needed)
+- `canvas.blood` - public visible-rect queries and clipped canvas paint helpers
 - `runtime.blood` — headless and hosted `Runtime<Msg>`, getters/setters, and retained-frame query helpers
 - `commands.blood` — `KeyChord` matching and command-palette fuzzy filtering
 - `input.blood` — `ui.doc`-backed `TextInputState`, `TextInputOptions`, `text_input`, and `text_input_themed`
@@ -100,10 +101,11 @@ test "the button adds one" {
   - `dialog.blood` — `ConfirmOptions` (`modal` takes `tui.Overlay` directly), `modal`, `confirm_dialog`
   - `feedback.blood` — `ToastKind`, `SpinnerStyle`, `spinner_glyph`, `toast`
   - `table.blood` — `TableCol`, `TableSort`, `TableState`, width resolution, `table_header`, `table_row`, `table_cell`
-- `engine/` (`namespace tui.engine`, plus `namespace tui` canvas helpers & `Runtime` host/settle methods):
+- `engine/` (`namespace tui.engine`, plus `namespace tui` `Runtime` host/settle methods):
   - `packed.blood`, `slab.blood` — 16-byte packed `TuiStyle`, SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `NodeKind`, `RichSpan`, `Hit`, and slot tables
   - `metrics.blood`, `measure.blood`, `flex.blood`, `place.blood`, `hit.blood` — whole-cell integer layout and overlay-aware hit testing
-  - `scratch.blood`, `text.blood`, `widgets.blood`, `raster.blood`, `surface.blood` — `terminal.Grid` rasterizer (allocation-free on warm frames with reused `PaintScratch`) and public canvas helpers
+  - `scratch.blood`, `text.blood`, `widgets.blood`, `raster.blood`, `surface.blood` -
+    `terminal.Grid` rasterizer (allocation-free on warm frames with reused `PaintScratch`)
   - `focus.blood` — `FocusState`, traversal, collapsed-focus sync, and overlay focus traps
   - `host.blood` — terminal host open, flush state machine, rx decode, and resize/ground probes
   - `settle.blood` — focus/hover settlement, render loop, canvas layering, event routing, and `run`
@@ -115,7 +117,7 @@ test "the button adds one" {
 - **Box defaults & scoping** — `tui.Box` defaults to `width: .Hug, height: .Hug, align: .Stretch`; unkeyed `v.box`, `v.row`, and `v.col` pass the current `Id` scope through, while `v.keyed(key)` and `v.indexed(i)` push a descendant key scope without emitting a layout node.
 - **Rich spans** — inside `v.rich`, an unset `v.span` foreground or background inherits the rich text's foreground and effective background, and span attributes are ORed into its base attributes; omit redundant matching colors on child spans.
 - **Background clearing** — rasterization skips clearing a node's background when its own background is unset and its effective background matches the parent's, except for `Overlay`, `Input`, and low-color selected fills; an explicit non-default background forces a fill when the background is not already clean to erase overlapping siblings in a `Box` or unclipped overflowing `Row` or `Col`.
-- **Hover styling**: `hover_background` defaults to `Color {}` and is resolved at build time on `Box` containers when that node or a descendant is hovered; `to_scroll` and `to_overlay` drop it because `Scroll` and `Overlay` do not expose it. Unkeyed `box`/`row`/`col` containers with `hover_background` or `focusable: true` get a per-scope ordinal auto-`Id` (staying transparent to descendant `Id` scopes, while plain unkeyed containers keep `Id.none()` and stay out of `hover_chain`); use `*_keyed` for conditional or reordered interactive containers so focus and hover stay pinned when siblings toggle.
+- **Hover styling**: `hover_background` defaults to `ui.tokens.PackedColor.default()` and is resolved at build time on `Box` containers when that node or a descendant is hovered; `to_scroll` and `to_overlay` drop it because `Scroll` and `Overlay` do not expose it. Unkeyed `box`/`row`/`col` containers with `hover_background` or `focusable: true` get a per-scope ordinal auto-`Id` (staying transparent to descendant `Id` scopes, while plain unkeyed containers keep `Id.none()` and stay out of `hover_chain`); use `*_keyed` for conditional or reordered interactive containers so focus and hover stay pinned when siblings toggle.
 - **Hover queries & backdrop clicks**: `v.scope_hovered()` returns `false` directly under `push_key`/`push_index` (including `v.keyed`/`v.indexed`) because those scopes emit no container node, even when an enclosing keyed container is hovered or a sibling shares the derived `Id`; use `v.is_hovered(v.child_id(key))` (includes descendants) or `v.is_hovered_exact(id)` (deepest node with an `Id` only). `v.on_backdrop_click` is a no-op unless called inside an `Overlay` or immediately after closing one.
 - **Custom event loops** — `rt.poll_host(mut h, wch, deadline, mut scratch)` appends reads to `rt.rx` with host-report provenance preserved (pass `scratch.len() >= terminal.HOST_MIN_READ_BUF` to avoid the 64-byte stack fallback); clear your reusable `Vec<terminal.Event>` and call `rt.step_bytes(b"", now_ns, mut events)` to compact consumed bytes and decode, honoring `rt.keys.wait_deadline(app_deadline)` (`0` = wait forever) including decoder expiry during non-input wakes.
 - **Borrowed spans & message indices** — read `terminal.Event.Paste` and `terminal.Event.Unknown` spans out of `rt.rx` before the next decode (`step_bytes`/`step_host_bytes`) or `rt.compact_rx()`, since they point into `rt.rx`; resolve the `Option<u32>` returned by `rt.route_event(ev)` against `rt.view.msgs` before rebuilding the frame.

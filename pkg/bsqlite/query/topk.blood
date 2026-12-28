@@ -401,11 +401,7 @@ priv fn scalar_slot(term: FastTerm, tag: u8, prefix: u64, ord: u64) -> IntSortSl
 }
 
 priv fn fast_col_safe(t: TableRef, ci: u32) -> bool {
-    if ci == ROWID_COL || is_rowid_col(t, ci) { return true }
-    let idx: u64 = ci.to_u64()
-    if idx >= t.cols.len { return false }
-    let col: ColSpec = t.cols[idx]
-    !col.generated_virtual && col.slot >= 0 && !dflt_short_unsupported(col.dflt)
+    is_rowid_col(t, ci) || !col_index_may_fail(t.cols, ci)
 }
 
 /// Accepts only projection expressions guaranteed not to raise a runtime
@@ -628,6 +624,90 @@ priv fn own_order_cell(f: LocalFields, payload: [u8], rowid: i64, col: LocalCol,
     }
 }
 
+@derive(Copy)
+priv struct FastTopkInt {
+    priv preds: FastAggPreds,
+    priv key_slot: u8,
+    priv need: u8,
+    priv desc: bool,
+    priv nulls_last: bool,
+}
+
+/// Inline single-key integer top-K leaf scan reusing `FastAggHdrCache` and
+/// `fast_int_preds_match`. Returns the first cell index not handled so the
+/// caller's `local_cell` loop processes that row (corrupt/spilled/short rows,
+/// REAL/TEXT/BLOB values, or NULL keys that may enter the heap) without
+/// advancing `has_last`, `last_id`, or `seen` for it.
+@inline(never) @overflow(wrap)
+priv fn fast_topk_leaf_int(page: [u8], first: u64, content: u64, start: u64, end: u64,
+                           range: RowRange, cfg: FastTopkInt, terms: [FastTerm],
+                           mut hc: FastAggHdrCache, mut has_last: bool, mut last_id: i64,
+                           mut seen: u64, mut h: FastHeap) -> u64 {
+    let u = page.len()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u || content > u ||
+       end > (u - first) >> 1 { return start }
+    let need = cfg.need.to_u64()
+    if cfg.preds.len.to_u64() > cfg.preds.slot.len() { return start }
+    let bounded = range.lo != std.i64.MIN || range.hi != std.i64.MAX
+    let has_bound = h.len == h.cap && h.keys[0].tag == KEY_INT
+    let bound = if has_bound { h.keys[0].word.to_i64() } else { 0i64 }
+    let key_is_rowid = cfg.key_slot == RANGE_ROWID
+    let key_sh = (cfg.key_slot.to_u64() & 7) << 3
+    let ptr = first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < content { break }
+        let total = 0u64
+        let raw_id = 0u64
+        let body = 0u64
+        if !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if has_last && rowid <= last_id { break }
+        if !bounded || (rowid >= range.lo && rowid <= range.hi) {
+            let types = 0u64
+            let offs = 0u64
+            if need > 0 {
+                let .Some((ct, co)) = fast_agg_hdr_lookup(page, u, body, total, need, mut hc) else { break }
+                types = ct
+                offs = co
+            }
+            match fast_int_preds_match(page, u, body, rowid, types, offs, cfg.preds) {
+                .Bail => break,
+                .Miss => (),
+                .Match => {
+                    let v = rowid
+                    let is_null = false
+                    if !key_is_rowid {
+                        let st = ((types >> key_sh) & 0xff).to_u8()
+                        if st == 0 {
+                            if !(has_bound && cfg.nulls_last) { break }
+                            is_null = true
+                        } else if st == 7 || st > 9 {
+                            break
+                        } else {
+                            v = fast_page_int_short(page, u, body + ((offs >> key_sh) & 0xff), st)
+                        }
+                    }
+                    seen += 1
+                    // Equal keys lose the scan-order tie-break (`seen > h.ords[0]`) for `h.k == 1`.
+                    if !is_null && (!has_bound || (if cfg.desc { v > bound } else { v < bound })) {
+                        h.keys[h.cap] = FastKey { tag: KEY_INT, in_payload: false, off: 0, len: 0, raw_len: 0, word: v.to_u64() }
+                        h.offer_num(terms, rowid, seen)
+                        has_bound = h.len == h.cap && h.keys[0].tag == KEY_INT
+                        if has_bound { bound = h.keys[0].word.to_i64() }
+                    }
+                }
+            }
+        }
+        has_last = true
+        last_id = rowid
+        ptr += 2
+        i += 1
+    }
+    i
+}
+
 @overflow(wrap)
 priv fn walk_fast_rows(mut p: Pager, q: Query, t: TableRef, plan: TopkPlan, mut h: FastHeap, mut all: OrderRows) -> bool needs { std.sys.Fs } fails { Error } {
     let is_limit = q.limit is .Some
@@ -645,6 +725,22 @@ priv fn walk_fast_rows(mut p: Pager, q: Query, t: TableRef, plan: TopkPlan, mut 
     let f = LocalFields.empty()
     let c = TableCursor.open(p, t.root, false)
     c.range = plan.filter.range
+    let fast_int_cfg: Option<FastTopkInt> = if is_limit && is_int && h.k == 1 && !terms[0].real {
+        match (fast_agg_slot(terms[0].col), pack_fast_int_preds(plan.filter, plan.need)) {
+            (.Some(ks), .Some(preds)) if ks == RANGE_ROWID || ks.to_u64() < plan.need =>
+                .Some(FastTopkInt {
+                    preds,
+                    key_slot: ks,
+                    need: plan.need.to_u8(),
+                    desc: terms[0].desc,
+                    nulls_last: null_rank_of(terms[0].nulls, terms[0].desc) != 0u8,
+                }),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let f_hc = FastAggHdrCache {}
     let seen = 0u64
     while next_leaf(mut c, mut p)? is .Some(leaf) {
         let page = leaf.view(p)?
@@ -652,8 +748,20 @@ priv fn walk_fast_rows(mut p: Pager, q: Query, t: TableRef, plan: TopkPlan, mut 
             all.slots.reserve(leaf.layout.count)
             all.vals.reserve(leaf.layout.count * cols.len)
         }
-        for i in 0..leaf.layout.count {
-            let (rowid, payload) = match c.local_cell(page, leaf.layout, i)? {
+        let i = 0u64
+        let end = leaf.layout.count
+        while i < end {
+            if fast_int_cfg is .Some(cfg) {
+                let (hl, li) = match c.last { .Some(v) => (true, v), .None => (false, 0i64) }
+                let ni = fast_topk_leaf_int(page, leaf.layout.first, leaf.layout.content, i, end,
+                    c.range, cfg, terms, mut f_hc, mut hl, mut li, mut seen, mut h)
+                if hl { c.last = .Some(li) }
+                i = ni
+                if i >= end { break }
+            }
+            let row_idx = i
+            i += 1
+            let (rowid, payload) = match c.local_cell(page, leaf.layout, row_idx)? {
                 .Row(rowid, payload) => (rowid, payload),
                 .Skip => continue,
                 .Spilled => return false,
@@ -809,11 +917,11 @@ impl RadixSortOrder for FlatRowSortOrder {
         order_cell_chunk40(ctx.vals[idx * ctx.width.to_u64() + ctx.p0.to_u64()], ctx.arena, coll, depth)
     }
     @inline
-    fn cmp_term0_body(ctx: FlatRowSortOrder, ai: u64, bi: u64, pa: u64, pb: u64) -> Ordering {
+    fn cmp_term0_body(ctx: FlatRowSortOrder, ai: u64, bi: u64, pa: u64, pb: u64) -> Ordering fails { Error } {
         apply_dir(ctx.desc0, compare_order_cell_with_prefix(ctx.vals[ai * ctx.width.to_u64() + ctx.p0.to_u64()], ctx.vals[bi * ctx.width.to_u64() + ctx.p0.to_u64()], ctx.arena, ctx.coll0, pa, pb))
     }
     @inline
-    fn cmp_tail(ctx: FlatRowSortOrder, a: IntSortSlot, b: IntSortSlot) -> Ordering {
+    fn cmp_tail(ctx: FlatRowSortOrder, a: IntSortSlot, b: IntSortSlot) -> Ordering fails { Error } {
         compare_order_tail(ctx.terms, ctx.vals, ctx.arena, ctx.width.to_u64(), a.idx.to_u64(), b.idx.to_u64())
     }
     @inline
@@ -822,13 +930,13 @@ impl RadixSortOrder for FlatRowSortOrder {
     }
 }
 
-priv fn sort_order_rows(terms: [FastTerm], vals: [OrderCell], arena: [u8], width: u64, mut slots: Vec<IntSortSlot>) {
+priv fn sort_order_rows(terms: [FastTerm], vals: [OrderCell], arena: [u8], width: u64, mut slots: Vec<IntSortSlot>) fails { Error } {
     if slots.len() < 2 { return }
     let t0 = terms[0]
     // `walk_fast_rows` (is_all_any) enforces width <= 64, so both fit in u16.
     let ctx = FlatRowSortOrder { terms, vals, arena, width: width.to_u16(), p0: t0.proj_idx.to_u64().to_u16(), desc0: t0.desc, coll0: t0.coll }
     let opts = RadixSortOptions { desc0: t0.desc, coll0: t0.coll, single: terms.len == 1, ords_nd: true }
-    let _ = sort_radix_entries(ctx, opts, mut slots)
+    let _ = sort_radix_entries(ctx, opts, mut slots)?
 }
 
 /// Fetches the selected rows by rowid via borrowed local seeks and evaluates their
@@ -939,7 +1047,7 @@ priv fn fast_topk(mut p: Pager, q: Query, t: TableRef, mode: Run, mut rel: Relat
         if plan.mode is .IntOnly {
             let _ = sort_slots(mut all.slots)
         } else {
-            sort_order_rows(plan.terms.view_of(), all.vals.view_of(), all.arena.view_of(), all.width, mut all.slots)
+            sort_order_rows(plan.terms.view_of(), all.vals.view_of(), all.arena.view_of(), all.width, mut all.slots)?
         }
         let shown = deliver_flat(q, mode, move all, mut rel, mut out)?
         return .Some(Outcome { rows: shown, plan: access, peak_rows: n })

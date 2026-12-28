@@ -53,9 +53,13 @@ pub struct OpenBody {
     joined_by: Option<u32> = Option.None
     /// Adapter role assigned when passing this closure to a forwarding formal.
     adapter: blood.cfg.CallbackAdapter = blood.cfg.CallbackAdapter.None
+    /// Heap `@objc_block` tier when this closure is passed directly to an `@objc_block` extern.
+    priv objc_block: Option<compiler.ObjcBlockKind> = .None
     /// Outer-local moves forwarded from closed non-escaping child bodies until an enclosing body
     /// owns the local or checks moves (`v_close_bodies`).
     priv child_moved: Vec<MovedCapture> = []
+    /// First `std.Result` `?` site lowered to a raise while this body's return type was open.
+    priv open_result_try: Option<blood.Site> = .None
     origin: u32 = 0
 }
 
@@ -373,6 +377,10 @@ priv fn v_outer(b: CfgBuilder, frame: ClosureFrame, place: blood.cfg.PlaceId) ->
 /// its value written into the gap its literal left.
 pub fn v_close_bodies(env: Env, mut s: State) fails { blood.Rejected, blood.Unsupported } {
     v_switch(mut s, 0)?
+    defer {
+        let live = s.bodies.len()
+        if s.pat_bind_ops.len() != 0 { s.pat_bind_ops.retain(|row| row.body.to_u64() < live) }
+    }
     while s.bodies.len() > 1 {
         let id = (s.bodies.len() - 1).to_u32()
         v_switch(mut s, id)?
@@ -395,6 +403,9 @@ pub fn v_close_bodies(env: Env, mut s: State) fails { blood.Rejected, blood.Unsu
                     fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot capture or call an outer callback inside `std.tasks.fiber_spawn`: the spawned fiber cannot capture or call ambient-service callbacks because it may outlive enclosing `provide` scopes" }])
                 }
             }
+        }
+        if s.bodies[bi_id].objc_block is .Some(bkind) {
+            v_check_objc_block_captures(env, mut s, bkind, frame, origin)?
         }
         if snapshot_bits { frame.snapshot_bits = true }
         // Only the ceilings of callables the body captured stay (`v_open_body` inherits them all).
@@ -486,6 +497,143 @@ priv fn v_exits_meet(env: Env, mut s: State, tys: Vec<blood.TyId>) -> blood.TyId
     base
 }
 
+/// Find the first expression origin inside `g` (whose hoisted child closures live in `closures`)
+/// that references captured outer local `cap`, preferring a `.Mut` use or `Op.Fill` when `mode` is
+/// `.Mut` and guarding nested `Op.Closure` descent with `seen` against `defer`-copied DAGs.
+priv fn v_capture_origin_in(
+    g: blood.cfg.Cfg,
+    uses: [blood.cfg.UseSite],
+    closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+    cap: blood.LocalId,
+    mode: blood.Binder,
+    mut seen: Set<u64>,
+) -> Option<u32> {
+    let want_mut = mode is .Mut
+    let first_any: Option<u32> = .None
+    for u in uses {
+        if !(g.place_view(u.place).root is .Local { local } && local == cap) { continue }
+        let is_mut = u.how is .Mut
+        if want_mut && !is_mut && first_any is .Some { continue }
+        let oi = blood.Ordinal.index(u.op)
+        let hit: Option<u32> = if oi < g.ops.rows.len()
+            && g.ops.rows[oi] is .Closure { closure, .. }
+        {
+            let ci = blood.Ordinal.index(closure)
+            if ci < closures.rows.len() && seen.insert(ci) {
+                let sub = blood.Column.get_view(closures, closure)
+                v_capture_origin_in(
+                    sub.body, sub.body.uses.rows.view_of(), closures, cap, mode, mut seen,
+                )
+            } else { .None }
+        } else { .None }
+        let sp = hit ?? (g.op_span(u.op) ?? continue)
+        if !want_mut || is_mut { return .Some(sp) }
+        if first_any is .None { first_any = .Some(sp) }
+    }
+    let cap_u32 = blood.Ordinal.index(cap).to_u32()
+    for i in 0..g.ops.rows.len() {
+        let is_fill = g.ops.rows[i] is .Fill { dst, .. }
+            && g.place_view(dst).root is .Local { local } && local == cap
+        let is_call = !want_mut
+            && g.ops.rows[i] is .Call { callee: .Local { local }, .. } && local == cap_u32
+        if (is_fill || is_call) && g.op_span(blood.Ordinal.of(i)) is .Some(sp) {
+            return .Some(sp)
+        }
+    }
+    first_any
+}
+
+/// Find the first expression origin inside the currently open closure body `b` that references
+/// captured outer local `cap`, falling back to `fallback` (the closure body origin).
+priv fn v_capture_origin(
+    b: CfgBuilder, cap: blood.LocalId, mode: blood.Binder, fallback: u32,
+) -> u32 {
+    let seen: Set<u64> = Set.new()
+    v_capture_origin_in(b.g, b.uses.view_of(), b.g.closures, cap, mode, mut seen) ?? fallback
+}
+
+/// Human-readable reason `lower_block_cap_may_escape` rejected an `@objc_block` capture.
+priv fn v_objc_block_escape_reason(r: blood.cfg.BlockCapRefusal) -> str {
+    match r {
+        .Reference => "a reference"
+        .Closure => "a closure"
+        .TypeParam => "a generic type parameter"
+        .NonEscaping => "a scope-bound, pinned, or non-escaping type"
+        .OverAligned(align) => "a type aligned to $align bytes (maximum 16)"
+        .Unsupported => "a type that cannot escape into a heap block"
+    }
+}
+
+/// Human-readable reason a capture failed `CallTypeRule.PlainBits` for an `@objc_block`.
+priv fn v_objc_block_blocker_reason(
+    b: CopyBlocker, escape: Option<blood.cfg.BlockCapRefusal>,
+) -> str {
+    match b {
+        .Part => match escape {
+            .Some(.TypeParam) => "a generic type parameter"
+            .Some(.Closure) => "a closure"
+            _ => "a non-copyable value"
+        }
+        .Field { name, inner } => "field `$name`: ${v_objc_block_blocker_reason(inner, escape)}"
+        .Item { index, inner } => "item $index: ${v_objc_block_blocker_reason(inner, escape)}"
+        .Element { inner } => "an element: ${v_objc_block_blocker_reason(inner, escape)}"
+        _ => copy_blocker_text(b)
+    }
+}
+
+/// Reject captures forbidden by heap `@objc_block` closures during type checking so invalid blocks
+/// report a diagnostic at the capture instead of failing later in BIR verification.
+priv fn v_check_objc_block_captures(
+    env: Env,
+    mut s: State,
+    kind: compiler.ObjcBlockKind,
+    frame: ClosureFrame,
+    body_origin: u32,
+) fails { blood.Rejected, blood.Unsupported } {
+    let label = match kind {
+        .Once => "`@objc_block(\"once\")`"
+        .Repeatable => "repeatable `@objc_block`"
+        .View => return
+    }
+    let body_site: blood.Site = .Expr(body_origin)
+    let cut = ty_cut(s)
+    defer ty_cut_back(mut s, cut)
+    let seen_tys: Set<u64> = Set.new()
+    let seen_sigs: Set<u32> = Set.new()
+    for k in 0..frame.captures.len() {
+        let cap = frame.captures[k]
+        let ci = blood.Ordinal.index(cap)
+        if ci >= s.b.g.locals.rows.len() { fail missing(body_site, .Malformed) }
+        let mode: blood.Binder = if k < frame.modes.len() { frame.modes[k] } else { .View }
+        if mode is .Mut {
+            let cap_site: blood.Site = .Expr(v_capture_origin(s.b, cap, mode, body_origin))
+            let msg = "a $label cannot capture an outer local mutably; "
+                .concat("capture a plain `@derive(Copy)` value by read")
+            fail reject(cap_site, .SecondClassClosure, [.Word(msg)])
+        }
+        let raw_ty = s.b.g.locals.rows[ci].ty
+        let cap_ty = elab_try_zonk(mut s, raw_ty)? ?? raw_ty
+        let blocker: Option<CopyBlocker> = if mode is .View {
+            call_type_blocker(env, mut s, cap_ty, .PlainBits, body_site)?
+        } else { .None }
+        let escape = blood.cfg.lower_block_cap_may_escape(
+            s.b.g.types, env.sigs, cap_ty, mut seen_tys, mut seen_sigs,
+        )
+        let why: Option<str> = if blocker is .Some(b) {
+            .Some(v_objc_block_blocker_reason(b, escape))
+        } else if escape is .Some(r) {
+            .Some(v_objc_block_escape_reason(r))
+        } else { .None }
+        if why is .Some(reason) {
+            let cap_site: blood.Site = .Expr(v_capture_origin(s.b, cap, mode, body_origin))
+            let msg = "a $label can only capture plain `@derive(Copy)` values "
+                .concat("(no borrows, pinned/scope-bound types, or alignment > 16) by read, ")
+                .concat("not $reason")
+            fail reject(cap_site, .SecondClassClosure, [.Word(msg)])
+        }
+    }
+}
+
 /// A lifted body or a block that reruns moves only plain bits out of the locals around it.
 priv fn v_check_moves(env: Env, mut s: State, rerun: bool, snapshot_bits: bool, conc_arm: bool, body_origin: u32, moved: Vec<MovedCapture>) fails { blood.Rejected, blood.Unsupported } {
     if moved.len() == 0 { return }
@@ -493,12 +641,42 @@ priv fn v_check_moves(env: Env, mut s: State, rerun: bool, snapshot_bits: bool, 
     for mv in moved {
         let ty = elab_try_zonk(mut s, mv.ty)? ?? mv.ty
         if !call_type_ok(env, mut s, ty, .PlainBits, .Expr(body_origin))? {
-            ty_cut_back(mut s, cut)
-            if rerun { fail reject(.Expr(mv.origin), .LoopMoveCapture, [.Word("cannot move an outer local inside a loop block; borrow it or copy it")]) }
-            if snapshot_bits || conc_arm {
-                let (job, inside) = if conc_arm { ("a concurrent arm", "the arm") } else { ("a `fork` job", "`fork { ... }`") }
-                fail reject(.Expr(mv.origin), .WorkerViolation, [.Word("cannot move a non-copy or linear outer local into $job: borrow it if `Shareable`, or transfer it via a `Channel`, or for `Shared<T>` call `x.share()` inside $inside")])
+            if rerun {
+                ty_cut_back(mut s, cut)
+                fail reject(.Expr(mv.origin), .LoopMoveCapture, [.Word(
+                    "cannot move an outer local inside a loop block; borrow it or copy it",
+                )])
             }
+            if snapshot_bits || conc_arm {
+                let (job, inside) = if conc_arm {
+                    ("a concurrent arm", "the arm")
+                } else {
+                    ("a `fork` job", "`fork { ... }`")
+                }
+                let msg = std.text.join([
+                    "cannot move a non-copy or linear outer local into $job: borrow it if",
+                    "`Shareable`, or transfer it via a `Channel`, or for `Shared<T>` call",
+                    "`x.share()` inside $inside",
+                ], " ")
+                let args: Vec<blood.DiagArg> = [.Word(msg)]
+                if blood.Ordinal.index(mv.local) < s.b.g.locals.rows.len() {
+                    let local = s.b.g.local_of(mv.local)
+                    if local.pres_local is .Some(n) {
+                        let zonked: Option<blood.TyId> = try {
+                            elab_try_zonk(mut s, local.ty)?
+                        } catch {
+                            blood.Unsupported => .None
+                        }
+                        if zonked is .Some(local_ty) {
+                            args.push(.Num(n.to_u64()))
+                            args.push(.Ty(blood.detach_ty(s.b.g.types, local_ty)))
+                        }
+                    }
+                }
+                ty_cut_back(mut s, cut)
+                fail reject(.Expr(mv.origin), .WorkerViolation, args)
+            }
+            ty_cut_back(mut s, cut)
             fail gap(.Expr(body_origin), .Closure)
         }
     }

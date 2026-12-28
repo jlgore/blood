@@ -677,6 +677,7 @@ typedef struct bq_stream {
     uint8_t closed;
     uint8_t in_tombstone;
     uint8_t readable_notified;
+    uint8_t credit_pending;
 } bq_stream;
 
 typedef struct bq_dgram_node {
@@ -1335,6 +1336,39 @@ static void bq_tomb_push_or_evict(bq_conn *c, bq_stream *s) {
     }
 }
 
+static inline int bq_stream_is_local(const bq_conn *c, int64_t stream_id) {
+    return (uint32_t)(stream_id & 1) == c->is_server;
+}
+
+static void bq_extend_remote_stream_credit(bq_conn *c, int64_t stream_id) {
+    if (!c->conn || bq_stream_is_local(c, stream_id)) return;
+    if ((stream_id & 2) != 0) {
+        ngtcp2_conn_extend_max_streams_uni(c->conn, 1);
+    } else {
+        ngtcp2_conn_extend_max_streams_bidi(c->conn, 1);
+    }
+}
+
+/*
+ * Retires a closed stream whose receive side is no longer held for the
+ * application, returning its remote MAX_STREAMS credit at most once.
+ */
+static void bq_stream_retire_closed(bq_conn *c, bq_stream *s) {
+    if (s->credit_pending) {
+        s->credit_pending = 0;
+        bq_extend_remote_stream_credit(c, s->id);
+    }
+    size_t discarded = bq_stream_free_rx(c, s);
+    if (discarded > 0 && c->conn) {
+        ngtcp2_conn_extend_max_offset(c->conn, discarded);
+    }
+    if (!s->peer_reset && !s->peer_stop_sending) {
+        bq_stream_unlink_and_free(c, s);
+    } else {
+        bq_tomb_push_or_evict(c, s);
+    }
+}
+
 static int bq_stream_close_cb(
     ngtcp2_conn *conn,
     uint32_t flags,
@@ -1343,35 +1377,27 @@ static int bq_stream_close_cb(
     void *user_data,
     void *stream_user_data
 ) {
+    (void)conn;
     (void)flags;
     (void)stream_user_data;
     bq_conn *c = (bq_conn *)user_data;
     bq_stream *s = bq_stream_find(c, stream_id);
-    int is_local = ((uint32_t)(stream_id & 1) == c->is_server);
+    int is_local = bq_stream_is_local(c, stream_id);
     int is_uni = ((stream_id & 2) != 0);
-    if (!is_local) {
-        if (is_uni) {
-            ngtcp2_conn_extend_max_streams_uni(conn, 1);
-        } else {
-            ngtcp2_conn_extend_max_streams_bidi(conn, 1);
-        }
-    }
     if (s) {
+        if (!is_local && !s->closed) {
+            s->credit_pending = 1;
+        }
         s->closed = 1;
         s->tx_closed = 1;
         bq_stream_free_tx(c, s);
-        int rx_done = (is_local && is_uni) || (s->rx_bytes == 0 && s->rx_fin_delivered);
+        int rx_done = (is_local && is_uni) ||
+                      (s->rx_bytes == 0 && (!s->rx_fin || s->rx_fin_delivered));
         if (rx_done) {
-            if (!s->peer_reset && !s->peer_stop_sending) {
-                bq_stream_unlink_and_free(c, s);
-            } else {
-                size_t discarded = bq_stream_free_rx(c, s);
-                if (discarded > 0) {
-                    ngtcp2_conn_extend_max_offset(conn, discarded);
-                }
-                bq_tomb_push_or_evict(c, s);
-            }
+            bq_stream_retire_closed(c, s);
         }
+    } else if (!is_local) {
+        bq_extend_remote_stream_credit(c, stream_id);
     }
     bq_push_event(c, BQ_EV_STREAM_CLOSED, stream_id, app_error_code, 0);
     return 0;
@@ -1634,7 +1660,9 @@ void *blood_quic_conn_client_new(
         }
         if (tctx->verify_peer) {
             X509_VERIFY_PARAM *vparam = SSL_get0_param(c->ssl);
-            X509_VERIFY_PARAM_set_hostflags(vparam, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+            /* Match subjectAltName only (RFC 9525); OpenSSL 3.x otherwise falls back to CN. */
+            X509_VERIFY_PARAM_set_hostflags(
+                vparam, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
             int ok = is_ip
                 ? X509_VERIFY_PARAM_set1_ip(vparam, server_name, server_name_len)
                 : X509_VERIFY_PARAM_set1_host(vparam, host_buf, server_name_len);
@@ -2530,12 +2558,8 @@ int32_t blood_quic_stream_readable(
         s->readable_notified = 0;
         *fin_out = s->rx_fin ? 1u : 0u;
         if (s->rx_fin) s->rx_fin_delivered = 1;
-        if (s->closed && s->rx_fin) {
-            if (!s->peer_reset && !s->peer_stop_sending) {
-                bq_stream_unlink_and_free(c, s);
-            } else {
-                bq_tomb_push_or_evict(c, s);
-            }
+        if (s->closed) {
+            bq_stream_retire_closed(c, s);
         }
     }
     return BQ_OK;
@@ -2588,12 +2612,8 @@ int32_t blood_quic_stream_read(
         s->rx_partial_read = 0;
         *fin_out = s->rx_fin ? 1u : 0u;
         if (s->rx_fin) s->rx_fin_delivered = 1;
-        if (s->closed && s->rx_fin) {
-            if (!s->peer_reset && !s->peer_stop_sending) {
-                bq_stream_unlink_and_free(c, s);
-            } else {
-                bq_tomb_push_or_evict(c, s);
-            }
+        if (s->closed) {
+            bq_stream_retire_closed(c, s);
         }
     } else {
         if (copied > 0) s->rx_partial_read = 1;
@@ -2631,8 +2651,8 @@ int32_t blood_quic_stream_stop_sending(void *ptr, int64_t stream_id, uint64_t ap
             s->rx_discarded = 1;
             s->rx_fin = 1;
             s->rx_fin_delivered = 1;
-            if (s->closed && !s->peer_reset && !s->peer_stop_sending) {
-                bq_stream_unlink_and_free(c, s);
+            if (s->closed) {
+                bq_stream_retire_closed(c, s);
             }
         }
     }

@@ -62,8 +62,9 @@ priv fn expr_partial_args_safe(q: Query, first: u32, count: u32, depth: u32, mut
 
 /// Confirm an expression is within depth/node bounds, deterministic under both
 /// write-time (`sql.schema = true`) and read-time evaluation (excluding `Date`
-/// calls, whose schema mode rejects `'now'`/`'localtime'`/`'utc'`/`'subsec'`
-/// values), and free of outer/subquery affinity, collation, or rewrite hints.
+/// calls, whose schema mode rejects `'now'`/`'subsec'`/`'subsecond'` time-values
+/// and `'localtime'`/`'utc'` modifiers), and free of outer/subquery affinity,
+/// collation, or rewrite hints.
 priv fn expr_partial_safe(q: Query, e: ExprId, depth: u32, mut budget: u32) -> bool {
     if depth >= MAX_EXPR_DEPTH || budget == 0 || e.raw.to_u64() >= q.exprs.len() || e.raw.to_u64() >= q.facts.len() {
         return false
@@ -198,7 +199,8 @@ priv fn partial_pred_implied(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth:
 /// filtering intact (`all_stripped = false`, `unique_eq = false`).
 priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef) -> bool {
     if q.sources.len() != 1 || q.sources[0].on is .Some || q.sources[0].sql.len != 0 { return false }
-    if q.arms.len() != 0 || q.outer is .Some || q.defer_key_err || q.defer_filter is .Some { return false }
+    if q.arms.len() != 0 || (q.outer is .Some && !q.lexical_probe) ||
+        q.defer_key_err || q.defer_filter is .Some { return false }
     let .Some(fe) = q.filter else { return false }
     let .Some(ti) = s.table_index(ix.table) else { return false }
     let table: Table = s.tables[ti]
@@ -218,20 +220,99 @@ priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef) -> 
     partial_pred_implied(pq, root, q, fe, 0, mut c_budget)
 }
 
+/// True when `name` matches `table`'s `WITHOUT ROWID` clustered primary autoindex.
+priv fn is_clustered_pk_index(s: Schema, table: Table, name: str) -> bool fails { Error } {
+    if !table.without_rowid { return false }
+    let number = if table.cluster is .Some(cluster) {
+        cluster.number
+    } else {
+        write_table_with_key_mode(table.sql, s.hash_key, .DeferUnsupported)?.primary_index
+    }
+    number is .Some(n) && name_eq(name, ddl_auto_name(table.name, n))
+}
+
+/// True when `table` has a declared index or `WITHOUT ROWID` primary autoindex named `name`.
+priv fn table_has_index(s: Schema, table: Table, name: str) -> bool fails { Error } {
+    for ix in s.indexes {
+        if name_eq(ix.table, table.name) && name_eq(ix.name, name) { return true }
+    }
+    is_clustered_pk_index(s, table, name)?
+}
+
+@derive(Copy)
+priv struct IndexCandidate {
+    priv tail: IndexTail,
+    priv root: u32,
+    priv arity: u64,
+    priv is_unique: bool,
+}
+
+/// Prefer a disjunctive plan only when no index was chosen, the chosen index
+/// scans all entries, or the disjunctive plan strictly extends the same index's
+/// equality prefix (for example `a = 1 AND b IN (2, 3)`).
+priv fn disjunctive_admitted(root: u32, eq_count: u64, existing: Option<IndexPlan>) -> bool {
+    match existing {
+        .None => true,
+        .Some(ix) => ix.access is .All ||
+            (root == ix.root && eq_count > plan_ord_start(ix.access)),
+    }
+}
+
+priv fn consider_disjunctive(
+    q: Query, t: TableRef, cand: IndexCandidate, keys: [IndexKey], fe: ExprId,
+    lim: DisjunctiveLimit, existing: Option<IndexPlan>, mut best: Option<DisjunctiveIndex>,
+) {
+    let strip = ExprStripSet {}
+    let .Some(nk) = narrow_keys(q, t, keys, fe, false, .Some(lim), mut strip) else { return }
+    let .Some((in_slot, values)) = move nk.in_slot else { return }
+    if !disjunctive_admitted(cand.root, nk.spec.eq_count.to_u64(), existing) { return }
+    let sc = if values.len() == 0 {
+        std.u64.MAX
+    } else {
+        access_score(pack_access(nk.spec), cand.tail is .Clustered, cand.is_unique, keys.len())
+    }
+    let beats = match best {
+        .None => true,
+        .Some(prev) => sc > prev.score || (sc == prev.score && values.len() < prev.values.len()),
+    }
+    if beats {
+        best = .Some(DisjunctiveIndex {
+            tail: cand.tail, root: cand.root, arity: cand.arity,
+            spec: nk.spec, in_slot, values: move values, score: sc,
+        })
+    }
+}
+
 /// A hint is binding. An unsupported ordering never becomes a partial proof:
 /// either walk the specified index in full (accepting a partial index only for
 /// explicit `INDEXED BY` when `WHERE` syntactically implies its predicate) or
 /// reject it.
 priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fails { Error } {
+    choose_index_with(s, q, t, .None, .None)?.0
+}
+
+/// Shared candidate enumeration for single-bound (`disj` is `.None`) and
+/// disjunctive `IN`/`OR` (`disj` is `.Some`) index selection.
+priv fn choose_index_with(
+    s: Schema, q: Query, t: TableRef, disj: Option<DisjunctiveLimit>,
+    existing: Option<IndexPlan>,
+) -> (Option<IndexPlan>, Option<DisjunctiveIndex>) fails { Error } {
     if t.root == 0 {
         for src in q.sources { if src.hint is .Force { fail Error.Unsupported } }
-        return .None
+        return (.None, .None)
     }
     let src: Source = q.sources[0]
     let forced: bool = src.hint is .Force
-    if src.hint is .Table || (!forced && q.filter is .None) { return .None }
+    let order_only = disj is .None && !forced && q.filter is .None && q.order.len() > 0 &&
+        q.limit is .Some && !q.has_per_row_sub && !has_win_syntax(q)
+    if src.hint is .Table || (!forced && q.filter is .None && !order_only) { return (.None, .None) }
+    let wr_ordered: bool = !t.without_rowid || (match s.table_index(src.name) {
+        .Some(ti) => s.tables[ti].cluster is .Some(c) && c.ordered
+        .None => false
+    })
     let best: Option<IndexPlan> = .None
     let best_score: u64 = 0
+    let best_disj: Option<DisjunctiveIndex> = .None
     for i in 0..s.indexes.len() {
         let ix: DbIndex = s.indexes[i]
         if !name_eq(ix.table, src.name) { continue }
@@ -251,68 +332,137 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
             all_stripped: !is_partial && q.filter is .None && ix.layout.keys.len() > 0,
         }
         if q.filter is .Some(fe) && ix.layout.keys.len() > 0 {
-            let strip = ExprStripSet {}
-            if narrow_keys(q, t, ix.layout.keys.view_of(), fe, false, mut strip) is .Some(access) {
-                plan.access = access
-                if !is_partial {
-                    plan.unique_eq = ix.unique && is_full_eq_access(access, ix.layout.keys.len())
-                    plan.all_stripped = expr_all_stripped(q, fe, strip)
-                    let ord_bonus: u64 = if plan.all_stripped && !has_second_phase(plan) &&
-                        match_keys_order_limit(q, t, ix.layout.keys.view_of(), access, std.u64.MAX) is .Some { 8u64 } else { 0u64 }
-                    let sc = access_score(access, false, ix.unique, ix.layout.keys.len()) + ord_bonus
-                    if sc > best_score {
-                        best_score = sc
-                        best = .Some(plan)
+            if disj is .Some(lim) {
+                if forced || wr_ordered {
+                    let cand = IndexCandidate {
+                        tail, root: ix.root, arity: ix.layout.arity,
+                        is_unique: ix.unique,
+                    }
+                    consider_disjunctive(
+                        q, t, cand, ix.layout.keys.view_of(), fe, lim, existing, mut best_disj,
+                    )
+                }
+            } else {
+                let strip = ExprStripSet {}
+                let found = narrow_keys(q, t, ix.layout.keys.view_of(), fe, false, .None, mut strip)
+                if found is .Some(nk) {
+                    let access = pack_access(nk.spec)
+                    plan.access = access
+                    if !is_partial {
+                        let klen = ix.layout.keys.len()
+                        plan.unique_eq = ix.unique && is_full_eq_access(access, klen)
+                        plan.all_stripped = expr_all_stripped(q, fe, strip)
+                        let ord_ok = plan.all_stripped && !has_second_phase(plan) &&
+                            match_keys_order_limit(
+                                q, t, ix.layout.keys.view_of(), access, std.u64.MAX,
+                            ) is .Some
+                        let ord_bonus: u64 = if ord_ok { 8 } else { 0 }
+                        let sc = access_score(access, false, ix.unique, klen) + ord_bonus
+                        if sc > best_score {
+                            best_score = sc
+                            best = .Some(plan)
+                        }
                     }
                 }
             }
+        } else if order_only && !is_partial && wr_ordered && ix.layout.keys.len() > 0 {
+            let cap_limit: u64 = if t.without_rowid { MAX_INDEX_IDS } else { std.u64.MAX }
+            if match_keys_order_limit(q, t, ix.layout.keys.view_of(), .All, cap_limit) is .Some {
+                let sc: u64 = 8
+                if sc > best_score {
+                    best_score = sc
+                    best = .Some(plan)
+                }
+            }
         }
-        if forced { return .Some(plan) }
+        if forced { return (.Some(plan), move best_disj) }
     }
     // The primary tree of a WITHOUT ROWID table is a clustered index b-tree with
     // no index row in sqlite_schema. Reuse the same narrowing and cursor path.
     if t.without_rowid && s.table_index(src.name) is .Some(ti) {
         let table = s.tables[ti]
         if src.hint is .Force(name) {
-            let number = if table.cluster is .Some(cluster) { cluster.number } else { write_table_with_key_mode(table.sql, s.hash_key, .DeferUnsupported)?.primary_index }
-            if number is .Some(n) && name_eq(name, ddl_auto_name(src.name, n)) {
+            if is_clustered_pk_index(s, table, name)? {
                 if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
                     let plan = IndexPlan {
                         tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(), access: .All,
                         all_stripped: q.filter is .None,
                     }
                     if q.filter is .Some(fe) {
-                        let strip = ExprStripSet {}
-                        if narrow_keys(q, t, cluster.terms.view_of(), fe, false, mut strip) is .Some(access) {
-                            plan.access = access
-                            plan.unique_eq = is_full_eq_access(access, cluster.terms.len())
-                            plan.all_stripped = expr_all_stripped(q, fe, strip)
+                        if disj is .Some(lim) {
+                            let cand = IndexCandidate {
+                                tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
+                                is_unique: true,
+                            }
+                            consider_disjunctive(
+                                q, t, cand, cluster.terms.view_of(), fe, lim, existing,
+                                mut best_disj,
+                            )
+                        } else {
+                            let strip = ExprStripSet {}
+                            let found = narrow_keys(
+                                q, t, cluster.terms.view_of(), fe, false, .None, mut strip,
+                            )
+                            if found is .Some(nk) {
+                                let access = pack_access(nk.spec)
+                                plan.access = access
+                                plan.unique_eq = is_full_eq_access(access, cluster.terms.len())
+                                plan.all_stripped = expr_all_stripped(q, fe, strip)
+                            }
                         }
                     }
-                    return .Some(plan)
+                    return (.Some(plan), move best_disj)
                 }
-                return .None
+                return (.None, .None)
             }
         } else if q.filter is .Some(fe) && table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
-            let strip = ExprStripSet {}
-            if narrow_keys(q, t, cluster.terms.view_of(), fe, false, mut strip) is .Some(access) {
-                let stripped = expr_all_stripped(q, fe, strip)
-                let cplan = IndexPlan {
-                    tail: .Clustered(ti), root: t.root, unique_eq: is_full_eq_access(access, cluster.terms.len()),
-                    arity: cluster.terms.len(), access, all_stripped: stripped,
+            if disj is .Some(lim) {
+                let cand = IndexCandidate {
+                    tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
+                    is_unique: true,
                 }
-                let ord_bonus: u64 = if stripped && !has_second_phase(cplan) &&
-                    match_keys_order_limit(q, t, cluster.terms.view_of(), access, std.u64.MAX) is .Some { 8u64 } else { 0u64 }
-                let sc = access_score(access, true, true, cluster.terms.len()) + ord_bonus
+                consider_disjunctive(
+                    q, t, cand, cluster.terms.view_of(), fe, lim, existing, mut best_disj,
+                )
+            } else {
+                let strip = ExprStripSet {}
+                let found = narrow_keys(q, t, cluster.terms.view_of(), fe, false, .None, mut strip)
+                if found is .Some(nk) {
+                    let access = pack_access(nk.spec)
+                    let stripped = expr_all_stripped(q, fe, strip)
+                    let klen = cluster.terms.len()
+                    let cplan = IndexPlan {
+                        tail: .Clustered(ti), root: t.root,
+                        unique_eq: is_full_eq_access(access, klen),
+                        arity: klen, access, all_stripped: stripped,
+                    }
+                    let ord_ok = stripped && !has_second_phase(cplan) &&
+                        match_keys_order_limit(
+                            q, t, cluster.terms.view_of(), access, std.u64.MAX,
+                        ) is .Some
+                    let ord_bonus: u64 = if ord_ok { 8 } else { 0 }
+                    let sc = access_score(access, true, true, klen) + ord_bonus
+                    if sc > best_score {
+                        best_score = sc
+                        best = .Some(cplan)
+                    }
+                }
+            }
+        } else if order_only && table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
+            if match_keys_order_limit(q, t, cluster.terms.view_of(), .All, std.u64.MAX) is .Some {
+                let sc: u64 = 10
                 if sc > best_score {
                     best_score = sc
-                    best = .Some(cplan)
+                    best = .Some(IndexPlan {
+                        tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
+                        access: .All, all_stripped: true,
+                    })
                 }
             }
         }
     }
     if forced { fail Error.NotFound }
-    best
+    (best, move best_disj)
 }
 
 /// Selects a parameterized index plan for `select_plan`, returning the plan and
@@ -328,7 +478,8 @@ priv fn plan_param_index(s: Schema, q: Query, t: TableRef, fe: ExprId) -> Option
         if !name_eq(ix.table, src.name) || ix.predicate.len > 0 || ix.layout.arity == 0 || ix.root < 2 { continue }
         if ix.layout.keys.len() == 0 { continue }
         let strip = ExprStripSet {}
-        if narrow_keys(q, t, ix.layout.keys.view_of(), fe, true, mut strip) is .Some(access) {
+        if narrow_keys(q, t, ix.layout.keys.view_of(), fe, true, .None, mut strip) is .Some(nk) {
+            let access = pack_access(nk.spec)
             let sc = access_score(access, false, ix.unique, ix.layout.keys.len())
             if sc > best_score {
                 let tail: IndexTail = if t.without_rowid { .Primary(i) } else { .Rowid }
@@ -341,7 +492,8 @@ priv fn plan_param_index(s: Schema, q: Query, t: TableRef, fe: ExprId) -> Option
         let table = s.tables[ti]
         if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
             let strip = ExprStripSet {}
-            if narrow_keys(q, t, cluster.terms.view_of(), fe, true, mut strip) is .Some(access) {
+            if narrow_keys(q, t, cluster.terms.view_of(), fe, true, .None, mut strip) is .Some(nk) {
+                let access = pack_access(nk.spec)
                 let sc = access_score(access, true, true, cluster.terms.len())
                 if sc > best_score {
                     best = .Some((IndexPlan { tail: .Clustered(ti), root: t.root, unique_eq: is_full_eq_access(access, cluster.terms.len()), arity: cluster.terms.len(), access }, move strip))

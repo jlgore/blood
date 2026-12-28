@@ -32,11 +32,11 @@ printf 'Workspace { members: ["std", "bench/tasks", "bench/ingress"] }\n' > work
 db="$PWD/.blood/bench"
 "$compiler" --version 2>&1 | tee -a target/sources.log
 "$compiler" --db "$db" load .
-"$compiler" --db "$db" --frozen check bench/tasks/ bench/ingress/
-"$compiler" --db "$db" --frozen lint bench/tasks/ bench/ingress/
-"$compiler" --db "$db" --frozen test bench/ingress/
-"$compiler" --db "$db" --frozen build bench.tasks.main -o "$PWD/target/waves"
-"$compiler" --db "$db" --frozen build ingress.main -o "$PWD/target/ingress"
+"$compiler" --db "$db" --read-only-store check bench/tasks/ bench/ingress/
+"$compiler" --db "$db" --read-only-store lint bench/tasks/ bench/ingress/
+"$compiler" --db "$db" --read-only-store test bench/ingress/
+"$compiler" --db "$db" --read-only-store build bench.tasks.main -o "$PWD/target/waves"
+"$compiler" --db "$db" --read-only-store build ingress.main -o "$PWD/target/ingress"
 ```
 
 Only the compiler uses `--dev`. Both benchmarks are optimized standalone programs.

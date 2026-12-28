@@ -1,0 +1,554 @@
+/// Tests for detached complete response bodies (`pkg/http/h1/egress_ready_body.blood`)
+/// and `client_core_take_complete_body` (`pkg/http/h1/outbound_reactor.blood`).
+namespace http
+
+/// Builds a `DetachedBody` from a literal string for `ReadyBodies` unit tests.
+priv fn ready_test_body(
+    text: str,
+    done: bool,
+    total_ns: Option<u64>,
+    core_close: Option<ReactorTicket>,
+) -> DetachedBody {
+    DetachedBody {
+        data: std.bytes.of_str(text),
+        done,
+        total_ns,
+        method: .Get,
+        url: "http://127.0.0.1/t",
+        core_close,
+    }
+}
+
+/// Unwraps a `ReadyRead.Done` result, asserting the read did not forward a cancel.
+priv fn ready_test_read(
+    mut rb: ReadyBodies,
+    raw_slot: u32,
+    gen: u32,
+    max_bytes: u64,
+    cancel: ReadCancel,
+    now_ns: u64,
+) -> Result<ClientBodyChunk, ClientError> needs { std.sys.Clock } {
+    let .Ready(idx) = body_slot_decode(raw_slot) else {
+        assert false
+        return .Err(reactor_cancelled_err(.Get, ""))
+    }
+    match ready_bodies_read(mut rb, idx, gen, max_bytes, cancel, .Some(now_ns)) {
+        .Done(res) => res,
+        .ForwardCancel | .ForwardTimeout => {
+            assert false
+            .Err(reactor_cancelled_err(.Get, ""))
+        },
+    }
+}
+
+test "ReadyBodies serves reads, expiry, stale gen, cancel parity, and core_close forwarding" {
+    provide { std.sim.SimClockStore, std.sys.Clock = std.sim.SimClock } {
+        let rb = ready_bodies_new()
+        assert body_slot_decode(READY_BODY_SLOT_BIT - 1) == .Core(READY_BODY_SLOT_BIT - 1)
+        let .Core { ticket: raw_t, abort: raw_abort } = ready_bodies_route_close(mut rb, 7, 3)
+            else { assert false; return }
+        assert raw_t.slot == 7
+        assert raw_t.gen == 3
+        assert !raw_abort
+
+        // Zero-byte, partial, final, and post-EOF reads, plus close and slot reuse.
+        let (s1, g1) = ready_bodies_alloc(mut rb, ready_test_body("hello", false, .None, .None))
+        assert body_slot_decode(s1) is .Ready
+        assert ready_bodies_len(rb) == 1
+        let c0 = ready_test_read(mut rb, s1, g1, 0, .Active, 0)?
+        assert c0.data.is_empty()
+        assert !c0.done
+        let c1 = ready_test_read(mut rb, s1, g1, 2, .Active, 0)?
+        assert er_bytes_eq_str(c1.data, "he")
+        assert !c1.done
+        let c2 = ready_test_read(mut rb, s1, g1, 16, .Active, 0)?
+        assert er_bytes_eq_str(c2.data, "llo")
+        assert c2.done
+        assert ready_test_read(mut rb, s1, g1, 0, .Active, 0)?.done
+        assert ready_bodies_route_close(mut rb, s1, g1) is .Closed
+        assert ready_bodies_len(rb) == 0
+        assert ready_bodies_route_close(mut rb, s1, g1) is .Stale
+
+        // Reusing s1 bumps generation and rejects stale reads; full single read moves data.
+        let (s1b, g1b) = ready_bodies_alloc(mut rb, ready_test_body("ok", false, .None, .None))
+        assert s1b == s1
+        assert g1b != g1
+        assert ready_test_read(mut rb, s1, g1, 4, .Active, 0) is .Err(e) && er_is_body_read_err(e)
+        let cb = ready_test_read(mut rb, s1b, g1b, 2, .Active, 0)?
+        assert er_bytes_eq_str(cb.data, "ok")
+        assert cb.done
+        assert ready_bodies_route_close(mut rb, s1b, g1b) is .Closed
+
+        // Empty already-done body returns EOF even for max_bytes == 0.
+        let (se, ge) = ready_bodies_alloc(mut rb, ready_test_body("", true, .None, .None))
+        assert ready_test_read(mut rb, se, ge, 0, .Active, 0)?.done
+        assert ready_bodies_route_close(mut rb, se, ge) is .Closed
+
+        // Expired total_ns yields TimeoutPhase.Total once (even on max_bytes == 0), then EOF.
+        let (s2, g2) = ready_bodies_alloc(mut rb, ready_test_body("xy", false, .Some(10), .None))
+        let r2 = ready_test_read(mut rb, s2, g2, 0, .Active, 10)
+        assert r2 is .Err(e) && er_is_timeout_phase(e, .Total)
+        assert ready_test_read(mut rb, s2, g2, 8, .Active, 10)?.done
+        assert ready_bodies_route_close(mut rb, s2, g2) is .Closed
+
+        // Expiry before cancel_all (or pre-cancelled read) keeps TimeoutPhase.Total over Cancelled.
+        let (s2c, g2c) = ready_bodies_alloc(mut rb, ready_test_body("xy", false, .Some(10), .None))
+        ready_bodies_cancel_all(mut rb, 10)
+        let r2c = ready_test_read(mut rb, s2c, g2c, 8, .Active, 10)
+        assert r2c is .Err(e) && er_is_timeout_phase(e, .Total)
+        assert ready_bodies_route_close(mut rb, s2c, g2c) is .Closed
+
+        // cancel_all is idempotent: one Cancelled, then EOF.
+        let (s3, g3) = ready_bodies_alloc(mut rb, ready_test_body("z", false, .None, .None))
+        ready_bodies_cancel_all(mut rb, 0)
+        ready_bodies_cancel_all(mut rb, 0)
+        assert ready_test_read(mut rb, s3, g3, 8, .Active, 0) is .Err(e) && er_is_cancelled(e)
+        assert ready_test_read(mut rb, s3, g3, 8, .Active, 0)?.done
+        assert ready_bodies_route_close(mut rb, s3, g3) is .Closed
+
+        // Pre-cancelled read matches core BodyIdle -> BodyDone(pending_err = Cancelled):
+        // the next active read also observes Cancelled once, then EOF.
+        let (s4, g4) = ready_bodies_alloc(mut rb, ready_test_body("abc", false, .None, .None))
+        assert ready_test_read(mut rb, s4, g4, 8, .PreCancelled, 0) is .Err(e) && er_is_cancelled(e)
+        assert ready_test_read(mut rb, s4, g4, 8, .PreCancelled, 0) is .Err(e) && er_is_cancelled(e)
+        assert ready_test_read(mut rb, s4, g4, 8, .Active, 0) is .Err(e) && er_is_cancelled(e)
+        assert ready_test_read(mut rb, s4, g4, 8, .Active, 0)?.done
+        assert ready_bodies_route_close(mut rb, s4, g4) is .Closed
+
+        // core_close is not double-counted in len() and forwards pre-cancel and close.
+        let ct = ReactorTicket { slot: 9, gen: 4 }
+        let (s5, g5) = ready_bodies_alloc(mut rb, ready_test_body("tls", false, .None, .Some(ct)))
+        assert ready_bodies_len(rb) == 0
+        let .Ready(i5) = body_slot_decode(s5) else { assert false; return }
+        let fwd = ready_bodies_read(mut rb, i5, g5, 4, .PreCancelled, .Some(0))
+        assert fwd is .ForwardCancel(ft) && ft.slot == 9 && ft.gen == 4
+        let .Core { ticket: rt, abort: r5_abort } = ready_bodies_route_close(mut rb, s5, g5)
+            else { assert false; return }
+        assert rt.slot == 9
+        assert rt.gen == 4
+        assert r5_abort
+        assert ready_bodies_len(rb) == 0
+
+        // Expired core_close forwards timeout cancel once, then EOF, and closes with abort: true.
+        let (s5t, g5t) = ready_bodies_alloc(
+            mut rb, ready_test_body("tls", false, .Some(10), .Some(ct)),
+        )
+        let .Ready(i5t) = body_slot_decode(s5t) else { assert false; return }
+        let .ForwardTimeout { ticket: tt, err: terr } =
+            ready_bodies_read(mut rb, i5t, g5t, 4, .Active, .Some(10))
+            else { assert false; return }
+        assert tt.slot == 9
+        assert tt.gen == 4
+        assert er_is_timeout_phase(terr, .Total)
+        assert ready_test_read(mut rb, s5t, g5t, 4, .Active, 10)?.done
+        let .Core { abort: t_abort, .. } = ready_bodies_route_close(mut rb, s5t, g5t)
+            else { assert false; return }
+        assert t_abort
+
+        // Unread and partial core_close force abort: true; clean EOF keeps abort: false.
+        let (s5u, g5u) = ready_bodies_alloc(mut rb, ready_test_body("tls", false, .None, .Some(ct)))
+        let .Core { abort: u_abort, .. } = ready_bodies_route_close(mut rb, s5u, g5u)
+            else { assert false; return }
+        assert u_abort
+        let (s5p, g5p) = ready_bodies_alloc(mut rb, ready_test_body("tls", false, .None, .Some(ct)))
+        assert !ready_test_read(mut rb, s5p, g5p, 1, .Active, 0)?.done
+        let .Core { abort: p_abort, .. } = ready_bodies_route_close(mut rb, s5p, g5p)
+            else { assert false; return }
+        assert p_abort
+        let (s5e, g5e) = ready_bodies_alloc(mut rb, ready_test_body("tls", false, .None, .Some(ct)))
+        assert ready_test_read(mut rb, s5e, g5e, 3, .Active, 0)?.done
+        let .Core { abort: e_abort, .. } = ready_bodies_route_close(mut rb, s5e, g5e)
+            else { assert false; return }
+        assert !e_abort
+
+        // clear() wipes live entries and resets len().
+        let (s6, g6) = ready_bodies_alloc(mut rb, ready_test_body("wipe", false, .None, .None))
+        assert ready_bodies_len(rb) == 1
+        ready_bodies_clear(mut rb)
+        assert ready_bodies_len(rb) == 0
+        assert ready_bodies_route_close(mut rb, s6, g6) is .Stale
+    }
+}
+
+/// Opens one response over SimNet and returns detached byte length, or `.None` if ineligible.
+priv fn ready_test_probe_detach(
+    wire: str,
+    cap: Option<u64>,
+    advance_ns: u64,
+    total_ms: u64,
+) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls }
+    fails { ClientError, std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer orc_close_fd(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let cfg = orc_cfg_local().with_max_stream_body_bytes(cap)
+    let core = ClientReactorCore.open(cfg)?
+    defer core.shutdown()
+    let req = ClientRequest.get("http://127.0.0.1:${port}/p").with_timeout(ClientTimeout {
+        connect_ms: 5_000, headers_ms: 5_000, total_ms, idle_ms: 5_000,
+    })
+    let prep = cfg.prepare_request(move req, .None, ["127.0.0.1"])?
+    let now0 = std.sys.Clock.now()
+    let _ = core.submit_open(move prep, now0)
+    let _ = core.poll_once(.Some(1_000))?
+    let srv = std.sys.Net.accept_nonblocking(listener)?
+    defer orc_close_fd(move srv)
+    let _ = orc_recv_all_now(srv)
+    orc_send_str(srv, wire)?
+    let _ = core.poll_once(.Some(1_000))?
+    let opened = match orc_take_single_open(mut core) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return .None },
+    }
+    let (_, _, body) = OpenedResponse.into_parts(move opened)
+    let .Some((slot, gen)) = BodyHandle.parts(core.inner.issuer, body) else {
+        orc_drop_body(move body)
+        assert false
+        return .None
+    }
+    let now1 = std.sys.Clock.now() + advance_ns
+    match client_core_take_complete_body(mut core, slot, gen, now1) {
+        .Some(detached) => {
+            orc_drop_body(move body)
+            assert core.open_body_count() == 0
+            assert core.active_count() == 0
+            .Some(detached.data.len())
+        },
+        .None => {
+            let _ = core.submit_close(move body, true, now1)
+            orc_discard_events(mut core)
+            .None
+        },
+    }
+}
+
+test "client_core_take_complete_body enforces eligibility predicates" {
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        http.ClientTls.Native,
+    } {
+        let ok4 = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping"
+        let ok0 = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        assert ready_test_probe_detach(ok4, .None, 0, 5_000)? == .Some(4)
+        assert ready_test_probe_detach(ok0, .None, 0, 5_000)? == .Some(0)
+        // Until-close, chunked, short rx, trailing byte, over cap, and expired total_ns stay in
+        // core (205 with non-zero Content-Length is already rejected while parsing headers).
+        let ineligible = [
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nab",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nabc",
+        ]
+        for wire in ineligible {
+            assert ready_test_probe_detach(wire, .None, 0, 5_000)? is .None
+        }
+        assert ready_test_probe_detach(ok4, .Some(3), 0, 5_000)? is .None
+        assert ready_test_probe_detach(ok4, .None, 2_000_000, 1)? is .None
+
+        // Detaching a complete body releases host capacity and promotes a queued request.
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer orc_close_fd(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = orc_cfg_local().with_max_conns_per_host(1).with_max_idle_per_host(0)
+        let core = ClientReactorCore.open(cfg)?
+        defer core.shutdown()
+        let url = "http://127.0.0.1:${port}/q"
+        let t0 = std.sys.Clock.now()
+        let _ = core.submit_open(orc_prep_get(cfg, url)?, t0)
+        let _ = core.submit_open(orc_prep_get(cfg, url)?, t0)
+        assert core.dials() == 1
+        assert core.queued_count() == 1
+        let _ = core.poll_once(.Some(1_000))?
+        let srv = std.sys.Net.accept_nonblocking(listener)?
+        defer orc_close_fd(move srv)
+        let _ = orc_recv_all_now(srv)
+        orc_send_str(srv, ok4)?
+        let _ = core.poll_once(.Some(1_000))?
+        let opened = match orc_take_single_open(mut core) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let (_, _, body) = OpenedResponse.into_parts(move opened)
+        let .Some((sl, gn)) = BodyHandle.parts(core.inner.issuer, body) else {
+            orc_drop_body(move body)
+            assert false
+            return
+        }
+        assert client_core_take_complete_body(mut core, sl, gn, std.sys.Clock.now()) is .Some
+        orc_drop_body(move body)
+        assert core.queued_count() == 0
+        assert core.dials() == 2
+    }
+}
+
+test "reactor_ctrl_cmd cancel_all marks detached bodies cancelled at admission" {
+    provide {
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+    } {
+        let cfg = er_cfg_local()
+        let hub = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+        let (issuer, s, g) = std.sync.Mutex.with<ReactorHub, (BodyMintCap, u32, u32)>(
+            hub,
+            { mut h =>
+                // Keep core absent so reactor_ctrl_cmd returns right after admission without
+                // running reactor_apply_cancel_all; deleting the admission cancel fails below.
+                let body = ready_test_body("secret", false, .None, .None)
+                let (rs, rg) = ready_bodies_alloc(mut h.ready, move body)
+                (h.issuer, rs, rg)
+            },
+        )
+        reactor_ctrl_cmd(hub, true)
+        let handle = BodyHandle.mint(issuer, s, g)
+        let r: Result<ClientBodyChunk, ClientError> = try {
+            .Ok(reactor_read_body(hub, cfg, mut handle, 8)?)
+        } catch {
+            err => .Err(err),
+        }
+        assert r is .Err(e) && er_is_cancelled(e)
+        reactor_close_body(hub, cfg, move handle)?
+    }
+}
+
+@derive(Copy)
+priv enum PendingTlsCase {
+    Timeout,
+    BatchTimeout,
+    UnreadClose,
+    BatchUnreadClose,
+    PartialClose,
+    EofClose,
+}
+
+/// Reads `(closing, open_body, queued, dials)` from the hub's idle `ClientReactorCore`.
+priv fn ready_test_core_counts(hub: std.sync.Mutex<ReactorHub>) -> (u64, u64, u64, u64) {
+    std.sync.Mutex.with<ReactorHub, (u64, u64, u64, u64)>(hub, { mut h =>
+        match h.core {
+            .Some(c) => (c.closing_count(), c.open_body_count(), c.queued_count(), c.dials()),
+            .None => (std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX),
+        }
+    })
+}
+
+/// Opens a non-pooled HTTPS response under `max_conns_per_host: 1` with one queued follower,
+/// detaches its body while `close_notify` returns `Shutdown.Pending`, and checks `mode`.
+priv fn ready_test_run_pending_tls(
+    srv_tls: tls.TlsServer,
+    root_der: Vec<u8>,
+    seed_tag: u8,
+    mode: PendingTlsCase,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    std.sim.ClockCtrl, ErSpyCtrl, ClientTls,
+} fails { ClientError, std.sys.IoError, tls.CertRejected } {
+    let (listener, port) = outbound_listen_local()?
+    defer std.sys.Net.close_quiet(move listener)
+    let cfg = ClientReactorConfig.default()
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(0)
+        .with_max_conns_per_host(1)
+    let is_timeout = mode is .Timeout || mode is .BatchTimeout
+    let total_ms: u64 = if is_timeout { 10 } else { 5_000 }
+    defer ErSpyCtrl.set_block_sends(false)
+    let hub = reactor_hub_new()
+    defer reactor_hub_shutdown(move hub)
+    let (ss_b, issuer, rs, rg) = {
+        let core = ClientReactorCore.open(cfg)?
+        errdefer core.shutdown()
+        let t_open = std.sys.Clock.now()
+        let expected_dl = t_open + total_ms * 1_000_000
+        let req1 = ClientRequest.get("https://127.0.0.1:${port}/tls").with_timeout(ClientTimeout {
+            connect_ms: 5_000, headers_ms: 5_000, total_ms, idle_ms: 5_000,
+        })
+        let prep1 = cfg.prepare_request(
+            move req1, .Some(orc_make_roots_with(root_der)?), ["127.0.0.1"],
+        )?
+        let _ = core.submit_open(move prep1, t_open)
+        let prep2 = cfg.prepare_request(
+            ClientRequest.get("https://127.0.0.1:${port}/queued"),
+            .Some(orc_make_roots_with(root_der)?),
+            ["127.0.0.1"],
+        )?
+        let _ = core.submit_open(move prep2, t_open)
+        assert core.dials() == 1
+        assert core.queued_count() == 1
+
+        let (ss_a, _) = outbound_accept_tls_request(mut core, listener, srv_tls, seed_tag)?
+        let wire = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+        let (ss, _) = ss_a.write(wire)
+        errdefer ss.close()
+        let _ = core.poll_once(.Some(1_000))?
+        let .Ok(opened) = orc_take_single_open(mut core) else {
+            fail std.sys.io_of(std.os.EIO, "expected Opened event")
+        }
+        let (_, _, old_body) = OpenedResponse.into_parts(move opened)
+        let .Some((slot, gen)) = BodyHandle.parts(core.inner.issuer, old_body) else {
+            orc_drop_body(move old_body)
+            fail std.sys.io_of(std.os.EIO, "expected matching body issuer")
+        }
+
+        ErSpyCtrl.set_block_sends(true)
+        let now_detach = std.sys.Clock.now()
+        let .Some(detached) = client_core_take_complete_body(mut core, slot, gen, now_detach) else {
+            let _ = core.submit_close(move old_body, true, now_detach)
+            fail std.sys.io_of(std.os.EIO, "expected detached TLS body")
+        }
+        orc_drop_body(move old_body)
+        assert detached.core_close is .Some
+        assert core.closing_count() == 1
+        assert core.queued_count() == 1
+        let budget = sat_add_u64(now_detach, FETCH_CLOSE_BUDGET_NS)
+        assert core.next_deadline_ns() == .Some(std.num.min<u64>(budget, expected_dl))
+
+        let waker = core.waker(std.sys.WAKE_TOKEN)?
+        let (iss, rslot, rgen, extra) = std.sync.Mutex.with<
+            ReactorHub, (BodyMintCap, u32, u32, Option<ClientReactorCore>),
+        >(hub, { mut h =>
+            core.inner.issuer = h.issuer
+            let old_w = std.mem.replace<Option<std.sys.Waker>>(mut h.waker, .Some(move waker))
+            if move old_w is .Some(ow) { std.sys.Waker.release(move ow) }
+            let old_c = std.mem.replace<Option<ClientReactorCore>>(mut h.core, .Some(move core))
+            let (s, g) = ready_bodies_alloc(mut h.ready, move detached)
+            (h.issuer, s, g, move old_c)
+        })
+        if move extra is .Some(oc) { oc.shutdown() }
+        (move ss, iss, rslot, rgen)
+    }
+    defer ss_b.close()
+    let handle = BodyHandle.mint(issuer, rs, rg)
+
+    match mode {
+        .Timeout => {
+            std.sim.ClockCtrl.advance(10_000_000)
+            let t0 = std.sim.ClockCtrl.peek_ns()
+            let r: Result<ClientBodyChunk, ClientError> = try {
+                .Ok(reactor_read_body(hub, cfg, mut handle, 8)?)
+            } catch {
+                err => .Err(err),
+            }
+            assert r is .Err(e) && er_is_timeout_phase(e, .Total)
+            assert std.sim.ClockCtrl.peek_ns() == t0
+            let (cl, ob, q, d) = ready_test_core_counts(hub)
+            assert cl == 0
+            assert ob == 1
+            assert q == 0
+            assert d == 2
+            reactor_close_body(hub, cfg, move handle)?
+            assert std.sim.ClockCtrl.peek_ns() == t0
+        },
+        .BatchTimeout => {
+            std.sim.ClockCtrl.advance(10_000_000)
+            let t0 = std.sim.ClockCtrl.peek_ns()
+            let wid = std.sync.Mutex.with<ReactorHub, WaitId>(hub, { mut h =>
+                let w = reactor_alloc_waiter(mut h, .Read, .Get, "")
+                let epoch = h.cancel_all_epoch
+                h.read_cmds.push(ReadCmd { wid: w, slot: rs, gen: rg, max_bytes: 8, epoch })
+                w
+            })
+            let out = scope { reactor_wait_for(hub, wid, std.tasks.scope_token(), true) }
+            assert out is .ReadFailed { err } && er_is_timeout_phase(err, .Total)
+            reactor_drop_outcome(issuer, move out)
+            assert std.sim.ClockCtrl.peek_ns() == t0
+            let (cl, ob, q, d) = ready_test_core_counts(hub)
+            assert cl == 0
+            assert ob == 1
+            assert q == 0
+            assert d == 2
+            reactor_close_body(hub, cfg, move handle)?
+            assert std.sim.ClockCtrl.peek_ns() == t0
+        },
+        .UnreadClose => {
+            let t0 = std.sim.ClockCtrl.peek_ns()
+            reactor_close_body(hub, cfg, move handle)?
+            assert std.sim.ClockCtrl.peek_ns() == t0
+        },
+        .BatchUnreadClose => {
+            let _ = BodyHandle.unpack(issuer, move handle)
+            let t0 = std.sim.ClockCtrl.peek_ns()
+            let wid = std.sync.Mutex.with<ReactorHub, WaitId>(hub, { mut h =>
+                let w = reactor_alloc_waiter(mut h, .Close, .Get, "")
+                h.hi_cmds.push(.Close { wid: w, slot: rs, gen: rg, abort: false })
+                w
+            })
+            let out = scope { reactor_wait_for(hub, wid, std.tasks.scope_token(), true) }
+            assert out is .Closed
+            reactor_drop_outcome(issuer, move out)
+            assert std.sim.ClockCtrl.peek_ns() == t0
+        },
+        .PartialClose => {
+            let c1 = try { reactor_read_body(hub, cfg, mut handle, 2)? } catch {
+                err => { let _ = BodyHandle.unpack(issuer, move handle); fail err },
+            }
+            assert er_bytes_eq_str(c1.data, "he")
+            assert !c1.done
+            let t0 = std.sim.ClockCtrl.peek_ns()
+            reactor_close_body(hub, cfg, move handle)?
+            assert std.sim.ClockCtrl.peek_ns() == t0
+        },
+        .EofClose => {
+            let c1 = try { reactor_read_body(hub, cfg, mut handle, 8)? } catch {
+                err => { let _ = BodyHandle.unpack(issuer, move handle); fail err },
+            }
+            assert er_bytes_eq_str(c1.data, "hello")
+            assert c1.done
+            let t0 = std.sim.ClockCtrl.peek_ns()
+            reactor_close_body(hub, cfg, move handle)?
+            assert std.sim.ClockCtrl.peek_ns() - t0 >= FETCH_CLOSE_BUDGET_NS
+        },
+    }
+    let (cl, ob, q, d) = ready_test_core_counts(hub)
+    assert cl == 0
+    assert ob == 0
+    assert q == 0
+    assert d == 2
+}
+
+test "detached Shutdown.Pending TLS body clamps total_ns and aborts on timeout or non-EOF close" {
+    provide {
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sim.SimRandom,
+        std.sys.TlsRoots.Empty,
+        http.ClientTls.Native,
+    } {
+        std.sim.TapeCtrl.seed(93)
+        std.sim.ClockCtrl.set_wall_base(1_750_000_000i64 * 1_000_000_000i64)
+        provide { ErBaseNetFwd, ErBasePollFwd } {
+            provide { ErSpyMem } {
+                let srv_tls = sock_test_server(["http/1.1"], 41)?
+                defer srv_tls.close()
+                let root_der = sock_test_root()?
+                let cases = [
+                    PendingTlsCase.Timeout,
+                    .BatchTimeout,
+                    .UnreadClose,
+                    .BatchUnreadClose,
+                    .PartialClose,
+                    .EofClose,
+                ]
+                provide { ErSpyNet, ErSpyPoll } {
+                    for i in 0..cases.len() {
+                        ready_test_run_pending_tls(srv_tls, root_der, (50 + i).to_u8(), cases[i])?
+                    }
+                }
+            }
+        }
+    }
+}

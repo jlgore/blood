@@ -11,6 +11,7 @@ priv const BUF_POOL_MAX_CAP: u64 = 131_072u64
 priv const BUF_POOL_MAX_BYTES: u64 = 524_288u64
 priv const ZERO_COPY_MIN_CHUNK: u64 = 16_384u64
 priv const BLOCKED_TAIL_MAX: u64 = 1_048_576u64
+priv const CRITICAL_TX_OVERFLOW: str = "critical stream TX buffer exceeded limit"
 
 /// Transport-level control actions emitted by `State` for the owning QUIC wrapper to execute.
 @derive(Eq, Show)
@@ -258,7 +259,7 @@ pub fn State.init_local_streams(
         || dec_prefix.len() + critical_tx_len(s.qpack_dec_tx) > limit
     {
         s.fail_critical_tx_overflow()
-        fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "critical stream TX buffer exceeded limit" }
+        fail .ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: CRITICAL_TX_OVERFLOW }
     }
     critical_tx_prepend(mut s.ctrl_tx, move ctrl_prefix)
     critical_tx_prepend(mut s.qpack_enc_tx, move enc_prefix)
@@ -284,7 +285,7 @@ priv fn state_fail_conn(mut s: State, code: u64, reason: str) {
 }
 
 priv fn State.fail_critical_tx_overflow(mut s: State) {
-    s.fail_conn(ERR_EXCESSIVE_LOAD, "critical stream TX buffer exceeded limit")
+    s.fail_conn(ERR_EXCESSIVE_LOAD, CRITICAL_TX_OVERFLOW)
     critical_tx_clear(mut s.ctrl_tx)
     critical_tx_clear(mut s.qpack_enc_tx)
     critical_tx_clear(mut s.qpack_dec_tx)
@@ -297,6 +298,12 @@ priv fn State.enforce_critical_tx_limit(mut s: State) -> bool {
         return false
     }
     true
+}
+
+priv fn State.require_critical_tx_limit(mut s: State) fails { Error } {
+    if !s.enforce_critical_tx_limit() {
+        fail .ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: CRITICAL_TX_OVERFLOW }
+    }
 }
 
 /// Returns a consumed `Event.Data` buffer to this state machine's bounded two-tier recycle pool
@@ -320,22 +327,15 @@ pub fn State.recycle_buf(mut s: State, move buf: std.bytes.Bytes) {
 }
 
 priv fn State.take_pooled_buf(mut s: State, min_cap: u64) -> std.bytes.Bytes {
-    if min_cap <= BUF_POOL_SMALL_CAP {
-        match (try s.buf_pool_small.pop()) {
-            .Ok(b) => {
-                let cap = b.cap()
-                s.buf_pool_bytes = if s.buf_pool_bytes >= cap { s.buf_pool_bytes - cap } else { 0u64 }
-                b.clear()
-                if cap < min_cap { b.reserve(min_cap) }
-                return b
-            }
-            .Err(_) => return std.bytes.Bytes.with_capacity(min_cap),
-        }
+    let popped = if min_cap <= BUF_POOL_SMALL_CAP {
+        try s.buf_pool_small.pop()
+    } else {
+        try s.buf_pool_large.pop()
     }
-    match (try s.buf_pool_large.pop()) {
+    match popped {
         .Ok(b) => {
             let cap = b.cap()
-            s.buf_pool_bytes = if s.buf_pool_bytes >= cap { s.buf_pool_bytes - cap } else { 0u64 }
+            s.buf_pool_bytes = if s.buf_pool_bytes >= cap { s.buf_pool_bytes - cap } else { 0 }
             b.clear()
             if cap < min_cap { b.reserve(min_cap) }
             b
@@ -345,17 +345,25 @@ priv fn State.take_pooled_buf(mut s: State, min_cap: u64) -> std.bytes.Bytes {
 }
 
 priv fn State.drop_blocked_stream(mut s: State, raw: u64) {
-    let i: u64 = 0u64
-    while i < s.blocked_streams.len() {
+    for i in 0..s.blocked_streams.len() {
         if s.blocked_streams[i] == raw {
-            match (try s.blocked_streams.swap_remove(i)) {
-                .Ok(_) => ()
-                .Err(_) => ()
-            }
+            match (try s.blocked_streams.swap_remove(i)) { .Ok(_) => (), .Err(_) => () }
             return
         }
-        i += 1u64
     }
+}
+
+/// Emits a QPACK `StreamCancel` for a tracked non-aborted request stream when it may still
+/// reference dynamic-table entries, returning whether an instruction was emitted.
+priv fn State.emit_stream_cancel_for(mut s: State, raw: u64, st: ReqStream) -> bool {
+    if s.closed_err is .None && !st.aborted
+        && (st.has_dynamic_ref || st.blocked_headers is .Some
+            || (!st.rx_fin && s.config.settings.qpack_max_table_capacity > 0))
+    {
+        s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
+        return true
+    }
+    false
 }
 
 /// Finalizes an already-removed or absent aborted stream once critical TX budget passes.
@@ -380,7 +388,6 @@ priv fn State.abort_active_stream(
     emit_event: bool,
 ) {
     let raw = sid.raw()
-    let unfinished: bool = !st.rx_fin
     if st.aborted {
         if fin {
             st.rx_fin = true
@@ -392,12 +399,7 @@ priv fn State.abort_active_stream(
     }
     s.drop_blocked_stream(raw)
     let _ = s.pending_tx.remove(raw)
-    if s.closed_err is .None
-        && (st.has_dynamic_ref || st.blocked_headers is .Some(_)
-            || (unfinished && s.config.settings.qpack_max_table_capacity > 0u64))
-    {
-        s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
-    }
+    let _ = s.emit_stream_cancel_for(raw, st)
     st.has_dynamic_ref = false
     st.blocked_headers = .None
     st.payload_buf.clear()
@@ -443,11 +445,7 @@ pub fn State.on_stream_closed(mut s: State, stream_id: quic.StreamId) {
                 s.streams.insert(raw, move st)
                 return
             }
-            if s.closed_err is .None && !st.aborted
-                && (st.has_dynamic_ref || st.blocked_headers is .Some(_)
-                    || (!st.rx_fin && s.config.settings.qpack_max_table_capacity > 0u64))
-            {
-                s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
+            if s.emit_stream_cancel_for(raw, st) {
                 let _ = s.enforce_critical_tx_limit()
             }
         }
@@ -457,48 +455,41 @@ pub fn State.on_stream_closed(mut s: State, stream_id: quic.StreamId) {
     }
 }
 
-/// Pops the next queued HTTP/3 `Event` in FIFO order.
-pub fn State.next_event(mut s: State) -> Option<Event> {
-    if s.event_head >= s.events.len() {
-        if s.events.len() > 0u64 {
-            s.events.clear()
-            s.event_head = 0u64
+/// Pops the front element of a head-indexed FIFO queue, replacing the vacated slot with
+/// `placeholder` and compacting once drained or at least half-consumed past 64 entries.
+priv fn fifo_pop<T: std.Storable>(
+    mut items: Vec<T>,
+    mut head: u64,
+    move placeholder: T,
+) -> Option<T> {
+    if head >= items.len() {
+        if items.len() > 0 {
+            items.clear()
+            head = 0
         }
         return .None
     }
-    let idx = s.event_head
-    s.event_head += 1u64
-    let ev = std.mem.replace(mut s.events[idx], .Closed { is_application: true, code: 0u64 })
-    if s.event_head >= s.events.len() {
-        s.events.clear()
-        s.event_head = 0u64
-    } else if s.event_head >= 64u64 && s.event_head * 2u64 >= s.events.len() {
-        s.events.drop_front(s.event_head)
-        s.event_head = 0u64
+    let idx = head
+    head += 1
+    let item = std.mem.replace(mut items[idx], move placeholder)
+    if head >= items.len() {
+        items.clear()
+        head = 0
+    } else if head >= 64 && head * 2 >= items.len() {
+        items.drop_front(head)
+        head = 0
     }
-    .Some(ev)
+    .Some(item)
+}
+
+/// Pops the next queued HTTP/3 `Event` in FIFO order.
+pub fn State.next_event(mut s: State) -> Option<Event> {
+    fifo_pop(mut s.events, mut s.event_head, .Closed { is_application: true, code: 0 })
 }
 
 /// Pops the next queued `TransportAction` in FIFO order.
 pub fn State.next_action(mut s: State) -> Option<TransportAction> {
-    if s.action_head >= s.actions.len() {
-        if s.actions.len() > 0u64 {
-            s.actions.clear()
-            s.action_head = 0u64
-        }
-        return .None
-    }
-    let idx = s.action_head
-    s.action_head += 1u64
-    let act = std.mem.replace(mut s.actions[idx], .CloseConn { error_code: 0u64, reason: "" })
-    if s.action_head >= s.actions.len() {
-        s.actions.clear()
-        s.action_head = 0u64
-    } else if s.action_head >= 64u64 && s.action_head * 2u64 >= s.actions.len() {
-        s.actions.drop_front(s.action_head)
-        s.action_head = 0u64
-    }
-    .Some(act)
+    fifo_pop(mut s.actions, mut s.action_head, .CloseConn { error_code: 0, reason: "" })
 }
 
 priv fn protocol_allows_datagram(protocol: str) -> bool {
@@ -565,41 +556,52 @@ pub fn State.encode_headers_into(
     s.qpack_scratch.clear()
     s.qpack_enc.encode_section(stream_id.raw(), headers, mut s.qpack_scratch, mut s.qpack_enc_tx.buf)?
     let _ = encode_headers_frame(s.qpack_scratch.view_of(), mut out)?
-    if !s.enforce_critical_tx_limit() {
-        fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "critical stream TX buffer exceeded limit" }
-    }
+    s.require_critical_tx_limit()?
 }
 
-priv fn state_encode_request_headers(
+priv fn State.finish_headers_scratch(mut s: State) fails { Error } {
+    let _ = encode_headers_frame(s.qpack_scratch.view_of(), mut s.frame_scratch)?
+    s.require_critical_tx_limit()?
+}
+
+priv fn state_encode_request_scratch(
     mut s: State,
     stream_id: quic.StreamId,
     target: RequestTarget,
     extra: Vec<Header>,
-    mut out: std.bytes.Bytes,
 ) fails { Error } {
+    s.frame_scratch.clear()
     s.ensure_open()?
     s.qpack_scratch.clear()
-    qpack_encode_request_target(mut s.qpack_enc, stream_id.raw(), target, extra, mut s.qpack_scratch, mut s.qpack_enc_tx.buf)?
-    let _ = encode_headers_frame(s.qpack_scratch.view_of(), mut out)?
-    if !s.enforce_critical_tx_limit() {
-        fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "critical stream TX buffer exceeded limit" }
-    }
+    qpack_encode_request_target(
+        mut s.qpack_enc,
+        stream_id.raw(),
+        target,
+        extra,
+        mut s.qpack_scratch,
+        mut s.qpack_enc_tx.buf,
+    )?
+    s.finish_headers_scratch()?
 }
 
-priv fn state_encode_response_headers(
+priv fn state_encode_response_scratch(
     mut s: State,
     stream_id: quic.StreamId,
     status: u16,
     extra: Vec<Header>,
-    mut out: std.bytes.Bytes,
 ) fails { Error } {
+    s.frame_scratch.clear()
     s.ensure_open()?
     s.qpack_scratch.clear()
-    qpack_encode_response_status(mut s.qpack_enc, stream_id.raw(), status, extra, mut s.qpack_scratch, mut s.qpack_enc_tx.buf)?
-    let _ = encode_headers_frame(s.qpack_scratch.view_of(), mut out)?
-    if !s.enforce_critical_tx_limit() {
-        fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "critical stream TX buffer exceeded limit" }
-    }
+    qpack_encode_response_status(
+        mut s.qpack_enc,
+        stream_id.raw(),
+        status,
+        extra,
+        mut s.qpack_scratch,
+        mut s.qpack_enc_tx.buf,
+    )?
+    s.finish_headers_scratch()?
 }
 
 /// Queues a `GOAWAY` frame on the local control stream (RFC 9114 §5.2 & §7.2.6).
@@ -625,9 +627,7 @@ pub fn State.queue_goaway(mut s: State, explicit_id: Option<u64>) -> u64 fails {
         fail Error.InvalidArgument { detail: "GOAWAY id must not increase" }
     }
     let _ = encode_goaway_frame(id, mut s.ctrl_tx.buf)?
-    if !s.enforce_critical_tx_limit() {
-        fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "critical stream TX buffer exceeded limit" }
-    }
+    s.require_critical_tx_limit()?
     s.local_goaway_id = .Some(id)
     id
 }
@@ -655,12 +655,7 @@ pub fn State.on_stream_reset(mut s: State, stream_id: quic.StreamId, error_code:
         let was_aborted: bool = false
         if s.streams.remove(raw) is .Some(st) {
             was_aborted = st.aborted
-            if !st.aborted
-                && (st.has_dynamic_ref || st.blocked_headers is .Some(_)
-                    || (!st.rx_fin && s.config.settings.qpack_max_table_capacity > 0u64))
-            {
-                s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
-            }
+            let _ = s.emit_stream_cancel_for(raw, st)
         } else if stream_id.is_client_initiated() && s.config.settings.qpack_max_table_capacity > 0u64 {
             s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
         }
@@ -760,54 +755,32 @@ priv fn State.on_uni_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], f
     let off: u64 = 0u64
 
     if uni.kind is .Identifying {
-        if uni.id_buf.len() == 0u64 && chunk.len() > 0u64 {
-            let dec = try varint_dec(chunk, 0u64)
-            match dec {
-                .Ok(v) => {
-                    off = v.len
-                    uni.kind = s.classify_uni_stream(stream_id, v.value)
-                    if s.closed_err is .Some(_) { return }
-                }
-                .Err(.BufferTooSmall { .. }) => {
-                    uni.id_buf.push_bytes(chunk)
-                    if fin {
-                        // RFC 9114 §6.2: closing before sending a stream type is ignored
-                        return
-                    }
-                    s.peer_unis.insert(raw, move uni)
-                    return
-                }
-                .Err(_) => {
-                    s.fail_conn(ERR_GENERAL_PROTOCOL_ERROR, "invalid uni stream type varint")
-                    return
-                }
-            }
+        let prev_len = uni.id_buf.len()
+        let direct = prev_len == 0 && chunk.len() > 0
+        let dec = if direct {
+            try varint_dec(chunk, 0)
         } else {
             uni.id_buf.push_bytes(chunk)
-            let dec = try varint_dec(uni.id_buf.view_of(), 0u64)
-            match dec {
-                .Ok(v) => {
-                    let rem_buf = std.bytes.Bytes.new()
-                    if v.len < uni.id_buf.len() {
-                        rem_buf.push_bytes(uni.id_buf.view_of()[v.len..uni.id_buf.len()])
-                    }
-                    uni.id_buf.clear()
-                    uni.kind = s.classify_uni_stream(stream_id, v.value)
-                    if s.closed_err is .Some(_) { return }
-                    let kind = uni.kind
-                    s.peer_unis.insert(raw, move uni)
-                    s.dispatch_uni_body(stream_id, kind, rem_buf.view_of(), fin)
-                    return
-                }
-                .Err(.BufferTooSmall { .. }) => {
-                    if fin { return }
-                    s.peer_unis.insert(raw, move uni)
-                    return
-                }
-                .Err(_) => {
-                    s.fail_conn(ERR_GENERAL_PROTOCOL_ERROR, "invalid uni stream type varint")
-                    return
-                }
+            try varint_dec(uni.id_buf.view_of(), 0)
+        }
+        match dec {
+            .Ok(v) => {
+                // `id_buf` only retains incomplete prefixes, so `v.len > prev_len` when buffered.
+                off = v.len - prev_len
+                if !direct { uni.id_buf.clear() }
+                uni.kind = s.classify_uni_stream(stream_id, v.value)
+                if s.closed_err is .Some { return }
+            }
+            .Err(.BufferTooSmall) => {
+                // RFC 9114 §6.2: closing before sending a stream type is ignored
+                if fin { return }
+                if direct { uni.id_buf.push_bytes(chunk) }
+                s.peer_unis.insert(raw, move uni)
+                return
+            }
+            .Err(_) => {
+                s.fail_conn(ERR_GENERAL_PROTOCOL_ERROR, "invalid uni stream type varint")
+                return
             }
         }
     }
@@ -915,6 +888,20 @@ priv fn State.dispatch_uni_body(mut s: State, stream_id: quic.StreamId, kind: Un
 // Control stream frame parser (RFC 9114 §6.2.1 & §7.2)
 // --------------------------------------------------------------------------
 
+@inline
+priv fn is_control_frame(frame_type: u64) -> bool {
+    frame_type == FRAME_SETTINGS || frame_type == FRAME_GOAWAY
+        || frame_type == FRAME_CANCEL_PUSH || frame_type == FRAME_MAX_PUSH_ID
+}
+
+@inline
+priv fn advance_skip(rem: u64, n: u64, mut off: u64) -> FrameMode {
+    let take = std.num.min<u64>(n - off, rem)
+    off += take
+    let left = rem - take
+    if left == 0 { .NeedHeader } else { .InSkip { rem: left } }
+}
+
 priv fn State.feed_control_stream(mut s: State, chunk: [u8]) {
     let off: u64 = 0u64
     let n = chunk.len()
@@ -952,9 +939,7 @@ priv fn State.feed_control_stream(mut s: State, chunk: [u8]) {
                     return
                 }
                 s.ctrl_frame_type = fh.frame_type
-                if fh.frame_type == FRAME_SETTINGS || fh.frame_type == FRAME_GOAWAY
-                    || fh.frame_type == FRAME_CANCEL_PUSH || fh.frame_type == FRAME_MAX_PUSH_ID
-                {
+                if is_control_frame(fh.frame_type) {
                     if fh.payload_len > 65_536u64 {
                         s.fail_conn(ERR_EXCESSIVE_LOAD, "control frame payload exceeds 64 KiB limit")
                         return
@@ -985,19 +970,8 @@ priv fn State.feed_control_stream(mut s: State, chunk: [u8]) {
                     s.ctrl_mode = .InHeaders { rem: left }
                 }
             }
-            .InSkip { rem } => {
-                let avail = n - off
-                let take = if avail < rem { avail } else { rem }
-                off += take
-                let left = rem - take
-                s.ctrl_mode = if left == 0u64 { .NeedHeader } else { .InSkip { rem: left } }
-            }
-            .InData { .. } => {
-                s.ctrl_mode = .NeedHeader
-            }
-            .InPushPromiseHead { .. } => {
-                s.ctrl_mode = .NeedHeader
-            }
+            .InSkip { rem } => s.ctrl_mode = advance_skip(rem, n, mut off),
+            .InData | .InPushPromiseHead => s.ctrl_mode = .NeedHeader,
         }
     }
 }
@@ -1015,76 +989,56 @@ priv fn State.process_control_frame(mut s: State) {
                 s.ctrl_got_settings = true
                 s.peer_settings = .Some(ps)
                 // Configure QPACK encoder dynamic table if opted in
-                let cfg_res: Result<(), Error> = try {
-                    s.qpack_enc.configure(
-                        ps.qpack_max_table_capacity,
-                        ps.qpack_blocked_streams,
-                        s.config.encoder_max_table_capacity,
-                        s.config.encoder_max_blocked_streams,
-                        mut s.qpack_enc_tx.buf,
-                    )?
-                    .Ok(())
-                } catch { e => .Err(e) }
+                let cfg_res = try s.qpack_enc.configure(
+                    ps.qpack_max_table_capacity,
+                    ps.qpack_blocked_streams,
+                    s.config.encoder_max_table_capacity,
+                    s.config.encoder_max_blocked_streams,
+                    mut s.qpack_enc_tx.buf,
+                )
                 if cfg_res is .Err(e) {
                     s.fail_conn(e.wire_code(), "QPACK encoder configuration failed")
                     return
                 }
-                if !s.enforce_critical_tx_limit() {
-                    return
-                }
+                if !s.enforce_critical_tx_limit() { return }
                 s.events.push(.SettingsReceived { settings: ps })
             }
         }
     } else if ftype == FRAME_GOAWAY {
-        let id_res = try decode_single_varint_payload(pv)
-        match id_res {
+        match (try decode_single_varint_payload(pv)) {
             .Err(e) => s.fail_conn(e.wire_code(), "invalid GOAWAY payload")
             .Ok(id) => {
-                if s.role is .Client && (id & 3u64) != 0u64 {
-                    s.fail_conn(ERR_ID_ERROR, "server GOAWAY id is not a client-initiated bidi stream id")
+                if s.role is .Client && (id & 3) != 0 {
+                    s.fail_conn(
+                        ERR_ID_ERROR,
+                        "server GOAWAY id is not a client-initiated bidi stream id",
+                    )
                     return
                 }
-                match s.peer_goaway_id {
-                    .Some(prev) => {
-                        if id > prev {
-                            s.fail_conn(ERR_ID_ERROR, "GOAWAY id increased")
-                            return
-                        }
-                    }
-                    .None => ()
+                if s.peer_goaway_id is .Some(prev) && id > prev {
+                    s.fail_conn(ERR_ID_ERROR, "GOAWAY id increased")
+                    return
                 }
                 s.peer_goaway_id = .Some(id)
                 s.events.push(.GoAway { id })
             }
         }
-    } else if ftype == FRAME_CANCEL_PUSH {
-        let id_res = try decode_single_varint_payload(pv)
-        match id_res {
+    } else if ftype == FRAME_CANCEL_PUSH || ftype == FRAME_MAX_PUSH_ID {
+        match (try decode_single_varint_payload(pv)) {
             .Err(e) => s.fail_conn(e.wire_code(), "invalid push control frame payload")
             .Ok(push_id) => {
-                let _ = push_id
-                if s.role is .Client {
-                    s.fail_conn(ERR_ID_ERROR, "server sent CANCEL_PUSH without MAX_PUSH_ID")
-                } else {
-                    s.fail_conn(ERR_ID_ERROR, "CANCEL_PUSH references unpromised push id")
-                }
-            }
-        }
-    } else if ftype == FRAME_MAX_PUSH_ID {
-        let id_res = try decode_single_varint_payload(pv)
-        match id_res {
-            .Err(e) => s.fail_conn(e.wire_code(), "invalid push control frame payload")
-            .Ok(push_id) => {
-                if s.role is .Server {
-                    match s.peer_max_push_id {
-                        .Some(prev) => {
-                            if push_id < prev {
-                                s.fail_conn(ERR_ID_ERROR, "MAX_PUSH_ID decreased")
-                            } else {
-                                s.peer_max_push_id = .Some(push_id)
-                            }
-                        }
-                        .None => s.peer_max_push_id = .Some(push_id)
+                if ftype == FRAME_CANCEL_PUSH {
+                    let msg = if s.role is .Client {
+                        "server sent CANCEL_PUSH without MAX_PUSH_ID"
+                    } else {
+                        "CANCEL_PUSH references unpromised push id"
+                    }
+                    s.fail_conn(ERR_ID_ERROR, msg)
+                } else if s.role is .Server {
+                    if s.peer_max_push_id is .Some(prev) && push_id < prev {
+                        s.fail_conn(ERR_ID_ERROR, "MAX_PUSH_ID decreased")
+                    } else {
+                        s.peer_max_push_id = .Some(push_id)
                     }
                 }
             }
@@ -1208,9 +1162,7 @@ priv fn State.on_bidi_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], 
                     s.fail_conn(ERR_FRAME_UNEXPECTED, "reserved HTTP/2 frame on request stream")
                     return
                 }
-                if fh.frame_type == FRAME_SETTINGS || fh.frame_type == FRAME_GOAWAY
-                    || fh.frame_type == FRAME_CANCEL_PUSH || fh.frame_type == FRAME_MAX_PUSH_ID
-                {
+                if is_control_frame(fh.frame_type) {
                     s.fail_conn(ERR_FRAME_UNEXPECTED, "control-stream frame received on request stream")
                     return
                 }
@@ -1310,13 +1262,7 @@ priv fn State.on_bidi_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], 
                     st.mode = .InHeaders { rem: left }
                 }
             }
-            .InSkip { rem } => {
-                let avail = n - off
-                let take = if avail < rem { avail } else { rem }
-                off += take
-                let left = rem - take
-                st.mode = if left == 0u64 { .NeedHeader } else { .InSkip { rem: left } }
-            }
+            .InSkip { rem } => st.mode = advance_skip(rem, n, mut off),
             .InPushPromiseHead { rem_payload, rem_id } => {
                 let next_head = s.advance_push_promise_head(rem_payload, rem_id, chunk, off, n, fin)
                 if next_head is .Some((rem_payload2, rem)) {
@@ -1363,10 +1309,6 @@ priv fn State.on_bidi_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], 
             return
         }
         s.events.push(.Finished { stream_id })
-        if keep_req_stream(st) {
-            s.streams.insert(raw, move st)
-        }
-        return
     }
 
     if keep_req_stream(st) {
@@ -1496,18 +1438,8 @@ priv fn State.retry_blocked_streams(mut s: State) {
     let ready: Vec<u64> = []
     let old = std.mem.take(mut s.blocked_streams)
     for raw in old {
-        let should_run = match s.streams.remove(raw) {
-            .Some(st) => {
-                let go = st.blocked_ric <= cur_ic
-                s.streams.insert(raw, move st)
-                go
-            }
-            .None => false,
-        }
-        if should_run {
-            ready.push(raw)
-        } else if s.streams.contains(raw) {
-            remaining.push(raw)
+        if s.streams.get_view(raw) is .Some(st) {
+            if st.blocked_ric <= cur_ic { ready.push(raw) } else { remaining.push(raw) }
         }
     }
     s.blocked_streams = move remaining
@@ -1632,13 +1564,11 @@ priv fn state_on_stream_data_owned(
             if st.aborted {
                 if !fin && !st.rx_fin {
                     s.streams.insert(raw, ReqStream { aborted: true })
-                } else {
-                    let _ = s.streams.remove(raw)
                 }
                 chunk_buf.clear()
                 return chunk_buf
             }
-            if !st.aborted && st.blocked_headers is .None {
+            if st.blocked_headers is .None {
                 if st.mode is .InData { rem } {
                     let take = chunk_buf.len()
                     if (st.is_head || st.no_body_status) && take > 0u64 {
@@ -1753,6 +1683,48 @@ priv fn state_emit_closed_once(mut s: State, is_application: bool, code: u64) {
     if !s.closed_event_emitted {
         s.closed_event_emitted = true
         s.events.push(.Closed { is_application, code })
+    }
+}
+
+/// Validates RFC 9297 datagram preconditions and encodes the datagram into `s.frame_scratch`.
+priv fn state_prepare_datagram(
+    mut s: State,
+    stream_id: quic.StreamId,
+    payload: [u8],
+) fails { Error } {
+    if !s.datagrams_enabled() {
+        fail .InvalidState { detail: "HTTP/3 datagrams not negotiated by both peers" }
+    }
+    if !state_can_send_datagram(s, stream_id) {
+        fail .InvalidState {
+            detail: "HTTP/3 datagrams require an active send-open Extended CONNECT stream",
+        }
+    }
+    s.frame_scratch.clear()
+    let _ = encode_h3_datagram(stream_id, payload, mut s.frame_scratch)?
+}
+
+/// Builds the `Error.Closed` reported by `Connection` and `Client` once closed.
+priv fn state_closed_error(s: State, close_info: Option<quic.CloseInfo>) -> Error {
+    if s.closed_err is .Some((code, reason)) {
+        return .Closed { is_application: true, code, reason: reason.clone() }
+    }
+    if close_info is .Some(ci) {
+        return .Closed {
+            is_application: ci.is_application,
+            code: ci.code,
+            reason: ci.reason.clone(),
+        }
+    }
+    .Closed { is_application: false, code: 0, reason: "HTTP/3 connection closed" }
+}
+
+priv fn request_target_of(req: Request) -> RequestTarget {
+    RequestTarget {
+        method: req.method.clone(),
+        scheme: req.scheme.clone(),
+        authority: req.authority.clone(),
+        path: req.path.clone(),
     }
 }
 

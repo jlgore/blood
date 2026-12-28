@@ -212,24 +212,24 @@ trap 'trap - EXIT; cleanup; exit 143' TERM
 
 mkdir -p -- "$OUT_DIR"
 
-# Read expected version identity from pkg/bsqlite/compat/sqlite3_shim.c.
+# Read expected version identity from pkg/bsqlite/compat/sqlite3.h.
 SQLITE_VERSION=$(awk '
-    /^#define[[:space:]]+BS_SQLITE_VERSION[[:space:]]+"/ {
+    /^#define[[:space:]]+SQLITE_VERSION[[:space:]]+"/ {
         sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
     }
-' "$REPO/pkg/bsqlite/compat/sqlite3_shim.c")
+' "$REPO/pkg/bsqlite/compat/sqlite3.h")
 SQLITE_VERSION_NUMBER=$(awk '
-    /^#define[[:space:]]+BS_SQLITE_VERSION_NUMBER[[:space:]]+/ {
+    /^#define[[:space:]]+SQLITE_VERSION_NUMBER[[:space:]]+/ {
         print $3; exit
     }
-' "$REPO/pkg/bsqlite/compat/sqlite3_shim.c")
+' "$REPO/pkg/bsqlite/compat/sqlite3.h")
 SQLITE_SOURCE_ID=$(awk '
-    /^#define[[:space:]]+BS_SQLITE_SOURCE_ID[[:space:]]+"/ {
+    /^#define[[:space:]]+SQLITE_SOURCE_ID[[:space:]]+"/ {
         sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
     }
-' "$REPO/pkg/bsqlite/compat/sqlite3_shim.c")
+' "$REPO/pkg/bsqlite/compat/sqlite3.h")
 if [ -z "$SQLITE_VERSION" ] || [ -z "$SQLITE_VERSION_NUMBER" ] || [ -z "$SQLITE_SOURCE_ID" ]; then
-    printf 'run_drivers.sh: failed to read version identity from sqlite3_shim.c\n' >&2
+    printf 'run_drivers.sh: failed to read version identity from sqlite3.h\n' >&2
     exit 1
 fi
 

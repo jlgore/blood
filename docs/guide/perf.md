@@ -34,8 +34,9 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 ```
 
 - Release builds keep overflow checks. Compare with a rival that does too (`rustc -O -C overflow-checks=yes`) for the same CPU.
-- Try `blood build` with `--lto thin`, `--opt 3`, or `--pgo generate` then `--pgo use=merged.profdata`. Re-profile after changes.
+- Try `blood build` with `--lto thin` (for a Linux target it needs `ld.lld`), `--opt 3`, or `--pgo generate` then `--pgo use=merged.profdata`. Re-profile after changes.
 - `BLOOD_THREADS` (`1..=4096`; `0`, invalid or `>4096` fall back to CPUs) sets `PoolTasks` width up to `Tasks.carrier_limit()`, `BLOOD_JOBS` compiler workers. `BLOOD_OBJ_CACHE=0` turns off the object cache.
+- When you build for your own system, `BLOOD_CPU` picks the CPU: `native` for this machine, `generic` for any, or a name Clang knows, such as `apple-m4`. The default is `x86-64-v3` (needs AVX2) on x86-64 and `apple-m1` on Apple silicon Macs.
 - To check hot-path allocations, warm up, then verify `heap_allocs()` and `buffer_copies()` stay flat (per worker in parallel code).
 
 ## Budgets and overflow
@@ -57,7 +58,7 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 - Reuse buffers: `v.clear()`/`v.truncate(0)` keep capacity; `Vec.with_capacity<T>(n)`, `v.reserve(spare)`.
 - Hot output: `std.bytes.Bytes` (`push_byte`, `push_bytes`, `push_str`, `push_u64`, `push_hex`). Use `push_bytes(d[a..b])`, not byte by byte. `write_spare` appends without zero-filling first.
 - Repeated `s.byte(i)` on an owned `str` checks where the text lives each time; take `let b: [u8] = s` once.
-- Avoid `Vec.remove(0)` in loops (shifts the rest): use `std.VecDeque.pop_front`, a cursor, or `v.reverse()` + `v.pop()`.
+- Avoid `Vec.remove(0)` in loops (shifts the rest): use `std.VecDeque.pop_front`, a cursor, or `for x in move v`.
 - Replace loop scans with a `Map`/`Set`, sort once at the end, and move big buffers instead of cloning.
 
 ## Files and sockets

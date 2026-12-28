@@ -20,18 +20,27 @@ priv fn next_incarnation(format: u64) -> Option<u64> {
     .Some(if format == WAL_FORMAT { BASE_FORMAT + 1 } else { format + 1 })
 }
 
-pub fn valid_format(format: u64) -> bool {
+priv fn valid_format(format: u64) -> bool {
     format == WAL_FORMAT || (format > BASE_FORMAT && format <= MAX_BASE_FORMAT)
 }
 
-pub fn layout(prior: Option<Anchor>) -> u64 {
+priv fn layout(prior: Option<Anchor>) -> u64 {
     if prior is .Some(a) { return a.format }
     WAL_FORMAT
 }
 
-pub fn part_path(dir: str, format: u64, name: str) -> str {
+priv fn part_path(dir: str, format: u64, name: str) -> str {
     if format == WAL_FORMAT { return "$dir/$name" }
     "$dir/$name.${format - BASE_FORMAT}"
+}
+
+/// Fail `DiskFault.Superseded` when `dir` is non-empty and `HEAD` rotated to
+/// another incarnation (compaction or stale-backing reset).
+priv fn require_incarnation(
+    dir: str,
+    format: u64,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if dir != "" && disk_anchor(dir)?.format != format { fail DiskFault.Superseded }
 }
 
 /// Fail `DiskFault.Superseded` when `HEAD` rotated to another incarnation
@@ -40,14 +49,16 @@ priv fn corrupt_or_superseded(
     dir: str,
     format: u64,
 ) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    if dir != "" && disk_anchor(dir)?.format != format { fail DiskFault.Superseded }
+    require_incarnation(dir, format)?
     fail DiskFault.Corrupt
 }
 
 /// A descriptor opened before unlink still addresses the pinned bytes.
 /// Opening a retired incarnation is an explicit stale read, never an offset
 /// into some other generation. A missing CURRENT file is corruption.
-pub fn read_part(dir: str, format: u64, name: str) -> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn read_part(
+    dir: str, format: u64, name: str,
+) -> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let opened: Option<std.os.Fd> = try {
         Option<std.os.Fd>.Some(open_regular_read(part_path(dir, format, name))?)
     } catch {
@@ -73,9 +84,9 @@ pub const COMPACT_L0_LIMIT: u64 = 8
 pub const COMPACT_TAIL_CAP: u64 = 512
 pub const COMPACT_RATIO_DIV: u64 = 4
 
-/// Bounded coalescing buffer used while streaming a checkpoint pack directly to
-/// disk. Payloads at or above this threshold write straight from their resident
-/// slice without allocating a power-of-two whole-pack buffer.
+/// Bounded coalescing buffer used while streaming a checkpoint or WAL object pack
+/// directly to disk. Payloads at or above this threshold write straight from their
+/// resident slice without allocating a power-of-two whole-pack buffer.
 pub const PACK_STREAM_BUF: u64 = 65_536
 
 @derive(Copy, Eq)
@@ -92,7 +103,7 @@ priv fn compact_byte_threshold(base_bytes: u64) -> u64 {
     base_bytes / COMPACT_RATIO_DIV + (if base_bytes % COMPACT_RATIO_DIV == 0 { 0 } else { 1 })
 }
 
-pub fn should_compact(has_base: bool, tail_frames: u64, base_bytes: u64, tail_bytes: u64) -> bool {
+priv fn should_compact(has_base: bool, tail_frames: u64, base_bytes: u64, tail_bytes: u64) -> bool {
     match compact_frame_gate(has_base, tail_frames) {
         .Skip => false
         .Compact => true
@@ -137,7 +148,7 @@ priv fn session_should_compact(s: Session, adding: u64) -> bool {
     should_compact(true, frames, base_bytes, tail_bytes)
 }
 
-pub struct Replacement { base: Base, anchor: Anchor, header: Vec<u8> }
+priv struct Replacement { priv base: Base, priv anchor: Anchor, priv header: Vec<u8> }
 
 priv struct StagedCheckpoint { meta: Replacement, objects_tmp: str, peak_buf: u64 }
 
@@ -145,24 +156,28 @@ priv struct PackSink {
     buf: std.bytes.Bytes
     written: u64
     max_buf: u64
+    touched: bool
 }
 
-priv fn pack_sink_new() -> PackSink {
-    PackSink { buf: std.bytes.Bytes.with_capacity(PACK_STREAM_BUF), written: 0, max_buf: 0 }
+priv fn pack_sink_new(start: u64 = 0) -> PackSink {
+    PackSink { buf: std.bytes.Bytes.with_capacity(PACK_STREAM_BUF), written: start, max_buf: 0, touched: false }
 }
 
 priv fn pack_sink_offset(sink: PackSink) -> u64 { sink.written + sink.buf.len() }
 
 priv fn pack_sink_flush(mut sink: PackSink, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
     if sink.buf.len() == 0 { return }
-    std.sys.Fs.write_all(fd, sink.buf.view_of())?
+    // Mark before calling `write_at` so callers also trim back after a partial-write error.
+    sink.touched = true
+    let _ = std.sys.Fs.write_at(fd, sink.written, sink.buf.view_of())?
     sink.written += sink.buf.len()
     sink.buf.clear()
 }
 
 priv fn pack_sink_push(mut sink: PackSink, fd: std.os.Fd, raw: [u8]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if raw.len == 0 { return }
-    if raw.len > std.i64.MAX.to_u64() - pack_sink_offset(sink) { fail DiskFault.Limit }
+    let at = pack_sink_offset(sink)
+    if at > std.sys.MAX_FILE_LEN || raw.len > std.sys.MAX_FILE_LEN - at { fail DiskFault.Limit }
     if sink.buf.len() + raw.len <= PACK_STREAM_BUF {
         sink.buf.push_bytes(raw)
         if sink.buf.len() > sink.max_buf { sink.max_buf = sink.buf.len() }
@@ -171,7 +186,8 @@ priv fn pack_sink_push(mut sink: PackSink, fd: std.os.Fd, raw: [u8]) needs { std
     pack_sink_flush(mut sink, fd)?
     if raw.len >= PACK_STREAM_BUF {
         // Large slice: write straight from its resident buffer without copying.
-        std.sys.Fs.write_all(fd, raw)?
+        sink.touched = true
+        let _ = std.sys.Fs.write_at(fd, sink.written, raw)?
         sink.written += raw.len
         return
     }
@@ -182,7 +198,7 @@ priv fn pack_sink_push(mut sink: PackSink, fd: std.os.Fd, raw: [u8]) needs { std
 /// Repeatedly asking for slightly larger, exact-size workspaces left large
 /// recently freed blocks stranded in the host allocator. Geometric classes
 /// let the next audit or sort reuse the map rows and address buffer.
-pub fn scratch_capacity(size: u64) -> u64 {
+priv fn scratch_capacity(size: u64) -> u64 {
     if size < 2 || size > std.i64.MAX.to_u64() { return size }
     1u64 << (64 - (size - 1).leading_zeros())
 }
@@ -190,7 +206,9 @@ pub fn scratch_capacity(size: u64) -> u64 {
 /// Stream a replacement pack directly into `fd` (byte-identical to the legacy
 /// contiguous layout: sorted 128-object blocks + `IndexTree`, history `IndexTree`,
 /// then the 32-byte-per-publication ticket ledger).
-priv fn stream_replacement(store: Store, owner: Anchor, ledger: std.bytes.Bytes, fd: std.os.Fd, mut cuts: Cuts) -> (Replacement, u64) needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+priv fn stream_replacement(
+    store: Store, owner: Anchor, ledger: std.bytes.Bytes, fd: std.os.Fd, mut cuts: Cuts,
+) -> (Replacement, u64) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if ledger.len() > MAX_OBJECT { fail DiskFault.Limit }
     let .Some(format) = next_incarnation(owner.format) else { fail DiskFault.Limit }
     let rows = store.history()
@@ -208,7 +226,7 @@ priv fn stream_replacement(store: Store, owner: Anchor, ledger: std.bytes.Bytes,
     }
     let header = envelope(BASE_HEADER_DOMAIN, blood_core.packed(base))
     let anchor = base_anchor(base, header)?
-    (Replacement { base, anchor, header }, sink.max_buf)
+    (Replacement { base: move base, anchor, header }, sink.max_buf)
 }
 
 /// A pre-publication checkpoint cannot own a pin. Include the verified
@@ -226,26 +244,41 @@ priv fn admit_genesis(mut dest: Forest, raw: [u8]) fails { DiskFault } {
 /// the shared lock. An automatic checkpoint includes the proposed publication in
 /// memory: exactly one HEAD rename decides both effects, even for a lost ack.
 /// On `gen > 0`, `live.audit` attaches `$dir/backing` into `Forest.backing` so
-/// pinned bytes remain external and are never copied into `objects.<inc>`.
-priv fn stage_checkpoint(s: Session, publish: bool, outer: Option<std.sys.FileId>, mut cuts: Cuts) -> StagedCheckpoint needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+/// untouched pinned bytes remain external and are not copied into `objects.<inc>`.
+/// Newly staged objects use `Forest.stage_at` (after verifying their digest) so
+/// they deduplicate only against local `objects`, matching `Session.audit` and
+/// non-compacting `publish` even when a digest matches an attached backing range.
+priv fn stage_checkpoint(
+    s: Session, publish: bool, outer: Option<std.sys.FileId>, mut cuts: Cuts,
+) -> StagedCheckpoint needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let lock = lock_owner(s.dir, .Shared, outer)?
     defer std.sys.close_quiet(move lock)
     let prior = disk_anchor(s.dir)?
     if prior != s.anchor { fail DiskFault.Superseded }
     let .Some(format) = next_incarnation(prior.format) else { fail DiskFault.Limit }
     let ledger = std.bytes.Bytes.new()
-    let live = session_at(s.dir, prior, false, mut ledger)?
+    let live = session_at(s.dir, prior, false, s.std_backing_dir, mut ledger)?
     live.audit()?
     let owner = prior
     if publish {
-        if prior.fence.generation.value == 0 && s.store.pages.std_prefix is .Some(_) { admit_genesis(mut live.store.pages, s.store.pages.std_raw.view_of())? }
-        let batch = publication(s.store, .Some(prior), s.history_len, prior.extent, prior.journal)?
+        if prior.fence.generation.value == 0 && s.store.pages.std_prefix is .Some(g) {
+            match s.store.pages.std_raw {
+                .Resident(raw) => admit_genesis(mut live.store.pages, raw.view_of())?
+                .Lazy => {
+                    let raw = read_verified_std_pack(g)?
+                    admit_genesis(mut live.store.pages, raw.view_of())?
+                }
+            }
+        }
+        let (directory, size) = count_objects(s.store.pages, prior.extent)?
+        let batch = finish_publication(s.store, .Some(prior), s.history_len, prior.journal, move directory, size)?
         owner = replay(mut live.store, batch.frame, .Some(prior), batch.raw, batch.next.journal)?
         if owner != batch.next { fail DiskFault.Corrupt }
         record_ticket(mut ledger, prior, owner)
         for h in s.store.pages.staged() {
             let raw = s.store.pages.bytes(h) ?? fail DiskFault.Corrupt
-            live.store.pages.admit(h, raw.to_vec()) ?? fail DiskFault.Corrupt
+            if blood_core.blob_id(raw) != h { fail DiskFault.Corrupt }
+            let _ = live.store.pages.stage_at(h, raw.to_vec())
         }
     }
     if live.current() != s.current() || live.store.fence() != s.view().fence() || live.store.history().len() != session_revision_count(s) { fail DiskFault.Corrupt }
@@ -263,7 +296,7 @@ priv fn write_staged_replacement(
     ledger: std.bytes.Bytes,
     format: u64,
     mut cuts: Cuts,
-) -> StagedCheckpoint needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+) -> StagedCheckpoint needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let (fd, tmp_obj) = open_exclusive_temp(part_path(dir, format, "objects"))?
     errdefer { let _ = try std.sys.Fs.remove(tmp_obj) }
     let (meta, peak_buf) = {
@@ -283,16 +316,16 @@ priv fn write_staged_replacement(
 /// so even a tie on the first word descends into exactly one child.
 pub const FANOUT: u64 = 64
 
-@derive(bind.Pack, Copy)
-pub struct IndexPage {
-    first: blood_core.ContentDigest
-    last: blood_core.ContentDigest
-    start: u64
-    index: Locator
+@derive(bind.Pack)
+priv struct IndexPage {
+    priv first: blood_core.ContentDigest
+    priv last: blood_core.ContentDigest
+    priv start: u64
+    priv index: Locator
 }
 
-@derive(bind.Pack, Copy)
-pub struct IndexTree { height: u64 = 0, root: Option<IndexPage> = .None }
+@derive(bind.Pack)
+priv struct IndexTree { priv height: u64 = 0, priv root: Option<IndexPage> = .None }
 
 priv fn stream_page(mut sink: PackSink, fd: std.os.Fd, raw: [u8]) -> Locator needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let loc = Locator { address: blood_core.blob_id(raw), at: pack_sink_offset(sink), len: raw.len }
@@ -316,7 +349,7 @@ priv fn stream_finish_tree(mut sink: PackSink, fd: std.os.Fd, move leaves: Vec<I
         leaves = move upper
         height += 1
     }
-    IndexTree { height, root: .Some(leaves[0]) }
+    IndexTree { height, root: (try leaves.pop()).ok() }
 }
 
 priv enum StreamWriteFault { Fault { fault: DiskFault }, Io { err: std.sys.IoError } }
@@ -363,7 +396,7 @@ priv fn valid_page(p: IndexPage, end: u64) -> bool {
     !(digest_order(p.first, p.last) is .Greater) && p.start <= x.at && x.at <= end && x.len > 0 && x.len <= 32_768 && x.len <= end - x.at
 }
 
-pub fn check_tree(t: IndexTree, end: u64) fails { DiskFault } {
+priv fn check_tree(t: IndexTree, end: u64) fails { DiskFault } {
     if t.height > 10 { fail DiskFault.Corrupt }
     if t.root is .Some(p) {
         if !valid_page(p, end) { fail DiskFault.Corrupt }
@@ -372,7 +405,9 @@ pub fn check_tree(t: IndexTree, end: u64) fails { DiskFault } {
     }
 }
 
-pub fn read_checked(fd: std.os.Fd, loc: Locator, mut reads: Reads) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn read_checked(
+    fd: std.os.Fd, loc: Locator, mut reads: Reads,
+) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let raw = read_range(fd, loc.at, loc.len)?
     reads.pages += 1
     reads.index += 1
@@ -411,15 +446,18 @@ priv fn find_child(nodes: [IndexPage], h: blood_core.ContentDigest) -> Option<In
         if digest_order(nodes[i].last, h) is .Less { lo = i + 1 } else { hi = i }
     }
     if lo == nodes.len() || digest_order(h, nodes[lo].first) is .Less { return .None }
-    .Some(nodes[lo])
+    .Some(nodes[lo].clone())
 }
 
-pub struct Directory { pages: Map<blood_core.ContentDigest, Vec<IndexPage>> }
+priv struct Directory { priv pages: Map<blood_core.ContentDigest, Vec<IndexPage>> }
 
-pub fn locate_leaf(mut d: Directory, fd: std.os.Fd, tree: IndexTree, h: blood_core.ContentDigest, mut reads: Reads) -> Option<IndexPage> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn locate_leaf(
+    mut d: Directory, fd: std.os.Fd, tree: IndexTree,
+    h: blood_core.ContentDigest, mut reads: Reads,
+) -> Option<IndexPage> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let .Some(root) = tree.root else { return .None }
     if digest_order(h, root.first) is .Less || digest_order(h, root.last) is .Greater { return .None }
-    let page = root
+    let page = root.clone()
     for _ in 0..tree.height {
         let key = page.index.address
         if d.pages.get_view(key) is .Some(nodes) {
@@ -436,14 +474,15 @@ pub fn locate_leaf(mut d: Directory, fd: std.os.Fd, tree: IndexTree, h: blood_co
     .Some(page)
 }
 
-pub fn all_leaves(fd: std.os.Fd, tree: IndexTree, mut reads: Reads) -> Vec<IndexPage> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn all_leaves(
+    fd: std.os.Fd, tree: IndexTree, mut reads: Reads,
+) -> Vec<IndexPage> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let .Some(root) = tree.root else { return [] }
-    let pages: Vec<IndexPage> = [root]
+    let pages: Vec<IndexPage> = [root.clone()]
     for _ in 0..tree.height {
         let lower: Vec<IndexPage> = []
         for page in pages {
-            let kids = children(fd, page, mut reads)?
-            for child_page in kids { lower.push(child_page) }
+            lower.append_move(children(fd, page, mut reads)?)
         }
         pages = move lower
     }

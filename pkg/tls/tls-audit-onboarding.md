@@ -19,13 +19,13 @@ This pack covers five topics:
 
 ## 1. Blood Language Primer for Cryptography Auditors
 
-Blood is a statically typed, compiled systems language with single ownership, explicit algebraic
+Blood is a statically typed, compiled programming language with single ownership, explicit algebraic
 effects, checked error propagation, and an LLVM release backend.
 
 ### 1.1 Memory Safety Without Garbage Collection
 
 - **Single ownership and no hidden refcounts:** Values have one owner and are freed
-  deterministically at scope exit. Containers (`buf<T>`, `Vec<T>`, `Map<K, V>`, `str`,
+  deterministically after their last use, which can be before scope exit. Containers (`buf<T>`, `Vec<T>`, `Map<K, V>`, `str`,
   `std.bytes.Bytes`) carry no garbage collector, no implicit reference counting, and no
   copy-on-write. Atomic reference counts appear only in `Shared<T>` and `Channel<T>`/`Sink<T>`; recursive enum
   variant cells are headerless and uniquely owned (deep-copied on `.clone()`, with no reference
@@ -233,7 +233,7 @@ In LLVM IR, internal Blood symbols follow `blood$$<qualified.name>$$<hash>` or `
 | `try_crypto_ghash_blocks` | `std/crypto/aes_gcm.blood` | `compiler/llvm/crypto/aes_gcm.blood` | Returns `bool`. Uses PCLMULQDQ on x86-64 (`+pclmul`) or ARMv8 PMULL64 on AArch64 over complete 16-byte blocks. Returns `false` when absent so the SIMD-swizzle software GHASH runs. |
 | `crypto_sha256_blocks` | `std/crypto/sha256.blood` | `compiler/llvm/crypto/sha256.blood`, `compiler/llvm/crypto/sha256_avx2.blood` | Processes complete 64-byte blocks. Dispatches SHA-NI, 8-lane AVX2 plus a `noinline` 4-lane tail for `4..=7` blocks (volatile-zeroes its three 2,048-byte (6,144-byte) double-buffered / 1,024-byte stack message schedules before return or tail-call), or scalar on x86-64; ARMv8 SHA-256 on AArch64; `v128` on Wasm SIMD128; or scalar. |
 | `try_crypto_sha512_blocks` | `std/crypto/sha512.blood` | `compiler/llvm/crypto/sha512.blood` | Returns `bool`. Uses ARMv8.2 SHA-512 instructions (gated under LLVM `+sha3` on AArch64 macOS `NeonCrypto` or Linux `getauxval` `HWCAP_SHA3 \| HWCAP_SHA512`) over complete 128-byte blocks. Returns `false` on x86-64 and other targets so pure-Blood SHA-512 runs. |
-| `try_crypto_sha1_blocks` | `std/crypto/sha1.blood` | `compiler/llvm/crypto/sha1.blood` | Returns `bool`. Uses x86-64 SHA-NI instructions (gated under LLVM `+sha,+ssse3,+sse4.1` on Linux, macOS, and Windows via cached CPUID probe `@__blood_cpuid_shani`, skipped under `SimdIsa.Generic`, `monotonic_contracts`, or disable flags) or ARMv8 `FEAT_SHA1` instructions (gated under LLVM `+sha2` on Apple ARM64 `NeonCrypto` or Linux `getauxval` `HWCAP_SHA1`) over complete 64-byte blocks, keeping the schedule in vector registers (zero stack allocas). Returns `false` without writing `state` on Wasm32, Windows ARM64, CPUs without the feature, and other targets so pure-Blood SHA-1 runs. Not used by `pkg/tls`. |
+| `try_crypto_sha1_blocks` | `std/crypto/sha1.blood` | `compiler/llvm/crypto/sha1.blood` | Returns `bool`. Uses x86-64 SHA-NI instructions (gated under LLVM `+sha,+ssse3,+sse4.1` on Linux, macOS, and Windows via cached CPUID probe `@__blood_cpuid_shani`, skipped under `monotonic_contracts` or disable flags) or ARMv8 `FEAT_SHA1` instructions (gated under LLVM `+sha2` on Apple ARM64 `NeonCrypto` or Linux `getauxval` `HWCAP_SHA1`, skipped under `SimdIsa.Generic`) over complete 64-byte blocks, keeping the schedule in vector registers (zero stack allocas). Returns `false` without writing `state` on Wasm32, Windows ARM64, CPUs without the feature, and other targets so pure-Blood SHA-1 runs. Not used by `pkg/tls`. |
 | `atomic_addr` | `std/crypto/secret.blood`, `std/crypto/siphash.blood` | `compiler/llvm/llvm_body.blood` | Returns the address of a slot as `u64`. Used by `std.rt.crypto_volatile_zero_vec_u8` to inspect the `data` pointer and `cap` field of a 24-byte `Vec<u8>` header in place without copying. |
 | `buf_grow_u8` | `std/crypto/secret.blood` | `compiler/llvm/buf.blood` | Exposes already-allocated spare tail bytes `used..cap` of a `buf<u8>` in place so `crypto_volatile_zero_vec_u8` wipes `[0..cap)` via `std.mem.volatile_zero` before truncating back to `0`. |
 

@@ -51,7 +51,7 @@ blood-dev bench-run --compare baseline.json candidate.json --fail-on-regression
 - `compress`: builds and runs the workspace package `bench/compress` (`bench.compress.run.main`), captures its TSV rows, CRC-32 values, retired instructions, and peak RSS into `suites[].data`. Set `COMPRESS_BENCH_CHECK=1` to enable `--check` against `bench/compress/results/<label>.tsv`.
 - `ui` (`blood-pkg`): builds and runs `bench/ui` (`bench.ui.main`) headless and validates its JSON payload.
 - `blood-test`: delegates to `bench/blood-test/run.sh` (default `--runs 3`) and validates its JSON output.
-- Opt-in suites outside `workspace.blood` (`1brc`, `jsonbench`, `tasks`, `ingress`, `wasm`, `bvr`, [`zoekt`](zoekt/README.md)) and not-yet-wired tool/engine suites remain `status: "planned"` until automated runners are attached.
+- Opt-in suites outside `workspace.blood` (`1brc`, `jsonbench`, `tasks`, `ingress`, [`io-uring`](io-uring/README.md), `wasm`, `bvr`, [`zoekt`](zoekt/README.md)) and not-yet-wired tool/engine suites remain `status: "planned"` until automated runners are attached.
 
 ## CLI suite (`blood-dev bench-cli-suite`)
 

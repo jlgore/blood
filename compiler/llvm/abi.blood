@@ -165,6 +165,14 @@ pub fn llvm_scalar_row(s: BirScalar) -> LlvmScalarRow { LLVM_SCALARS[scalar_tag(
 
 pub fn llvm_scalar(s: BirScalar) -> str { LLVM_SCALARS[scalar_tag(s)].llvm }
 
+priv fn word_class_ty(w: WordClass) -> str {
+    match w {
+        WordClass.Double => "double"
+        WordClass.FloatPair => "<2 x float>"
+        WordClass.Int => "i64"
+    }
+}
+
 /// The only conversion from a direct ABI value to an LLVM register type.
 pub fn llvm_value_ty(value: AbiValue) -> str {
     match value {
@@ -176,7 +184,7 @@ pub fn llvm_value_ty(value: AbiValue) -> str {
         AbiValue.Handle => handle_ty()
         AbiValue.Str32 => str_handle_ty(PtrWidth.B32)
         AbiValue.Words { lanes } => {
-            let parts: Vec<str> = [match w { WordClass.Double => "double", WordClass.FloatPair => "<2 x float>", WordClass.Int => "i64" } for w in lanes]
+            let parts: Vec<str> = [word_class_ty(w) for w in lanes]
             "{ ${c_join(parts)} }"
         }
     }
@@ -293,6 +301,171 @@ pub fn push_scalar_store(mut out: str, fe: FnEmitter, llvm_ty: str, val: str, pt
     if llvm_ty == "i1" { push_bool_store(mut out, fe, val, ptr, align, tmp) } else { push_ir_store(mut out, fe, llvm_ty, val, ptr, align) }
 }
 
+/// LLVM alignment guaranteed at `ptr + off` when `ptr` has power-of-two alignment `base_align`.
+priv fn offset_align(base_align: u64, off: u64) -> u64 {
+    let a = if base_align == 0u64 { 1u64 } else { base_align }
+    if off == 0u64 { return a }
+    let low = off & 0u64.wrapping_sub(off)
+    if low < a { low } else { a }
+}
+
+priv fn chunk_int_ty(bytes: u64) -> str {
+    match bytes { 4u64 => "i32", 2u64 => "i16", _ => "i8" }
+}
+
+/// Loads one 8-byte `AbiValue.Words` lane at `ptr + base_off`, reading only the bytes marked in
+/// `wmask` (low 8 bits) in naturally aligned 4/2/1-byte chunks so padding bytes never poison a
+/// widened `i64` lane and sub-word tails never read past the object. Returns the SSA operand (or
+/// `"0"` when `wmask == 0`). Derived SSA names live under `${pfx}.*`.
+priv fn push_abi_word_load(
+    mut out: str, fe: FnEmitter, pfx: str, ptr: str,
+    base_off: u64, base_align: u64, wmask: u32, lane: WordClass,
+) -> str {
+    let lane_al = offset_align(base_align, base_off)
+    if wmask == 0xFFu32 {
+        let p = byte_gep(mut out, fe, "${pfx}.p", ptr, base_off)
+        push_ir_load(mut out, fe, pfx, word_class_ty(lane), p, lane_al)
+        return pfx.clone()
+    }
+    if lane is WordClass.FloatPair {
+        let p = byte_gep(mut out, fe, "${pfx}.p", ptr, base_off)
+        let fv = "${pfx}.f"
+        push_ir_load(mut out, fe, fv, "float", p, lane_al)
+        inst_ir2(
+            mut out, fe,
+            "  ~0 = insertelement <2 x float> zeroinitializer, float ~1, i64 0",
+            pfx, fv,
+        )
+        return pfx.clone()
+    }
+    if wmask == 0u32 { return "0" }
+    let acc: str = ""
+    let pos: u64 = 0u64
+    while pos < 8u64 {
+        let rem = wmask >> pos.to_u32()
+        if (rem & 1u32) == 0u32 { pos += 1u64; continue }
+        let c: u64 = if pos % 4u64 == 0u64 && (rem & 0xFu32) == 0xFu32 {
+            4u64
+        } else if pos % 2u64 == 0u64 && (rem & 0x3u32) == 0x3u32 {
+            2u64
+        } else {
+            1u64
+        }
+        let off = base_off + pos
+        let cty = chunk_int_ty(c)
+        let cp = byte_gep(mut out, fe, "${pfx}.p$pos", ptr, off)
+        let cv = "${pfx}.c$pos"
+        let zv = "${pfx}.z$pos"
+        push_ir_load(mut out, fe, cv, cty, cp, offset_align(base_align, off))
+        inst_ir3(mut out, fe, "  ~0 = zext ~1 ~2 to i64", zv, cty, cv)
+        let part: str = if pos == 0u64 {
+            zv
+        } else {
+            let sv = "${pfx}.s$pos"
+            inst_ir3(mut out, fe, "  ~0 = shl nuw i64 ~1, ~2", sv, zv, ir_id("", pos * 8u64))
+            sv
+        }
+        if acc.len() == 0u64 {
+            acc = part
+        } else {
+            let ov = "${pfx}.o$pos"
+            inst_ir3(mut out, fe, "  ~0 = or i64 ~1, ~2", ov, acc, part)
+            acc = ov
+        }
+        pos += c
+    }
+    acc
+}
+
+/// Loads a `ParamAbi.Scalar` or `RetAbi.Scalar` value of Blood type `ty` from `ptr` into `dst`.
+/// Padded or non-multiple-of-8 `AbiValue.Words` aggregates read only their
+/// [[abi_words_defined_mask]] bytes (emitting one direct load when every byte of every lane is
+/// defined); derived SSA names use `${dst}.w*` and `${dst}.a*` (avoiding `${dst}.p*`, which
+/// `env_capture_arg` uses for view peeling). All other values match [[push_scalar_load]].
+priv fn push_abi_load(
+    mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo,
+    dst: str, av: AbiValue, ty: u32, ptr: str, align: u64,
+) {
+    let llvm_ty = llvm_value_ty(av)
+    let AbiValue.Words { lanes } = av else {
+        push_scalar_load(mut out, fe, dst, llvm_ty, ptr, align)
+        return
+    }
+    let n = lanes.len()
+    let mask = abi_words_defined_mask(m, mut memo, ty, n)
+    if mask == low_byte_mask(n * 8u64) {
+        push_ir_load(mut out, fe, dst, llvm_ty, ptr, align)
+        return
+    }
+    for w in 0..n {
+        let off = w * 8u64
+        let wmask = (mask >> off.to_u32()) & 0xFFu32
+        let wv = push_abi_word_load(mut out, fe, "${dst}.w$w", ptr, off, align, wmask, lanes[w])
+        let prev: str = if w == 0u64 { "poison" } else { "${dst}.a${w - 1u64}" }
+        out.push("  ")
+        if w + 1u64 == n { out.push(dst) } else { out.push(dst); out.push(".a"); out.push_u64(w) }
+        out.push(" = insertvalue "); out.push(llvm_ty)
+        out.push(" "); out.push(prev); out.push(", "); out.push(word_class_ty(lanes[w]))
+        out.push(" "); out.push(wv); out.push(", "); out.push_u64(w)
+        push_inst_end(mut out, fe)
+    }
+}
+
+/// Stores a `ParamAbi.Scalar` or `RetAbi.Scalar` SSA value `val` into a `size`-byte destination
+/// at `ptr`. Non-multiple-of-8 `AbiValue.Words` aggregates write strictly `size` bytes in
+/// 8/4/2/1-byte chunks (or `float` lane 0 for a trailing `FloatPair` lane) using `${pfx}.s*`
+/// temporaries; `i1` uses `pfx` directly as [[push_scalar_store]]'s `zext` temporary.
+priv fn push_abi_store(
+    mut out: str, fe: FnEmitter, av: AbiValue, val: str,
+    ptr: str, size: u64, align: u64, pfx: str,
+) {
+    if size == 0u64 { return }
+    let llvm_ty = llvm_value_ty(av)
+    if av is AbiValue.Words { lanes } && size < lanes.len() * 8u64 {
+        for w in 0..lanes.len() {
+            let base_off = w * 8u64
+            if base_off >= size { break }
+            let rem = if size - base_off >= 8u64 { 8u64 } else { size - base_off }
+            let wty = word_class_ty(lanes[w])
+            let wv = "${pfx}.sw$w"
+            out.push("  "); out.push(wv); out.push(" = extractvalue "); out.push(llvm_ty)
+            out.push(" "); out.push(val); out.push(", "); out.push_u64(w)
+            push_inst_end(mut out, fe)
+            if rem == 8u64 {
+                let wp = byte_gep(mut out, fe, "${pfx}.sp$w", ptr, base_off)
+                push_ir_store(mut out, fe, wty, wv, wp, offset_align(align, base_off))
+            } else if lanes[w] is WordClass.FloatPair {
+                let wp = byte_gep(mut out, fe, "${pfx}.sp$w", ptr, base_off)
+                let fv = "${pfx}.sf$w"
+                inst_ir2(mut out, fe, "  ~0 = extractelement <2 x float> ~1, i64 0", fv, wv)
+                push_ir_store(mut out, fe, "float", fv, wp, offset_align(align, base_off))
+            } else {
+                let off: u64 = 0u64
+                for c in [4u64, 2u64, 1u64] {
+                    if (rem & c) == 0u64 { continue }
+                    let cty = chunk_int_ty(c)
+                    let tv = "${pfx}.st${w}_$off"
+                    if off == 0u64 {
+                        inst_ir3(mut out, fe, "  ~0 = trunc i64 ~1 to ~2", tv, wv, cty)
+                    } else {
+                        let rv = "${pfx}.sr${w}_$off"
+                        inst_ir3(
+                            mut out, fe, "  ~0 = lshr i64 ~1, ~2",
+                            rv, wv, ir_id("", off * 8u64),
+                        )
+                        inst_ir3(mut out, fe, "  ~0 = trunc i64 ~1 to ~2", tv, rv, cty)
+                    }
+                    let cp = byte_gep(mut out, fe, "${pfx}.sp${w}_$off", ptr, base_off + off)
+                    push_ir_store(mut out, fe, cty, tv, cp, offset_align(align, base_off + off))
+                    off += c
+                }
+            }
+        }
+        return
+    }
+    push_scalar_store(mut out, fe, llvm_ty, val, ptr, align, pfx)
+}
+
 pub fn push_llvm_ty(mut out: str, m: BirModule, mut memo: EmitMemo, ty: u32) {
     match m.types[ty.to_u64()] {
         BirTypeNode.Unit => out.push("i8")
@@ -373,7 +546,10 @@ pub fn nominal_llvm_ty(m: BirModule, mut memo: EmitMemo, ty: u32) -> str {
         BirTypeNode.Enum { def } => match tagged_enum_head(m, mut memo, def) {
             .Some(value) => enum_type_name(value)
             .None => match enum_layout(m, mut memo.abi, def) {
-                .Some(layout) => if layout.encoding is EnumEncoding.Uninhabited { "{}" } else if is_cell_niche(m, memo.abi, def, layout) {
+                .Some(layout) => if layout.encoding is EnumEncoding.Uninhabited { "{}" }
+                else if is_cell_niche(m, memo.abi, def, layout)
+                    || is_ptr_niche(layout)
+                {
                     "ptr"
                 } else if niche_uses_payload_cell(m, mut memo.abi, def, layout) && niche_payload_ty(m, memo.abi, def, layout) is .Some(pay) {
                     llvm_ty(m, mut memo, pay)
@@ -395,30 +571,29 @@ pub fn llvm_ty(m: BirModule, mut memo: EmitMemo, ty: u32) -> str {
 /// that fails [[compiler.layout_fits_ptr]] (invalid alignment or size past
 /// [[compiler.max_type_bytes]] after rounding to alignment). `Never` (an enum of no variants) has
 /// one, `{ 0, 1 }`.
-pub fn layout_or_gap(m: BirModule, mut memo: AbiMemo, ty: u32, site: str) -> SizeAlign fails { BodyGap } {
-    let l = type_layout(m, mut memo, ty) ?? fail BodyGap { reason: "$site: type ${ty.to_u64()} has no layout (a missing record, a type that holds itself, invalid alignment, or size past ${max_type_bytes(memo.ptr)} bytes)" }
-    SizeAlign { size: l.size, align: l.align }
+pub fn layout_or_gap(m: BirModule, mut memo: AbiMemo, ty: u32, site: str) -> TypeLayout fails { BodyGap } {
+    type_layout(m, mut memo, ty) ?? fail BodyGap { reason: "$site: type ${ty.to_u64()} has no layout (a missing record, a type that holds itself, invalid alignment, or size past ${max_type_bytes(memo.ptr)} bytes)" }
 }
 
 /// The LLVM memory type and alignment of a place of `ty` ([[compiler.push_mem_ty]]).
 pub fn stored_ty_align(m: BirModule, mut memo: EmitMemo, ty: u32) -> (str, u64) {
-    let sa: SizeAlign = type_size_align(m, mut memo.abi, ty);
+    let sa: TypeLayout = type_size_align(m, mut memo.abi, ty);
     (mem_ty(m, mut memo, ty), sa.align)
 }
 
 /// The `{ i64, i64 }` carrier a payload enum of up to 16 bytes stages in.
 pub const WORD_PAIR_TY: str = "{ i64, i64 }";
 
-/// LLVM `alloca` type and alignment for a value-register staging buffer of `ty`: a payload enum of
-/// up to 16 bytes stages in [[WORD_PAIR_TY]] at its own alignment, at least 8, so two-word register
-/// loads and stores are in bounds and aligned, while every memory place keeps compact `%E_` storage.
+/// LLVM `alloca` type and alignment for a value-register staging buffer of `ty`: a [[word_pair]]
+/// enum (up to 16 bytes, excluding 8-byte [[tagged_word_single]] enums) stages in [[WORD_PAIR_TY]]
+/// at its own alignment, at least 8, so two-word register loads and stores are in bounds and
+/// aligned, while 8-byte [[tagged_word_single]] enums and every memory place keep compact `%E_`
+/// storage.
 /// A field of another type laid out over this carrier is 8-aligned however this says, since LLVM
 /// gives the carrier type 8.
 pub fn reg_alloca_ty_align(m: BirModule, mut memo: EmitMemo, ty: u32) -> (str, u64) {
-    if m.types[ty.to_u64()] is BirTypeNode.Enum { def } {
-        if enum_abi_kind(m, mut memo.abi, def) is .Some(EnumAbiKind.WordPair { align, .. }) {
-            return (WORD_PAIR_TY, if align > 8 { align } else { 8 })
-        }
+    if word_pair(m, mut memo.abi, ty) is .Some {
+        return (WORD_PAIR_TY, coerced_align(m, mut memo.abi, ty))
     }
     stored_ty_align(m, mut memo, ty)
 }
@@ -674,14 +849,17 @@ priv fn enum_head_typedef_row(e: TaggedEnum) -> EmitRow {
 pub fn enum_typedef_rows(m: BirModule, mut memo: EmitMemo, def: u32, e: TaggedEnum) -> Vec<EmitRow> {
     let rows: Vec<EmitRow> = [enum_head_typedef_row(e)]
     let at = memo_enum_row(memo.abi, def) ?? return rows
-    let vs = m.enums[at.to_u64()].variants
+    let ed = m.enums[at.to_u64()]
+    let vs = ed.variants
     for v in 0..vs.len() {
         if vs[v].fields.len() > 0 {
-            let vname = enum_variant_type_name(e, v.to_u32())
+            let vi = v.to_u32()
+            let vname = enum_variant_type_name(e, vi)
             let line = "$vname = type "
-            let idx = ensure_variant_plan(m, mut memo.abi, def, v.to_u32())
+            let idx = ensure_variant_plan(m, mut memo.abi, def, vi)
             let pm = plan_meta(memo.abi, PlanTable.Variant, idx)
-            push_cached_plan_members(mut line, m, mut memo, vs[v].fields, pm, BirRepr.Transparent)
+            let repr = variant_layout_repr(m, ed, vi)
+            push_cached_plan_members(mut line, m, mut memo, vs[v].fields, pm, repr)
             rows.push(named_row(vname, line))
         }
     }
@@ -810,8 +988,8 @@ pub fn ref_ptr_attrs(align: u64, access: RefAccess, alias: PtrAlias, size: u64, 
     ptr_param_attrs(align, access, alias, size, escape, site, PtrNullability.NonNull)
 }
 
-/// The spelling of `pa` at a call site with call-site alias override `alias` (from
-/// [[compiler.call_arg_aliases_at]]). In LLVM IR `noalias` is enforced on both the callee signature
+/// The spelling of `pa` at a call site with call-site alias override `alias`. In LLVM IR
+/// `noalias` is enforced on both the callee signature
 /// and the call site, so `PtrAlias.Shared` only omits a call-site annotation; it never revokes a
 /// `noalias` attribute declared on the callee's own signature.
 pub fn render_call_param(pa: ParamAbi, alias: PtrAlias) -> str { render_param_aliased(pa, AbiSite.Call, alias, PtrEscape.May) }

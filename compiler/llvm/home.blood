@@ -28,17 +28,18 @@ pub enum RegHome {
     /// single-use non-owning `Copy` place read consumed by a disjoint `BirOp.StorePlace` across
     /// pure reads in the same block (`alias: PtrAlias.NoAlias`), or a non-owning addressable
     /// `ExtractEnumField` (`NicheWords`, `WordPair`, or `LargeAggregate` tagged, non-cell) consumed
-    /// strictly in place (or unused) across pure reads in the same block; `%areg_<r>` is bound
-    /// directly to `place_ptr(P)` or the enum field GEP at the def. Defaults to `PtrAlias.Shared`;
-    /// `PtrAlias.NoAlias` is set only when H5 proves the source disjoint from its sole store
-    /// target, allowing [[push_store_aligned]] to emit `llvm.memcpy` instead of `llvm.memmove`.
+    /// strictly in place (or unused) across pure reads in the same block; zero-offset defs record
+    /// the lender pointer directly via [[bind_inline_cell]] and non-zero enum projections bind
+    /// `%areg_<r>` with a GEP at the def. Defaults to `PtrAlias.Shared`; `PtrAlias.NoAlias` is set
+    /// only when H5 proves the source disjoint from its sole store target, allowing
+    /// [[push_store_aligned]] to emit `llvm.memcpy` instead of `llvm.memmove`.
     InlinePlace { alias: PtrAlias = .Shared }
     /// H6: single-use aggregate register moved whole into `field` of `parent` (non-union
     /// `MakeStruct`, `MakeTuple`, or dataful `MakeEnum` `NicheWords` / `LargeAggregate` tagged)
-    /// later in the same block while `parent`'s root container is untouched: `%areg_<r>` is that
-    /// field pointer inside `%areg_<parent>` (`gep_slot` is the LLVM struct element index, or
-    /// `None` for byte offset `byte_offset`, e.g. `0` for `NicheWords` or `payload_offset +
-    /// variant_offset` for `LargeAggregate` tagged enums) and the copy into `parent` is skipped.
+    /// later in the same block while `parent`'s root container is untouched: its cell is that
+    /// field pointer inside `parent`'s cell (`gep_slot` is the LLVM struct element index, or
+    /// `None` for byte offset `byte_offset`; zero-offset links reuse `parent`'s pointer directly
+    /// with no `%areg_<r>` GEP) and the copy into `parent` is skipped.
     DestField { parent: u32, field: u32, gep_slot: Option<u32>, byte_offset: u64 = 0u64 }
     /// H7: single-use aggregate register constructed locally and moved whole into a `BirOp.BufPush`
     /// later in the same block with no intervening traps, calls, allocations, or conflicting
@@ -80,7 +81,16 @@ pub struct BufPushPlan {
     fields: Vec<u32>
 }
 
-pub struct FrameHomes { regs: Vec<RegHome>, slots: Vec<SlotHome>, lifetimes: Vec<LifetimeMark> = [], buf_pushes: Vec<BufPushPlan> = [] }
+pub struct FrameHomes {
+    regs: Vec<RegHome>,
+    slots: Vec<SlotHome>,
+    lifetimes: Vec<LifetimeMark> = [],
+    priv block_lifetime_ends: Vec<BlockLifetimeEnd> = [],
+    buf_pushes: Vec<BufPushPlan> = [],
+    /// Nearest ancestor register owning each zero-offset H6 `DestField`'s LLVM pointer name,
+    /// recorded outer-before-inner by [[home_function]]; `std.u32.MAX` or empty otherwise.
+    priv cell_roots: buf<u32> = std.buf.new(),
+}
 
 /// Sorted in emission order: start before the instruction, end after it.
 @derive(Copy, Eq, Ord)
@@ -90,6 +100,10 @@ pub enum LifetimeEdge { Start, End }
 pub enum LifetimeTarget { Slot { id: u32 }, Reg { id: u32 } }
 @derive(Copy, Eq, Ord)
 pub struct LifetimeMark { inst: u64, edge: LifetimeEdge, target: LifetimeTarget, bytes: u64 }
+/// A `lifetime.end` emitted before the terminator of an empty single-edge branch arm (after
+/// `dead_on_entry` drops), where no flat instruction index exists to carry a [[LifetimeMark]].
+@derive(Copy, Eq, Ord)
+priv struct BlockLifetimeEnd { priv block: u64, priv target: LifetimeTarget, priv bytes: u64 }
 
 @derive(Copy)
 priv enum SlotWindow {
@@ -173,16 +187,109 @@ pub fn term_read(term: BirTerminator) -> Option<u32> {
     }
 }
 
+/// Whether an H6 `DestField` projection stays at byte offset 0 of its parent cell.
+@inline
+priv fn dest_field_is_zero(gep_slot: Option<u32>, byte_offset: u64) -> bool {
+    match gep_slot {
+        .Some(gs) => gs == 0u32
+        .None => byte_offset == 0u64
+    }
+}
+
+/// Returns the ancestor register owning `reg`'s LLVM pointer name in O(1), reading the
+/// zero-offset H6 `DestField` root recorded outer-before-inner by [[home_function]].
+@inline
+priv fn cell_root_reg(cell_roots: buf<u32>, reg: u32) -> u32 {
+    let i = reg.to_u64()
+    if i < cell_roots.len() {
+        let r = cell_roots.get(i)
+        if r != std.u32.MAX { return r }
+    }
+    reg
+}
+
+/// Static entry-block backing pointer for `reg` (`%__sret` for `DestSret`, or a non-empty
+/// `SlotStorage.Ptr` name for `BorrowedPtr`/`DestPlace`), or `.None` otherwise. Shared owner for
+/// `fn_allocas`, [[reg_home_ptr]], [[push_reg_cell_root]], and [[cell_at]] without allocating.
+@inline
+priv fn static_home_ptr(homes: [RegHome], slots: [SlotStorage], reg: u32) -> Option<view str> {
+    let i = reg.to_u64()
+    if i >= homes.len() { return .None }
+    match homes[i] {
+        RegHome.DestSret => .Some("%__sret")
+        RegHome.BorrowedPtr { slot } | RegHome.DestPlace { slot, .. } => {
+            let su = slot.to_u64()
+            if su < slots.len() && slots[su] is SlotStorage.Ptr { name } && name.len() > 0u64 {
+                .Some(name)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Records the backing LLVM pointer for a zero-offset H5 `InlinePlace` register at its definition
+/// so later same-block reads emit `ptr` directly without a zero-offset `%areg_` GEP.
+priv fn bind_inline_cell(mut fe: FnEmitter, dst: u32, move ptr: str) fails { BodyGap } {
+    if ptr.len() == 0u64 {
+        fail BodyGap { reason: "inline-place register $dst resolved to an empty pointer" }
+    }
+    fe.inline_cells.insert(dst, move ptr)
+}
+
 /// The storage a homed register's cell is, or "" for one with its own `alloca` or none.
 pub fn reg_home_ptr(fe: FnEmitter, reg: u32) -> str {
-    let i = reg.to_u64()
-    if i >= fe.frame.homes.len() { return "" }
-    match fe.frame.homes[i] {
-        RegHome.BorrowedPtr { slot } | RegHome.DestPlace { slot, .. } => match fe.frame.slots[slot.to_u64()] { SlotStorage.Ptr { name } => name.clone(), _ => "" }
-        RegHome.DestSret => "%__sret"
-        RegHome.DestField { .. } | RegHome.DestBuf { .. } => "%areg_$reg"
-        _ => ""
+    let homes = fe.frame.homes.view_of()
+    let root = cell_root_reg(fe.cell_roots, reg)
+    if static_home_ptr(homes, fe.frame.slots.view_of(), root) is .Some(p) {
+        let out: str = ""
+        out.push(p)
+        return out
     }
+    let i = reg.to_u64()
+    if i < homes.len() && homes[i] is RegHome.DestField { .. } | RegHome.DestBuf { .. } {
+        return "%areg_$root"
+    }
+    ""
+}
+
+@inline
+priv fn push_reg_cell_root(mut out: str, homes: [RegHome], slots: [SlotStorage], root: u32) {
+    if static_home_ptr(homes, slots, root) is .Some(p) {
+        out.push(p)
+        return
+    }
+    out.push("%areg_")
+    out.push_u64(root.to_u64())
+}
+
+/// The LLVM pointer naming register `reg`'s cell against explicit homing tables and `slots`.
+priv fn reg_cell_in(homes: [RegHome], cell_roots: buf<u32>, slots: [SlotStorage], reg: u32) -> str {
+    let out: str = ""
+    push_reg_cell_root(mut out, homes, slots, cell_root_reg(cell_roots, reg))
+    out
+}
+
+/// Appends the LLVM pointer naming register `reg`'s cell in `fe` without allocating.
+priv fn push_reg_cell(mut out: str, fe: FnEmitter, reg: u32) {
+    let homes = fe.frame.homes.view_of()
+    let root = cell_root_reg(fe.cell_roots, reg)
+    let ri = root.to_u64()
+    if ri < homes.len() && homes[ri] is .InlinePlace { .. }
+        && fe.inline_cells.get_view(root) is .Some(p)
+    {
+        out.push(p)
+        return
+    }
+    push_reg_cell_root(mut out, homes, fe.frame.slots.view_of(), root)
+}
+
+/// The LLVM pointer naming register `reg`'s cell in `fe`.
+priv fn reg_cell(fe: FnEmitter, reg: u32) -> str {
+    let out: str = ""
+    push_reg_cell(mut out, fe, reg)
+    out
 }
 
 /// Whether register `reg` is H6-homed directly into field `field` of register `parent`.
@@ -209,17 +316,15 @@ priv fn is_areg_ptr(ptr: str, reg: u32) -> bool {
 /// Whether register `reg`'s cell already is the memory at `ptr`: a store there copies nothing.
 pub fn cell_at(fe: FnEmitter, reg: u32, ptr: str) -> bool {
     if ptr.len() == 0u64 { return false }
-    let i = reg.to_u64()
-    if i >= fe.frame.homes.len() { return false }
-    match fe.frame.homes[i] {
-        RegHome.BorrowedPtr { slot } | RegHome.DestPlace { slot, .. } => match fe.frame.slots[slot.to_u64()] {
-            SlotStorage.Ptr { name } => name == ptr
-            _ => false
-        }
-        RegHome.DestSret => ptr == "%__sret"
-        RegHome.DestField { .. } | RegHome.DestBuf { .. } => is_areg_ptr(ptr, reg)
-        _ => false
+    let homes = fe.frame.homes.view_of()
+    let root = cell_root_reg(fe.cell_roots, reg)
+    if static_home_ptr(homes, fe.frame.slots.view_of(), root) is .Some(p) {
+        return p == ptr
     }
+    let i = reg.to_u64()
+    i < homes.len()
+        && homes[i] is RegHome.DestField { .. } | RegHome.DestBuf { .. }
+        && is_areg_ptr(ptr, root)
 }
 
 /// Whether register `reg`'s defining whole read copies nothing: its cell is the storage it reads.
@@ -253,8 +358,8 @@ pub fn reg_dead(fe: FnEmitter, reg: u32) -> bool {
     i < fe.frame.homes.len() && fe.frame.homes[i] is RegHome.Dead
 }
 
-/// Whether register `reg` is H5-homed: `%areg_<reg>` is bound directly to a lender address at its
-/// definition instead of an entry `alloca`.
+/// Whether register `reg` is H5-homed: its cell points directly at a lender address bound at its
+/// definition (via [[bind_inline_cell]] at offset 0, else `%areg_<reg>`) instead of an `alloca`.
 pub fn reg_is_inline_place(fe: FnEmitter, reg: u32) -> bool {
     let i = reg.to_u64()
     i < fe.frame.homes.len() && fe.frame.homes[i] is .InlinePlace { .. }

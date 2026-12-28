@@ -14,10 +14,13 @@ verifies a generated tree byte for byte against the schemas and manifest.
     bproto lock     (--init|--update) [--lock FILE] [--proto-path DIR] [--grpc] [--edition proto3|2024] (<files...> | --descriptor-set FILE)
     bproto check    --against FILE [--rules WIRE_JSON|WIRE|PACKAGE|FILE] [--proto-path DIR] [--grpc] [--edition proto3|2024] (<files...> | --descriptor-set FILE)
     bproto --help
+    bproto --version
 
 - `--out DIR` is required for `generate` and for `check` without `--against`. `--proto-path DIR` defaults to `.`.
 - `<files...>` are schema paths relative to `--proto-path` (a leading `./` or the full
-  `--proto-path/...` prefix is accepted). Imports load transitively from `--proto-path`.
+  `--proto-path/...` prefix is accepted; on Windows, `\` separators and `.\` are also accepted in
+  CLI path arguments and `<files...>` normalize to canonical `/`). Imports load transitively from
+  `--proto-path`.
 - `--grpc` adds `<stem>.grpc.blood` for schema files that declare services; generated sidecars
   need the `grpc` package dependency. Message-only files get no sidecar.
 - `--descriptor-set FILE` reads a binary `FileDescriptorSet` instead of `.proto` operands and
@@ -51,8 +54,14 @@ outdated exported `.proto` files and `--descriptor-out` without writing.
 ## Safety
 
 Paths and generated names are validated before writes. Traversal, absolute/`.`/`..`/empty
-components, control bytes, and backslashes in relative schema, import, and manifest paths are
-refused; the CLI rejects NUL/control bytes in path arguments and non-UTF-8 arguments. Inputs,
+components, control bytes, and backslashes in import, descriptor, and manifest paths (and in CLI
+schema operands on POSIX) are refused; the CLI rejects NUL/control bytes in path arguments and
+non-UTF-8 arguments. On Windows, host path arguments also refuse UNC, device-namespace,
+NT-namespace (`\??\`, `/??/`), drive-relative (`C:foo`), incomplete or multi-separator rooted,
+alternate-data-stream (`:`), and non-verbatim trailing-dot/space component paths, and relative
+schema/output paths also refuse `<>:"|?*`,
+trailing dots or spaces, and reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`,
+`LPT0`-`LPT9`). Inputs,
 descriptor files, `--out`, output parents/targets, and `--out/bproto.manifest` must not be
 symbolic links, and symlinks anywhere under the output tree are refused. `--out` must be an
 existing directory or absent, never a file. `generate` refuses a malformed manifest, a manifest
@@ -70,7 +79,7 @@ against concurrent filesystem mutation.
 
 ## Layout
 
-`testdata/` holds schemas. `generated/` holds the gRPC fixtures and their message codecs.
-`tests/generated/` keeps the standalone map fixtures out of production builds.
-`bproto_tests.blood` checks both trees and their manifests. Build the executable with
+`testdata/` holds schemas. `tests/generated/` keeps the generated gRPC, message codec,
+and map fixtures out of production builds.
+`bproto_tests.blood` checks the tree and its manifest. Build the executable with
 `blood build bproto.main -o <output>`.

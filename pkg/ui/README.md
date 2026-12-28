@@ -75,7 +75,7 @@ On Linux, a build without the development packages still supports headless tests
 
 ### Linux: install wgpu-native outside the system search paths
 
-Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages. To use an unpacked wgpu-native v29 release, point `BLOOD_CC` at a Clang wrapper. Save this as `wgpu-cc` and set `prefix` to the directory containing `include/webgpu/` and `lib/libwgpu_native.so`:
+Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages. To use an unpacked wgpu-native v29 release, point `BLOOD_CC` at a Clang wrapper. Save this as `wgpu-clang` (with no `.sh` suffix, so Blood recognizes it as Clang for LTO, PGO, and linking) and set `prefix` to the directory containing `include/webgpu/` and `lib/libwgpu_native.so`:
 
 ```sh
 #!/bin/sh
@@ -83,11 +83,11 @@ prefix="$HOME/.local/wgpu-native"
 exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
 ```
 
-`UI_LINUX_HAS_WGPU=1` makes missing headers a build error. The runtime search path lets the executable find the shared library. To check the setup from the repository root:
+`UI_LINUX_HAS_WGPU=1` makes missing headers a build error. The runtime search path lets the executable find the shared library. If you customize the wrapper to filter flags by invocation, keep passing `-L` and `-Wl,-rpath,...` through on `-###` linker probes so Blood's direct `ld.lld` probe either falls back to the wrapper or keeps those flags instead of bypassing the wrapper without them. To check the setup from the repository root:
 
 ```sh
-chmod +x wgpu-cc
-BLOOD_CC="$PWD/wgpu-cc" blood build ui.smoke.main -o smoke
+chmod +x wgpu-clang
+BLOOD_CC="$PWD/wgpu-clang" blood build ui.smoke.main -o smoke
 ./smoke --headless-render out.png --frames 2
 ```
 
@@ -209,7 +209,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 | `cmds.send(msg)` | sends another message |
 | `cmds.after(delay, msg)` | sends a message after a delay |
 | `cmds.focus(id)` | moves keyboard focus to a node |
-| `cmds.animate(id, prop, to, token)` | animates a `ui.Prop` such as `.Alpha` toward `to`, with a motion token such as `ui.motion.SETTLE` |
+| `cmds.animate(id, prop, to, token)` | animates a `ui.Prop` such as `.Alpha` toward `to`, with a motion token such as `motion.SETTLE` |
 | `cmds.quit()` | closes the app |
 | `cmds.fullscreen()` | enters or leaves full screen |
 | `cmds.push(effect)` | queues any other `ui.Effect` |
@@ -218,7 +218,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 
 Set `scale` on a style to scale the whole group after layout. The anchor is a fraction of the group's bounds: `anchor_x: 0.0, anchor_y: 0.0` fixes the top left and both default to 0.5 (center). A scale of 1 keeps the natural size. Picking and accessibility follow the presented bounds. For example, `ui.Style { scale: if down { 0.97 } else { 1.0 }, animate: true }` springs a button and its contents together. Use `.Scale` for an explicit track.
 
-Set `animate: true` or `transition: .Curve(spring)` with a `ui.motion.Spring` on a style to animate its changes. `fade_enter` and `fade_exit` fade nodes in and out. `v.spring_size()` animates changes to a fixed width or height. Call it right after a leaf such as `v.rect`, first inside a container, or immediately after a container closes. `v.spring(name, target, token)` returns a number that springs toward `target`, for use in `draw`.
+Set `animate: true` or `transition: .Curve(spring)` with a `motion.Spring` on a style to animate its changes. `fade_enter` and `fade_exit` fade nodes in and out. `v.spring_size()` animates changes to a fixed width or height. Call it right after a leaf such as `v.rect`, first inside a container, or immediately after a container closes. `v.spring(name, target, token)` returns a number that springs toward `target`, for use in `draw`.
+To name `motion.*` types or tokens directly (such as `motion.Spring` or `motion.SETTLE`), add
+`Dep { name: "motion", source: .Blood }` to your `package.blood`.
 
 ## Test without a window
 
@@ -252,10 +254,23 @@ test "clicking Add counts up" {
 - `v.on_click` does nothing on a scroll container or a text field.
 - Reading `v.width()` or `v.height()`, or using `v.list`, rebuilds the whole frame on every resize. `v.vp()` reads the size without that.
 - The heights passed to `ui.VList.from` and the offset passed to `scroll_to` use 1/64-point units. Convert with `ui.engine.units(pt)`. `push`, `prepend` and `resize` take points.
-- `v.canvas` draws at most 256 strokes and 128 triangles; extras are counted in `Rec.dropped` and reported by `ui.lint_layout`. Use `v.tris` for larger triangle meshes.
-- A `v.key` shortcut takes its key before a focused text field's own editing and before Tab and Enter handling.
+- `v.canvas` draws at most 256 strokes and 128 triangles; extras are counted in `Ctx.dropped()`
+  (and `Rec.dropped`) and reported by `ui.lint_layout`. Use `v.tris` for larger triangle meshes.
+- Key order is `v.on_key`, then `v.on_input` (unless it returns `.Pass`; `Hotkey` skips it), then a
+  focused editable single-line `v.field` or `v.text_field`'s own typing, caret (including Up and
+  Down on macOS), delete, select-all, paste, undo, redo, and selected-text copy and cut keys, then
+  `v.key`, then Tab, Enter, Escape, and other defaults. Empty-selection copy and cut fall through
+  to `v.key`, as do keys on `v.platform_field`. `Backspace` and `Delete` stay claimed even when the
+  field is empty, so holding a key does not spill into a window-level `v.key`. Attach `v.on_key`
+  right after the field to override it (for example, `.Up` and `.Down` for a picker, or
+  `v.on_key(.Backspace, ui.Mods {}, msg)` guarded by `if query.is_empty()` for a scope chip).
 - `v.key` matches modifiers exactly. On Linux and Windows, Ctrl maps to `cmd` and Super or the Windows key maps to `ctrl`.
-- On the desktop, only the left mouse button reaches your app. Right and middle clicks are not delivered.
+- On the desktop (macOS, X11, Wayland, and Windows), left, right, and middle mouse buttons reach
+  `v.on_input` and `v.on_input_masked`, and right-button presses also reach a reachable
+  `v.on_right_click` when no covering `v.on_input` or `v.on_input_masked` claims `.Down` with
+  `.Send` or `.Take`;
+  built-in controls and text fields act only on the left button, and extra buttons beyond middle
+  are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
 - The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
 - On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.

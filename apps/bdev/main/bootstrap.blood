@@ -185,14 +185,14 @@ priv fn run_bootstrap_stage(
     target: Option<str>,
     profile: BuildProfile,
     mut stages: Vec<StageRun>,
-) -> (bool, u64) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+) -> (bool, u64) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
     let t0: u64 = std.sys.Clock.now()
     // `load` and `build` share one clean, store-isolated child environment.
     let stage_env: Vec<str> = blood_env(BloodEnvKind.CleanStore)
     let load_run: StageRun = run_timed_stage(
         "$label-load",
         compiler_bin,
-        ["--db", store_dir.clone(), "load", "."],
+        ["--db", store_dir.clone(), "load", "--stage-only", "."],
         src_dir,
         .Some(stage_env.view_of()),
     )
@@ -246,6 +246,305 @@ pub fn resolve_seed_path(seed: str) -> str needs { std.sys.Fs } {
     }
 }
 
+priv fn bootstrap_str_eq(a: str, b: str, flavor: std.path.PathFlavor) -> bool {
+    if flavor is std.path.PathFlavor.Windows { std.text.eq_ignore_ascii_case(a, b) } else { a == b }
+}
+
+priv fn bootstrap_path_same_or_under(base: str, cand: str, flavor: std.path.PathFlavor) -> bool {
+    let b: str = std.path.trim_dir_in(flavor, base)
+    let c: str = std.path.trim_dir_in(flavor, cand)
+    if b.len() == 0u64 || c.len() == 0u64 { return false }
+    bootstrap_str_eq(b, c, flavor) || std.path.is_under_in(flavor, c, b)
+}
+
+priv fn bootstrap_lstat_opt(path: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    match kz_lstat(path) {
+        .Ok(st) => .Ok(st),
+        .Err(kind) => .Err("failed inspecting '$path': $kind"),
+    }
+}
+
+priv fn bootstrap_require_kind(path: str, want: std.sys.FileKind, what: str) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
+    match bootstrap_lstat_opt(path) {
+        .Ok(.Some(st)) => if st.kind == want {
+            .Ok(st)
+        } else {
+            .Err("missing or symlinked $what '$path'")
+        },
+        .Ok(.None) => .Err("missing $what '$path'"),
+        .Err(msg) => .Err(msg.clone()),
+    }
+}
+
+priv fn bootstrap_require_file_id(st: std.sys.Stat, path: str) -> Result<std.sys.FileId, str> {
+    match std.sys.Stat.file_id(st) {
+        .Some(id) => .Ok(id),
+        .None => .Err("missing file identity for '$path' (cannot verify containment safely)"),
+    }
+}
+
+/// Collects `std.sys.FileId` for `path` (if it exists) and every existing ancestor up to root.
+/// Fails closed if any existing non-root entry lacks a file identity (e.g. FAT32/exFAT volumes
+/// without `FileIdInfo`), matching `std.sys.Fs.copy_file`'s fail-closed identity check.
+priv fn bootstrap_ancestor_ids(path: str, flavor: std.path.PathFlavor) -> Result<Vec<std.sys.FileId>, str> needs { std.sys.Fs } {
+    let ids: Vec<std.sys.FileId> = []
+    let cur: str = std.path.trim_dir_in(flavor, path)
+    while cur.len() > 0u64 {
+        let is_root: bool = std.path.is_root_in(flavor, cur)
+        match bootstrap_lstat_opt(cur) {
+            .Ok(.Some(st)) => match std.sys.Stat.file_id(st) {
+                .Some(id) => ids.push(id),
+                .None => if !is_root {
+                    return .Err("missing file identity for '$cur' (cannot verify containment safely)")
+                },
+            },
+            .Ok(.None) => {},
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        if is_root { break }
+        let next: str = (try { std.path.parent_in(flavor, cur)? }).ok() ?? ""
+        if next.len() == 0u64 || next == cur { break }
+        cur = next
+    }
+    .Ok(ids)
+}
+
+priv fn bootstrap_valid_member_path(m: str) -> bool {
+    if !ci_pkg_path_safe(m) { return false }
+    for seg in m.split("/") {
+        if std.text.eq_ignore_ascii_case(seg, ".blood") || std.text.eq_ignore_ascii_case(seg, ".git") {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates `tools/bootstrap-members.txt` using `kaizen_members` (shared with Check #7) and
+/// rejects invalid paths, skipped/traversal segments, duplicates, and empty lists.
+priv fn parse_bootstrap_members(text: str, flavor: std.path.PathFlavor) -> Result<Vec<str>, str> {
+    let members: Vec<str> = []
+    for member in kaizen_members(text) {
+        if !bootstrap_valid_member_path(member) {
+            return .Err("invalid member path in tools/bootstrap-members.txt: '${bdev_escape_path(member)}'")
+        }
+        for prev in members.view_of() {
+            if bootstrap_str_eq(prev, member, flavor) {
+                return .Err("duplicate member path in tools/bootstrap-members.txt: '$member'")
+            }
+        }
+        members.push(member.clone())
+    }
+    if members.len() == 0u64 {
+        return .Err("no members listed in tools/bootstrap-members.txt")
+    }
+    .Ok(members)
+}
+
+priv fn bootstrap_member_has_ancestor(member: str, members: [str], flavor: std.path.PathFlavor) -> bool {
+    for anc in members {
+        if std.path.is_under_in(flavor, member, anc) { return true }
+    }
+    false
+}
+
+priv fn bootstrap_join_member(root: str, member: str, flavor: std.path.PathFlavor) -> str {
+    let cur: str = root.clone()
+    for seg in member.split("/") {
+        cur = std.path.join_in(flavor, cur, seg)
+    }
+    cur
+}
+
+priv const BOOTSTRAP_MEMBERS_MAX_BYTES: u64 = 65_536u64
+
+/// Stages a minimal compiler bootstrap workspace into `stage_ws` when `abs_src_dir` contains
+/// `tools/bootstrap-members.txt`, leaving `abs_src_dir` untouched. Returns `.Ok(.None)` when
+/// `tools/bootstrap-members.txt` is absent (non-monorepo callers), `.Ok(.Some(stage_ws))` on
+/// success, and `.Err(...)` (fail-closed) when the members list, root `package.blood`, any
+/// member directory/manifest, or bidirectional lexical + `FileId` containment check fails.
+priv fn stage_bootstrap_workspace(
+    abs_src_dir: str,
+    stage_ws: str,
+    flavor: std.path.PathFlavor,
+) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    if flavor is std.path.PathFlavor.Windows {
+        if !std.path.is_fully_qualified_win(abs_src_dir) {
+            return .Err("source root '$abs_src_dir' is not a fully qualified Windows path")
+        }
+        if !std.path.is_fully_qualified_win(stage_ws) {
+            return .Err("staged workspace '$stage_ws' is not a fully qualified Windows path")
+        }
+    }
+
+    let tools_dir: str = std.path.join_in(flavor, abs_src_dir, "tools")
+    let members_path: str = std.path.join_in(flavor, tools_dir, "bootstrap-members.txt")
+    let t_st: std.sys.Stat = match bootstrap_lstat_opt(tools_dir) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Ok(.None),
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    match t_st.kind {
+        std.sys.FileKind.Dir => {},
+        std.sys.FileKind.Symlink => {
+            try {
+                let _ = std.sys.Fs.stat(members_path)?
+                return .Err("refusing symlinked tools directory for '$members_path'")
+            } catch {
+                std.sys.IoError { kind, path } => match kind {
+                    std.sys.IoKind.NotFound | std.sys.IoKind.NotDir => return .Ok(.None),
+                    _ => return .Err("failed inspecting '$path': $kind"),
+                },
+            }
+        },
+        _ => return .Ok(.None),
+    }
+
+    let m_st: std.sys.Stat = match bootstrap_lstat_opt(members_path) {
+        .Ok(.Some(st)) => st,
+        .Ok(.None) => return .Ok(.None),
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    if !(m_st.kind is std.sys.FileKind.File) {
+        return .Err("refusing missing, symlinked, or non-regular '$members_path'")
+    }
+    if m_st.len > BOOTSTRAP_MEMBERS_MAX_BYTES {
+        return .Err("'$members_path' exceeds $BOOTSTRAP_MEMBERS_MAX_BYTES bytes")
+    }
+
+    let members_text: str = try {
+        bdev_read_regular_utf8_nofollow(members_path, BOOTSTRAP_MEMBERS_MAX_BYTES)?
+    } catch {
+        BdevReadUtf8Error.Io { kind } => return .Err("failed reading '$members_path': $kind"),
+        BdevReadUtf8Error.NotUtf8 { .. } => return .Err("invalid UTF-8 in '$members_path'"),
+    }
+    let members: Vec<str> = match parse_bootstrap_members(members_text, flavor) {
+        .Ok(ms) => ms,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+
+    // Reject a filesystem root destination and enforce bidirectional lexical + `FileId` containment
+    // (failing closed on absent non-root file identities) before `Fs.remove_tree(stage_ws)` so
+    // case/verbatim/short-name aliases or root/member overlaps can never delete source trees.
+    let stage_ws_trim: str = std.path.trim_dir_in(flavor, stage_ws)
+    if stage_ws_trim.len() == 0u64 || std.path.is_root_in(flavor, stage_ws_trim) {
+        return .Err("refusing root or empty staged workspace '$stage_ws'")
+    }
+    let stage_ws_id: Option<std.sys.FileId> = match bootstrap_lstat_opt(stage_ws) {
+        .Ok(.Some(st)) => match bootstrap_require_file_id(st, stage_ws) {
+            .Ok(id) => .Some(id),
+            .Err(msg) => return .Err(msg.clone()),
+        },
+        .Ok(.None) => .None,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let tools_id: std.sys.FileId = match bootstrap_require_file_id(t_st, tools_dir) {
+        .Ok(id) => id,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let members_id: std.sys.FileId = match bootstrap_require_file_id(m_st, members_path) {
+        .Ok(id) => id,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let stage_ws_anc: Vec<std.sys.FileId> = match bootstrap_ancestor_ids(stage_ws, flavor) {
+        .Ok(ids) => ids,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let src_anc: Vec<std.sys.FileId> = match bootstrap_ancestor_ids(abs_src_dir, flavor) {
+        .Ok(ids) => ids,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    if bootstrap_path_same_or_under(stage_ws, abs_src_dir, flavor)
+        || bootstrap_path_same_or_under(stage_ws, members_path, flavor)
+        || (stage_ws_id is .Some(sw_id) && (
+            src_anc.contains(sw_id)
+            || tools_id == sw_id
+            || members_id == sw_id
+        ))
+    {
+        return .Err("staged workspace '$stage_ws' must not contain source root '$abs_src_dir' or '$members_path'")
+    }
+
+    let root_pkg_src: str = std.path.join_in(flavor, abs_src_dir, "package.blood")
+    let root_pkg_st: std.sys.Stat = match bootstrap_require_kind(root_pkg_src, std.sys.FileKind.File, "root manifest") {
+        .Ok(st) => st,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let root_pkg_id: std.sys.FileId = match bootstrap_require_file_id(root_pkg_st, root_pkg_src) {
+        .Ok(id) => id,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    if bootstrap_path_same_or_under(stage_ws, root_pkg_src, flavor)
+        || (stage_ws_id is .Some(sw_id) && root_pkg_id == sw_id)
+    {
+        return .Err("staged workspace '$stage_ws' must not overlap '$root_pkg_src'")
+    }
+
+    for member in members.view_of() {
+        let cur: str = abs_src_dir.clone()
+        let cur_id: Option<std.sys.FileId> = .None
+        for seg in member.split("/") {
+            cur = std.path.join_in(flavor, cur, seg)
+            let seg_st: std.sys.Stat = match bootstrap_require_kind(cur, std.sys.FileKind.Dir, "member directory") {
+                .Ok(st) => st,
+                .Err(msg) => return .Err(msg.clone()),
+            }
+            let sid: std.sys.FileId = match bootstrap_require_file_id(seg_st, cur) {
+                .Ok(id) => id,
+                .Err(msg) => return .Err(msg.clone()),
+            }
+            if bootstrap_path_same_or_under(stage_ws, cur, flavor)
+                || (stage_ws_id is .Some(sw_id) && sid == sw_id)
+            {
+                return .Err("staged workspace '$stage_ws' must not contain member directory '$cur'")
+            }
+            cur_id = .Some(sid)
+        }
+        if bootstrap_path_same_or_under(cur, stage_ws, flavor)
+            || (cur_id is .Some(mid) && stage_ws_anc.contains(mid))
+        {
+            return .Err("staged workspace '$stage_ws' must not be inside member directory '$cur'")
+        }
+        let pkg_src: str = std.path.join_in(flavor, cur, "package.blood")
+        if bootstrap_require_kind(pkg_src, std.sys.FileKind.File, "member manifest") is .Err(msg) {
+            return .Err(msg.clone())
+        }
+    }
+
+    let stage_res: Result<(), str> = try {
+        std.sys.Fs.remove_tree(stage_ws)?
+        std.sys.Fs.make_dir_all(stage_ws)?
+        let root_pkg_dst: str = std.path.join_in(flavor, stage_ws, "package.blood")
+        let _ = std.sys.Fs.copy_file(root_pkg_src, root_pkg_dst)?
+
+        let ws_decl: str = "Workspace { members: ["
+        let idx: u64 = 0u64
+        while idx < members.len() {
+            let member: str = members[idx].clone()
+            if idx > 0u64 { ws_decl.push(", ") }
+            ws_decl.push("\"$member\"")
+            if !bootstrap_member_has_ancestor(member, members.view_of(), flavor) {
+                let m_src: str = bootstrap_join_member(abs_src_dir, member, flavor)
+                let m_dst: str = bootstrap_join_member(stage_ws, member, flavor)
+                std.sys.Fs.make_dir_all(m_dst)?
+                let top_st: std.sys.Stat = std.sys.Fs.lstat(m_src)?
+                let active: Vec<std.sys.FileId> = []
+                if std.sys.Stat.file_id(top_st) is .Some(id) { active.push(id) }
+                bdev_copy_tree_rec(m_src, m_dst, flavor, [".blood", ".git"], 0u64, mut active)?
+            }
+            idx += 1u64
+        }
+        ws_decl.push("] }\n")
+        let ws_dst: str = std.path.join_in(flavor, stage_ws, "workspace.blood")
+        std.sys.Fs.write(ws_dst, std.bytes.of_str(ws_decl))?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("failed staging bootstrap workspace at '$path': $kind"),
+    }
+    match stage_res {
+        .Ok(()) => .Ok(.Some(stage_ws.clone())),
+        .Err(msg) => .Err(msg.clone()),
+    }
+}
 /// Validates a Windows stage-3 executable's PE32+ header & expected COFF Machine; returns `Some(err)` on failure.
 priv fn verify_win_pe_gate(path: str, expected_machine: u64) -> Option<str> needs { std.sys.Fs } {
     let v: PeValidation = try {
@@ -271,17 +570,17 @@ priv fn run_bootstrap(
     target: Option<str>,
     profile: BuildProfile,
     fmt: OutputFormat,
-) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     if !target_is_host_runnable(target) {
         let bad_t: str = target ?? ""
-        std.sys.Stdio.eprintln("blood-dev bootstrap: --target '$bad_t' is not runnable on this host; bootstrap requires a host-runnable target to execute B1 and B2")
+        std.sys.Stdio.eprintln(bdev_escape_diag("blood-dev bootstrap: --target '$bad_t' is not runnable on this host; bootstrap requires a host-runnable target to execute B1 and B2"))
         return 2u8
     }
 
     let t_total: u64 = std.sys.Clock.now()
 
     // Ensure `out_dir` exists and resolve `out_dir`, `src_dir`, and path-like `seed` against
-    // `bdev`'s own CWD so child stages running in `cwd = abs_src_dir` address identical paths.
+    // `bdev`'s own CWD so child stages running in `cwd = work_src_dir` address identical paths.
     let resolved_res: Result<(str, str), str> = try {
         std.sys.Fs.make_dir_all(out_dir)?
         let r_out: str = std.sys.Fs.resolve(out_dir)?
@@ -293,7 +592,7 @@ priv fn run_bootstrap(
     let (abs_out_dir, abs_src_dir): (str, str) = match resolved_res {
         .Ok(pair) => pair,
         .Err(msg) => {
-            std.sys.Stdio.eprintln("blood-dev bootstrap: $msg")
+            std.sys.Stdio.eprintln(bdev_escape_diag("blood-dev bootstrap: $msg"))
             return 2u8
         },
     }
@@ -310,6 +609,18 @@ priv fn run_bootstrap(
     let stage1_bin: str = std.path.join_in(flavor, stage1_dir, exe_name)
     let stage2_bin: str = std.path.join_in(flavor, stage2_dir, exe_name)
     let stage3_bin: str = std.path.join_in(flavor, stage3_dir, exe_name)
+    let stage_ws: str = std.path.join_in(flavor, abs_out_dir, "stage-ws")
+
+    // Stage the minimal compiler bootstrap workspace when `tools/bootstrap-members.txt` is present
+    // so stage1..3 load and build only the compiler closure without touching `abs_src_dir`.
+    let work_src_dir: str = match stage_bootstrap_workspace(abs_src_dir, stage_ws, flavor) {
+        .Ok(.Some(ws)) => ws,
+        .Ok(.None) => abs_src_dir.clone(),
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(bdev_escape_diag("blood-dev bootstrap: $msg"))
+            return 2u8
+        },
+    }
 
     // Clean stale stores and stage outputs so every bootstrap stage starts hermetically.
     let prep_err: Option<str> = try {
@@ -327,7 +638,7 @@ priv fn run_bootstrap(
         std.sys.IoError { kind, path } => .Some("failed preparing '$path': $kind"),
     }
     if prep_err is .Some(msg) {
-        std.sys.Stdio.eprintln("blood-dev bootstrap: $msg")
+        std.sys.Stdio.eprintln(bdev_escape_diag("blood-dev bootstrap: $msg"))
         return 2u8
     }
 
@@ -335,7 +646,7 @@ priv fn run_bootstrap(
     let (stage1_ok, stage1_ms): (bool, u64) = run_bootstrap_stage(
         "stage1",
         abs_seed,
-        abs_src_dir,
+        work_src_dir,
         store1,
         stage1_bin,
         target,
@@ -360,7 +671,7 @@ priv fn run_bootstrap(
         let (s2_ok, s2_ms): (bool, u64) = run_bootstrap_stage(
             "stage2",
             stage1_bin,
-            abs_src_dir,
+            work_src_dir,
             store2,
             stage2_bin,
             target,
@@ -397,7 +708,7 @@ priv fn run_bootstrap(
         let (s3_ok, s3_ms): (bool, u64) = run_bootstrap_stage(
             "stage3",
             stage2_bin,
-            abs_src_dir,
+            work_src_dir,
             store3,
             stage3_bin,
             target,

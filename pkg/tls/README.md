@@ -28,6 +28,15 @@ key: PKCS#8 (Ed25519, P-256/P-384, two-prime RSA), SEC1 (P-256/P-384), or PKCS#1
 checks links, CA/usage constraints, RSA CRT relations and key correspondence. `ServerKey` is a public type with private fields wrapped behind linear `WipeGuard` (cleared via `wipe`); RSA needs an `rsaEncryption` leaf key.
 The client checks chain, trust store, time and SAN DNS/IP; common names never establish identity.
 
+`Cert.sans(der)` returns supported names in certificate order as `Cert.San` values: `Dns(str)`,
+`Uri(str)`, `Ip(std.sys.IpAddr)` or `Email(str)`. It skips other valid name forms and returns an
+empty vector when the SAN extension is absent. Extraction does not verify identity.
+
+`cert_client_leaf_p256` issues a clientAuth leaf with one critical URI SAN. The writer preserves
+the exact ASCII bytes of an absolute URI with a nonempty scheme-specific part. Invalid URIs and
+URIs longer than 65536 bytes fail with `CertWriteError.BadUri`. An issuer with extended key usage
+must permit clientAuth for this leaf or serverAuth for `cert_leaf_p256`.
+
 TLS 1.3 only; NewSessionTicket is parsed and discarded. No resumption, 0-RTT, client certificate
 authentication, `rsa_pss_pss_*` leaf signing or OCSP/CRL checking.
 

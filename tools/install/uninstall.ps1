@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+
 <#
 .SYNOPSIS
     Per-user, zero-UAC Windows uninstaller for Blood.
@@ -155,6 +156,70 @@ function Get-BloodNormalizedExtendedPath {
         ConvertTo-BloodExtendedPath -Path ([System.IO.Path]::GetFullPath($Path))
     }
     return Remove-BloodTrailingSeparators -Path $ext
+}
+
+function Resolve-BloodUninstallFileSystemPath {
+    <#
+    .SYNOPSIS
+        Resolves a filesystem path against PowerShell's current location rather
+        than the process working directory, allowing paths that
+        do not exist yet and rejecting non-FileSystem PowerShell providers.
+        Matches Resolve-BloodFileSystemPath in install.ps1 because
+        uninstall.ps1 is distributed standalone.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string]$ParameterName = "Path"
+    )
+
+    if ($Path.StartsWith('\\?\', [System.StringComparison]::Ordinal) -or $Path.StartsWith('\\.\', [System.StringComparison]::Ordinal)) {
+        return $Path
+    }
+    if ($Path.StartsWith('\\', [System.StringComparison]::Ordinal) -or $Path.StartsWith('//', [System.StringComparison]::Ordinal)) {
+        try {
+            return [System.IO.Path]::GetFullPath($Path)
+        } catch {
+            throw "Invalid -$ParameterName '$Path': $($_.Exception.Message)"
+        }
+    }
+    $provider = $null
+    $drive = $null
+    try {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch {
+        $ex = $_.Exception
+        $isDriveMissing = $false
+        while ($null -ne $ex) {
+            if ($ex -is [System.Management.Automation.DriveNotFoundException]) {
+                $isDriveMissing = $true
+                break
+            }
+            $ex = $ex.InnerException
+        }
+        if ($isDriveMissing -and $Path -match '\A[A-Za-z]:[\\/]') {
+            try {
+                return [System.IO.Path]::GetFullPath($Path)
+            } catch {
+                throw "Invalid -$ParameterName '$Path': $($_.Exception.Message)"
+            }
+        }
+        throw "Invalid -$ParameterName '$Path': $($_.Exception.Message)"
+    }
+    if ($null -eq $provider -or $provider.Name -ne "FileSystem") {
+        $providerName = if ($null -ne $provider) { $provider.Name } else { "unknown" }
+        throw "Invalid -$ParameterName '$Path': resolves to PowerShell provider '$providerName', expected 'FileSystem'."
+    }
+    if ([string]::IsNullOrWhiteSpace($resolved)) {
+        throw "Invalid -$ParameterName '$Path': resolved to an empty filesystem path."
+    }
+    if ($resolved.StartsWith('\\?\', [System.StringComparison]::Ordinal) -or $resolved.StartsWith('\\.\', [System.StringComparison]::Ordinal)) {
+        return $resolved
+    }
+    try {
+        return [System.IO.Path]::GetFullPath($resolved)
+    } catch {
+        throw "Invalid -$ParameterName '$Path': $($_.Exception.Message)"
+    }
 }
 
 function Get-BloodAttributesOrNull {
@@ -1368,15 +1433,24 @@ function Invoke-BloodUninstall {
         Join-Path ([System.Environment]::GetFolderPath("LocalApplicationData")) "Programs\Blood"
     }
 
+    $defaultRootFull = $null
     $resolvedRoot = ""
     if (-not [string]::IsNullOrWhiteSpace($InstallRoot)) {
-        $resolvedRoot = [System.IO.Path]::GetFullPath($InstallRoot)
+        $resolvedRoot = Resolve-BloodUninstallFileSystemPath -Path $InstallRoot -ParameterName "InstallRoot"
     } elseif ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot ".blood-install-manifest.json"))) {
         $resolvedRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
     } elseif ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot "bin\blood.exe"))) {
         throw "Refusing to uninstall: '$PSScriptRoot' looks like an unpacked portable archive (contains bin\blood.exe without .blood-install-manifest.json). Delete the portable folder manually, or pass -InstallRoot explicitly to target an installed Blood root."
     } else {
-        $resolvedRoot = [System.IO.Path]::GetFullPath($defaultRoot)
+        $resolvedRoot = Resolve-BloodUninstallFileSystemPath -Path $defaultRoot -ParameterName "InstallRoot"
+        $defaultRootFull = Remove-BloodTrailingSeparators -Path $resolvedRoot
+    }
+    if ($null -eq $defaultRootFull) {
+        try {
+            $defaultRootFull = Remove-BloodTrailingSeparators -Path (Resolve-BloodUninstallFileSystemPath -Path $defaultRoot -ParameterName "InstallRoot")
+        } catch {
+            $defaultRootFull = $null
+        }
     }
     $resolvedRoot = Remove-BloodTrailingSeparators -Path $resolvedRoot
     Assert-BloodSupportedInstallRoot -Root $resolvedRoot
@@ -1425,13 +1499,12 @@ function Invoke-BloodUninstall {
     # 1. Remove HKCU\Environment\Path entry (preserving REG_EXPAND_SZ) BEFORE deleting any
     #    installed files, uninstall.ps1, or the ownership manifest so a failed registry write
     #    leaves the install intact and cleanly retryable once permissions are restored.
-    $defaultRootFull = Remove-BloodTrailingSeparators -Path ([System.IO.Path]::GetFullPath($defaultRoot))
     $pathCandidates = New-Object System.Collections.Generic.List[string]
     if ($null -ne $manifest.PSObject.Properties['path_entry'] -and $manifest.path_entry) {
         $pathCandidates.Add([string]$manifest.path_entry)
     }
     $pathCandidates.Add($binDir)
-    if ($resolvedRoot.Equals($defaultRootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if ($null -ne $defaultRootFull -and $resolvedRoot.Equals($defaultRootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
         $pathCandidates.Add("%LOCALAPPDATA%\Programs\Blood\bin")
     }
 

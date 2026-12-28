@@ -127,6 +127,18 @@ priv const PIKE_MAX_OPS: u64 = MAX_NODES + 8;
 priv const PIKE_RUNTIME_MAX_OPS: u64 = 2097152;
 /// Stack marker distinguishing a deferred `Save` undo record from a bytecode PC.
 priv const PIKE_UNDO_TAG: u32 = 0xffff_ffffu32;
+/// Sentinel `SaveNode` index for an empty persistent capture chain.
+priv const PIKE_CAP_NONE: u32 = 0xffff_ffffu32
+/// Initial `SaveNode` arena length threshold before compacting live capture chains.
+priv const PIKE_SAVE_INIT_LIMIT: u64 = 8192
+
+/// One persistent capture-slot write in `PikeWork.saves` (16 bytes, `prev < idx` or `PIKE_CAP_NONE`).
+@derive(Copy)
+priv struct SaveNode {
+    priv prev: u32,
+    priv slot: u32,
+    priv val: u64,
+}
 
 /// A counted transition or Pike bytecode without the scalar `Alphabet`, shared by `Pike` and `Matcher`.
 priv struct PikeProg {
@@ -135,9 +147,12 @@ priv struct PikeProg {
     priv byte_sets: buf<ByteMask256>,
     priv raw_not_sets: buf<Set>,
     priv raw_bytes: bool,
-    /// Empty matches step one byte for raw atoms or a byte-mode haystack. A large
-    /// Unicode alphabet can use byte instructions without changing this policy.
+    /// Empty matches step one byte for raw atoms, a byte-mode haystack, or `byte_empty_wb`.
+    /// A large Unicode alphabet can use byte instructions without changing this policy.
     priv byte_mode: bool,
+    /// True when an unanchored nullable pattern contains a built-in ASCII `\B`, `\b{start-half}`,
+    /// or `\b{end-half}` that can match empty at an interior UTF-8 continuation byte.
+    priv byte_empty_wb: bool = false,
     priv min_bytes: u64,
     priv start: u32,
     priv eof_cls: u64,
@@ -150,6 +165,7 @@ priv struct PikeProg {
     priv lead_lit: str,
     priv skip: SkipKind,
     priv inner: InnerSkip,
+    priv rev_inner: Option<Dfa> = .None,
     priv teddy: Option<Teddy>,
     priv teddy_full: bool,
     priv longest: bool = false,
@@ -170,18 +186,21 @@ pub struct Pike {
 /// Reusable scratch buffers for zero-allocation warm PikeVM execution.
 pub struct PikeWork {
     priv raw_cur_pc: buf<u32>,
-    priv raw_cur_slots: buf<u64>,
+    priv raw_cur_cap: buf<u64>,
     priv raw_nxt_pc: buf<u32>,
-    priv raw_nxt_slots: buf<u64>,
-    priv cur_pc: buf<u32>,
-    priv cur_slots: buf<u64>,
+    priv raw_nxt_cap: buf<u64>,
+    priv saves: buf<SaveNode>,
+    priv gc_mark: buf<u8>,
+    priv gc_remap: buf<u32>,
+    priv save_limit: u64,
+    priv best_cap: u32,
+    priv best_end: u64,
     priv seen: buf<u32>,
     priv nxt_seen: buf<u32>,
     priv gen: u32,
     priv nxt_gen: u32,
     priv stack_pc: buf<u32>,
     priv undo_slot: buf<u16>,
-    priv undo_val: buf<u64>,
     priv scratch: buf<u64>,
     priv best_slots: buf<u64>,
 }
@@ -236,7 +255,6 @@ pub fn pike_unicode(text: str) -> Pike fails { Refused } {
 /// Compile an already-parsed `Parsed` tree into a standalone linear-time `Pike` engine.
 pub fn pike_from_parsed(parsed: Parsed) -> Pike fails { Refused } {
     let plan: PrefilterPlan = extract_prefilter_plan(parsed)
-    let tex: TeddyExtract = extract_teddy(parsed, false, !(plan.inner is InnerSkip.None))
     if !parsed.raw_bytes {
         let words = pat_sig_words(parsed.sets.len())
         let sig = std.buf.filled<u64>(words, 0)
@@ -245,11 +263,11 @@ pub fn pike_from_parsed(parsed: Parsed) -> Pike fails { Refused } {
         let count = sig.len() / words
         if count + 1 <= PAT_CLASSES {
             let masks = pat_masks(sig, words, parsed.sets.len())
+            let alphabet: Alphabet = pat_alphabet_mode(pieces, parsed.raw_ill)
             let prog = match counted_program(parsed, masks) {
                 .Some(run) => move run,
-                .None => pike_compile_prog_with_cap(parsed, masks, count, 0, false, false, plan.inner, move tex.teddy, tex.full, PIKE_RUNTIME_MAX_OPS)?,
+                .None => pike_compile_prog_with_cap(parsed, masks, count, 0, false, false, plan.inner, alphabet.ascii[0..128], PIKE_RUNTIME_MAX_OPS)?,
             }
-            let alphabet: Alphabet = pat_alphabet_mode(pieces, parsed.raw_ill)
             if prog.run is .None { pike_init_accel(mut prog, alphabet) }
             return Pike { prog, alphabet }
         }
@@ -257,7 +275,7 @@ pub fn pike_from_parsed(parsed: Parsed) -> Pike fails { Refused } {
             fail Refused { from: 0, to: parsed.text_len, why: "the pattern names more classes than one mask holds" }
         }
     }
-    let prog = pike_compile_raw_prog(parsed, false, false, plan.inner, move tex.teddy, tex.full, PIKE_RUNTIME_MAX_OPS)?
+    let prog = pike_compile_raw_prog(parsed, false, false, plan.inner, PIKE_RUNTIME_MAX_OPS)?
     let pieces = std.buf.one<Piece>(Piece { lo: 0, hi: PAT_SCALARS, class: 0 })
     Pike { prog, alphabet: pat_alphabet_mode(pieces, parsed.raw_ill) }
 }
@@ -266,18 +284,21 @@ pub fn pike_from_parsed(parsed: Parsed) -> Pike fails { Refused } {
 priv fn pike_work_empty() -> PikeWork {
     PikeWork {
         raw_cur_pc: std.buf.new<u32>(),
-        raw_cur_slots: std.buf.new<u64>(),
+        raw_cur_cap: std.buf.new<u64>(),
         raw_nxt_pc: std.buf.new<u32>(),
-        raw_nxt_slots: std.buf.new<u64>(),
-        cur_pc: std.buf.new<u32>(),
-        cur_slots: std.buf.new<u64>(),
+        raw_nxt_cap: std.buf.new<u64>(),
+        saves: std.buf.new<SaveNode>(),
+        gc_mark: std.buf.new<u8>(),
+        gc_remap: std.buf.new<u32>(),
+        save_limit: PIKE_SAVE_INIT_LIMIT,
+        best_cap: PIKE_CAP_NONE,
+        best_end: PIKE_UNSET,
         seen: std.buf.new<u32>(),
         nxt_seen: std.buf.new<u32>(),
         gen: 0u32,
         nxt_gen: 0u32,
         stack_pc: std.buf.new<u32>(),
         undo_slot: std.buf.new<u16>(),
-        undo_val: std.buf.new<u64>(),
         scratch: std.buf.new<u64>(),
         best_slots: std.buf.new<u64>(),
     }
@@ -287,23 +308,11 @@ priv fn pike_work_empty() -> PikeWork {
 priv fn pike_work_for(prog: PikeProg) -> PikeWork {
     let nops: u64 = prog.ops.len()
     let nslots: u64 = (prog.captures + 1) * 2
-    PikeWork {
-        raw_cur_pc: std.buf.new<u32>(),
-        raw_cur_slots: std.buf.new<u64>(),
-        raw_nxt_pc: std.buf.new<u32>(),
-        raw_nxt_slots: std.buf.new<u64>(),
-        cur_pc: std.buf.new<u32>(),
-        cur_slots: std.buf.new<u64>(),
-        seen: std.buf.filled<u32>(nops, 0u32),
-        nxt_seen: std.buf.filled<u32>(nops, 0u32),
-        gen: 0u32,
-        nxt_gen: 0u32,
-        stack_pc: std.buf.new<u32>(),
-        undo_slot: std.buf.new<u16>(),
-        undo_val: std.buf.new<u64>(),
-        scratch: std.buf.filled<u64>(nslots, PIKE_UNSET),
-        best_slots: std.buf.filled<u64>(nslots, PIKE_UNSET),
-    }
+    let w: PikeWork = pike_work_empty()
+    w.seen = std.buf.filled<u32>(nops, 0)
+    w.nxt_seen = std.buf.filled<u32>(nops, 0)
+    w.best_slots = std.buf.filled<u64>(nslots, PIKE_UNSET)
+    w
 }
 
 /// Allocate reusable `PikeWork` scratch space for `p` (zero allocations on warm reuse).
@@ -389,6 +398,14 @@ pub fn captures_bytes(p: Pike, mut w: PikeWork, d: [u8], from: u64) -> Option<Ca
     pike_captures_bytes(p.prog, p.alphabet, mut w, d, from)
 }
 
+/// Leftmost-first captures of `p` matching the exact half-open byte `span` in `d`,
+/// evaluating anchors and word boundaries against the full `d`. Returns `.None` when
+/// `span.lo > span.hi`, `span.hi > d.len()`, `span` splits a UTF-8 scalar in scalar mode,
+/// or `p` does not match `span.lo..span.hi`.
+pub fn captures_bytes_span(p: Pike, mut w: PikeWork, d: [u8], span: Span) -> Option<Captures> {
+    pike_captures_span(p.prog, p.alphabet, mut w, d, span)
+}
+
 /// Every non-overlapping leftmost-first match of `p` in raw bytes `d`, returning captures.
 pub fn captures_all_bytes(p: Pike, mut w: PikeWork, d: [u8]) -> buf<Captures> {
     pike_prog_captures_all(p.prog, p.alphabet, mut w, d, false)
@@ -398,7 +415,7 @@ pub fn captures_all_bytes(p: Pike, mut w: PikeWork, d: [u8]) -> buf<Captures> {
 /// matches adjacent to the end of the previous non-empty match and stepping past UTF-8 scalars.
 pub fn pike_captures_all_bytes(m: Matcher, d: [u8]) -> buf<Captures> {
     if d.len < m.prog.min_bytes { return std.buf.new<Captures>() }
-    let w: PikeWork = pike_work_for(m.prog)
+    let w: PikeWork = pike_work_empty()
     pike_prog_captures_all(m.prog, m.alphabet, mut w, d, false)
 }
 
@@ -406,7 +423,7 @@ pub fn pike_captures_all_bytes(m: Matcher, d: [u8]) -> buf<Captures> {
 /// one byte and never snap to a scalar boundary.
 pub fn pike_captures_all_bytes_raw(m: Matcher, d: [u8]) -> buf<Captures> {
     if d.len < m.prog.min_bytes { return std.buf.new<Captures>() }
-    let w: PikeWork = pike_work_for(m.prog)
+    let w: PikeWork = pike_work_empty()
     pike_prog_captures_all(m.prog, m.alphabet, mut w, d, true)
 }
 
@@ -414,7 +431,7 @@ pub fn pike_captures_all_bytes_raw(m: Matcher, d: [u8]) -> buf<Captures> {
 /// matches adjacent to the end of the previous non-empty match and stepping past UTF-8 scalars.
 pub fn pike_find_all_bytes(m: Matcher, d: [u8]) -> buf<Span> {
     if d.len < m.prog.min_bytes { return std.buf.new<Span>() }
-    let w: PikeWork = pike_work_for(m.prog)
+    let w: PikeWork = pike_work_empty()
     pike_find_all_first(m.prog, m.alphabet, mut w, d, false)
 }
 
@@ -422,7 +439,7 @@ pub fn pike_find_all_bytes(m: Matcher, d: [u8]) -> buf<Span> {
 /// byte and never snap to a scalar boundary.
 pub fn pike_find_all_bytes_raw(m: Matcher, d: [u8]) -> buf<Span> {
     if d.len < m.prog.min_bytes { return std.buf.new<Span>() }
-    let w: PikeWork = pike_work_for(m.prog)
+    let w: PikeWork = pike_work_empty()
     pike_find_all_first(m.prog, m.alphabet, mut w, d, true)
 }
 

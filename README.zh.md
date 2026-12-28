@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 > **Blood 目前处于早期 pre-alpha 阶段，后续会有大量变动，在 1.0 之前不保证向后兼容。**
 > 所有权检查器仍有[已知缺口](.github/SECURITY.md#what-blood-does-and-doesnt-protect)。密码学与 TLS 实现尚未经过审计。**请勿用于生产环境。**
 
-Blood 是一门系统编程语言，可编译为原生代码和 WebAssembly。
+Blood 是一门通用编程语言，可编译为原生代码和 WebAssembly。
 
 - **增量检查。** `blood check` 会复用之前的结果，`blood test` 会跳过结果不可能发生变化的测试。在 Blood 自身 360 万行代码中，检查一处编译器函数的单行改动耗时约 0.2 秒。
 - **易于测试。** 函数会列出自己使用的服务（如文件系统或时钟），因此测试可以替换这些服务。编译器在编译期解析服务调用。
@@ -62,6 +62,8 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 要为较旧的 CPU 构建，请设置 `BLOOD_CPU=generic`。WebAssembly 构建需要 `wasm-ld`。所有 `--target` 取值见 [`docs/targets.md`](docs/targets.md)。
 
 在 macOS 和 Linux 上，`blood update` 会安装最新版本；如果本地尚未安装项目固定的编译器版本，Blood 会自动下载。在 Windows 上，请重新运行安装程序。Blood 不发送任何使用数据，也不会自行检查更新。
+
+从 v0.0.23 起，Blood 的缓存不再放在项目目录中，而是放在 `~/.cache/blood`（Windows 上为 `%LOCALAPPDATA%\blood\cache`）。如何移动、限制或清除缓存，参见[缓存说明](docs/compiler-workflow.md#the-cache)。
 
 ## 示例
 
@@ -126,7 +128,7 @@ Blood 自带原生 UI、数据库、网络、数据格式、压缩等领域的�
 
 <img src="docs/assets/ui.png" alt="带有四个开关、一个进度条和一个 Publish 按钮的发布检查清单应用" width="400">
 
-这段代码绘制开关和按钮，并处理它们的点击事件。[完整应用](pkg/ui/examples/checklist.blood)共 64 行。
+这段代码绘制开关和按钮，并处理它们的点击事件。[完整应用](pkg/ui/examples/checklist.blood)共 59 行。
 
 ```rust
 v.col("card", ui.Box { style: card }) { mut v =>
@@ -193,12 +195,12 @@ service Users {
     fn get(id: i64) -> User
 }
 
-layer UsersLive: Users {
+layer Users.Live: Users {
     fn get(id: i64) -> User { User { id, name: "Ada" } }
 }
 
 test "get a user" {
-    provide { UsersLive, Users.Http.App, http.Call.Loopback } {
+    provide { Users.Live, Users.Http.App, http.Call.Loopback } {
         assert Users.Http.Client { base: "http://local" }.get(42)?.name == "Ada"
     }
 }
@@ -218,7 +220,7 @@ test "get a user" {
 
 ### 工具
 
-`blood` 命令提供构建、检查、lint、测试、基准测试和性能分析功能，同时管理软件包并内置语言服务器。
+`blood` 命令提供构建、检查、lint、测试、基准测试和性能分析功能，同时管理软件包并内置语言服务器。[编辑器支持](editors/README.md)涵盖 VS Code、Zed、Neovim 和 Sublime Text。
 
 ## 仓库结构
 
@@ -228,6 +230,7 @@ test "get a user" {
 | [`apps/`](apps/) | 各类应用，包括 [`bgrep`](apps/bgrep/)、[`bfd`](apps/bfd/) 和 [`bjq`](apps/bjq/) |
 | [`std/`](std/) | 标准库 |
 | [`pkg/`](pkg/) | 第一方包 |
+| [`editors/`](editors/README.md) | VS Code、Zed、Neovim 和 Sublime Text 的编辑器配置 |
 | [`compiler/`](compiler/) | 自举编译器 |
 | [`bench/wasm/`](bench/wasm/README.md) | WebAssembly 基准测试 |
 | [`skills/blood/`](skills/blood/SKILL.md) | 供编码 Agent 阅读的使用说明 |

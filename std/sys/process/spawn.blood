@@ -107,23 +107,31 @@ priv fn run_child_bytes(cmd: std.sys.Command, limit: u64) -> std.sys.BytesOutput
             Option.Some(std.sys.io(kind, path))
         },
     };
-    match drain_err {
+    let status = match drain_err {
         Option.Some(e) => {
             let phase: std.sys.ChildPhase = child.phase;
             if phase is std.sys.ChildPhase.Spawned { pid } { kill_tree(pid, child.grouped) };
             let status: std.sys.Exit = abandon(mut child);
             if !too_large { fail e };
-            std.sys.BytesOutput { status, stdout: out_bytes, stderr: err_bytes, truncated: true, timed_out: child.spent }
+            status
         },
         Option.None => {
             let status: std.sys.Exit = abandon(mut child);
             if child.spent {
                 fail std.sys.io(std.sys.IoKind.TimedOut, cmd.program)
             };
-            let now: u64 = std.rt.monotonic_ns();
-            let elapsed_ms: u64 = if now > child.budget.started { (now - child.budget.started) / 1000000u64 } else { 0u64 };
-            std.sys.BytesOutput { status, stdout: out_bytes, stderr: err_bytes, elapsed_ms }
+            status
         },
+    }
+    let now = std.rt.monotonic_ns()
+    let elapsed_ms = if now > child.budget.started { (now - child.budget.started) / 1_000_000u64 } else { 0u64 }
+    std.sys.BytesOutput {
+        status,
+        stdout: out_bytes,
+        stderr: err_bytes,
+        truncated: too_large,
+        timed_out: child.spent,
+        elapsed_ms,
     }
 }
 
@@ -580,34 +588,131 @@ priv fn truncate_regular_stream(ends: std.sys.PipeEnds, s: std.sys.Stream) needs
     }
 }
 
+/// Whether `code` is an errno that a failing working-directory lookup can produce.
+priv fn spawn_is_cwd_errno(code: i32) -> bool {
+    code == std.os.ENOENT
+        || code == std.os.ENOTDIR
+        || code == std.os.EACCES
+        || code == std.os.ELOOP
+        || code == std.os.ENAMETOOLONG
+}
+
+/// Returns the errno explaining why non-empty `cwd` cannot serve as a working directory
+/// (following symlinks): `ENOTDIR` when it exists as a non-directory, the `stat` errno on
+/// failure, or `.None` when `cwd` currently resolves to a directory.
+priv fn spawn_cwd_errno(cwd: str) -> Option<i32> needs { std.os.Libc } {
+    let st = try {
+        std.os.stat_bytes(cwd)?
+    } catch {
+        std.os.Errno { code } => return .Some(code),
+    }
+    if std.sys.stat_meta(st).kind is .Dir { .None } else { .Some(std.os.ENOTDIR) }
+}
+
+/// Whether POSIX `faccessat(AT_FDCWD, cwd, X_OK, AT_EACCESS)` cannot confirm search access on an
+/// already-statted directory `cwd`, catching a non-searchable leaf directory (`0600`) whose `stat`
+/// succeeds when its parent is searchable.
+priv fn spawn_cwd_denied_posix(cwd: str) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm {
+        return false
+    }
+    let dir = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let ok = dir.borrow_dir().access_bytes(cwd, std.os.X_OK)
+    let _ = std.os.DirFd.into_raw(move dir)
+    !ok
+}
+
+@derive(Copy)
+priv enum SpawnLookup {
+    Direct,
+    PathSearch,
+}
+
+/// Returns the errno explaining a failed POSIX spawn with non-empty `cwd`, or `.None` when `cwd`
+/// does not explain `rc`. On macOS, `posix_spawnp` folds `addchdir` failures such as `ENOTDIR`
+/// and `ELOOP` into `ENOENT` while searching `PATH` for a bare program name.
+priv fn spawn_select_cwd_errno(
+    cwd: str,
+    rc: i32,
+    lookup: SpawnLookup,
+) -> Option<i32> needs { std.os.Libc } {
+    match spawn_cwd_errno(cwd) {
+        .Some(code) => {
+            if code == rc {
+                .Some(code)
+            } else if rc == std.os.ENOENT
+                && (std.os.target() is .MacOs)
+                && (lookup is .PathSearch)
+                && spawn_is_cwd_errno(code)
+            {
+                .Some(code)
+            } else {
+                .None
+            }
+        }
+        .None => {
+            if rc == std.os.EACCES && spawn_cwd_denied_posix(cwd) { .Some(rc) } else { .None }
+        }
+    }
+}
+
 /// Builds `child`'s file targets, pipes and actions and starts `cmd` in it, in a process group of
-/// its own with `group` its signal mask when one is given. Any `Stream.File` not already opened by
-/// a raw launcher is opened once without `O_TRUNC` via `open_stream_file_notrunc` (`O_CLOEXEC`,
-/// relocated above stdio), truncated only once all stream/pipe/action setup succeeds (if regular),
-/// and duplicated into the child, sharing one descriptor when `stdout` and `stderr` name the same
-/// path. Every failure leaves `child` owning what it opened, for `abandon`.
+/// its own with `group` its signal mask when one is given. Each `Stream.File` is opened once
+/// without `O_TRUNC` via `open_stream_file_notrunc` (`O_CLOEXEC`, relocated above stdio).
+/// Non-append regular files are truncated only once all stream, pipe, and action setup succeeds,
+/// and equal `stdout` and `stderr` file streams share one descriptor. Every failure leaves
+/// `child` owning what it opened, for `abandon`.
 priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: SpawnStdin, group: SpawnGroup) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    let cwd_mode: SpawnCwdMode = if (std.os.target() is .Linux)
+        && cmd.cwd.len() > 0
+        && !linux_has_addchdir()
+    {
+        .LinuxFork
+    } else {
+        .PosixSpawn
+    }
+    spawn_child_with_mode(mut child, cmd, stdin_mode, group, cwd_mode)?
+}
+
+/// Runs [[spawn_child]] with an explicit working-directory launch mode so Linux fallback tests can
+/// exercise the `fork` + `chdir` + `execve` branch on hosts that also provide `addchdir_np`.
+priv fn spawn_child_with_mode(
+    mut child: std.sys.Child,
+    cmd: std.sys.Command,
+    stdin_mode: SpawnStdin,
+    group: SpawnGroup,
+    cwd_mode: SpawnCwdMode,
+) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
     if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS, cmd.program) };
     if std.os.target() is .Wasm { fail std.sys.io_of(std.os.ENOSYS, cmd.program) };
     let share_file: bool = is_file(cmd.stdout) && cmd.stdout.eq(cmd.stderr);
-    let opened_out: bool = if is_file(cmd.stdout) && raw_of(child.out.write) < 0 {
-        open_stream_file_notrunc(mut child.out, cmd.stdout)?
-    } else {
+    let opened_out = open_stream_file_notrunc(mut child.out, cmd.stdout)?
+    let opened_err = if share_file {
         false
-    };
-    let opened_err: bool = if !share_file && is_file(cmd.stderr) && raw_of(child.err.write) < 0 {
+    } else {
         open_stream_file_notrunc(mut child.err, cmd.stderr)?
-    } else {
-        false
-    };
+    }
     if is_capture(cmd.stdout) {
         pipe_into(mut child.out, cmd.program)?
     };
     if is_capture(cmd.stderr) {
         pipe_into(mut child.err, cmd.program)?
     };
-    let use_linux_fork_cwd: bool = (std.os.target() is .Linux) && cmd.cwd.len > 0 && !linux_has_addchdir();
-    if !use_linux_fork_cwd {
+    let use_linux_fork_cwd = cwd_mode is .LinuxFork
+    let fork_fds = linux_fork_fds_closed()
+    defer linux_fork_fds_close(move fork_fds)
+    if use_linux_fork_cwd {
+        let stderr_mode: ForkStderr = if share_file || (cmd.stderr is .MergeStdout) {
+            .MergeStdout
+        } else {
+            .Separate
+        }
+        try {
+            linux_prepare_fork_fds(mut fork_fds, child, cmd, stdin_mode, stderr_mode)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, cmd.program),
+        }
+    } else {
         let init: i32 = std.sys.ProcSys.actions_init(mut child.actions);
         if init != 0 {
             fail std.sys.io_of(init, cmd.program)
@@ -638,7 +743,7 @@ priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: 
         if cmd.cwd.len > 0 {
             let cd: i32 = std.sys.actions_dir(mut child.actions, cmd.cwd);
             if cd != 0 {
-                fail std.sys.io_of(cd, cmd.program)
+                fail std.sys.io_of(cd, cmd.cwd)
             }
         };
     };
@@ -659,7 +764,7 @@ priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: 
         truncate_regular_stream(child.err, cmd.stderr)?
     };
     let rc: i32 = if use_linux_fork_cwd {
-        linux_fork_exec_in_dir(mut pid, child, cmd, stdin_mode, share_file, group, argv, envp)
+        linux_fork_exec_prepared(mut pid, mut fork_fds, cmd, group, argv, envp)
     } else {
         let actions: std.sys.SpawnActions = child.actions;
         let spawned_rc: i32 = spawn_in(mut pid, cmd.program, actions, group, argv, envp);
@@ -667,8 +772,18 @@ priv fn spawn_child(mut child: std.sys.Child, cmd: std.sys.Command, stdin_mode: 
         spawned_rc
     };
     if rc != 0 {
+        if cmd.cwd.len() > 0 && spawn_is_cwd_errno(rc) {
+            let lookup: SpawnLookup = if cmd.program.contains("/") {
+                .Direct
+            } else {
+                .PathSearch
+            }
+            if spawn_select_cwd_errno(cmd.cwd, rc, lookup) is .Some(code) {
+                fail std.sys.io_of(code, cmd.cwd)
+            }
+        }
         fail std.sys.io_of(rc, cmd.program)
-    };
+    }
     child.phase = std.sys.ChildPhase.Spawned { pid };
     child.grouped = spawn_group_is_grouped(group);
     close_write(mut child.out);
@@ -854,14 +969,7 @@ priv fn lift_above_stdio(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.E
     if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } };
     if std.os.target() is .Wasm { fail std.os.Errno { code: std.os.ENOSYS } };
     if raw >= 3 { return raw };
-    let moved: i32 = loop {
-        let got: std.os.Attempt<i32> = try {
-            std.os.Attempt.Done { value: std.os.Libc.fcntl(raw, F_DUPFD_CLOEXEC, 3)? }
-        } catch {
-            std.os.Errno { code } => std.os.interrupted(code),
-        };
-        if std.os.settle(got)? is Option.Some(value) { break value } else { continue }
-    };
+    let moved: i32 = fcntl_retry(raw, F_DUPFD_CLOEXEC, 3)?;
     std.sys.close_raw(raw);
     moved
 }
@@ -916,49 +1024,51 @@ priv fn end_of(raw: i32) -> std.sys.PipeEnd {
 pub fn std.sys.close_on_exec(raw: i32) needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows { return };
     if std.os.target() is .Wasm { return };
-    loop {
-        let got: std.os.Attempt<i32> = try {
-            std.os.Attempt.Done { value: std.os.Libc.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC)? }
-        } catch {
-            std.os.Errno { code } => std.os.interrupted(code),
-        };
-        if std.os.settle(got)? is Option.Some { .. } { break }
-    }
+    let _ = fcntl_retry(raw, std.os.F_SETFD, std.os.FD_CLOEXEC)?;
 }
 
-/// Whether a `KEY=VALUE` entry is one of `blood profile`'s internal stats-channel variables.
-priv fn is_profile_stats_env(kv: str) -> bool {
-    kv.starts_with("BLOOD_PROFILE_STATS_FD=")
-        || kv.starts_with("BLOOD_PROFILE_ALLOC_SITES=")
-        || kv.starts_with("BLOOD_PROFILE_STATS_PPID=")
+/// Whether a raw `KEY=VALUE` entry is one of `blood profile`'s internal stats-channel variables.
+priv fn is_profile_stats_env(kv: [u8]) -> bool {
+    std.bytes.starts_with(kv, b"BLOOD_PROFILE_STATS_FD=")
+        || std.bytes.starts_with(kv, b"BLOOD_PROFILE_ALLOC_SITES=")
+        || std.bytes.starts_with(kv, b"BLOOD_PROFILE_STATS_PPID=")
 }
 
-/// The host's environment, one `KEY=VALUE` entry each, read in one pass via [`std.rt.env_at`]
-/// optionally dropping `blood profile` stats-channel variables (when `drop_profile_stats` is true) so descendant processes spawned with
-/// `cmd.env = None` cannot write into a profiled parent's (or reused) descriptor.
-priv fn read_inherited_env(drop_profile_stats: bool) -> Vec<str> needs { std.sys.ProcSys } {
-    let env: Vec<str> = Vec.new();
+/// The host's environment as raw OS-byte `envp` words (via [[std.rt.env_bytes_at]] and
+/// [[os_word]]), dropping `blood profile` stats-channel variables so descendant processes spawned
+/// with `cmd.env = None` inherit non-UTF-8 bytes unchanged without writing into a profiled
+/// parent's (or reused) descriptor. Kept private to `spawn_child_with_mode` so unchecked bytes
+/// never escape into a public `str`.
+priv fn inherited_env_without_profile_stats() -> Vec<str> needs { std.sys.ProcSys } {
+    let env: Vec<str> = Vec.new()
     loop (i: u64 = 0) {
-        match std.rt.env_at(i) {
-            Option.Some(value) => {
-                if !drop_profile_stats || !is_profile_stats_env(value) {
-                    env.push(value);
-                };
+        match std.rt.env_bytes_at(i) {
+            .Some(raw) => {
+                let view = raw.view_of()
+                if !is_profile_stats_env(view) {
+                    env.push(os_word(view))
+                }
                 continue(i + 1)
             },
-            Option.None => break,
+            .None => break,
         }
-    };
+    }
     env
 }
 
-priv fn inherited_env_without_profile_stats() -> Vec<str> needs { std.sys.ProcSys } {
-    read_inherited_env(true)
-}
-
-/// The host's environment, one `KEY=VALUE` entry each, for a child's explicit `envp`, read in
-/// one pass via [`std.rt.env_at`], which returns an owned copy of each entry and `None` past the
-/// last one.
+/// The host's environment, one `KEY=VALUE` entry each, for a child's explicit `envp`, read as
+/// lossy UTF-8 via [[std.rt.env_at]], which returns an owned copy of each entry and `None` past
+/// the last one.
 pub fn std.sys.inherited_env() -> Vec<str> needs { std.sys.ProcSys } {
-    read_inherited_env(false)
+    let env: Vec<str> = Vec.new()
+    loop (i: u64 = 0) {
+        match std.rt.env_at(i) {
+            .Some(value) => {
+                env.push(value)
+                continue(i + 1)
+            },
+            .None => break,
+        }
+    }
+    env
 }

@@ -14,6 +14,18 @@ pub struct Rule {
     into: Into,
     paths: Vec<str> = [],
     @std.Json(omit_empty: true) only_exprs: Option<Vec<u32>> = .None,
+    /// When `.Some`, keep only hits whose body-relative span matches an entry (applied before
+    /// enclosing-match filtering; `.Some([])` matches nothing, `.None` is unfiltered). Like
+    /// `only_exprs`, spans carry no `DefId`, so pass a single-row `only` slice to `plan`.
+    @std.Json(omit_empty: true) pub only_spans: Option<Vec<Rule.Span>> = .None,
+}
+
+/// Half-open UTF-8 byte range `[from, to)` into an item body (after its synthetic namespace line,
+/// matching `Edit.{lo, hi}`).
+@derive(Copy, std.Json, std.Eq)
+pub struct Rule.Span {
+    pub from: u64
+    pub to: u64
 }
 
 pub enum RewriteWhy {
@@ -51,7 +63,51 @@ pub struct Edit {
     expr: u64
 }
 
-pub struct Plan { edits: Vec<Edit> = [], unmapped: u32 = 0, candidates: u32 = 0, skipped: u32 = 0 }
+/// Why `ScanMode.Rewrite` skipped a candidate match without emitting an `Edit`.
+@derive(Copy, std.Eq)
+pub enum Plan.SkipKind {
+    /// Open dot call matches a pattern target but lacks one unambiguous routed target.
+    AmbiguousDot
+    /// Call carries explicit or synthesized type arguments while the pattern omitted them.
+    TypeArgs
+    /// Match is inside, equal to, or straddling a `quote` (or a `quote`/hit span is missing).
+    InQuote
+    /// A typed hole captured an expression whose type could not be determined statically.
+    UnknownHoleType
+}
+
+/// One candidate match skipped by a `ScanMode.Rewrite` safety guard. `expr` is always the first
+/// matched `Def.exprs` index (never a sentinel); `span` is `.None` when unmapped in source.
+pub struct Plan.Skip {
+    pub rule: u64
+    pub id: blood_core.DefId
+    pub symbol: str
+    pub path: str
+    pub span: Option<Rule.Span>
+    pub expr: u64
+    pub kind: Plan.SkipKind
+}
+
+pub struct Plan {
+    edits: Vec<Edit> = []
+    /// Edits dropped because a `//` or `///` comment in `before` is not preserved in `after`, or
+    /// conservatively because a `//`-bearing fragment failed `blood.parse_lex_hole` (disjoint from
+    /// `skipped`, which counts scan-skipped defs from `scan_with_rows`, and `unmapped`).
+    pub comment_skipped: Vec<Edit> = []
+    unmapped: u32 = 0
+    candidates: u32 = 0
+    skipped: u32 = 0
+    /// Strictly enclosing same-rule matches dropped by `split_kept_matches` in favor of an inner
+    /// match (collected before `loses_comment` filtering, deduplicated per `(rule, id, lo, hi)`
+    /// keeping the first match and excluding exact-span duplicates of a kept match; disjoint from
+    /// `skipped`, `comment_skipped`, and `unmapped`).
+    pub deferred: Vec<Edit> = []
+    /// Candidate matches declined by a `Plan.SkipKind` guard in `ScanMode.Rewrite`, filtered by
+    /// `Rule.only_exprs` and `Rule.only_spans` (unspanned entries are omitted when `only_spans` is
+    /// set). Disjoint from `edits`, `comment_skipped`, `deferred`, `skipped` (whole-def scan
+    /// skips), and `unmapped`.
+    pub skipped_sites: Vec<Plan.Skip> = []
+}
 
 /// Index the immediate enclosing-expression context and inherited parser gates of every expression
 /// in `d` via a monotone worklist fixed point (independent of arena index order). Exhaustive over
@@ -271,7 +327,7 @@ priv fn surface_has_construct(t: blood.Surface, id: blood.SurfaceExprId, whole: 
             blood.SurfaceExprKind.Construct { .. } | blood.SurfaceExprKind.QuoteRecord { .. }
             | blood.SurfaceExprKind.Scope { .. } | blood.SurfaceExprKind.All { .. }
             | blood.SurfaceExprKind.Race { .. } | blood.SurfaceExprKind.Fork { .. }
-            | blood.SurfaceExprKind.WithTimeout { .. } | blood.SurfaceExprKind.Quote { .. } => return true
+            | .WithTimeout | .Quote | .Provide => return true
             blood.SurfaceExprKind.Binary { lhs, rhs, .. } => { stack.push(lhs); stack.push(rhs) }
             blood.SurfaceExprKind.Assign { place, value } => { stack.push(place); stack.push(value) }
             blood.SurfaceExprKind.Default { operand, fallback } => { stack.push(operand); stack.push(fallback) }
@@ -309,7 +365,7 @@ priv fn surface_has_construct(t: blood.Surface, id: blood.SurfaceExprId, whole: 
                 }
             }
             blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Format { .. } | blood.SurfaceExprKind.TaggedFormat { .. } | blood.SurfaceExprKind.Path { .. }
-            | blood.SurfaceExprKind.Pinned { .. } | blood.SurfaceExprKind.Provide { .. } | blood.SurfaceExprKind.Return { .. }
+            | .Pinned | .Return
             | blood.SurfaceExprKind.Hole { .. } | blood.SurfaceExprKind.Splice { .. } | blood.SurfaceExprKind.SpliceList { .. }
             | blood.SurfaceExprKind.ImplicitVariant { .. } | blood.SurfaceExprKind.QuoteMatch { .. } | blood.SurfaceExprKind.LetPat { .. }
             | blood.SurfaceExprKind.List { .. } | blood.SurfaceExprKind.Comprehension { .. }
@@ -468,17 +524,29 @@ fn missing_capture(tpl: Template, hit: Hit) -> Option<str> {
 /// order on ties) ensures each definition's kept spans have strictly increasing `lo` and `hi`
 /// with `prev.hi <= next.lo`, so only the most recently kept span for `item.id` can witness an
 /// enclosure or overlap.
-fn kept_matches(placed: Vec<Edit>) -> Vec<Edit> fails { RewriteFault } {
+priv fn split_kept_matches(placed: Vec<Edit>) -> (Vec<Edit>, Vec<Edit>) fails { RewriteFault } {
     let order: Vec<u64> = [i for i in 0..placed.len()]
     order.sort_by(|a: u64, b: u64| -> Ordering {
         placed[a].hi.cmp(placed[b].hi).then(placed[b].lo.cmp(placed[a].lo))
     })
     let kept: Vec<Edit> = []
+    let deferred: Vec<Edit> = []
     let last: Map<blood_core.DefId, (u64, u64)> = Map.new()
+    // Because `order` is sorted by `(hi asc, lo desc)`, equal `(lo, hi)` entries for a given
+    // `item.id` are contiguous, so tracking only the last deferred span per `DefId` deduplicates.
+    let last_deferred: Map<blood_core.DefId, (u64, u64)> = Map.new()
     for idx in order {
         let item = placed[idx]
         if last.get_cloned(item.id) is .Some((prev_lo, prev_hi)) {
-            if item.lo <= prev_lo && prev_hi <= item.hi { continue }
+            if item.lo <= prev_lo && prev_hi <= item.hi {
+                if (item.lo < prev_lo || prev_hi < item.hi)
+                    && last_deferred.get_cloned(item.id) != .Some((item.lo, item.hi))
+                {
+                    last_deferred.insert(item.id, (item.lo, item.hi))
+                    deferred.push(item.clone())
+                }
+                continue
+            }
             if item.lo < prev_hi && prev_lo < item.hi {
                 fail RewriteFault { why: RewriteWhy.Overlap { symbol: item.symbol.clone() } }
             }
@@ -486,7 +554,57 @@ fn kept_matches(placed: Vec<Edit>) -> Vec<Edit> fails { RewriteFault } {
         last.insert(item.id, (item.lo, item.hi))
         kept.push(item.clone())
     }
-    kept
+    (kept, deferred)
+}
+
+/// Collect every `//` line comment and `///` doc comment in an expression fragment `code`
+/// (excluding trailing `\r`/`\n`). Skips lexing when `//` is absent; otherwise uses
+/// `blood.parse_lex_hole` (forbidding a leading BOM or `#!` shebang) and returns `.None` on lex
+/// failure so callers fail closed.
+priv fn collect_comments(code: str) -> Option<Vec<str>> {
+    if !code.contains("//") { return .Some([]) }
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex_hole(code)? } catch { blood.Rejected { .. } => return .None }
+    let bytes: [u8] = code
+    let len = bytes.len()
+    let out: Vec<str> = []
+    let prev: u64 = 0
+    for tok in move toks {
+        let tlo = tok.span.lo.to_u64()
+        let thi = tok.span.hi.to_u64()
+        let gap_end = if tlo <= len { tlo } else { len }
+        let i = prev
+        while i < gap_end {
+            if blood.lex_line_comment_at(bytes, i, gap_end) {
+                let cend = std.bytes.find_byte2(bytes, i + 2, gap_end, 10u8, 13u8)
+                out.push(code[i..cend].clone())
+                i = cend
+            } else {
+                i += 1
+            }
+        }
+        if tok.kind is .Doc { out.push(move tok.text) }
+        if thi > prev { prev = thi }
+    }
+    .Some(out)
+}
+
+/// Whether `after` fails to preserve the multiset of `//` and `///` comments present in `before`.
+/// Neither side is lexed when `before` lacks `//`, and `after` is lexed only when `before` holds at
+/// least one real comment; a lex failure on a lexed side returns `true`.
+priv fn loses_comment(before: str, after: str) -> bool {
+    let .Some(want) = collect_comments(before) else { return true }
+    if want.len() == 0 { return false }
+    let .Some(have) = collect_comments(after) else { return true }
+    if have.len() < want.len() { return true }
+    want.sort()
+    have.sort()
+    let hi: u64 = 0
+    for w in want {
+        while hi < have.len() && have[hi] < w { hi += 1 }
+        if hi >= have.len() || have[hi] != w { return true }
+        hi += 1
+    }
+    false
 }
 
 /// Whether `code` has a depth-0 generic-head `<` whose closing `>` is not inside `code`, so a
@@ -723,8 +841,10 @@ priv fn guard_adjacent_lparen_edits(
 }
 
 /// Plan every rule over `scope`, refusing an absent source span, a moved byte or a cross-rule
-/// overlap. A rule's own contained matches keep the innermost; edits dropped by generic-angle
-/// finalization count in `Plan.unmapped`.
+/// overlap. A rule's own contained matches keep the innermost; edits whose `before` comment
+/// multiset is not preserved in `after` move to `Plan.comment_skipped`, and edits dropped by
+/// generic-angle or interpolation finalization count in `Plan.unmapped`, and candidate matches
+/// skipped by `ScanMode.Rewrite` guards are recorded in `Plan.skipped_sites`.
 pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fails { RewriteFault } {
     let plan = Plan {}
     let ctxs: Vec<DefRewriteCtx> = []
@@ -738,24 +858,12 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
     let fill_sep_los_by_ci: Vec<Set<u64>> = []
     let direct_hit_spans_by_ci: Vec<Set<(u64, u64)>> = []
     let direct_sep_spans_by_ci: Vec<Set<(u64, u64)>> = []
-    let single_row: Option<u64> = match only {
-        .Some(rs) => if rs.len() == 1u64 { Option.Some(rs[0]) } else { Option.None }
-        .None => Option.None
-    }
     for ri in 0..rules.len() {
         let rule = rules[ri]
         let p = try { Pattern.parse_with(rule.pattern, scope.names)? } catch { fault => fail RewriteFault { why: RewriteWhy.Pattern { text: rule.pattern.clone(), why: fault.why } } }
         let Into.Each { to } = rule.into
         let tpl = compile_template(to, p)?
-        let (rows, read, skipped) = if single_row is .Some(srow) {
-            // Keep the `pub fn scan_with` wrapper wired for single-row plans.
-            let (found, read, skipped) = scan_with(scope, p, rule.paths, only, ScanMode.Rewrite, false)
-            let rows: Vec<ScanRow> = []
-            for f in move found { rows.push(ScanRow { found: f, row: srow }) }
-            (rows, read, skipped)
-        } else {
-            scan_with_rows(scope, p, rule.paths, only, ScanMode.Rewrite, false)
-        }
+        let (rows, read, skipped, raw_skips) = scan_with_rows(scope, p, rule.paths, only, ScanMode.Rewrite, false)
         plan.candidates = plan.candidates + read
         plan.skipped = plan.skipped + skipped
         let only_expr_set: Option<Set<u32>> = match rule.only_exprs {
@@ -765,6 +873,26 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
                 Option.Some(s)
             }
             .None => Option.None
+        }
+        let only_span_set: Option<Set<(u64, u64)>> = match rule.only_spans {
+            .Some(os) => {
+                let s = Set.new<(u64, u64)>()
+                for sp in os { let _ = s.insert((sp.from, sp.to)) }
+                Option.Some(s)
+            }
+            .None => Option.None
+        }
+        for sk in move raw_skips {
+            if only_expr_set is .Some(oes) {
+                if sk.expr > std.u32.MAX.to_u64() || !oes.contains(sk.expr.to_u32()) { continue }
+            }
+            if only_span_set is .Some(oss) {
+                let .Some(sp) = sk.span else { continue }
+                if !oss.contains((sp.from, sp.to)) { continue }
+            }
+            let item = move sk
+            item.rule = ri
+            plan.skipped_sites.push(move item)
         }
         for sr in rows {
             let f = sr.found
@@ -814,7 +942,11 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
                 if only_expr_set is .Some(oes) {
                     if hit.first > std.u32.MAX.to_u64() || !oes.contains(hit.first.to_u32()) { continue }
                 }
-                let .Some((lo, hi)) = span_of(f.spans, hit.first, hit.last) else { fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } } }
+                let .Some((lo, hi)) = span_of(f.spans, hit.first, hit.last) else {
+                    if only_span_set is .Some(_) { continue }
+                    fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } }
+                }
+                if only_span_set is .Some(oss) && !oss.contains((lo, hi)) { continue }
                 let .Some(before) = slice_span(body, lo, hi) else { fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } } }
                 let is_single = hit.first == hit.last
                 let slot = if is_single && hit.first < outer_ctxs.len() { outer_ctxs[hit.first] } else { OuterSlot { ctx: OuterCtx.Free, gates: OuterGates {} } }
@@ -876,9 +1008,14 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
                 }
                 row_placed.push(Edit { rule: ri, id: f.id, symbol: f.symbol.clone(), path: f.path.clone(), lo, hi, before, after, expr: hit.first })
             }
-            let kept = kept_matches(row_placed)?
+            let (kept, row_deferred) = split_kept_matches(row_placed)?
+            for de in move row_deferred { plan.deferred.push(move de) }
             if ci < edits_by_ci.len() {
                 for e in move kept {
+                    if loses_comment(e.before, e.after) {
+                        plan.comment_skipped.push(move e)
+                        continue
+                    }
                     let meta_key = (e.lo, e.hi, e.expr)
                     let meta = match row_meta.get_cloned(meta_key) {
                         .Some(m) => m
@@ -1011,6 +1148,13 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
     final_edits.sort_by(|a: Edit, b: Edit| -> Ordering {
         a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.lo.cmp(b.lo))
     })
+    plan.comment_skipped.sort_by { a: Edit, b: Edit =>
+        a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.lo.cmp(b.lo))
+    }
+    plan.deferred.sort_by { a: Edit, b: Edit =>
+        a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.lo.cmp(b.lo)).then(a.hi.cmp(b.hi))
+            .then(a.id.hi.cmp(b.id.hi)).then(a.id.lo.cmp(b.id.lo))
+    }
     plan.edits = final_edits
     plan
 }

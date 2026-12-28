@@ -57,7 +57,7 @@ same process across refreshes and re-sorts.
 When stdout is not a terminal (or with `--once` / `--json`), `bpm` takes two readings 200 ms
 apart and prints one snapshot in the interactive view's columns and order. `--sort`,
 `--reverse`, `--filter` and `--tree` apply in both modes. Kernel threads (Linux `PF_KTHREAD`, Darwin's
-`kernel_task`) are hidden by default in both modes; `--kernel` / `--no-kernel`
+`kernel_task`, Windows PID 0 and PID 4) are hidden by default in both modes; `--kernel` / `--no-kernel`
 choose either way in both. Plain text keeps whole command lines;
 JSON is an array of objects with `pid`, `ppid`, `user`, `uid` (effective), `ruid`, `state`, `threads`,
 `kernel`, `cpu_percent`, `rss_bytes`, `mem_percent`, `start_time`, `elapsed_secs`, `depth`, `name`,
@@ -78,7 +78,21 @@ shows it.
 - Linux: `/proc`.
 - macOS: `sysctl`, `proc_pidinfo`, `proc_pidfdinfo` and `proc_pidpath`. Processes another user owns
   show without CPU, memory, threads, arguments or descriptor details unless `bpm` runs as root.
-- Windows: not supported; `bpm` says so and exits 2.
+- Windows (experimental in 0.x, x86-64): `NtQuerySystemInformation` (`SystemProcessInformation`) for
+  process, thread-state, CPU, working-set and start-time data (including protected processes);
+  `GlobalMemoryStatusEx`, `GetActiveProcessorCount` and `SystemTimeOfDayInformation` (falling back
+  to `GetTickCount64`) for host totals and boot time;
+  `NtQueryInformationProcess` (`ProcessCommandLineInformation`) and `QueryFullProcessImageNameW` for
+  command lines and executable paths; and `OpenProcessToken`/`GetTokenInformation`/`LookupAccountSidW`
+  (loaded from `System32` `advapi32.dll`) for account names, linking only the default `kernel32` and
+  CRT libraries. PID 0 (`System Idle Process`) reports 0 CPU so idle time does not inflate machine
+  totals. `uid` and `ruid` report `0` for `SYSTEM` (`S-1-5-18`), `4294967295` (`std.u32.MAX`) for
+  unreadable tokens, invalid SIDs and non-`SYSTEM` SIDs ending in RID `0`, and otherwise the
+  trailing SID sub-authority (RID), which is not unique across authorities or domains. Processes
+  whose token cannot be read show `-` as the user. `TERM` and `KILL` terminate via
+  `TerminateProcess`; `INT`, `HUP`, `STOP` and `CONT` fail with `ENOTSUP` so they never kill a
+  process. Load averages are omitted, and the detail pane reports `exe` only (`cwd`, open files and
+  listening sockets are not collected).
 
 The process layer (`procs/*.blood`, namespace `bpm.procs`) is a `Procs` service with no ambient
 reads, kept apart so it can move into a standalone package later.

@@ -15,13 +15,15 @@ priv const NEON_MOVEMASK_WEIGHTS: str = "<i8 1, i8 2, i8 4, i8 8, i8 16, i8 32, 
 @derive(Copy)
 pub enum MovemaskPredMode { Full, ZeroTest, AllOnesTest }
 
-priv enum MovemaskLower { Full, ZeroTest, AllOnesTest, Nibble { regs: Vec<u32>, has_zero: bool, has_all: bool } }
+priv enum MovemaskLower { Full, ZeroTest, AllOnesTest, ScanOnly, Nibble { regs: Vec<u32>, has_zero: bool, has_all: bool } }
 
 /// Which movemask lowering paths [[movemask_lookup]] may take. `Tests` allows only zero/all-ones
 /// predicate tests; `Slots` also follows single-write slot reloads; `Nibble` also allows 16-lane
-/// nibble lowering. Callers must guarantee `DebugInfo.Off` for both `Slots` and `Nibble`.
+/// nibble lowering; `ScanOnly` accepts any width whose uses (including single-write slot reloads)
+/// are empty or only zero/all-ones (16/32/64-bit) equality tests or `cttz`/`ctlz`/`ctpop`.
+/// Callers must ensure `DebugInfo.Off` for `Slots` and `Nibble`; `ScanOnly` keeps the mask value.
 @derive(Copy)
-priv enum MovemaskScope { Tests, Slots, Nibble }
+priv enum MovemaskScope { Tests, Slots, Nibble, ScanOnly }
 
 priv const NEON_SHRN4_SHIFT: str = "<i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4>"
 
@@ -409,23 +411,28 @@ priv fn build_movemask_cache(f: BirFunction) -> MovemaskCache {
 }
 
 priv fn movemask_lookup(cache: MovemaskCache, f: BirFunction, dst: u32, w: u64, scope: MovemaskScope, mut dom: DomScratch, mut dom_memo: Map<AtomDomPair, bool>) -> MovemaskLower {
-    let all_flag: MmPred = if w == 16 { MmPred.All16 } else if w == 32 { MmPred.All32 } else if w == 64 { MmPred.All64 } else { return MovemaskLower.Full }
-    let all_bits = std.Flags8.of(all_flag)
+    let all_flag: Option<MmPred> = match w {
+        16 => .Some(.All16)
+        32 => .Some(.All32)
+        64 => .Some(.All64)
+        _ => .None
+    }
+    if all_flag is .None && !(scope is .ScanOnly) { return .Full }
     let di = dst.to_u64()
     if di >= cache.flags.len() { return MovemaskLower.Full }
     let comb = mm_flags_at(cache.flags, di)
     if comb.contains(MmPred.Full) { return MovemaskLower.Full }
     let stored = comb.contains(MmPred.Stored)
     let allow_slots = match scope {
-        MovemaskScope.Tests => false,
-        MovemaskScope.Slots | MovemaskScope.Nibble => true,
+        .Tests => false
+        .Slots | .Nibble | .ScanOnly => true
     }
     if stored && !allow_slots { return MovemaskLower.Full }
     let def_bi = cache.def_blk.get(di).to_u64()
     let regs: Vec<u32> = Vec.new()
     let allow_nibble = match scope {
-        MovemaskScope.Tests | MovemaskScope.Slots => false,
-        MovemaskScope.Nibble => true,
+        .Tests | .Slots | .ScanOnly => false
+        .Nibble => true
     }
     let need_regs = allow_nibble && w == 16
     if need_regs { regs.push(dst) }
@@ -454,9 +461,13 @@ priv fn movemask_lookup(cache: MovemaskCache, f: BirFunction, dst: u32, w: u64, 
         }
     }
     let uses = comb.without(MmPred.Full).without(MmPred.Unordered).without(MmPred.Stored)
+    if scope is .ScanOnly {
+        let safe = std.Flags8.of(MmPred.Zero).with(.All16).with(.All32).with(.All64).with(.Nibble)
+        return if safe.contains_all(uses) { .ScanOnly } else { .Full }
+    }
     if uses.is_empty() { return MovemaskLower.Full }
     if uses == std.Flags8.of(MmPred.Zero) { return MovemaskLower.ZeroTest }
-    if uses == all_bits { return MovemaskLower.AllOnesTest }
+    if all_flag is .Some(flag) && uses == std.Flags8.of(flag) { return .AllOnesTest }
     if !need_regs { return MovemaskLower.Full }
     let allowed_nib = std.Flags8.of(MmPred.Zero).with(MmPred.All16).with(MmPred.Nibble)
     if !allowed_nib.contains_all(uses) || comb.contains(MmPred.Unordered) { return MovemaskLower.Full }
@@ -493,8 +504,16 @@ priv fn movemask_pred_mode(mut fe: FnEmitter, f: BirFunction, dst: u32, w: u64) 
     match movemask_analyze(mut fe, f, dst, w, MovemaskScope.Tests) {
         MovemaskLower.ZeroTest => MovemaskPredMode.ZeroTest
         MovemaskLower.AllOnesTest => MovemaskPredMode.AllOnesTest
-        MovemaskLower.Full | MovemaskLower.Nibble { .. } => MovemaskPredMode.Full
+        .Full | .ScanOnly | .Nibble => .Full
     }
+}
+
+/// Whether an x86-64 `Movemask` result needs a pure identity inline-asm barrier to hide its
+/// `bitcast <W x i1>` producer from LLVM 18-23's `combineBITREVERSE` (llvm/llvm-project#250985,
+/// fixed on main in #251076, absent from 23.1.8), which reverses all lanes of a vector
+/// `bitreverse` instead of each element.
+priv fn movemask_needs_x86_barrier(mut fe: FnEmitter, f: BirFunction, dst: u32, w: u64) -> bool {
+    !(movemask_analyze(mut fe, f, dst, w, .ScanOnly) is .ScanOnly)
 }
 
 priv fn emit_wasm_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, n: u64, w: u64, vt: str, mv: str, dst: u32, dreg: str) {
@@ -602,6 +621,9 @@ priv fn emit_neon_pred_movemask(mut out: str, fe: FnEmitter, n: u64, w: u64, vt:
 /// `.any()`/`.all()` fast paths via `trunc+zext` into a single `v128.any_true` / `i8x16.all_true`,
 /// and lowers 4-lane masks
 /// (`w == 4`) via `<4 x i1> -> i4 -> i32` (`vmovmskps` on x86-64, `addv` on NEON, `i32x4.bitmask` on wasm32).
+/// On x86-64, masks with non-scan or escaping uses pass through a pure identity inline-asm barrier
+/// ([[movemask_needs_x86_barrier]]) so downstream `bitreverse`/`bswap` or SLP per-byte
+/// `bitreverse` cannot hit LLVM 18-23's `combineBITREVERSE` miscompile.
 priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, dst: u32, src: u32) {
     let isa = fn_simd_isa(c.simd_isa, c.simd_features)
     let n = fresh_tmp(mut fe)
@@ -650,7 +672,7 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
                     return
                 }
             }
-            MovemaskLower.Full => ()
+            .Full | .ScanOnly => ()
         }
         emit_ir3(mut out, fe, "  %lmm_b_~n = trunc ~0 ~1 to ~2\n  %lmm_s_~n = sext ~2 %lmm_b_~n to ~0\n", n, vt, mv, bt)
         if w == 16 {
@@ -677,6 +699,8 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
         emit_ir3(mut out, fe, "  %lmm_q_~n = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %lmm_p0_~n, <16 x i8> ~0)\n  %lmm_r_~n = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %lmm_q_~n, <16 x i8> %lmm_q_~n)\n  %lmm_v_~n = bitcast <16 x i8> %lmm_r_~n to ~1\n  ~2 = extractelement ~1 %lmm_v_~n, i32 0\n", n, q_rhs, out_vt, dreg)
         return
     }
+    let barrier = target_profile(c.target).arch is .X86_64 && movemask_needs_x86_barrier(mut fe, c.f, dst, w)
+    let raw_dst = if barrier { ir_id("%lmm_raw_", n) } else { dreg.clone() }
     if (w == 64 && !(isa is SimdIsa.X86Avx512Bw)) || (w == 32 && (isa is SimdIsa.X86Ssse3 || isa is SimdIsa.Generic)) {
         let half = w / 2
         let lo_mask = lane_range_mask(0, half)
@@ -685,13 +709,19 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
         out.push(lo_mask); push_inst_end(mut out, fe)
         emit_ir3(mut out, fe, "  %lmm_hi_~n = shufflevector ~0 ~1, ~0 poison, <~2 x i32> ", n, vt, mv, "$half")
         out.push(hi_mask); push_inst_end(mut out, fe)
-        emit_ir3(mut out, fe, "  %lmm_lob_~n = trunc <~0 x i8> %lmm_lo_~n to <~0 x i1>\n  %lmm_hib_~n = trunc <~0 x i8> %lmm_hi_~n to <~0 x i1>\n  %lmm_loi_~n = bitcast <~0 x i1> %lmm_lob_~n to i~0\n  %lmm_hii_~n = bitcast <~0 x i1> %lmm_hib_~n to i~0\n  %lmm_loz_~n = zext i~0 %lmm_loi_~n to i~1\n  %lmm_hiz_~n = zext i~0 %lmm_hii_~n to i~1\n  %lmm_his_~n = shl i~1 %lmm_hiz_~n, ~0\n  ~2 = or i~1 %lmm_loz_~n, %lmm_his_~n\n", n, "$half", "$w", dreg)
-        return
-    }
-    emit_ir3(mut out, fe, "  %lmm_b_~n = trunc ~0 ~1 to ~2\n", n, vt, mv, bt)
-    if w == 32 || w == 64 {
-        emit_ir3(mut out, fe, "  ~0 = bitcast ~1 %lmm_b_~n to i~2\n", n, dreg, bt, "$w")
+        emit_ir3(mut out, fe, "  %lmm_lob_~n = trunc <~0 x i8> %lmm_lo_~n to <~0 x i1>\n  %lmm_hib_~n = trunc <~0 x i8> %lmm_hi_~n to <~0 x i1>\n  %lmm_loi_~n = bitcast <~0 x i1> %lmm_lob_~n to i~0\n  %lmm_hii_~n = bitcast <~0 x i1> %lmm_hib_~n to i~0\n  %lmm_loz_~n = zext i~0 %lmm_loi_~n to i~1\n  %lmm_hiz_~n = zext i~0 %lmm_hii_~n to i~1\n  %lmm_his_~n = shl i~1 %lmm_hiz_~n, ~0\n  ~2 = or i~1 %lmm_loz_~n, %lmm_his_~n\n", n, "$half", "$w", raw_dst)
     } else {
-        emit_ir3(mut out, fe, "  %lmm_i_~n = bitcast ~0 %lmm_b_~n to i~1\n  ~2 = zext i~1 %lmm_i_~n to i32\n", n, bt, "$w", dreg)
+        emit_ir3(mut out, fe, "  %lmm_b_~n = trunc ~0 ~1 to ~2\n", n, vt, mv, bt)
+        if w == 32 || w == 64 {
+            emit_ir3(mut out, fe, "  ~0 = bitcast ~1 %lmm_b_~n to i~2\n", n, raw_dst, bt, "$w")
+        } else {
+            emit_ir3(mut out, fe, "  %lmm_i_~n = bitcast ~0 %lmm_b_~n to i~1\n  ~2 = zext i~1 %lmm_i_~n to i32\n", n, bt, "$w", raw_dst)
+        }
+    }
+    if barrier {
+        let dty = if w == 64 { "i64" } else { "i32" }
+        // Hide `bitcast <W x i1>` across clang, libllvm, and LTO without `sideeffect` so dead
+        // masks still DCE and callers keep `memory(none)` / `willreturn`.
+        emit_ir3(mut out, fe, "  ~0 = call ~1 asm \"\", \"=r,0\"(~1 ~2) nounwind readnone willreturn\n", n, dreg, dty, raw_dst)
     }
 }

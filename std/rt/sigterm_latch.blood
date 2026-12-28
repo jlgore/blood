@@ -1,0 +1,341 @@
+/// Process-wide async-signal-safe `SIGTERM` latch for `blood run` (`compiler/drive/cli/run.blood`)
+/// and Linux `std.sys` batch windows (`std/sys/process.blood`).
+///
+/// Installed via `sigaction(2)` rather than Linux `signalfd` so a process-directed `SIGTERM`
+/// delivered to an idle runtime worker thread left over from compilation is latched instead of
+/// terminating the driver before it can forward the signal or reap grouped batch children.
+namespace std.rt
+
+/// Bit 0 of `ROOT_RUN_SIG_PENDING`: `SIGTERM` not yet taken by `run_sigterm_take`.
+priv const RUN_SIG_EXT_BIT: u32 = 1
+/// Bit 1 of `ROOT_RUN_SIG_PENDING`: `SIGTERM` visible to active Linux `batch_window` holders.
+priv const RUN_SIG_BATCH_BIT: u32 = 2
+priv const RUN_SIG_ALL: u32 = RUN_SIG_EXT_BIT | RUN_SIG_BATCH_BIT
+
+/// Async-signal-safe `SIGTERM` handler. Calls zero shared Blood helpers (only `@intrinsic`s
+/// `rt_root_addr` and `atomic_store_at`) so it cannot inherit a `@budget(max_steps)` cone or touch
+/// Blood TLS, arenas, `errno`, or trap paths.
+@target(os: "linux", os: "macos")
+@c_fn("blood_run_on_signal", signal_safe: true)
+@overflow(wrap)
+priv fn run_on_signal(signo: i32) {
+    if signo == std.os.SIGTERM {
+        std.rt.atomic_store_at<u32>(
+            rt_root_addr<RtRoot>() + ROOT_RUN_SIG_PENDING,
+            RUN_SIG_ALL,
+            std.sync.Ordering.Release,
+        )
+    }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service RunSigSym {
+    @c_symbol("blood_run_on_signal")
+    fn on_signal() -> std.ffi.CFn<fn(i32)>
+}
+
+/// Link-time address of [[run_on_signal]] on Linux and macOS (`0` elsewhere).
+priv fn std.sys.run_sigterm_handler_addr() -> u64 {
+    if std.os.target() is .MacOs || std.os.linux() {
+        return provide { RunSigSym } { std.ffi.CFn.raw(RunSigSym.on_signal()) }
+    }
+    0u64
+}
+
+priv fn run_sigterm_clear_bits(mask: u32) -> bool {
+    let addr = rt_root_addr<RtRoot>() + ROOT_RUN_SIG_PENDING
+    let cur = std.rt.atomic_load_at<u32>(addr, .Acquire)
+    loop {
+        if (cur & mask) == 0 { return false }
+        let (prev, won) = std.rt.atomic_cas_at<u32>(addr, cur, cur & ~mask, .AcqRel, .Acquire)
+        if won { return true }
+        cur = prev
+    }
+}
+
+/// Atomically clears and returns whether `SIGTERM` was latched since the previous call, leaving
+/// any concurrent Linux batch window's pending bit intact.
+pub fn run_sigterm_take() -> bool {
+    run_sigterm_clear_bits(RUN_SIG_EXT_BIT)
+}
+
+/// Clears only the Linux batch pending bit while an external forwarder still owns the latch.
+priv fn std.sys.run_sigterm_clear_batch() {
+    let _ = run_sigterm_clear_bits(RUN_SIG_BATCH_BIT)
+}
+
+/// Clears all latch bits and returns whether an unconsumed `SIGTERM` (`RUN_SIG_EXT_BIT`) was set.
+priv fn std.sys.run_sigterm_drain_unconsumed() -> bool {
+    (std.rt.atomic_swap_at<u32>(
+        rt_root_addr<RtRoot>() + ROOT_RUN_SIG_PENDING,
+        0,
+        .AcqRel,
+    ) & RUN_SIG_EXT_BIT) != 0
+}
+
+/// Aligns the batch pending bit to `RUN_SIG_EXT_BIT` when the first Linux batch joins a live
+/// external owner: drops a signal already taken by `run_sigterm_take` and preserves an untaken one.
+priv fn std.sys.run_sigterm_sync_batch() {
+    let addr = rt_root_addr<RtRoot>() + ROOT_RUN_SIG_PENDING
+    let cur = std.rt.atomic_load_at<u32>(addr, .Acquire)
+    loop {
+        let want: u32 = if (cur & RUN_SIG_EXT_BIT) != 0 { RUN_SIG_ALL } else { 0 }
+        if cur == want { return }
+        let (prev, won) = std.rt.atomic_cas_at<u32>(addr, cur, want, .AcqRel, .Acquire)
+        if won { return }
+        cur = prev
+    }
+}
+
+/// Returns whether `SIGTERM` is currently latched for Linux batch windows without clearing it.
+priv fn std.run_sigterm_pending() -> bool {
+    (std.rt.atomic_load_at<u32>(
+        rt_root_addr<RtRoot>() + ROOT_RUN_SIG_PENDING,
+        .Acquire,
+    ) & RUN_SIG_BATCH_BIT) != 0
+}
+
+/// Synchronously delivers `SIGTERM` to the calling thread on Linux via `raise(3)`. Callers must
+/// restore `SIG_DFL` and unblock `SIGTERM` on this thread first so termination cannot race another
+/// thread's signal delivery.
+priv fn std.run_sigterm_raise_self() {
+    if std.os.linux() {
+        let _ = provide { TermExitSigSys } { TermExitSigSys.raise(std.os.SIGTERM) }
+    }
+}
+
+/// Saved POSIX `sigaction(2)` disposition (160 B; intentionally not `Copy`).
+pub enum SavedSigaction {
+    Darwin { saved: std.os.DarwinSigaction },
+    Linux { saved: std.os.LinuxSigaction },
+}
+
+namespace std.sys
+
+/// Queries the current `sa_handler` address for `sig` via the shared `EINTR`-retrying,
+/// Bionic-safe `sigaction(2)` helpers.
+pub fn std.rt.sigaction_handler(sig: i32) -> Option<u64> needs { std.sys.ProcSys } {
+    if std.os.target() is .MacOs {
+        let cur = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        if darwin_sigaction_retry(sig, .None, mut cur) == 0 { return .Some(cur.handler) }
+        return .None
+    }
+    if std.os.linux() {
+        let cur = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        if linux_sigaction_retry(sig, .None, mut cur) == 0 { return .Some(cur.handler) }
+        return .None
+    }
+    .None
+}
+
+/// Installs `(handler, flags)` with an empty `sa_mask` for `sig` and returns the prior
+/// disposition, or `None` if `sigaction(2)` fails or the target is not Linux or macOS.
+/// `handler` must be `std.os.SIG_DFL`, `std.os.SIG_IGN`, or a `signal_safe` `@c_fn` address.
+pub fn std.rt.sigaction_swap(sig: i32, handler: u64, flags: i32) -> Option<std.rt.SavedSigaction> needs { std.sys.ProcSys } {
+    if std.os.target() is .MacOs {
+        let act = std.os.DarwinSigaction { handler, mask: 0u32, flags }
+        let saved = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        if darwin_sigaction_retry(sig, .Some(act), mut saved) == 0 { return .Some(.Darwin { saved }) }
+        return .None
+    }
+    if std.os.linux() {
+        let act = std.os.LinuxSigaction { handler, mask: [0u64; 16], flags, pad: 0i32, restorer: 0u64 }
+        let saved = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        if linux_sigaction_retry(sig, .Some(act), mut saved) == 0 { return .Some(.Linux { saved }) }
+        return .None
+    }
+    .None
+}
+
+/// Restores a previously saved `sigaction(2)` disposition for `sig`.
+pub fn std.rt.sigaction_restore(sig: i32, saved: std.rt.SavedSigaction) needs { std.sys.ProcSys } {
+    match saved {
+        .Darwin { saved: prev } => if std.os.target() is .MacOs {
+            let ignored = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+            let _ = darwin_sigaction_retry(sig, .Some(prev), mut ignored)
+        },
+        .Linux { saved: prev } => if std.os.linux() {
+            let ignored = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+            let _ = linux_sigaction_retry(sig, .Some(prev), mut ignored)
+        },
+    }
+}
+
+priv fn term_count_get(tbl: u64, off: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(tbl + off, .Relaxed)
+}
+
+priv fn term_count_set(tbl: u64, off: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(tbl + off, val, .Relaxed)
+}
+
+priv fn term_saved_set(tbl: u64, saved: std.rt.SavedSigaction) {
+    let base = tbl + SIG_TBL_SIGTERM
+    match saved {
+        .Darwin { saved: act } => sig_tbl_saved_darwin_set(base, act)
+        .Linux { saved: act } => sig_tbl_saved_linux_set(base, act)
+    }
+}
+
+priv fn term_saved_get(tbl: u64) -> Option<std.rt.SavedSigaction> {
+    let base = tbl + SIG_TBL_SIGTERM
+    if std.os.target() is .MacOs { return .Some(.Darwin { saved: sig_tbl_saved_darwin_get(base) }) }
+    if std.os.linux() { return .Some(.Linux { saved: sig_tbl_saved_linux_get(base) }) }
+    .None
+}
+
+/// Restores the `0 -> 1` saved `SIGTERM` disposition when `blood_run_on_signal` is still installed
+/// and returns the re-raise action to take if an unconsumed `SIGTERM` is drained afterwards.
+priv fn term_restore_saved(tbl: u64) -> std.SigtermReraise needs { std.sys.ProcSys } {
+    let addr = run_sigterm_handler_addr()
+    if addr == 0 { return .Quiet }
+    let .Some(cur) = std.rt.sigaction_handler(std.os.SIGTERM) else { return .KillProcess }
+    if cur != addr { return .KillProcess }
+    let .Some(orig) = term_saved_get(tbl) else { return .Quiet }
+    let orig_handler = match orig {
+        .Darwin { saved } => saved.handler
+        .Linux { saved } => saved.handler
+    }
+    std.rt.sigaction_restore(std.os.SIGTERM, orig)
+    if orig_handler == std.os.SIG_DFL {
+        .RaiseSelf
+    } else if orig_handler == std.os.SIG_IGN {
+        .Quiet
+    } else {
+        .KillProcess
+    }
+}
+
+/// Clears any stale latch on the `0 -> 1` owner transition and installs `blood_run_on_signal`
+/// (with `SA_RESTART`) for `SIGTERM` unless the current disposition is `SIG_IGN`. Shares owner
+/// counting and the `0 -> 1` saved disposition with Linux batch windows and nested installs under
+/// `SIG_TBL_LOCK`. `execve` resets the caught handler back to `SIG_DFL` in spawned children while
+/// leaving inherited `SIG_IGN` intact.
+pub fn std.rt.run_sigterm_install() -> Option<std.rt.SavedSigaction> needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows | .Wasm {
+        let _ = run_sigterm_drain_unconsumed()
+        return .None
+    }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    let batch = term_count_get(tbl, SIG_TBL_SIGTERM_BATCH)
+    let ext = term_count_get(tbl, SIG_TBL_SIGTERM_EXT)
+    if batch == 0 && ext == 0 {
+        let _ = run_sigterm_drain_unconsumed()
+    }
+    if ext == std.u32.MAX { return .None }
+    let .Some(cur) = std.rt.sigaction_handler(std.os.SIGTERM) else { return .None }
+    if cur == std.os.SIG_IGN { return .None }
+    let addr = run_sigterm_handler_addr()
+    if addr == 0 { return .None }
+    if (batch > 0 || ext > 0) && cur == addr {
+        let .Some(orig) = term_saved_get(tbl) else { return .None }
+        term_count_set(tbl, SIG_TBL_SIGTERM_EXT, ext + 1)
+        return .Some(orig)
+    }
+    let .Some(prev) = std.rt.sigaction_swap(std.os.SIGTERM, addr, std.rt.TH_SA_RESTART) else {
+        return .None
+    }
+    term_saved_set(tbl, prev)
+    term_count_set(tbl, SIG_TBL_SIGTERM_EXT, ext + 1)
+    .Some(prev)
+}
+
+/// Drops one external owner from [[std.rt.run_sigterm_install]] (a no-op on `None` while any owner
+/// remains). Once both external and Linux batch owner counts hit `0`, restores the `0 -> 1` saved
+/// `SIGTERM` disposition if `blood_run_on_signal` is still installed and clears any late latch.
+pub fn std.rt.run_sigterm_restore(saved: Option<std.rt.SavedSigaction>) needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows | .Wasm {
+        let _ = run_sigterm_drain_unconsumed()
+        return
+    }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    let batch = term_count_get(tbl, SIG_TBL_SIGTERM_BATCH)
+    let ext = term_count_get(tbl, SIG_TBL_SIGTERM_EXT)
+    if saved is .None {
+        if batch == 0 && ext == 0 { let _ = run_sigterm_drain_unconsumed() }
+        return
+    }
+    if ext == 0 { return }
+    let next = ext - 1
+    term_count_set(tbl, SIG_TBL_SIGTERM_EXT, next)
+    if next > 0 || batch > 0 { return }
+    let _ = term_restore_saved(tbl)
+    let _ = run_sigterm_drain_unconsumed()
+}
+
+/// Linear ownership of a Linux batch window's `SIGTERM` latch registration (matching
+/// `WatchedSpawn` and `SigpipeGuard`); must be consumed by [[std.run_sigterm_release_take]].
+priv linear struct std.SigtermHold {
+    priv owned: bool,
+}
+
+/// Re-raise action returned by [[std.run_sigterm_release_take]], executed after `release_signals`.
+@derive(Copy)
+priv enum std.SigtermReraise {
+    Quiet,
+    RaiseSelf,
+    KillProcess,
+}
+
+/// On Linux, joins an active `SIGTERM` latch or installs `blood_run_on_signal` over `SIG_DFL`
+/// under `SIG_TBL_LOCK` (without invoking `WatchedSpawn.hold`, which can flush deferred Linux
+/// unblocks after `hold_signals`), leaving `SIG_IGN` and unowned custom handlers intact.
+priv fn std.run_sigterm_hold_default() -> std.SigtermHold needs { std.sys.ProcSys } {
+    if !std.os.linux() { return std.SigtermHold { owned: false } }
+    let addr = run_sigterm_handler_addr()
+    if addr == 0 { return std.SigtermHold { owned: false } }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    let batch = term_count_get(tbl, SIG_TBL_SIGTERM_BATCH)
+    if batch == std.u32.MAX { return std.SigtermHold { owned: false } }
+    let ext = term_count_get(tbl, SIG_TBL_SIGTERM_EXT)
+    let .Some(cur) = std.rt.sigaction_handler(std.os.SIGTERM) else {
+        return std.SigtermHold { owned: false }
+    }
+    if batch > 0 || ext > 0 {
+        if cur != addr { return std.SigtermHold { owned: false } }
+        if batch == 0 { run_sigterm_sync_batch() }
+        term_count_set(tbl, SIG_TBL_SIGTERM_BATCH, batch + 1)
+        return std.SigtermHold { owned: true }
+    }
+    if cur != std.os.SIG_DFL { return std.SigtermHold { owned: false } }
+    let _ = run_sigterm_drain_unconsumed()
+    let .Some(prev) = std.rt.sigaction_swap(std.os.SIGTERM, addr, std.rt.TH_SA_RESTART) else {
+        return std.SigtermHold { owned: false }
+    }
+    term_saved_set(tbl, prev)
+    term_count_set(tbl, SIG_TBL_SIGTERM_BATCH, 1)
+    std.SigtermHold { owned: true }
+}
+
+/// Drops one Linux batch `SIGTERM` latch hold under `SIG_TBL_LOCK`. While another batch
+/// owner remains, leaves the handler and pending bits intact and returns `.Quiet`. While an
+/// external owner remains, clears only the batch pending bit and returns `.Quiet`. Once both counts
+/// hit `0`, restores the `0 -> 1` saved disposition (if `blood_run_on_signal` is still installed)
+/// before draining the latch, returning `.RaiseSelf` when `SIG_DFL` was restored and an unconsumed
+/// `SIGTERM` was drained, `.KillProcess` when another handler replaced or was restored over it, and
+/// `.Quiet` otherwise.
+priv fn std.run_sigterm_release_take(move hold: std.SigtermHold) -> std.SigtermReraise needs { std.sys.ProcSys } {
+    let std.SigtermHold { owned } = move hold
+    if !owned || !std.os.linux() { return .Quiet }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    let batch = term_count_get(tbl, SIG_TBL_SIGTERM_BATCH)
+    if batch == 0 { return .Quiet }
+    let next = batch - 1
+    term_count_set(tbl, SIG_TBL_SIGTERM_BATCH, next)
+    if next > 0 { return .Quiet }
+    if term_count_get(tbl, SIG_TBL_SIGTERM_EXT) > 0 {
+        run_sigterm_clear_batch()
+        return .Quiet
+    }
+    let restored = term_restore_saved(tbl)
+    if !run_sigterm_drain_unconsumed() { return .Quiet }
+    restored
+}

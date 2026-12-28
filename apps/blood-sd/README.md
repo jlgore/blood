@@ -20,8 +20,9 @@ With no `FILE`, or for `-` before `--`, standard input is read (use `-- -` for a
 | `-p`, `--preview` | Print a unified diff preview to stdout without modifying files |
 | `-n`, `--max-replacements N` | Cap replacements per file (`0` = unlimited) |
 | `-f`, `--flags FLAGS` | Regex flags: `c`, `e`, `i`, `m` (default), `s`, `w` |
-| `-s`, `--stdin` | Read from standard input and write to standard output |
+| `--stdin` | Read from standard input and write to standard output |
 | `--json` | Print JSON summary (`files_scanned`, `files_changed`, `replacements`, optional `preview`) |
+| `--completions SHELL` | Print shell completion script (`bash`, `zsh`, or `fish`) |
 | `-h`, `--help` / `-V`, `--version` | Show help or version |
 
 In regex mode, `\n`, `\r`, `\t`, and `\\` produce a newline, carriage return, tab, and backslash.

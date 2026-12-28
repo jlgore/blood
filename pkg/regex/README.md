@@ -45,8 +45,10 @@ ill-formed UTF-8 byte (e.g. `a(?!b)` returns `false` on `b"a\xff"`); byte mode
 ## How a search runs
 
 `parse_unicode` / `parse_runtime` produce a `Parsed` tree. `Parsed.info()` exposes its
-`PatternInfo`, including `has_lookaround` for callers that reject lookaround. The default
-engine never backtracks.
+`PatternInfo`, including `has_lookaround` for callers that reject lookaround. In the default engine
+(`Matcher`), whole-input, presence, and span searches never backtrack; capture extraction may use
+a bounded, memoized `O(m * n)` bit-state DFS with capture-slot undo before falling back to the
+Pike VM.
 
 - For positive runs such as `a{1000}`, `[a-z]{200}` or `(ab){100}`, `engine/run.blood` can
   store one counted transition instead of a state per copy. A nonmember at the last required

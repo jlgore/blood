@@ -50,7 +50,7 @@ extern "C" {
 #define BLOOD_ANDROID_REQ_DRAGGING       16u
 // BloodView can close a page or overlay with Escape.
 #define BLOOD_ANDROID_REQ_BACK           32u
-// A DOWN reply can claim both axes from the first movement.
+// A DOWN reply (or a TICK reply before scrolling starts) can claim both axes.
 #define BLOOD_ANDROID_REQ_CAPTURE        64u
 // A SCROLL reply can absorb momentum independently of frame requests.
 #define BLOOD_ANDROID_REQ_STOP_FLING     BLOOD_ANDROID_REQ_CAPTURE

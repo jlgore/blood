@@ -5,7 +5,63 @@ namespace bsqlite
 @derive(Copy)
 priv enum SyntaxSource { Stored, Direct([OwnedVal]), Prepared([SlotUse]) }
 
-priv fn check_read_tree(sql: str, base: Option<u64>, source: SyntaxSource, depth: u64, mut statements: u64) fails { Error } {
+@derive(Copy)
+priv enum ReadSourceMode { Ignore, Collect, OverBudget }
+
+/// Optional sink for named relation sources encountered while walking a parsed
+/// read tree. `OverBudget` separates a `MAX_RETAINED` failure from parser or
+/// nesting-cap errors so callers propagate `Error.ResourceLimit` while failing
+/// closed on unparseable fragments.
+priv struct ReadSources {
+    priv mode: ReadSourceMode = .Ignore,
+    priv names: Vec<str> = [],
+    priv bytes: u64 = 0,
+}
+
+priv fn record_read_source(mut out: ReadSources, name: str) fails { Error } {
+    if out.mode is .Ignore { return }
+    if name.len() == 0 { fail Error.Corrupt }
+    let charged = try {
+        charge_vec_grow(mut out.bytes, out.names.len(), out.names.cap(), 1, std.mem.size_of<str>())?
+        charge_str_heap(mut out.bytes, name)?
+    }
+    if charged is .Err(e) {
+        out.mode = .OverBudget
+        fail e
+    }
+    out.names.push(name.clone())
+}
+
+/// Walks nested CTEs, subqueries, compound arms, and `FROM` sources of `q`.
+/// Named sources are recorded without resolving CTE shadowing (conservative).
+priv fn walk_query_tree(
+    q: Query, source: SyntaxSource, depth: u64, mut statements: u64, mut out: ReadSources,
+) fails { Error } {
+    for c in q.ctes { walk_read_tree(c.sql, c.base, source, depth + 1, mut statements, mut out)? }
+    for s in q.subqueries {
+        walk_read_tree(s.sql, s.base, source, depth + 1, mut statements, mut out)?
+    }
+    for a in q.arms { walk_read_tree(a.sql, a.base, source, depth + 1, mut statements, mut out)? }
+    for src in q.sources {
+        if src.sql.len() > 0 {
+            walk_read_tree(src.sql, src.base, source, depth + 1, mut statements, mut out)?
+        } else {
+            match src.tvf_kind {
+                .None => {
+                    // compound_tail appends one empty placeholder source alongside q.arms.
+                    if q.arms.len() > 0 && q.sources.len() == 1 && src.name.len() == 0 { continue }
+                    record_read_source(mut out, src.name)?
+                }
+                .JsonEach | .JsonTree => (),
+            }
+        }
+    }
+}
+
+priv fn walk_read_tree(
+    sql: str, base: Option<u64>, source: SyntaxSource,
+    depth: u64, mut statements: u64, mut out: ReadSources,
+) fails { Error } {
     if depth > 16 || statements >= 128 { fail Error.ResourceLimit }
     statements += 1
     let q = match source {
@@ -13,12 +69,14 @@ priv fn check_read_tree(sql: str, base: Option<u64>, source: SyntaxSource, depth
         .Direct(params) => parse_bound(sql, params)?,
         .Prepared(uses) => parse_read(sql, [], .Some(SlotSource { uses, base }))?,
     }
-    for cte in q.ctes { check_read_tree(cte.sql, cte.base, source, depth + 1, mut statements)? }
-    for sub in q.subqueries { check_read_tree(sub.sql, sub.base, source, depth + 1, mut statements)? }
-    for arm in q.arms { check_read_tree(arm.sql, arm.base, source, depth + 1, mut statements)? }
-    for src in q.sources {
-        if src.sql.len > 0 { check_read_tree(src.sql, src.base, source, depth + 1, mut statements)? }
-    }
+    walk_query_tree(q, source, depth, mut statements, mut out)?
+}
+
+priv fn check_read_tree(
+    sql: str, base: Option<u64>, source: SyntaxSource, depth: u64, mut statements: u64,
+) fails { Error } {
+    let out = ReadSources {}
+    walk_read_tree(sql, base, source, depth, mut statements, mut out)?
 }
 
 priv fn object_name(mut d: Ddl) -> Token fails { Error } {
@@ -58,7 +116,7 @@ priv fn bind_view(sql: str) -> CommonTable fails { Error } {
     CommonTable { name, columns, sql: body, definition: sql.clone(), body_at: d.at.to_u32() }
 }
 
-priv fn plan_view(cat: Catalog, rows: [SchemaLine], sql: str) -> SchemaDelta fails { Error } {
+priv fn plan_view(cat: Catalog, sql: str) -> SchemaDelta fails { Error } {
     let d = Ddl { b: sql, at: 0 }
     let create = d.accept("CREATE")
     if !create { d.expect("DROP")? }
@@ -68,26 +126,32 @@ priv fn plan_view(cat: Catalog, rows: [SchemaLine], sql: str) -> SchemaDelta fai
     let token = object_name(mut d)?
     let name = span_text(sql, token)
     let delta = SchemaDelta { stamp: cat.epoch, edits: [], rewrite: .Metadata }
-    let table = cat.schema.table_index(name)
-    let view = cat.schema.view_index(name)
+    let has_table = schema_has_table(cat.schema, name)
+    let has_view = schema_has_view(cat.schema, name)
     if create {
         let _ = bind_view(sql)?
-        let fts = cat.schema.fts_index(name)
-        let same = if table is .Some { table } else if view is .Some { view } else { fts }
-        if ss_index_of(cat, name) is .Some || (!optional && same is .Some) { fail Error.Sql { at: token.off } }
-        if same is .Some { return delta }
+        let same = has_table || has_view
+        if ss_index_of(cat, name) is .Some || (!optional && same) {
+            fail Error.Sql { at: token.off }
+        }
+        if same { return delta }
         let extent = sql_extent(sql, d.at)?
         let canonical = ddl_canonical("CREATE VIEW ", raw_text(sql, token), d.b[tok_after(token)..extent.end])?
+        if cat.objects is .None { fail Error.Transaction }
+        let rows = catalog_lines(cat)?
         delta.edits.push(.Insert(SchemaLine {
-            id: new_object(rows)?, kind: "view", name: name.clone(), owner: name.clone(), root: 0, sql: .Some(move canonical),
+            id: new_object(rows.view_of())?, kind: "view", name: name.clone(),
+            owner: name.clone(), root: 0, sql: .Some(move canonical),
         }))
     } else {
         ddl_finish(sql, d.at)?
-        if table is .Some || cat.schema.fts_index(name) is .Some { fail Error.Sql { at: token.off } }
-        if view is .None {
+        if has_table { fail Error.Sql { at: token.off } }
+        if !has_view {
             if optional { return delta }
             fail Error.NotFound
         }
+        if cat.objects is .None { fail Error.Transaction }
+        let rows = catalog_lines(cat)?
         for row in rows {
             if name_eq(row.kind, "view") && name_eq(row.name, name) { delta.edits.push(.Remove(row.id)) }
         }

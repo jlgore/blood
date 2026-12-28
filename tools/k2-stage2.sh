@@ -4,15 +4,13 @@
 #
 #   tools/k2-stage2.sh STAGE1_BINARY WORK_DIR
 #
-# STAGE1_BINARY is the compiler this commit built from the seed. `BLOOD_QUERY_V2` is UNSET for
-# every step, so a pass proves K2 is the sole default driver. Everything this gate claims holds
+# STAGE1_BINARY is the compiler this commit built from the seed. Everything this gate claims holds
 # inside ONE `bdev receipt run --gate k2.selfbuild.stage2`, so the receipt's log carries the
 # evidence: typed JSON receipts (`route`, `ok`, counts), the `query files=` K2 witness for both
 # generations, the new binary's version, and a fresh app that exits 37. A later step must never be
 # able to hand a PASS to a run that fell back to the legacy driver.
 set -eu
 LC_ALL=C; export LC_ALL
-unset BLOOD_QUERY_V2 B2_QUERY_V2 || true
 stage1=${1:?usage: tools/k2-stage2.sh STAGE1_BINARY WORK_DIR}
 work=${2:?usage: tools/k2-stage2.sh STAGE1_BINARY WORK_DIR}
 mkdir -p "$work"
@@ -115,7 +113,7 @@ EOF
         die "$tag: peak RSS ${rss_mib} MiB > ${max_mib} MiB (${rss_gib} GiB > ${max_rss_gib} GiB, ${peak_rss_bytes} > ${max_rss_bytes} bytes; override with BLOOD_MAX_STAGE2_RSS_GIB)"
 }
 
-say "Stage 1 builds Stage 2 on the default route (BLOOD_QUERY_V2 unset)"
+say "Stage 1 builds Stage 2 on the default route"
 # Only the self-build is self-profiled: it is the build whose peak RAM and wall time CI tracks.
 k2_build --self-profile stage2-build "$stage1" "$work/k2-store" blood.drive.main "$stage2"
 check_peak_rss stage2-build
@@ -134,7 +132,7 @@ BLOOD_STD_STORE=$stdstore; export BLOOD_STD_STORE
 
 say "Stage 2 builds and runs a fresh app that exits 37"
 mkdir -p "$app/src"
-printf '%s\n' 'Package { name: "app", src: "src", entry: "app.main", batches: [Batch { name: "app", include: ["src/"] }] }' \
+printf '%s\n' 'Package { name: "app", src: "src", entry: "app.main" }' \
   >"$app/package.blood"
 printf '%s\n' 'namespace app;' 'pub fn main() -> u8 { 37 }' >"$app/src/main.blood"
 # A helper's Asserts requirement is implicit at a test root. Exercise both outcomes:

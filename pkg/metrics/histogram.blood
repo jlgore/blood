@@ -11,13 +11,12 @@ priv struct HistogramSpec {
     bound_labels: Vec<str>,
 }
 
-priv fn histogram_spec_new(buckets: [f64]) -> std.sync.Shared<HistogramSpec> fails { Error } {
-    validate_buckets(buckets)?
-    let n: u64 = buckets.len
+priv fn histogram_spec_unchecked(buckets: [f64]) -> std.sync.Shared<HistogramSpec> {
+    let n = buckets.len()
     let bounds: Vec<f64> = Vec.with_capacity(n)
     let bound_labels: Vec<str> = Vec.with_capacity(n)
-    for i in 0u64..n {
-        let canonical: f64 = if buckets[i] == 0.0 { 0.0 } else { buckets[i] }
+    for i in 0..n {
+        let canonical = if buckets[i] == 0.0 { 0.0 } else { buckets[i] }
         bounds.push(canonical)
         bound_labels.push(fmt_prom_f64(canonical))
     }
@@ -25,6 +24,11 @@ priv fn histogram_spec_new(buckets: [f64]) -> std.sync.Shared<HistogramSpec> fai
         bounds: move bounds,
         bound_labels: move bound_labels,
     })
+}
+
+priv fn histogram_spec_new(buckets: [f64]) -> std.sync.Shared<HistogramSpec> fails { Error } {
+    validate_buckets(buckets)?
+    histogram_spec_unchecked(buckets)
 }
 
 /// Flat shard storage layout per shard `s` (`base = s * stride`):
@@ -47,7 +51,7 @@ priv struct HistogramCore {
 /// Each [[Histogram.observe]] updates only one bucket cell and the shard's `sum` without taking
 /// any lock. Scraping computes prefix sums over non-cumulative bucket counts, guaranteeing that
 /// exported cumulative buckets are always monotonically non-decreasing and `le="+Inf"` always
-/// equals `_count`, even under concurrent observations.
+/// equals `_count` when `_count` is emitted, even under concurrent observations.
 pub struct Histogram {
     priv inner: std.sync.Shared<HistogramCore>,
 }
@@ -73,31 +77,21 @@ priv fn histogram_from_spec(spec: std.sync.Shared<HistogramSpec>, striped: bool)
     Histogram { inner: std.sync.Shared.new<HistogramCore>(move core) }
 }
 
+priv fn histogram_from_owned_spec(move spec: std.sync.Shared<HistogramSpec>) -> Histogram {
+    let h = histogram_from_spec(spec, true)
+    std.sync.Shared.release(move spec)
+    move h
+}
+
 /// Creates a new `Histogram` with the given finite, strictly increasing upper bounds.
 /// An implicit `+Inf` bucket is always included. An empty slice is valid (only `+Inf`).
 pub fn Histogram.new(buckets: [f64]) -> Histogram fails { Error } {
-    let spec: std.sync.Shared<HistogramSpec> = histogram_spec_new(buckets)?
-    let h: Histogram = histogram_from_spec(spec, true)
-    std.sync.Shared.release<HistogramSpec>(move spec)
-    move h
+    histogram_from_owned_spec(histogram_spec_new(buckets)?)
 }
 
 /// Creates a new `Histogram` with Prometheus's default latency buckets (seconds).
 pub fn Histogram.with_default_buckets() -> Histogram {
-    let b: Vec<f64> = default_buckets()
-    match move (try Histogram.new(b.view_of())) {
-        .Ok(h) => move h,
-        .Err(_) => {
-            assert false
-            let spec: std.sync.Shared<HistogramSpec> = std.sync.Shared.new<HistogramSpec>(HistogramSpec {
-                bounds: Vec.new<f64>(),
-                bound_labels: Vec.new<str>(),
-            })
-            let h: Histogram = histogram_from_spec(spec, false)
-            std.sync.Shared.release<HistogramSpec>(move spec)
-            move h
-        },
-    }
+    histogram_from_owned_spec(histogram_spec_unchecked(DEFAULT_BUCKETS))
 }
 
 /// Returns another handle sharing the same underlying histogram state.
@@ -150,38 +144,35 @@ priv fn find_bucket_index(bounds: [f64], value: f64) -> u64 {
     lo
 }
 
-/// Sole `Shared.with<HistogramCore, ()>` call site so LLVM inlines `Shared.with` cleanly.
 /// Increments the bucket count before publishing `sum` with `Release` ordering so concurrent
 /// `Acquire` snapshots that observe `sum` also observe its bucket increment.
+@inline(always)
+priv fn observe_shard(core: HistogramCore, value: f64, shard: u64) {
+    let bucket_idx = find_bucket_index(core.bounds.view_of(), value)
+    let base = shard.wrapping_mul(core.stride)
+    let cells = core.cells.view_of()
+    let _ = std.sync.Atomic.fetch_add(
+        cells[base.wrapping_add(1).wrapping_add(bucket_idx)],
+        1,
+        .Relaxed,
+    )
+    atomic_f64_add_release(cells[base], value)
+}
+
+/// Sole `Shared.with<HistogramCore, ()>` call site so LLVM inlines `Shared.with` cleanly.
 priv fn histogram_core_observe(inner: std.sync.Shared<HistogramCore>, value: f64) {
-    std.sync.Shared.with<HistogramCore, ()>(inner, |core: HistogramCore| {
-        let bucket_idx: u64 = find_bucket_index(core.bounds.view_of(), value)
-        let shard: u64 = if core.num_shards == 1u64 { 0u64 } else { hist_stripe_index() }
-        let base: u64 = shard.wrapping_mul(core.stride)
-        let cells: [std.sync.Atomic<u64>] = core.cells.view_of()
-        let _ = std.sync.Atomic.fetch_add<u64>(
-            cells[base.wrapping_add(1u64).wrapping_add(bucket_idx)],
-            1u64,
-            std.sync.Ordering.Relaxed,
-        )
-        atomic_f64_add_release(cells[base], value)
-    })
+    std.sync.Shared.with<HistogramCore, ()>(inner) { core =>
+        let shard = if core.num_shards == 1 { 0 } else { dense_stripe(HIST_STRIPE_MASK) }
+        observe_shard(core, value, shard)
+    }
 }
 
 priv fn histogram_core_observe_at(inner: std.sync.Shared<HistogramCore>, value: f64, stripe: u64) {
-    let _ = std.sync.Shared.with<HistogramCore, u64>(inner, |core: HistogramCore| -> u64 {
-        let bucket_idx: u64 = find_bucket_index(core.bounds.view_of(), value)
-        let shard: u64 = if core.num_shards == 1u64 { 0u64 } else { stripe & HIST_STRIPE_MASK }
-        let base: u64 = shard.wrapping_mul(core.stride)
-        let cells: [std.sync.Atomic<u64>] = core.cells.view_of()
-        let _ = std.sync.Atomic.fetch_add<u64>(
-            cells[base.wrapping_add(1u64).wrapping_add(bucket_idx)],
-            1u64,
-            std.sync.Ordering.Relaxed,
-        )
-        atomic_f64_add_release(cells[base], value)
-        0u64
-    })
+    let _ = std.sync.Shared.with<HistogramCore, u64>(inner) { core =>
+        let shard = if core.num_shards == 1 { 0 } else { stripe & HIST_STRIPE_MASK }
+        observe_shard(core, value, shard)
+        0
+    }
 }
 
 /// Records one observation `value` in the histogram.
@@ -239,42 +230,49 @@ pub fn Histogram.bounds(h: Histogram) -> Vec<f64> {
     })
 }
 
+/// Accumulates per-bucket counts across all shards into zeroed `totals[0..=bounds.len()]` and
+/// returns the summed `f64` observation total. Reads each shard's `sum` with `Acquire` before its
+/// bucket counts so any observed `sum` includes its matching bucket increment.
+@inline(always)
+priv fn accumulate_shards(core: HistogramCore, mut totals: [u64]) -> f64 {
+    let n_buckets = core.bounds.len() + 1
+    let cells = core.cells.view_of()
+    let sum = 0.0
+    for s in 0..core.num_shards {
+        let base = s * core.stride
+        let bits = std.sync.Atomic.load(cells[base], .Acquire)
+        if bits != 0 {
+            sum = sum + std.f64.from_bits(bits)
+        }
+        for b in 0..n_buckets {
+            totals[b] = totals[b].wrapping_add(
+                std.sync.Atomic.load(cells[base + 1 + b], .Acquire),
+            )
+        }
+    }
+    sum
+}
+
 /// Captures a consistent cumulative snapshot of `h`.
 priv fn histogram_core_snapshot(inner: std.sync.Shared<HistogramCore>) -> HistogramSnapshot {
-    std.sync.Shared.with<HistogramCore, HistogramSnapshot>(inner, |core: HistogramCore| -> HistogramSnapshot {
-        let n: u64 = core.bounds.len()
-        let totals: Vec<u64> = Vec.with_capacity(n + 1u64)
-        for _ in 0u64..(n + 1u64) {
-            totals.push(0u64)
-        }
-        let cells: [std.sync.Atomic<u64>] = core.cells.view_of()
-        let sum: f64 = 0.0
-        for s in 0u64..core.num_shards {
-            let base: u64 = s * core.stride
-            let bits: u64 = std.sync.Atomic.load<u64>(cells[base], std.sync.Ordering.Acquire)
-            if bits != 0u64 {
-                sum = sum + std.f64.from_bits(bits)
-            }
-            for b in 0u64..(n + 1u64) {
-                totals[b] = totals[b].wrapping_add(
-                    std.sync.Atomic.load<u64>(cells[base + 1u64 + b], std.sync.Ordering.Acquire),
-                )
-            }
-        }
+    std.sync.Shared.with<HistogramCore, HistogramSnapshot>(inner) { core =>
+        let n = core.bounds.len()
+        let totals: Vec<u64> = Vec.filled(n + 1, 0)
+        let sum = accumulate_shards(core, mut totals.view_of_mut())
         let cum_counts: Vec<u64> = Vec.with_capacity(n)
-        let cum: u64 = 0u64
-        for b in 0u64..n {
+        let cum: u64 = 0
+        for b in 0..n {
             cum = cum.wrapping_add(totals[b])
             cum_counts.push(cum)
         }
-        let total_count: u64 = cum.wrapping_add(totals[n])
+        let total_count = cum.wrapping_add(totals[n])
         HistogramSnapshot {
             bounds: clone_spec_bounds(core.spec),
             cumulative_counts: move cum_counts,
             count: total_count,
             sum,
         }
-    })
+    }
 }
 
 /// Captures a consistent cumulative snapshot of `h`.
@@ -291,11 +289,11 @@ priv fn export_buckets_with_spec(
     n: u64,
     mut out: std.text.Builder,
 ) -> u64 {
-    std.sync.Shared.with<HistogramSpec, u64>(spec, |sp: HistogramSpec| -> u64 {
-        let has_const: bool = !const_rendered.is_empty()
-        let has_series: bool = !series_rendered.is_empty()
-        let cum: u64 = 0u64
-        for b in 0u64..n {
+    std.sync.Shared.with<HistogramSpec, u64>(spec) { sp =>
+        let has_const = !const_rendered.is_empty()
+        let has_series = !series_rendered.is_empty()
+        let cum: u64 = 0
+        for b in 0..=n {
             cum = cum.wrapping_add(totals[b])
             out.push_str(name)
             out.push_str("_bucket{")
@@ -308,172 +306,53 @@ priv fn export_buckets_with_spec(
                 out.push_byte(',')
             }
             out.push_str("le=\"")
-            out.push_str(sp.bound_labels[b])
+            if b < n {
+                out.push_str(sp.bound_labels[b])
+            } else {
+                out.push_str("+Inf")
+            }
             out.push_str("\"} ")
             out.push_u64(cum)
             out.push_byte('\n')
         }
-        cum.wrapping_add(totals[n])
-    })
+        cum
+    }
 }
 
-/// Emits one histogram series directly into `out` in Prometheus text format `0.0.4`, using
-/// shared pre-formatted `bound_labels` to avoid float formatting on scrape.
-priv fn histogram_export_prom(
-    h: Histogram,
-    name: str,
-    const_rendered: str,
-    series_rendered: str,
-    mut out: std.text.Builder,
-) {
-    histogram_core_export(h.inner, name, const_rendered, series_rendered, false, mut out)
-}
-
-priv fn histogram_export_openmetrics(
-    h: Histogram,
-    name: str,
-    const_rendered: str,
-    series_rendered: str,
-    mut out: std.text.Builder,
-) {
-    histogram_core_export(h.inner, name, const_rendered, series_rendered, true, mut out)
-}
-
-priv fn histogram_core_export_prom(
-    inner: std.sync.Shared<HistogramCore>,
-    name: str,
-    const_rendered: str,
-    series_rendered: str,
-    mut out: std.text.Builder,
-) {
-    histogram_core_export(inner, name, const_rendered, series_rendered, false, mut out)
-}
-
-priv fn histogram_core_export_openmetrics(
-    inner: std.sync.Shared<HistogramCore>,
-    name: str,
-    const_rendered: str,
-    series_rendered: str,
-    mut out: std.text.Builder,
-) {
-    histogram_core_export(inner, name, const_rendered, series_rendered, true, mut out)
-}
-
+/// Emits one histogram series directly into `out` in `format`, using shared pre-formatted
+/// `bound_labels` to avoid float formatting on scrape.
 priv fn histogram_core_export(
     inner: std.sync.Shared<HistogramCore>,
     name: str,
     const_rendered: str,
     series_rendered: str,
-    openmetrics: bool,
+    format: ExportFormat,
     mut out: std.text.Builder,
 ) {
-    let _ = std.sync.Shared.with<HistogramCore, u64>(inner, |core: HistogramCore| -> u64 {
-        let n: u64 = core.bounds.len()
-        let has_const: bool = !const_rendered.is_empty()
-        let has_series: bool = !series_rendered.is_empty()
-        let has_labels: bool = has_const || has_series
-
-        let cells: [std.sync.Atomic<u64>] = core.cells.view_of()
-        let sum: f64 = 0.0
-        let total_count: u64 = 0u64
-        if n <= 32u64 {
-            let totals: [u64; 33] = [0u64; 33]
-            for s in 0u64..core.num_shards {
-                let base: u64 = s * core.stride
-                let bits: u64 = std.sync.Atomic.load<u64>(cells[base], std.sync.Ordering.Acquire)
-                if bits != 0u64 {
-                    sum = sum + std.f64.from_bits(bits)
-                }
-                for b in 0u64..(n + 1u64) {
-                    totals[b] = totals[b].wrapping_add(
-                        std.sync.Atomic.load<u64>(cells[base + 1u64 + b], std.sync.Ordering.Acquire),
-                    )
-                }
-            }
-            total_count = export_buckets_with_spec(core.spec, name, const_rendered, series_rendered, totals, n, mut out)
+    let _ = std.sync.Shared.with<HistogramCore, u64>(inner) { core =>
+        let n = core.bounds.len()
+        let (sum, total_count): (f64, u64) = if n <= 32 {
+            let totals: [u64; 33] = [0; 33]
+            let s = accumulate_shards(core, mut totals)
+            let c = export_buckets_with_spec(core.spec, name, const_rendered, series_rendered, totals, n, mut out)
+            (s, c)
         } else {
-            let totals: Vec<u64> = Vec.with_capacity(n + 1u64)
-            for _ in 0u64..(n + 1u64) {
-                totals.push(0u64)
-            }
-            for s in 0u64..core.num_shards {
-                let base: u64 = s * core.stride
-                let bits: u64 = std.sync.Atomic.load<u64>(cells[base], std.sync.Ordering.Acquire)
-                if bits != 0u64 {
-                    sum = sum + std.f64.from_bits(bits)
-                }
-                for b in 0u64..(n + 1u64) {
-                    totals[b] = totals[b].wrapping_add(
-                        std.sync.Atomic.load<u64>(cells[base + 1u64 + b], std.sync.Ordering.Acquire),
-                    )
-                }
-            }
-            total_count = export_buckets_with_spec(core.spec, name, const_rendered, series_rendered, totals.view_of(), n, mut out)
+            let totals: Vec<u64> = Vec.filled(n + 1, 0)
+            let s = accumulate_shards(core, mut totals.view_of_mut())
+            let tv = totals.view_of()
+            let c = export_buckets_with_spec(core.spec, name, const_rendered, series_rendered, tv, n, mut out)
+            (s, c)
         }
 
-        // +Inf bucket
-        out.push_str(name)
-        out.push_str("_bucket{")
-        if has_const {
-            out.push_str(const_rendered)
-            out.push_byte(',')
-        }
-        if has_series {
-            out.push_str(series_rendered)
-            out.push_byte(',')
-        }
-        out.push_str("le=\"+Inf\"} ")
-        out.push_u64(total_count)
-        out.push_byte('\n')
-
-        // _sum: Prometheus 0.0.4 always emits _sum; OpenMetrics 1.0.0 omits _sum when negative
-        // bucket bounds or a negative/NaN sum is present (spec forbids negative histogram _sum).
-        let emit_sum: bool = if !openmetrics {
-            true
-        } else {
-            let non_neg_bounds: bool = n == 0u64 || core.bounds[0] >= 0.0
-            non_neg_bounds && sum >= 0.0
-        }
-        if emit_sum {
+        // _sum and _count: Prometheus 0.0.4 always emits both; OpenMetrics 1.0.0 omits _sum when
+        // negative bucket bounds or a negative/NaN sum is present (spec forbids negative histogram
+        // _sum), and requires _count if and only if _sum is present.
+        if format is .Prometheus || ((n == 0 || core.bounds[0] >= 0.0) && sum >= 0.0) {
             out.push_str(name)
-            out.push_str("_sum")
-            if has_labels {
-                out.push_byte('{')
-                if has_const {
-                    out.push_str(const_rendered)
-                    if has_series {
-                        out.push_byte(',')
-                    }
-                }
-                if has_series {
-                    out.push_str(series_rendered)
-                }
-                out.push_byte('}')
-            }
-            out.push_byte(' ')
-            push_prom_f64(mut out, sum)
-            out.push_byte('\n')
+            push_scalar_line(mut out, "_sum", const_rendered, series_rendered, .F64(sum))
+            out.push_str(name)
+            push_scalar_line(mut out, "_count", const_rendered, series_rendered, .U64(total_count))
         }
-
-        // _count
-        out.push_str(name)
-        out.push_str("_count")
-        if has_labels {
-            out.push_byte('{')
-            if has_const {
-                out.push_str(const_rendered)
-                if has_series {
-                    out.push_byte(',')
-                }
-            }
-            if has_series {
-                out.push_str(series_rendered)
-            }
-            out.push_byte('}')
-        }
-        out.push_byte(' ')
-        out.push_u64(total_count)
-        out.push_byte('\n')
         total_count
-    })
+    }
 }

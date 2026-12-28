@@ -8,7 +8,7 @@
 # `blood load --stage-only .` skips the compiler and unrelated workspace members. linux runs
 # tools/build-linux-tarballs.sh (linux-x64, linux-x64-baseline, linux-arm64); macos runs
 # tools/build-macos-tarball.sh (macos-arm64). Both gate every archive with
-# tools/check-release-tarball.sh --strict and check it prints `<tool> <version>`.
+# blood-dev release-check --strict and check it prints `<tool> <version>`.
 . "$(dirname "$0")/lib.sh"
 
 os=$1 tool=$2 version=$3 out=$4 channel=${5:-stable}
@@ -21,7 +21,10 @@ rm -rf "$work"
 mkdir -p "$work/apps" "$work/tools" "$work/.github/release"
 cp -R "$root/std" "$root/pkg" "$root/LICENSE" "$root/UNICODE-LICENSE.txt" "$root/THIRD-PARTY-NOTICES.md" "$work/"
 cp -R "$root/apps/$app" "$work/apps/"
-cp "$root"/tools/{build-linux-tarballs,build-macos-tarball,release-tarball-lib,check-release-tarball,release-readme}.sh \
+if [ "$app" != bdev ]; then
+  cp -R "$root/apps/bdev" "$work/apps/"
+fi
+cp "$root"/tools/{build-bdev,build-linux-tarballs,build-macos-tarball,release-tarball-lib,release-readme}.sh \
   "$root/tools/win-release-targets.tsv" "$work/tools/"
 cp "$root/.github/release/tools.json" "$work/.github/release/"
 echo "Workspace { members: [\"std\", \"pkg/**\", \"apps/$app\"] }" > "$work/workspace.blood"

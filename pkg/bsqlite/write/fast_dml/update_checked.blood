@@ -1,8 +1,86 @@
 /// `bsqlite` fast DML unique upsert and checked update planning/execution.
 namespace bsqlite
 
-priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
-    if !fd_ready_kind(s, fast.table, .Rowid) { return false }
+/// Verify `unique_tree` (when present) appears in `secs` and every other
+/// secondary is non-unique, non-partial, and within `MAX_BUFFERED_RECORD`.
+@inline(never)
+priv fn fd_upsert_extra_secs_ok(cat: Catalog, secs: [TreeId], unique_tree: Option<TreeId>,
+                                ncols: u64, codes: [u64], rowid_code: u64) -> bool {
+    let found_u = unique_tree is .None
+    for sid in secs {
+        if unique_tree == .Some(sid) {
+            found_u = true
+            continue
+        }
+        let ix = cat.trees[sid.raw]
+        if !(ix.unique is .None) || ix.partial is .Some ||
+            !fd_slots_within_budget(ix.slots.view_of(), ncols, codes, rowid_code) { return false }
+    }
+    found_u
+}
+
+/// Conservatively prove every unchanged secondary index entry for a local
+/// `DO UPDATE` victim row (including any short-record column defaults) fits
+/// within `MAX_BUFFERED_RECORD`, matching `write_budget(..., .All)`.
+@inline(never)
+priv fn fd_victim_secs_within_budget(cat: Catalog, secs: [TreeId], defaults: [OwnedVal],
+                                     victim_total: u64) -> bool {
+    let max_col = if victim_total < 8 { 8 } else { victim_total }
+    for d in defaults {
+        let n = binding_bytes(d)
+        if n > max_col { max_col = n }
+    }
+    // Header varint <= 9 B; each slot takes <= 9 B serial varint + <= max_col body B.
+    if max_col > MAX_BUFFERED_RECORD - 18 { return false }
+    let max_slots = (MAX_BUFFERED_RECORD - 9) / (max_col + 9)
+    for sid in secs {
+        if cat.trees[sid.raw].slots.len() > max_slots { return false }
+    }
+    true
+}
+
+/// Insert all secondary entries and append the primary row for a multi-index
+/// `fast_upsert_unique` miss (`unique_tree` was already probed with no hit).
+@inline(never)
+priv fn fd_upsert_unique_multi_sec(mut s: Session, cat: Catalog, fast: FastUpsert,
+                                   primary: TreeSpec, secs: [TreeId],
+                                   cached_edge: Option<RightEdge>, before: Epoch,
+                                   new_id: i64, rowid_code: u64, args: [FastArg],
+                                   codes: [u64], values: [OwnedVal], fields: [ValueField],
+                                   sec_max: u64)
+    -> bool needs { std.sys.Fs } fails { Error } {
+    let ncols = fast.defaults.len()
+    let defaults = fast.defaults.view_of()
+    if !fd_secs_fit_and_certified(cat, s.pager, s.facts, secs, ncols, codes, rowid_code, sec_max) {
+        return false
+    }
+    let base_edge = match cached_edge {
+        .Some(e) => e,
+        .None => {
+            s.insert.mark = .None
+            tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
+        }
+    }
+    // fast.unique_tree was already probed above and all other secondaries are non-unique.
+    let .Some(locality) = fd_insert_secondaries(mut s, cat, secs, base_edge.page, .Skip, ncols,
+                                                args, codes, new_id, rowid_code, defaults,
+                                                values, fields, sec_max)? else {
+        return false
+    }
+    let edge = if locality is .AllLocal && base_edge.initial == base_edge.count {
+        fd_refresh_edge(s.pager, base_edge)
+    } else {
+        tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
+    }
+    let _ = fd_append_rowid(mut s, fast.table, cat.epoch, primary, edge, new_id)?
+    fd_finish_rowid_insert(mut s, fast.table, cat.epoch, before, ncols, new_id, args, defaults,
+                           values, fields)
+    true
+}
+
+priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram,
+                           values: [OwnedVal], mut args: [FastArg], mut codes: [u64])
+    -> bool needs { std.sys.Fs } fails { Error } {
     s.rules.schema_used = true
     let .Some(cat) = s.catalog else { return false }
     let epoch = cat.epoch
@@ -10,8 +88,8 @@ priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram
     let rules = cat.tables[fast.table.raw]
     let primary = cat.trees[rules.primary.raw]
     let ncols = fast.defaults.len()
-    if t.cols.len() != ncols || ncols > FD_MAX_COLS { return false }
-    if rules.secondaries.len() != 1 || rules.secondaries[0] != fast.unique_tree { return false }
+    if t.cols.len() != ncols || rules.secondaries.len() == 0 { return false }
+    if rules.secondaries.len() == 1 && rules.secondaries[0] != fast.unique_tree { return false }
     if rules.strict.len() != 0 && rules.strict.len() != ncols { return false }
     let sec = cat.trees[fast.unique_tree.raw]
     let .Terms(n_terms) = sec.unique else { return false }
@@ -20,22 +98,40 @@ priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram
     let sec_max = tr_index_max_local(s.pager.pool.geometry)
     if usable < 35 || sec_max == 0 { return false }
     let pri_max = usable - 35
-    let args = [FastArg.Null; 32]
     let hidden: Option<i64> = .None
     if !fd_coerce_insert(t, plan, ncols, values, mut args, mut hidden, mut s.insert.row.vals) || hidden is .Some { return false }
     if t.rowid_alias is .Some(ci) {
         if !(args[ci] is .Default) { return false }
-        args[ci] = .Int(1)
+        // Conservative 8-byte serial code (6) for pre-probe secondary budget checks.
+        args[ci] = .Int(std.i64.MAX)
     }
     let defaults = fast.defaults.view_of()
     let fields = plan.tuples.fields.view_of()
-    let codes = [0u64; 32]
     if !fd_col_codes(ncols, args, defaults, values, fields, s.insert.row.vals.view_of(), rules, mut codes) { return false }
     if !fd_slots_within_budget(primary.slots.view_of(), ncols, codes, 6u64) ||
         !fd_slots_within_budget(sec.slots.view_of(), ncols, codes, 6u64) { return false }
+    if rules.secondaries.len() > 1 &&
+        !fd_upsert_extra_secs_ok(cat, rules.secondaries.view_of(), .Some(fast.unique_tree),
+                                 ncols, codes, 6) {
+        return false
+    }
     for k in 0..n_terms.to_u64() {
         let .Column(c) = sec.slots[k] else { return false }
         if codes[c.raw] == 0 { return false }
+    }
+    if rules.checks.len() != 0 {
+        // fast_upsert_plan rejects CHECKs that read rowid or its alias here, so
+        // checking the proposed row before probing matches arbitrate_upsert.
+        if !fd_encode_slots(primary.slots.view_of(), ncols, args, codes, 0, 8,
+                            defaults, values, fields, s.insert.row.vals.view_of(), pri_max,
+                            mut s.insert.record.bytes) {
+            return false
+        }
+        if !fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(), 0,
+                                  live_sql(s.pager), mut s.exec.decode.right,
+                                  mut s.exec.decode.bytes) {
+            return false
+        }
     }
     let before = s.pager.mutation
     errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
@@ -102,6 +198,11 @@ priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram
             }
             .Assign(sets) => {
                 if fast.has_do_update_ops && !fd_upsert_within_arena(plan, values) { return false }
+                if rules.secondaries.len() > 1 &&
+                    !fd_victim_secs_within_budget(cat, rules.secondaries.view_of(), defaults,
+                                                  rhit.total) {
+                    return false
+                }
                 let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
                 let cached_edge = fast_edge(s, fast.table, epoch)
                 let res = fd_upsert_patch_rowid(mut s, fast.table, t, rules, primary, sets.view_of(), victim_id,
@@ -132,12 +233,18 @@ priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram
     }
     let rowid_code = serial_int(new_id)
     if t.rowid_alias is .Some(ci) { args[ci] = .Int(new_id); codes[ci] = rowid_code }
-    if !fd_encode_slots(sec.slots.view_of(), ncols, args, codes, new_id, rowid_code,
-                        defaults, values, fields, s.insert.row.vals.view_of(), sec_max, mut s.work.key_buf.bytes) {
-        return false
-    }
     if !fd_encode_slots(primary.slots.view_of(), ncols, args, codes, new_id, rowid_code,
                         defaults, values, fields, s.insert.row.vals.view_of(), pri_max, mut s.insert.record.bytes) {
+        return false
+    }
+    if rules.secondaries.len() > 1 {
+        return fd_upsert_unique_multi_sec(mut s, cat, fast, primary, rules.secondaries.view_of(),
+                                          cached_edge, before, new_id, rowid_code, args, codes,
+                                          values, fields, sec_max)?
+    }
+    if !fd_encode_slots(sec.slots.view_of(), ncols, args, codes, new_id, rowid_code,
+                        defaults, values, fields, s.insert.row.vals.view_of(), sec_max,
+                        mut s.work.key_buf.bytes) {
         return false
     }
     let live_sticket = if cached_edge is .None && !tr_ticket_live(s.pager, sticket, sleaf) {
@@ -149,11 +256,7 @@ priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram
     let sec_nt: Option<Ticket> = .None
     let sec_local = fd_insert_index_landed_next(mut s.pager, sec, snode, live_sticket, s.work.key_buf.bytes.view_of(), mut s.tree, mut sec_nt)?
     let edge = if cached_edge is .Some(e) && sec_local && !was_virtual && sleaf != e.page && e.initial == e.count {
-        let live_et: Option<Ticket> = match e.ticket {
-            .Some(et) => if tr_ticket_live(s.pager, et, e.page) { .Some(et) } else { .None },
-            .None => .None,
-        }
-        RightEdge { page: e.page, initial: e.count, count: e.count, last: e.last, revision: s.pager.mutation, ticket: live_et }
+        fd_refresh_edge(s.pager, e)
     } else {
         tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
     }
@@ -174,8 +277,9 @@ priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram
     true
 }
 
-priv fn fast_upsert_wr(mut s: Session, fast: FastUpsert, plan: InsertProgram, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
-    if !fd_ready_kind(s, fast.table, .Clustered) { return false }
+priv fn fast_upsert_wr(mut s: Session, fast: FastUpsert, plan: InsertProgram,
+                       values: [OwnedVal], mut args: [FastArg], mut codes: [u64])
+    -> bool needs { std.sys.Fs } fails { Error } {
     s.rules.schema_used = true
     let .Some(cat) = s.catalog else { return false }
     let epoch = cat.epoch
@@ -183,16 +287,14 @@ priv fn fast_upsert_wr(mut s: Session, fast: FastUpsert, plan: InsertProgram, va
     let rules = cat.tables[fast.table.raw]
     let primary = cat.trees[rules.primary.raw]
     let ncols = fast.defaults.len()
-    if t.cols.len() != ncols || ncols > FD_MAX_COLS || rules.secondaries.len() != 0 { return false }
+    if t.cols.len() != ncols { return false }
     if rules.strict.len() != 0 && rules.strict.len() != ncols { return false }
     let max_local = tr_index_max_local(s.pager.pool.geometry)
     if max_local == 0 { return false }
-    let args = [FastArg.Null; 32]
     let hidden: Option<i64> = .None
     if !fd_coerce_insert(t, plan, ncols, values, mut args, mut hidden, mut s.insert.row.vals) || hidden is .Some { return false }
     let defaults = fast.defaults.view_of()
     let fields = plan.tuples.fields.view_of()
-    let codes = [0u64; 32]
     if !fd_col_codes(ncols, args, defaults, values, fields, s.insert.row.vals.view_of(), rules, mut codes) { return false }
     for term in primary.order {
         let .Column(c) = primary.slots[term.field] else { return false }
@@ -202,17 +304,48 @@ priv fn fast_upsert_wr(mut s: Session, fast: FastUpsert, plan: InsertProgram, va
                         defaults, values, fields, s.insert.row.vals.view_of(), max_local, mut s.insert.record.bytes) {
         return false
     }
+    if rules.secondaries.len() != 0 &&
+        !fd_upsert_extra_secs_ok(cat, rules.secondaries.view_of(), .None, ncols, codes, 0) {
+        return false
+    }
+    if !fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(), 0,
+                              live_sql(s.pager), mut s.exec.decode.right,
+                              mut s.exec.decode.bytes) {
+        return false
+    }
     let before = s.pager.mutation
     errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
     let (hit, node, ticket) = fd_find_record_fast_inner(mut s.pager, primary, s.insert.record.bytes.view_of(), primary.order.len().to_u32(), true, mut s.tree)?
     if !hit {
-        let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
-        let lc_hot = !was_virtual && s.tree.lc_gen != 0 && s.tree.lc_mutation == before
-        let pleaf = if s.tree.path.len() != 0 { s.tree.path[s.tree.path.len() - 1].page } else { PageId { raw: 0 } }
-        s.insert.mark = .None
-        let next_t: Option<Ticket> = .None
-        let local = fd_insert_index_landed_next(mut s.pager, primary, node, ticket, s.insert.record.bytes.view_of(), mut s.tree, mut next_t)?
-        if lc_hot && local { fd_lc_finish(mut s.tree, pleaf, next_t, false, .None, s.pager.mutation) }
+        if rules.secondaries.len() == 0 {
+            let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
+            let lc_hot = !was_virtual && s.tree.lc_gen != 0 && s.tree.lc_mutation == before
+            let pleaf = if s.tree.path.len() != 0 {
+                s.tree.path[s.tree.path.len() - 1].page
+            } else { PageId { raw: 0 } }
+            s.insert.mark = .None
+            let next_t: Option<Ticket> = .None
+            let local = fd_insert_index_landed_next(mut s.pager, primary, node, ticket,
+                                                    s.insert.record.bytes.view_of(), mut s.tree,
+                                                    mut next_t)?
+            if lc_hot && local {
+                fd_lc_finish(mut s.tree, pleaf, next_t, false, .None, s.pager.mutation)
+            }
+        } else {
+            let secs = rules.secondaries.view_of()
+            if !fd_secs_fit_and_certified(cat, s.pager, s.facts, secs, ncols, codes, 0,
+                                          max_local) {
+                return false
+            }
+            if !(node.kind is .IndexLeaf) || s.tree.path.len() == 0 { fail Error.Corrupt }
+            let ptop = s.tree.path[s.tree.path.len() - 1]
+            let .Some(locality) = fd_insert_secondaries(mut s, cat, secs, ptop.page, .Probe,
+                                                        ncols, args, codes, 0, 0, defaults, values,
+                                                        fields, max_local)? else {
+                return false
+            }
+            fd_insert_wr_primary(mut s, primary, ptop, node, ticket, locality)?
+        }
         if fd_stage_insert_classes(mut s, fast.table, ncols, 0, args, defaults, values, fields) {
             mu_account(mut s.facts, fast.table, s.insert.row, true)
         }
@@ -233,6 +366,10 @@ priv fn fast_upsert_wr(mut s: Session, fast: FastUpsert, plan: InsertProgram, va
             let (_, data) = tr_cell_view(s.pager, ticket, top.page, node, top.child)?
             let .Some(d) = data else { fail Error.Corrupt }
             if d.first is .Some { return false }
+            if rules.secondaries.len() != 0 &&
+                !fd_victim_secs_within_budget(cat, rules.secondaries.view_of(), defaults, d.total) {
+                return false
+            }
             if !fd_upsert_patch_record(mut s, fast.table, t, rules, primary, sets.view_of(), top.page, top.child,
                                        depth.to_u32(), node, ticket, d.off.to_u64(), d.total, max_local,
                                        args, defaults, values, fields)? {
@@ -249,25 +386,6 @@ priv fn fast_upsert_wr(mut s: Session, fast: FastUpsert, plan: InsertProgram, va
 @inline
 priv fn fd_is_cmp_op(op: u8) -> bool {
     op == CMP_EQ || op == CMP_NE || op == CMP_LT || op == CMP_LE || op == CMP_GT || op == CMP_GE
-}
-
-@inline
-priv fn fd_flip_cmp(op: u8) -> u8 {
-    if op == CMP_LT { CMP_GT }
-    else if op == CMP_LE { CMP_GE }
-    else if op == CMP_GT { CMP_LT }
-    else if op == CMP_GE { CMP_LE }
-    else { op }
-}
-
-@inline
-priv fn fd_eval_cmp_i64(a: i64, op: u8, b: i64) -> bool {
-    if op == CMP_EQ { a == b }
-    else if op == CMP_NE { a != b }
-    else if op == CMP_LT { a < b }
-    else if op == CMP_LE { a <= b }
-    else if op == CMP_GT { a > b }
-    else { a >= b }
 }
 
 priv fn fd_check_int_lit(q: Query, e: ExprId) -> Option<i64> {
@@ -306,7 +424,7 @@ priv fn fd_collect_checks(q: Query, e: ExprId, ncols: u64, rowid_alias: Option<u
             if q.exprs[bn.rhs.raw].kind is .Col(c) {
                 if c.to_u64() >= ncols || rowid_alias == .Some(c) { return false }
                 let .Some(rhs) = fd_check_int_lit(q, bn.lhs) else { return false }
-                checks[nchecks] = FastCheck { col: c, op: fd_flip_cmp(bn.op), rhs }
+                checks[nchecks] = FastCheck { col: c, op: flip_cmp(bn.op), rhs }
                 nchecks += 1
                 return true
             }
@@ -395,8 +513,8 @@ priv fn fd_compile_trig_insert(cat: Catalog, owner_id: TableId, owner: Table, st
     })
 }
 
-/// Prepared single-row `UPDATE t SET ... WHERE rowid = k` supporting simple
-/// integer CHECKs, at most one non-partial secondary index, up to four
+/// Prepared single-row `UPDATE t SET ... WHERE rowid = k` supporting eligible
+/// CHECKs, at most one non-partial secondary index, up to four
 /// immediate rowid parent FKs (no incoming FKs), and at most one unconditional
 /// single-INSERT AFTER UPDATE trigger into a leaf table.
 priv fn fast_update_checked_plan(cat: Catalog, m: Mutation, units: [TriggerUnit]) -> Option<FastDml> {
@@ -408,8 +526,8 @@ priv fn fast_update_checked_plan(cat: Catalog, m: Mutation, units: [TriggerUnit]
     let rules = cat.tables[table.raw]
     let primary = cat.trees[rules.primary.raw]
     let ncols = t.cols.len()
-    if t.without_rowid || !(primary.kind is .Rowids) || t.generated.len() != 0 || t.autoincrement is .Some { return .None }
-    if ncols == 0 || ncols > FD_MAX_COLS { return .None }
+    if t.without_rowid || !(primary.kind is .Rowids) || t.generated.len() != 0 { return .None }
+    if ncols == 0 { return .None }
     if rules.strict.len() != 0 && rules.strict.len() != ncols { return .None }
     let q = m.query
     if m.targets.len() == 0 || m.targets.len() > FD_MAX_SETS || q.cols.len() != m.targets.len() { return .None }
@@ -428,12 +546,24 @@ priv fn fast_update_checked_plan(cat: Catalog, m: Mutation, units: [TriggerUnit]
     }
     let checks = [FastCheck {}; 4]
     let nchecks = 0u8
-    for cq in rules.checks {
-        if cq.cols.len() != 1 { return .None }
-        if !fd_collect_checks(cq, cq.cols[0].expr, ncols, t.rowid_alias, mut checks, mut nchecks) { return .None }
-    }
-    for ci in 0..nchecks {
-        if t.cols[checks[ci].col].affinity is .Real { return .None }
+    let general_checks = false
+    if rules.checks.len() != 0 {
+        if !fd_checks_eligible(rules.checks.view_of()) { return .None }
+        let simple = for cq in rules.checks {
+            if !fd_collect_checks(cq, cq.cols[0].expr, ncols, t.rowid_alias,
+                                  mut checks, mut nchecks) {
+                break false
+            }
+        } else { true }
+        if simple {
+            simple = for ci in 0..nchecks {
+                if t.cols[checks[ci].col].affinity is .Real { break false }
+            } else { true }
+        }
+        if !simple {
+            nchecks = 0
+            general_checks = true
+        }
     }
     let has_sec = false
     let sec_tree = TreeId { raw: 0 }
@@ -510,9 +640,9 @@ priv fn fast_update_checked_plan(cat: Catalog, m: Mutation, units: [TriggerUnit]
             }
         }
     }
-    if nchecks == 0 && !has_sec && nfks == 0 && !trig.active { return .None }
+    if nchecks == 0 && !general_checks && !has_sec && nfks == 0 && !trig.active { return .None }
     .Some(.UpdateChecked(Box.new(FastUpdateChecked {
-        table, key, sets: move sets, nchecks, checks,
+        table, key, sets: move sets, nchecks, general_checks, checks,
         has_sec, sec_tree, sec_unique_terms, sec_ncols, sec_cols,
         nfks, fks, trig: move trig,
     })))
@@ -739,6 +869,24 @@ priv fn fd_find_adj_index_cell(p: Pager, ticket: Ticket, uleaf: PageId, unode: N
     .None
 }
 
+/// True when every midpoint `tr_find_record` will probe on `node` after
+/// removing `old_slot` to insert a non-matching key at `new_slot` stays within
+/// `MAX_BUFFERED_RECORD`, reading only in-page cell headers.
+priv fn fd_post_remove_midpoints_ok(page: [u8], id: PageId, g: Geometry, node: Node,
+                                    old_slot: u32, new_slot: u32) -> bool {
+    if node.count == 0 { return true }
+    let target = if new_slot > old_slot { new_slot - 1 } else { new_slot }
+    let (lo, hi) = (0u32, node.count - 1)
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let pre = if mid >= old_slot { mid + 1 } else { mid }
+        let .Ok((_, .Some(cd))) = try tr_cell_at(page, id, g, node, pre) else { return false }
+        if cd.total > MAX_BUFFERED_RECORD { return false }
+        if mid < target { lo = mid + 1 } else { hi = mid }
+    }
+    true
+}
+
 priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8], values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
     if !fd_ready_session(s) { return false }
     let .Some(cat) = s.catalog else { return false }
@@ -756,7 +904,10 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
     let max_local = usable - 35
     if fast.has_sec {
         let sec = cat.trees[fast.sec_tree.raw]
-        if sec.partial is .Some || !mu_coverage_exact(cat, s.pager, s.facts, sec) { return false }
+        if sec.partial is .Some { return false }
+        if fast.sec_unique_terms != 0 && !mu_coverage_exact(cat, s.pager, s.facts, sec) {
+            return false
+        }
         if tr_index_max_local(s.pager.pool.geometry) == 0 { return false }
     }
     let none_sets: [FastSet; 0] = []
@@ -793,14 +944,24 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
         let record = page[off..(off + total)]
         checked_record(record, total, mut s.exec.decode.left)?
         if s.exec.decode.left.types.len() != pslots_len { return false }
-        plan = fd_splice(sets, t, rules, record, s.exec.decode.left, values, lits, max_local, true,
+        let mode: SpliceMode = if fast.general_checks { .Materialize } else { .Patch }
+        plan = fd_splice(sets, t, rules, record, s.exec.decode.left, values, lits, max_local, mode,
                          mut s.insert.cells, mut s.insert.record.bytes)?
         if plan is .Reject { return false }
         let cells = s.insert.cells.view_of()
-        for ci in 0..fast.nchecks.to_u64() {
-            let ck = fast.checks[ci]
-            let .Some(vo) = fd_col_int_or_null(record, s.exec.decode.left, sets, cells, primary, ck.col, true)? else { return false }
-            if vo is .Some(v) && !fd_eval_cmp_i64(v, ck.op, ck.rhs) { return false }
+        if fast.general_checks {
+            if !fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(),
+                                      id, live_sql(s.pager), mut s.exec.decode.right,
+                                      mut s.exec.decode.bytes) {
+                return false
+            }
+        } else {
+            for ci in 0..fast.nchecks.to_u64() {
+                let ck = fast.checks[ci]
+                let .Some(vo) = fd_col_int_or_null(record, s.exec.decode.left, sets, cells,
+                                                   primary, ck.col, true)? else { return false }
+                if vo is .Some(v) && !cmp_i64_op(ck.op, v, ck.rhs) { return false }
+            }
         }
         if s.rules.foreign_keys {
             for fi in 0..fast.nfks.to_u64() {
@@ -839,6 +1000,68 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
             let st = s.tree.path[plen - 1]
             u_land = .Some((unode, uticket, st.page, st.child))
         }
+    } else if sec_changed &&
+        (s.pager.stepped ||
+         !mu_coverage_exact(cat, s.pager, s.facts, cat.trees[fast.sec_tree.raw])) {
+        // Non-unique indexes are not certified by mu_batch, and membership
+        // coverage does not bound payload size under stepped execution;
+        // preflight both entries before mutating the primary page so a corrupt
+        // or oversized entry falls back without poisoning the pager.
+        let sec = cat.trees[fast.sec_tree.raw]
+        let terms = sec.order.len().to_u32()
+        let (ohit, onode, oticket) = tr_find_record(mut s.pager, sec,
+                                                    s.work.val_buf.bytes.view_of(), terms,
+                                                    mut s.tree)?
+        if !ohit || s.tree.path.len() == 0 { return false }
+        let otop = s.tree.path[s.tree.path.len() - 1]
+        if otop.page == leaf { return false }
+        let (ocell, odata) = tr_cell_view(s.pager, oticket, otop.page, onode, otop.child)?
+        let .Some(od) = odata else { return false }
+        if od.first is .Some { return false }
+        {
+            let opage = page_view(s.pager, oticket)?
+            let ooff = od.off.to_u64()
+            let olen = od.local.to_u64()
+            if ooff > opage.len() || olen > opage.len() - ooff { return false }
+            if !mu_bytes(opage[ooff..(ooff + olen)], s.work.val_buf.bytes.view_of()) {
+                return false
+            }
+            // Under stepped execution, keep removal local to an IndexLeaf so
+            // neither a branch delete nor an underflow rebalance can expose an
+            // unprobed >MAX_BUFFERED_RECORD cell after editing the primary page.
+            if s.pager.stepped {
+                if !(onode.kind is .IndexLeaf) || ocell.end < ocell.begin { return false }
+                let stored = (ocell.end - ocell.begin).to_u64()
+                let out_free: Option<u32> = .None
+                let quiet = try slab_check_remove_counted(opage, otop.page, s.pager.pool.geometry,
+                                                          sec, onode, otop.child,
+                                                          ocell.begin.to_u64(), stored, .None,
+                                                          mut out_free)
+                if !(quiet is .Ok(.Some)) { return false }
+            }
+        }
+        // Ordinary DML removes old_sec before searching for new_sec, so a
+        // pre-removal ResourceLimit can be an inverse midpoint shift; fall back.
+        let (nhit, nnode, nticket) = match try tr_find_record(mut s.pager, sec,
+                                                              s.work.key_buf.bytes.view_of(),
+                                                              terms, mut s.tree) {
+            .Ok(found) => found,
+            .Err(.ResourceLimit) => return false,
+            .Err(e) => fail e,
+        }
+        if nhit { return false }
+        let plen = s.tree.path.len()
+        if plen == 0 || !(nnode.kind is .IndexLeaf) { return false }
+        let ntop = s.tree.path[plen - 1]
+        if ntop.page == leaf { return false }
+        if s.pager.stepped && otop.page == ntop.page {
+            let npage = page_view(s.pager, nticket)?
+            if !fd_post_remove_midpoints_ok(npage, ntop.page, s.pager.pool.geometry, nnode,
+                                            otop.child, ntop.child) {
+                return false
+            }
+        }
+        u_land = .Some((nnode, nticket, ntop.page, ntop.child))
     }
     if s.rules.foreign_keys {
         for fi in 0..fast.nfks.to_u64() {

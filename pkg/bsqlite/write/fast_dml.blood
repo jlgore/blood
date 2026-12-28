@@ -51,6 +51,7 @@ priv struct FastUpdateChecked {
     key: FastValue,
     sets: Vec<FastSet>,
     nchecks: u8,
+    priv general_checks: bool,
     checks: [FastCheck; 4],
     has_sec: bool,
     sec_tree: TreeId,
@@ -62,10 +63,24 @@ priv struct FastUpdateChecked {
     trig: FastTrigInsert,
 }
 
-priv const FD_MAX_COLS: u64 = 32
-priv const FD_MAX_SECS: u64 = 4
+priv const FD_INLINE_COLS: u64 = 32
+priv const FD_INLINE_SECS: u64 = 4
 
-/// Prepared single-row INSERT into a WITHOUT ROWID table with 0..=4 simple secondaries.
+/// Preflighted leaf insertion point for one secondary index entry.
+priv struct SecLanding {
+    priv page: PageId,
+    priv slot: u32,
+    priv node: Node,
+    priv ticket: Ticket,
+}
+
+@derive(Copy, Eq)
+priv enum SecUniqueProbe { Skip, Probe }
+
+@derive(Copy, Eq)
+priv enum SecLocality { AllLocal, Rebalanced }
+
+/// Prepared single-row INSERT into a WITHOUT ROWID table with simple secondaries.
 priv struct FastWrInsert {
     table: TableId,
     defaults: Vec<OwnedVal>,
@@ -92,7 +107,8 @@ priv struct FastUpsertSet { col: u32, field: u32, rhs: FastUpsertRhs, dst_aff: A
 /// Single-arm UPSERT conflict action (no DO UPDATE WHERE clause).
 priv enum UpsertAction { Nothing, Assign(Vec<FastUpsertSet>) }
 
-/// Prepared single-row, single-arm UPSERT (IPK, single UNIQUE secondary, or WITHOUT ROWID).
+/// Prepared single-row, single-arm UPSERT (IPK, UNIQUE secondary, or WITHOUT ROWID,
+/// plus any non-unique simple secondaries on the latter two).
 priv struct FastUpsert {
     kind: UpsertKind,
     table: TableId,
@@ -104,6 +120,9 @@ priv struct FastUpsert {
 
 @derive(Copy, Eq)
 priv enum TableShape { Rowid, Clustered }
+
+@derive(Copy, Eq)
+priv enum CheckGate { Forbid, Allow }
 
 @derive(Copy, Eq)
 priv enum AtomMode { Value, Arith }
@@ -157,13 +176,15 @@ priv fn fast_dml_plan(cat: Catalog, prog: Program, units: [TriggerUnit]) -> Opti
     }
 }
 
-/// A plain table of the requested storage shape (no generated columns or CHECKs).
+/// A plain table of the requested storage shape (no generated columns; CHECKs
+/// are admitted only when `checks` is `.Allow`).
 @inline(always)
-priv fn fd_table_kind(cat: Catalog, table: TableId, shape: TableShape) -> bool {
+priv fn fd_table_kind(cat: Catalog, table: TableId, shape: TableShape, checks: CheckGate) -> bool {
     if table.raw.to_u64() >= cat.tables.len() { return false }
     let t = cat.schema.tables[table.raw]
     let rules = cat.tables[table.raw]
-    if t.generated.len() != 0 || rules.checks.len() != 0 { return false }
+    if t.generated.len() != 0 { return false }
+    if checks is .Forbid && rules.checks.len() != 0 { return false }
     let kind = cat.trees[rules.primary.raw].kind
     match shape {
         .Rowid => !t.without_rowid && (kind is .Rowids),
@@ -171,15 +192,88 @@ priv fn fd_table_kind(cat: Catalog, table: TableId, shape: TableShape) -> bool {
     }
 }
 
-/// A rowid table whose every edit is one leaf cell.
+/// A rowid table with no CHECK whose every edit is one leaf cell.
 @inline
-priv fn fd_table(cat: Catalog, table: TableId) -> bool { fd_table_kind(cat, table, .Rowid) }
+priv fn fd_table(cat: Catalog, table: TableId) -> bool {
+    fd_table_kind(cat, table, .Rowid, .Forbid)
+}
+
+/// True when every table CHECK is deterministic, clock-free, and innocuous so
+/// fast DML may evaluate it via `predicate` without refreshing `now_ns`,
+/// `live_sql`, or `trusted_schema`.
+priv fn fd_checks_eligible(checks: [Query]) -> bool {
+    for cq in checks {
+        if cq.cols.len() != 1 || cq.subqueries.len() != 0 ||
+            query_has_untrusted(cq) || query_uses_clock(cq) {
+            return false
+        }
+        for node in cq.exprs {
+            match node.kind {
+                .Lit | .Col | .Rowid | .Neg | .Not | .Bin | .CmpCol | .And | .Or |
+                .IsNull | .InList | .Between | .Like | .Alias | .Truth | .Positive => (),
+                .Call(c) => if !schema_call_allowed(cq, c) { return false },
+                .Agg | .Win | .Extension | .SetTest | .Star | .Name => return false,
+            }
+        }
+    }
+    true
+}
+
+/// True when any CHECK expression references the rowid or its alias column.
+priv fn fd_checks_read_rowid(t: Table, checks: [Query]) -> bool {
+    if t.without_rowid || checks.len() == 0 { return false }
+    let tref = writable_ref(t)
+    for cq in checks {
+        for node in cq.exprs {
+            match node.kind {
+                .Rowid => return true,
+                .Col(c) => if is_rowid_col(tref, c) { return true },
+                .CmpCol(cmp) => if is_rowid_col(tref, cmp.col) { return true },
+                .Lit | .Extension | .Star | .Neg | .Not | .Bin | .And | .Or | .IsNull |
+                .InList | .SetTest | .Between | .Like | .Alias | .Truth | .Positive |
+                .Agg | .Win | .Call | .Name => (),
+            }
+        }
+    }
+    false
+}
+
+/// Evaluate every table CHECK against an already-encoded primary record using
+/// the canonical `predicate` evaluator. Returns false on `.False` or any error
+/// so ordinary DML reports the exact error, conflict action, and counters.
+priv fn fd_checks_pass_record(t: Table, checks: [Query], payload: [u8], rowid: i64,
+                              sql: SqlState, mut rec: Rec, mut tmp: std.bytes.Bytes) -> bool {
+    if checks.len() == 0 { return true }
+    defer {
+        if tmp.cap() > SS_KEEP_BYTES { tmp = std.bytes.Bytes.new() }
+        else if tmp.len() != 0 { tmp.clear() }
+    }
+    if (try checked_record(payload, payload.len(), mut rec)) is .Err { return false }
+    if rec.types.len() != t.cols.len() { return false }
+    let view_row = RowView {
+        table: writable_ref(t),
+        payload,
+        types: rec.types.view_of(),
+        offsets: rec.offs.view_of(),
+        rowid,
+        values: [],
+        aggs: [],
+        sql,
+    }
+    for cq in checks {
+        tmp.clear()
+        let .Ok(tri) = try predicate(cq, view_row, cq.cols[0].expr, mut tmp) else { return false }
+        if tri is .False { return false }
+    }
+    true
+}
 
 /// Shapes every fast UPDATE and DELETE shares: a plain table target, no
 /// RETURNING, no subquery and a conflict clause that never changes a decision.
-priv fn fd_shape(cat: Catalog, m: Mutation) -> Option<TableId> {
+priv fn fd_shape(cat: Catalog, m: Mutation, checks: CheckGate) -> Option<TableId> {
     let .Table(table) = m.target else { return .None }
-    if !fd_table(cat, table) || m.returning is .Some || m.deferred || m.query.subqueries.len() != 0 { return .None }
+    if !fd_table_kind(cat, table, .Rowid, checks) || m.returning is .Some ||
+        m.deferred || m.query.subqueries.len() != 0 { return .None }
     if !(m.policy is .None || m.policy == .Some(.Abort) || m.policy == .Some(.Ignore)) { return .None }
     .Some(table)
 }
@@ -281,7 +375,7 @@ priv fn fd_rhs(q: Query, t: Table, primary: TreeSpec, e: ExprId) -> Option<FastR
 /// it reads, so no rewrite changes which rows match, and no OR IGNORE would
 /// skip a row the proving walk refuses.
 priv fn fast_update_plan(cat: Catalog, m: Mutation) -> Option<FastDml> {
-    let .Some(table) = fd_shape(cat, m) else { return .None }
+    let .Some(table) = fd_shape(cat, m, .Forbid) else { return .None }
     let q = m.query
     if m.indexes.len() != 0 || m.targets.len() == 0 || m.targets.len() > FD_MAX_SETS || q.cols.len() != m.targets.len() { return .None }
     let t = cat.schema.tables[table.raw]
@@ -314,8 +408,9 @@ priv fn fast_update_plan(cat: Catalog, m: Mutation) -> Option<FastDml> {
 }
 
 /// `DELETE FROM t WHERE rowid = k` on a table with no secondary tree.
+/// DELETE never evaluates CHECK constraints, so tables with CHECKs stay eligible.
 priv fn fast_delete_plan(cat: Catalog, m: Mutation) -> Option<FastDml> {
-    let .Some(table) = fd_shape(cat, m) else { return .None }
+    let .Some(table) = fd_shape(cat, m, .Allow) else { return .None }
     if cat.tables[table.raw].secondaries.len() != 0 { return .None }
     let .Some(key) = fd_key(m.query, cat.schema.tables[table.raw]) else { return .None }
     .Some(.Delete(FastDelete { table, key }))
@@ -413,15 +508,44 @@ priv fn fd_ready_session(s: Session) -> bool {
 }
 
 @inline(always)
-priv fn fd_ready_kind(s: Session, table: TableId, shape: TableShape) -> bool {
-    if !fd_ready_session(s) { return false }
-    let .Some(cat) = s.catalog else { return false }
-    if cat.epoch != s.pager.schema_epoch || !fd_table_kind(cat, table, shape) { return false }
-    !needs_events(cat, s.rules, table)
+priv fn fd_table_ready(cat: Catalog, rules: RuleState, table: TableId, shape: TableShape,
+                       checks: CheckGate) -> bool {
+    fd_table_kind(cat, table, shape, checks) && !needs_events(cat, rules, table)
 }
 
-@inline
-priv fn fd_ready(s: Session, table: TableId) -> bool { fd_ready_kind(s, table, .Rowid) }
+@inline(always)
+priv fn fd_ready_kind(s: Session, table: TableId, shape: TableShape, checks: CheckGate) -> bool {
+    if !fd_ready_session(s) { return false }
+    let .Some(cat) = s.catalog else { return false }
+    cat.epoch == s.pager.schema_epoch && fd_table_ready(cat, s.rules, table, shape, checks)
+}
+
+@cold
+priv fn fd_ready_miss(mut s: Session, table: TableId, epoch: Epoch, fk_mode: ReadyFkMode,
+                      checks: CheckGate) -> bool {
+    let .Some(cat) = s.catalog else { return false }
+    if !fd_table_ready(cat, s.rules, table, .Rowid, .Allow) { return false }
+    s.insert.ready = ReadyTableMemo { epoch, table, fk_mode }
+    checks is .Allow || cat.tables[table.raw].checks.len() == 0
+}
+
+/// Memoized rowid-table fast-DML readiness check. `fd_ready_session`, the live
+/// `cat.epoch == s.pager.schema_epoch` check, and the `CheckGate` check run on
+/// every call; only the positive `fd_table_ready(..., .Rowid, .Allow)` result is
+/// cached across calls at the same `schema_epoch`, `table`, and `foreign_keys`.
+@inline(always)
+priv fn fd_ready(mut s: Session, table: TableId, checks: CheckGate) -> bool {
+    if !fd_ready_session(s) { return false }
+    let .Some(cat) = s.catalog else { return false }
+    let epoch = cat.epoch
+    if epoch != s.pager.schema_epoch { return false }
+    let fk_mode: ReadyFkMode = if s.rules.foreign_keys { .On } else { .Off }
+    let rm = s.insert.ready
+    if rm.epoch == epoch && rm.table == table && rm.fk_mode == fk_mode {
+        return checks is .Allow || cat.tables[table.raw].checks.len() == 0
+    }
+    fd_ready_miss(mut s, table, epoch, fk_mode, checks)
+}
 
 /// The integer a key or an arithmetic operand names; .Some(.None) is NULL
 /// (a NULL key matches no row). A value needing affinity (text, real) goes
@@ -447,20 +571,12 @@ priv fn fd_integer(k: FastValue, values: [OwnedVal]) -> Option<Option<i64>> {
 /// a SET column, or (`all`, a DELETE) any column of the table.
 @inline(always)
 priv fn fd_tracked(facts: Evidence, table: TableId, sets: [FastSet], all: bool) -> bool {
-    if facts.current is .Unavailable { return false }
-    let classes: [Classes] = match facts.current {
-        .Active(c) => c.view_of(),
-        _ => facts.committed.view_of(),
+    evidence_has_tracked(facts, table) { col =>
+        all || for set in sets { if set.col == col { break true } } else { false }
     }
-    for c in classes {
-        if c.table != table || c.state is .Unavailable { continue }
-        if all { return true }
-        for set in sets { if set.col == c.column.raw { return true } }
-    }
-    false
 }
 
-/// A value as a class histogram reads it. mu_adjust counts an integer, skips
+/// A value as a class histogram reads it. `mu_delta` counts an integer, skips
 /// NULL and retires the histogram on any other class, so every other class
 /// stands in as REAL without copying text or blob bytes.
 priv fn fd_class_cell(c: FastCell) -> OwnedVal {
@@ -479,13 +595,18 @@ priv fn fd_class_row(facts: Evidence, t: Table, primary: TreeSpec, table: TableI
     row.id = id
     row.vals.clear()
     for _ in 0..t.cols.len() { row.vals.push(.Null) }
-    let classes: [Classes] = match facts.current {
-        .Active(c) => c.view_of(),
-        _ => facts.committed.view_of(),
+    let count = match facts.current {
+        .Active(c) => c.len(),
+        .Same | .Delta | .Unavailable => facts.committed.len(),
     }
-    for c in classes {
-        let col = c.column.raw
-        if c.table != table || col.to_u64() >= t.cols.len() { continue }
+    for i in 0..count {
+        let (ct, col) = match facts.current {
+            .Active(c) => (c[i].table, c[i].column.raw),
+            .Same | .Delta | .Unavailable => {
+                (facts.committed[i].table, facts.committed[i].column.raw)
+            }
+        }
+        if ct != table || col.to_u64() >= t.cols.len() { continue }
         if t.rowid_alias == .Some(col) {
             row.vals[col] = .Int(id)
             continue
@@ -643,13 +764,19 @@ priv fn fd_put_with(c: FastCell, ty: u64, values: [OwnedVal], lits: [u8], mut ou
 @derive(Copy)
 priv enum FdPlan { Reject, Same, SameWidth([u64; 8], [u32; 8]), Spliced }
 
+@derive(Copy)
+priv enum SpliceMode { Prove, Patch, Materialize }
+
 /// Evaluate every SET once and decide whether the row patches in place
 /// (Same serial types, or SameWidth with unchanged canonical header/body widths)
 /// or needs a spliced record in `out` (copied in contiguous prefix/gap/suffix
-/// spans when `emit` is true). Reject leaves `out` untouched for ordinary DML.
+/// spans unless `mode` is `.Prove`). `.Materialize` always emits `.Spliced` so
+/// callers that evaluate general CHECKs inspect and apply one complete record.
+/// Reject leaves `out` untouched for ordinary DML.
 @overflow(wrap)
-priv fn fd_splice(sets: [FastSet], t: Table, rules: Rules, record: [u8], rec: Rec, values: [OwnedVal], lits: [u8],
-             max_local: u64, emit: bool, mut cells: Vec<FastCell>, mut out: std.bytes.Bytes) -> FdPlan fails { Error } {
+priv fn fd_splice(sets: [FastSet], t: Table, rules: Rules, record: [u8], rec: Rec,
+                  values: [OwnedVal], lits: [u8], max_local: u64, mode: SpliceMode,
+                  mut cells: Vec<FastCell>, mut out: std.bytes.Bytes) -> FdPlan fails { Error } {
     if sets.len > FD_MAX_SETS || rec.types.len() > 256 || record.len() > MAX_PAGE_SIZE || max_local > MAX_PAGE_SIZE { return .Reject }
     let (n, new_tys, order, k, dup, same_types, same_widths) = (rec.types.len(), [0u64; 8], [0u64; 8], 0u64, false, true, true)
     cells.clear()
@@ -673,7 +800,7 @@ priv fn fd_splice(sets: [FastSet], t: Table, rules: Rules, record: [u8], rec: Re
             order[pos] = j; k += 1
         }
     }
-    if same_types { return .Same }
+    if same_types && !(mode is .Materialize) { return .Same }
     let first_hdr = if record.len() != 0u64 && record[0] < 0x80u8 { 1u64 } else { page_varint(record, 0).1 }
     let (serials, hoffs, p) = (0u64, [0u32; 8], 0u64)
     for i in 0..n {
@@ -682,7 +809,10 @@ priv fn fd_splice(sets: [FastSet], t: Table, rules: Rules, record: [u8], rec: Re
         } else { serials += varint_len(rec.types[i]) }
     }
     let h = serial_header_len(serials)
-    if same_widths && !dup && first_hdr != 0 && first_hdr + serials == rec.body && h == rec.body { return .SameWidth(new_tys, hoffs) }
+    if same_widths && !dup && !(mode is .Materialize) && first_hdr != 0 &&
+        first_hdr + serials == rec.body && h == rec.body {
+        return .SameWidth(new_tys, hoffs)
+    }
     let (removed, added) = (0u64, 0u64)
     for r in 0..k {
         let (ot, nt) = (rec.types[sets[order[r]].field], new_tys[order[r]])
@@ -695,7 +825,7 @@ priv fn fd_splice(sets: [FastSet], t: Table, rules: Rules, record: [u8], rec: Re
     if added > max_local || kept > max_local - added { return .Reject }
     let body = kept + added
     if h > max_local - body { return .Reject }
-    if !emit { return .Spliced }
+    if mode is .Prove { return .Spliced }
     out.clear()
     out.reserve(h + body)
     put_varint(mut out, h)
@@ -782,7 +912,7 @@ priv fn fd_diff(old: [u8], next: [u8]) -> Option<(u64, u64)> {
 
 /// Fast UPDATE of one rowid.
 priv fn fast_update(mut s: Session, fast: FastUpdate, lits: [u8], values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
-    if !fd_ready(s, fast.table) { return false }
+    if !fd_ready(mut s, fast.table, .Forbid) { return false }
     s.rules.schema_used = true
     let .Some(cat) = s.catalog else { return false }
     let epoch = cat.epoch
@@ -813,22 +943,49 @@ priv fn fd_int_be(page: [u8], at: u64, ty: u64) -> i64 {
     page_int(page, at, ty.to_u8())
 }
 
+/// Overwrite exactly `w` big-endian bytes of `v` at `dst[at..at + w]` for
+/// SQLite integer widths `{0, 1, 2, 3, 4, 6, 8}` without touching trailing bytes.
+/// Returns `false` for unsupported widths without writing.
+@inline(always) @overflow(wrap)
+priv fn put_int_be_slice(mut dst: [u8], at: u64, v: i64, w: u64) -> bool {
+    let bits = v.to_u64()
+    if w == 4 { std.bytes.store_u32_be_slice(mut dst, at, (bits & 0xffff_ffff).to_u32()); return true }
+    if w == 2 { std.bytes.store_u16_be_slice(mut dst, at, (bits & 0xffff).to_u16()); return true }
+    if w == 1 { dst[at] = (bits & 0xff).to_u8(); return true }
+    if w == 8 { std.bytes.store_u64_be_slice(mut dst, at, bits); return true }
+    if w == 3 {
+        dst[at] = ((bits >> 16) & 0xff).to_u8()
+        std.bytes.store_u16_be_slice(mut dst, at + 1, (bits & 0xffff).to_u16())
+        return true
+    }
+    if w == 6 {
+        std.bytes.store_u16_be_slice(mut dst, at, ((bits >> 32) & 0xffff).to_u16())
+        std.bytes.store_u32_be_slice(mut dst, at + 2, (bits & 0xffff_ffff).to_u32())
+        return true
+    }
+    w == 0
+}
+
 /// Overwrite a `w`-byte big-endian integer directly at `b[at..at + w]`.
 @inline
 priv fn fd_put_int_at(mut b: std.bytes.Bytes, at: u64, v: i64, w: u64) {
-    let bits = v.to_u64()
-    if w == 4 { b.put_u32_be(at, (bits & 0xffff_ffff).to_u32()); return }
-    if w == 2 { b.put_u16_be(at, (bits & 0xffff).to_u16()); return }
-    if w == 1 { b.set(at, (bits & 0xff).to_u8()); return }
-    if w == 8 { b.put_u64_be(at, bits); return }
-    if w == 3 {
-        b.set(at, ((bits >> 16) & 0xff).to_u8())
-        b.put_u16_be(at + 1, (bits & 0xffff).to_u16())
-        return
-    }
-    if w == 6 {
-        b.put_u16_be(at, ((bits >> 32) & 0xffff).to_u16())
-        b.put_u32_be(at + 2, (bits & 0xffff_ffff).to_u32())
+    if w == 0 { return }
+    let dst = b.slice_mut(at, at + w)
+    let _ = put_int_be_slice(mut dst, 0, v, w)
+}
+
+/// Splice a single resized integer column into `dst` (length `total - old_width + new_width`).
+@inline(always) @overflow(wrap)
+priv fn splice_int_record(mut dst: [u8], page: [u8], off: u64, total: u64,
+                          header_index: u64, value_index: u64, old_width: u64,
+                          new_type: u8, new_value: i64, new_width: u64) {
+    copy_bytes_exact(mut dst[0..value_index], page[off..(off + value_index)])
+    dst[header_index] = new_type
+    if new_width != 0 { let _ = put_int_be_slice(mut dst, value_index, new_value, new_width) }
+    let tail_at = value_index + old_width
+    if tail_at < total {
+        let new_total = dst.len()
+        copy_bytes_exact(mut dst[(value_index + new_width)..new_total], page[(off + tail_at)..(off + total)])
     }
 }
 
@@ -847,14 +1004,7 @@ priv fn fd_append_small(mut out: std.bytes.Bytes, src: [u8]) {
 
 /// Body width of a single-byte SQLite serial type (`b < 0x80`, `b != 10`, `b != 11`).
 @inline
-priv fn fd_small_serial_len(b: u64) -> u64 {
-    if b == 0 { 0 }
-    else if b <= 4 { b }
-    else if b == 5 { 6 }
-    else if b <= 7 { 8 }
-    else if b <= 9 { 0 }
-    else { (b - 12) >> 1 }
-}
+priv fn fd_small_serial_len(b: u64) -> u64 { serial_width_1b(b.to_u8()) }
 
 /// Validated coordinates and replacement bytes for an in-place 1-to-3-byte integer column shrink.
 @derive(Copy)
@@ -878,7 +1028,7 @@ priv struct FastUpdate.IntShrinkPatch {
 /// any width. Produces the exact same
 /// page bytes as `tr_local_leaf_swap` taking `.SelfUnlink` without staging a
 /// record copy or rewriting the unchanged rowid, prefix, or cell pointer.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn shrink_int_cell_slot(mut p: Pager, leaf: PageId, ticket: Ticket, patch: FastUpdate.IntShrinkPatch) -> Ticket fails { Error } {
     errdefer { p.phase = .Poisoned }
     let low = page_header_off(leaf.raw)
@@ -890,7 +1040,7 @@ priv fn shrink_int_cell_slot(mut p: Pager, leaf: PageId, ticket: Ticket, patch: 
     let tail_length = patch.tail_length.to_u64()
     let old_width = patch.old_width.to_u64()
     let new_width = patch.new_width.to_u64()
-    if usable > p.pool.slabs[slot_index].len() || low + 8 > usable ||
+    if usable > p.pool.slabs[slot_index].len() || usable < 8 || low > usable - 8 ||
        new_width >= old_width || patch.new_frags.to_u64() > MAX_FRAG_BYTES {
         fail .Corrupt
     }
@@ -898,11 +1048,12 @@ priv fn shrink_int_cell_slot(mut p: Pager, leaf: PageId, ticket: Ticket, patch: 
     checked_range(header_offset, 1, low + 8, usable)?
     checked_range(value_offset, old_width + tail_length, low + 8, usable)?
     let stamp = tr_stamp_private(mut p, leaf)?
-    p.pool.slabs[slot_index].set(low + 7, patch.new_frags)
-    p.pool.slabs[slot_index].set(begin, patch.new_total)
-    p.pool.slabs[slot_index].set(header_offset, patch.new_type)
-    if new_width != 0 {
-        fd_put_int_at(mut p.pool.slabs[slot_index], value_offset, patch.value, new_width)
+    {
+        let dst = p.pool.slabs[slot_index].slice_mut(0, usable)
+        dst[low + 7] = patch.new_frags
+        dst[begin] = patch.new_total
+        dst[header_offset] = patch.new_type
+        if new_width != 0 { let _ = put_int_be_slice(mut dst, value_offset, patch.value, new_width) }
     }
     if tail_length != 0 {
         p.pool.slabs[slot_index].copy_within(value_offset + new_width, value_offset + old_width, tail_length)
@@ -972,6 +1123,7 @@ priv fn fd_lc_finish(mut tmp: TreeWork, leaf: PageId, next_t: Option<Ticket>, wa
 /// for ordinary DML. One descent lands on the leaf slot; an equal-size record
 /// overwrites just its changed bytes, any other size swaps the cell in place
 /// on the same leaf, or rebalances the leaf as change_cell does.
+@overflow(wrap)
 priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, values: [OwnedVal], lits: [u8], tracked: bool) -> Option<i64> needs { std.sys.Fs } fails { Error } {
     let .Some(cat) = s.catalog else { return .None }
     let t = cat.schema.tables[table.raw]
@@ -982,8 +1134,10 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
     // An overflow chain must be retired with the cell: ordinary DML.
     if hit.has_overflow { return .None }
     let usable = s.pager.pool.geometry.usable
+    if usable < 35 || usable > MAX_PAGE_SIZE || hit.end < hit.begin { fail .Corrupt }
     let off = hit.off.to_u64()
     let total = hit.total
+    if total > usable { fail .Corrupt }
     let ncols = primary.slots.len()
     let leaf = hit.leaf
     let slot = hit.slot
@@ -991,7 +1145,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
     let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
     let keep_free: Option<u32> = if hit.has_free { .Some(hit.free_bytes) } else { .None }
     // Single-SET integer fast path: inline 1-byte header scan, zero Vec/FdPlan sret.
-    // kind: 0 = fallback, 1 = reject, 2 = noop, 3 = same-type replace, 4 = 0-width header replace, 5 = splice in record.bytes
+    // kind: 0 = fallback, 1 = reject, 2 = noop, 3 = same-type replace, 4 = 0-width header replace, 5 = splice (stack <= 96 B, else record.bytes)
     if !tracked && sets.len == 1 && ncols <= 32 {
         let set = sets[0]
         let f = set.field.to_u64()
@@ -999,6 +1153,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
         let aff = t.cols[set.col].affinity
         if !(aff is .Text) && !(aff is .Real) {
             let (kind, patch_off, patch_w, patch_val, patch_ty) = (0u64, 0u64, 0u64, 0i64, 0u8)
+            let (splice_hdr, splice_ow, splice_len) = (0u64, 0u64, 0u64)
             let shrink_patch: Option<FastUpdate.IntShrinkPatch> = .None
             {
                 let page = slot_bytes(s.pager.pool, ticket.slot)
@@ -1092,14 +1247,13 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                                                 }
                                             }
                                             if shrink_patch is .None {
-                                                s.insert.record.bytes.clear()
-                                                s.insert.record.bytes.reserve(new_total)
-                                                fd_append_small(mut s.insert.record.bytes, page[off..off + f_off])
-                                                s.insert.record.bytes.set(f_hdr, nt.to_u8())
-                                                tr_put_int(mut s.insert.record.bytes, nv, nw)
-                                                if f_off + ow < total {
-                                                    fd_append_small(mut s.insert.record.bytes, page[off + f_off + ow..off + total])
-                                                }
+                                                splice_hdr = f_hdr
+                                                splice_ow = ow
+                                                splice_len = new_total
+                                                patch_off = f_off
+                                                patch_w = nw
+                                                patch_val = nv
+                                                patch_ty = nt.to_u8()
                                                 kind = 5
                                             }
                                         }
@@ -1143,7 +1297,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                 let nt = shrink_int_cell_slot(mut s.pager, leaf, ticket, patch)?
                 let delta = (patch.old_width - patch.new_width).to_u32()
                 let next_free: Option<u32> = match keep_free {
-                    .Some(fb) => .Some(fb + delta),
+                    .Some(fb) => if fb <= MAX_PAGE_SIZE.to_u32() { .Some(fb + delta) } else { .None },
                     .None => .None,
                 }
                 fd_lc_finish(mut s.tree, leaf, .Some(nt), was_virtual, next_free, s.pager.mutation)
@@ -1151,7 +1305,20 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
             }
             if kind == 5 {
                 s.insert.mark = .None
-                let payload = s.insert.record.bytes.view_of()
+                let stack_rec = [0u8; 96]
+                let use_stack = splice_len <= stack_rec.len()
+                {
+                    let page = slot_bytes(s.pager.pool, ticket.slot)
+                    if use_stack {
+                        splice_int_record(mut stack_rec[0..splice_len], page, off, total, splice_hdr, patch_off, splice_ow, patch_ty, patch_val, patch_w)
+                    } else {
+                        s.insert.record.bytes.clear()
+                        s.insert.record.bytes.resize(splice_len, 0)
+                        let dst = s.insert.record.bytes.slice_mut(0, splice_len)
+                        splice_int_record(mut dst, page, off, total, splice_hdr, patch_off, splice_ow, patch_ty, patch_val, patch_w)
+                    }
+                }
+                let payload = if use_stack { stack_rec[0..splice_len] } else { s.insert.record.bytes.view_of() }
                 let before_heads = s.pager.edits.heads.count
                 let single_level = leaf.raw != 1 && !was_virtual && payload.len != total && s.pager.edits.levels.len() == 1
                 let next_t: Option<Ticket> = .None
@@ -1179,8 +1346,8 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
     let record = page[off..off + total]
     checked_record(record, total, mut s.exec.decode.left)?
     if s.exec.decode.left.types.len() != ncols { return .None }
-    let plan = fd_splice(sets, t, rules, record, s.exec.decode.left, values, lits, usable - 35, true,
-                         mut s.insert.cells, mut s.insert.record.bytes)?
+    let plan = fd_splice(sets, t, rules, record, s.exec.decode.left, values, lits, usable - 35,
+                         .Patch, mut s.insert.cells, mut s.insert.record.bytes)?
     if plan is .Reject { return .None }
     if tracked && !fd_class_row(s.facts, t, primary, table, id, record, s.exec.decode.left, mut s.insert.row)? { return .None }
     s.insert.mark = .None
@@ -1254,7 +1421,7 @@ priv fn fd_account(mut facts: Evidence, table: TableId, sets: [FastSet], cells: 
 /// patches each leaf once and rewrites a resized row through fd_update_row,
 /// resuming past it. changes counts every matched row, rewritten or not.
 priv fn fast_update_scan(mut s: Session, fast: FastUpdateScan, q: Query, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
-    if !fd_ready(s, fast.table) { return false }
+    if !fd_ready(mut s, fast.table, .Forbid) { return false }
     let .Some(cat) = s.catalog else { return false }
     let before = s.pager.mutation
     let .Some(n) = run_update_scan(mut s, cat, fast, q, values, before, true)? else { return false }

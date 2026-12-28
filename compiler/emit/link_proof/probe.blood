@@ -195,33 +195,21 @@ priv fn lp_push_env_search_dirs(env_name: str, mut dirs: Vec<str>) -> bool needs
     true
 }
 
-priv fn lp_is_safe_wl_flag(flag: str) -> bool {
-    if !flag.starts_with("-Wl,") { return false }
-    let body = flag[4..flag.len()].clone()
-    let parts = body.split(",")
-    if parts.len() == 2 && parts[0] == "-rpath" {
-        let p = parts[1]
-        if p == "" { return false }
-        if p.starts_with("@") {
-            return p == "@rpath"
-                || p.starts_with("@rpath/")
-                || p == "@loader_path"
-                || p.starts_with("@loader_path/")
-                || p == "@executable_path"
-                || p.starts_with("@executable_path/")
-        }
-        return true
-    }
-    false
+priv fn lp_is_safe_wl_flag(flag: str, rpath_target: blood.drive_core.RpathTarget) -> bool {
+    let prefix = "-Wl,-rpath,"
+    if !flag.starts_with(prefix) || flag[prefix.len()..flag.len()].contains(",") { return false }
+    blood.drive_core.link_first_bad_rpath_flag([flag.clone()], rpath_target) is .None
 }
 
-priv fn lp_is_safe_pure_ld_flag(flag: str, wasm: bool) -> bool {
+priv fn lp_is_safe_pure_ld_flag(
+    flag: str, wasm: bool, rpath_target: blood.drive_core.RpathTarget,
+) -> bool {
     if flag == "-pthread" || flag == "-rdynamic" || flag == "-shared"
         || flag == "-pie" || flag == "-no-pie" || flag == "-fPIC" || flag == "-fpic"
         || flag == "-mwindows" || flag == "-mconsole" {
         return true
     }
-    if lp_is_safe_wl_flag(flag) { return true }
+    if lp_is_safe_wl_flag(flag, rpath_target) { return true }
     if wasm {
         if flag == "--export-all" || flag == "--no-entry" || flag == "--allow-undefined"
             || flag == "--import-memory" || flag == "--export-memory" || flag == "--shared-memory"
@@ -269,20 +257,66 @@ priv fn lp_darwin_shim_fid_checked(shim_path: str) -> (bool, Option<std.sys.File
     }
 }
 
-/// Callers (`lp_hash_darwin_tools`) already verified `/usr/bin/ld` and `/usr/bin/libtool` shims.
-priv fn lp_is_non_shim_darwin_tool(cand: str, shim_ld_fid: Option<std.sys.FileId>, shim_lt_fid: Option<std.sys.FileId>) -> bool needs { std.os.Libc } {
-    let .Some(cfid) = np_file_id_follow(cand) else { return false }
-    if shim_ld_fid is .Some(lf) && cfid == lf { return false }
-    if shim_lt_fid is .Some(tf) && cfid == tf { return false }
-    true
+/// Canonicalize `cand` once via [[std.os.physical_path]] (resolving symlinks and macOS APFS
+/// case-folded aliases) and return it when it is a concrete Darwin tool rather than
+/// `shim_ld_fid`/`shim_lt_fid` or Xcode's `*/Contents/Developer/usr/bin/ld` `xcrun` forwarding
+/// wrapper (CommandLineTools' `usr/bin/ld` is a standalone linker and stays accepted).
+priv fn lp_resolve_non_shim_darwin_tool(
+    cand: str,
+    shim_ld_fid: Option<std.sys.FileId>,
+    shim_lt_fid: Option<std.sys.FileId>,
+) -> Option<str> needs { std.os.Libc } {
+    let .Some(canon) = (try std.os.physical_path(cand)).ok() else { return .None }
+    let .Some(cfid) = np_file_id_follow(canon) else { return .None }
+    if shim_ld_fid is .Some(lf) && cfid == lf { return .None }
+    if shim_lt_fid is .Some(tf) && cfid == tf { return .None }
+    let .Some(parent) = (try std.path.parent(canon)).ok() else { return .None }
+    let .Some(name) = (try std.path.file_name(canon)).ok() else { return .None }
+    if std.text.eq_ignore_ascii_case(name, "ld") && is_xcode_dev_usr_bin(parent) {
+        return .None
+    }
+    .Some(canon)
+}
+
+/// Whether `cand` resolves via [[lp_resolve_non_shim_darwin_tool]] to a concrete Darwin tool.
+priv fn lp_is_non_shim_darwin_tool(
+    cand: str,
+    shim_ld_fid: Option<std.sys.FileId>,
+    shim_lt_fid: Option<std.sys.FileId>,
+) -> bool needs { std.os.Libc } {
+    lp_resolve_non_shim_darwin_tool(cand, shim_ld_fid, shim_lt_fid) is .Some
+}
+
+@derive(Copy)
+priv enum LpDarwinCandidate {
+    Skip
+    Exec
+    Invalid
+}
+
+/// Classify an optional Darwin tool candidate: skip only genuine absence (`ENOENT`/`ENOTDIR`) or a
+/// non-empty, non-executable regular file; return `.Invalid` on `stat` errors, dangling symlinks,
+/// empty files, or non-regular entries so callers fail closed instead of silently skipping them.
+priv fn lp_classify_darwin_candidate(path: str) -> LpDarwinCandidate needs { std.os.Libc } {
+    let .Some(exists) = (try std.os.exists(path)).ok() else { return .Invalid }
+    if !exists { return .Skip }
+    if blood.drive_core.darwin_stat_nonempty_regular(path) is .None { return .Invalid }
+    if !blood.drive_core.host_tool_candidate_executable(path, .Posix) { return .Skip }
+    .Exec
 }
 
 /// Hash every present Darwin `ld` or `libtool` candidate that `link_exec.blood` / `link_apple.blood`
 /// (`apple_libtool_program` via `xcrun --find libtool` -> `/usr/bin/libtool`, or `clang` /
 /// `discover_darwin_ld_toolchain_cached`) can select: `driver_cc`'s sibling directory,
 /// `DEVELOPER_DIR`, `/var/db/xcode_select_link`, Xcode.app, CommandLineTools, and `/usr/bin/<tool>`
-/// (never consulting `BLOOD_LD`, which Darwin execution ignores). Fails closed if none exists or
-/// any present candidate cannot be hashed.
+/// (never consulting `BLOOD_LD`, which Darwin execution ignores), plus an explicit tagged
+/// `darwin-<tool>-path:{hit:<canon>:<hex>,none}` field recording the winning `PATH` lookup even
+/// when its canonical path was already hashed above. Skips only genuinely absent or non-empty
+/// non-executable regular candidates ([[lp_classify_darwin_candidate]]); fails closed on `stat`
+/// errors, dangling symlinks, empty or non-regular entries, unreadable executables, opaque
+/// non-empty POSIX `PATH`, missing executable candidates, or (on POSIX when `tool_name == "ld"`
+/// and `driver_cc` has no executable sibling `ld`) unset, empty, or missing-`ld` `PATH` so Clang
+/// cannot fall back to an unhashed `./ld` in the working directory.
 priv fn lp_hash_darwin_tools(
     cache_dir: str,
     driver_cc: str,
@@ -292,28 +326,40 @@ priv fn lp_hash_darwin_tools(
     let (ld_ok, shim_ld_fid) = lp_darwin_shim_fid_checked("/usr/bin/ld")
     let (lt_ok, shim_lt_fid) = lp_darwin_shim_fid_checked("/usr/bin/libtool")
     if !ld_ok || !lt_ok { return false }
-    let dev = blood.drive_core.env_text("DEVELOPER_DIR").trim()
+    let .Some(dev) = darwin_developer_dir() else { return false }
+    let is_posix = blood.drive_core.host_path_style() is .Posix
 
     let seen = Set.new<str>()
     let concrete_hashed: u64 = 0
     let dev_concrete_hashed: u64 = 0
+    let sib_exec = false
     let sib_concrete = ""
 
     // Always hash `driver_cc`'s canonical sibling tool if present (and distinct from
     // `/usr/bin/{ld,libtool}` shims), because `clang` searches its `InstalledDir` (after following
     // symlinks) before `DEVELOPER_DIR`.
-    let .Some(canon_driver) = lp_resolve_darwin_driver(driver_cc) else { return false }
-    let cc_dir = blood.drive_core.path_parent_dir(canon_driver)
+    let .Some(canon_driver) = blood.drive_core.darwin_resolve_driver(driver_cc) else { return false }
+    let cc_dir = if is_posix {
+        (try std.path.parent(canon_driver)).ok() ?? ""
+    } else {
+        blood.drive_core.path_parent_dir(canon_driver)
+    }
     if cc_dir != "" && cc_dir != "/usr/bin" {
-        let sib = blood.drive_core.path_join_sep(cc_dir, tool_name)
-        if seen.insert(sib.clone()) && np_regular_file_follow_present(sib, true) {
-            let .Some(sth) = tool_content(cache_dir, sib, "darwin-$tool_name-sib") else {
-                return false
-            }
-            native_field(mut m, "darwin-$tool_name:$sib:${sth.hex()}")
-            if lp_is_non_shim_darwin_tool(sib, shim_ld_fid, shim_lt_fid) {
-                concrete_hashed += 1
-                sib_concrete = sib
+        let sib = std.path.join_in(std.path.host_flavor(), cc_dir, tool_name)
+        match lp_classify_darwin_candidate(sib) {
+            .Skip => ()
+            .Invalid => return false
+            .Exec => {
+                let .Some(sth) = tool_content(cache_dir, sib, "darwin-$tool_name-sib") else {
+                    return false
+                }
+                let _ = seen.insert(sib.clone())
+                sib_exec = true
+                native_field(mut m, "darwin-$tool_name:$sib:${sth.hex()}")
+                if lp_is_non_shim_darwin_tool(sib, shim_ld_fid, shim_lt_fid) {
+                    concrete_hashed += 1
+                    sib_concrete = sib
+                }
             }
         }
     }
@@ -322,7 +368,7 @@ priv fn lp_hash_darwin_tools(
 
     for idx in 0..concrete_cands.len() {
         let cand = concrete_cands[idx]
-        if !seen.insert(cand.clone()) {
+        if seen.contains(cand) {
             // `driver_cc`'s sibling probe already hashed this path; still credit `DEVELOPER_DIR`
             // when that sibling was a concrete (non-shim) binary.
             if dev != "" && sib_concrete != "" && cand == sib_concrete {
@@ -330,10 +376,15 @@ priv fn lp_hash_darwin_tools(
             }
             continue
         }
-        if !np_regular_file_follow_present(cand, true) { continue }
+        match lp_classify_darwin_candidate(cand) {
+            .Skip => continue
+            .Invalid => return false
+            .Exec => ()
+        }
         let .Some(th) = tool_content(cache_dir, cand, "darwin-$tool_name-tc-$idx") else {
             return false
         }
+        let _ = seen.insert(cand.clone())
         native_field(mut m, "darwin-$tool_name:$cand:${th.hex()}")
         // Require `.Some(cfid)` distinct from `/usr/bin/{ld,libtool}` shims so `DEVELOPER_DIR=/`
         // (and any unreadable FileId) never passes as a concrete toolchain binary!
@@ -351,20 +402,63 @@ priv fn lp_hash_darwin_tools(
         return false
     }
 
-    let shim_cands: Vec<str> = ["/usr/bin/$tool_name"]
-    if np_resolve_cc_no_xcrun(tool_name) is .Some(on_path) {
-        shim_cands.push(on_path)
-    }
     let shim_hashed: u64 = 0
-    for sidx in 0..shim_cands.len() {
-        let scand = shim_cands[sidx]
-        if !seen.insert(scand.clone()) { continue }
-        if !np_regular_file_follow_present(scand, true) { continue }
-        let .Some(sh) = tool_content(cache_dir, scand, "darwin-$tool_name-shim-$sidx") else {
-            return false
+    let usr_shim = "/usr/bin/$tool_name"
+    if !seen.contains(usr_shim) {
+        match lp_classify_darwin_candidate(usr_shim) {
+            .Skip => ()
+            .Invalid => return false
+            .Exec => {
+                let .Some(sh) = tool_content(cache_dir, usr_shim, "darwin-$tool_name-shim-0") else {
+                    return false
+                }
+                let _ = seen.insert(usr_shim.clone())
+                native_field(mut m, "darwin-$tool_name:$usr_shim:${sh.hex()}")
+                shim_hashed += 1
+            }
         }
-        native_field(mut m, "darwin-$tool_name:$scand:${sh.hex()}")
-        shim_hashed += 1
+    }
+
+    let path_hit: Option<str> = if is_posix {
+        let raw_path = blood.drive_core.env_bytes("PATH")
+        if raw_path is .Some(path_bytes) && path_bytes.len() > 0 {
+            let .Some(path_env) = parse_posix_path_env(raw_path) else { return false }
+            if blood.drive_core.host_tool_find_in_path_with(
+                tool_name, path_env, "", [], .Posix,
+            ) is .Some(found) {
+                if !(lp_classify_darwin_candidate(found) is .Exec) { return false }
+                let .Some(canon_path) = (try std.os.physical_path(found)).ok() else {
+                    return false
+                }
+                .Some(canon_path)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        np_resolve_cc_no_xcrun(tool_name)
+    }
+
+    match path_hit {
+        .Some(canon_path) => {
+            if is_posix && !(lp_classify_darwin_candidate(canon_path) is .Exec) { return false }
+            let .Some(ph) = tool_content(cache_dir, canon_path, "darwin-$tool_name-path") else {
+                return false
+            }
+            if seen.insert(canon_path.clone()) {
+                native_field(mut m, "darwin-$tool_name:$canon_path:${ph.hex()}")
+                shim_hashed += 1
+            }
+            // Always record the winning PATH target outside `seen` so switching PATH between two
+            // already-hashed candidates (e.g. Xcode vs CLT vs /usr/bin) changes the digest.
+            native_field(mut m, "darwin-$tool_name-path:hit:$canon_path:${ph.hex()}")
+        }
+        .None => {
+            if is_posix && tool_name == "ld" && !sib_exec { return false }
+            native_field(mut m, "darwin-$tool_name-path:none")
+        }
     }
     concrete_hashed + shim_hashed > 0
 }
@@ -380,64 +474,31 @@ priv fn lp_apple_link_program(kind: blood.drive_core.LinkKind, target: blood.dri
     (blood.drive_core.link_cc_program(kind, target, eff_cc, eff.lto), eff.lto)
 }
 
-priv fn lp_stat_nonempty_regular(path: str) -> Option<std.sys.Stat> needs { std.os.Libc } {
-    let raw = std.bytes.of_str(path)
-    let st = try { std.os.stat_bytes(raw.view_of())? } catch {
-        std.os.Errno { .. } => return .None
-    }
-    let meta = std.sys.stat_meta(st)
-    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0u64 {
-        return .None
-    }
-    .Some(meta)
-}
+/// Whether [[hash_darwin_lto_library]] accepts a genuinely absent sibling `libLTO.dylib` (image
+/// links record `:absent`) or requires it to be present (Apple LTO `StaticLib` fails closed without
+/// the driver's own `libLTO.dylib`).
+@derive(Copy)
+priv enum DarwinLtoPresence { AllowAbsent, RequirePresent }
 
-/// Canonicalize a path-qualified Darwin driver (following symlinks to match Clang's `InstalledDir`)
-/// and require it to resolve to a non-empty regular file with a matching `FileId`. Bare command
-/// names without a path separator stay unchanged; broken, looping, or unreadable symlinks and
-/// non-regular or empty targets fail closed (`.None`).
-priv fn lp_resolve_darwin_driver(driver: str) -> Option<str> needs { std.os.Libc } {
-    if !blood.drive_core.path_has_sep_or_drive(driver) {
-        return .Some(driver.clone())
+/// Record the `libLTO.dylib` an LTO Apple link through `driver` reads via
+/// [[blood.drive_core.darwin_probe_lto_library]]. Present, its bytes are hashed; genuinely absent
+/// (`ENOENT`), `:absent` is recorded under `.AllowAbsent` or declined under `.RequirePresent`;
+/// invalid or unreadable entries fail closed (`false`).
+priv fn hash_darwin_lto_library(
+    cache_dir: str, driver: str, presence: DarwinLtoPresence, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    match blood.drive_core.darwin_probe_lto_library(driver) {
+        .NoDir => presence is .AllowAbsent
+        .Absent(lib) => {
+            if presence is .RequirePresent { return false }
+            native_field(mut m, "darwin-libLTO:$lib:absent")
+            true
+        }
+        .Present(lib) => {
+            let .Some(lh) = tool_content(cache_dir, lib, "darwin-libLTO") else { return false }
+            native_field(mut m, "darwin-libLTO:$lib:${lh.hex()}")
+            true
+        }
+        .Invalid(_) => false
     }
-    let .Some(orig) = lp_stat_nonempty_regular(driver) else { return .None }
-    let canon = try {
-        provide { std.sys.SystemFs } { std.sys.Fs.resolve(driver)? }
-    } catch {
-        std.sys.IoError { .. } => return .None
-    }
-    let .Some(resolved) = lp_stat_nonempty_regular(canon.clone()) else { return .None }
-    let .Some(ofid) = orig.file_id() else { return .None }
-    let .Some(rfid) = resolved.file_id() else { return .None }
-    if !(ofid == rfid) { return .None }
-    .Some(canon)
-}
-
-/// Record the `libLTO.dylib` an LTO Apple link through `driver` reads: Clang canonicalizes `driver`
-/// to `InstalledDir` and hands `ld64` `-lto_library <InstalledDir>/../lib/libLTO.dylib` when that
-/// file exists, and `ld64`'s own otherwise. Present, its bytes are hashed; genuinely absent
-/// (`lstat` reports `ENOENT`), its absence is recorded so installing one changes the proof. Returns
-/// `false` if canonicalizing a path-qualified `driver` fails, if `libLTO.dylib` cannot be probed
-/// (e.g. `ENOTDIR`/`EACCES`/`ELOOP`), or if it is a dangling symlink, non-regular, empty (`0`-byte),
-/// or unreadable.
-priv fn lp_hash_darwin_lto_library(cache_dir: str, driver: str, mut m: std.bytes.Bytes) -> bool needs { std.os.Libc } {
-    let .Some(canon_driver) = lp_resolve_darwin_driver(driver) else { return false }
-    let cc_dir = blood.drive_core.path_parent_dir(canon_driver)
-    if cc_dir == "" { return true }
-    let lib = blood.drive_core.path_join_sep(blood.drive_core.path_join_sep(blood.drive_core.path_join_sep(cc_dir, ".."), "lib"), "libLTO.dylib")
-    let st = std.sys.zero_stat()
-    let code = std.os.lstat_code(lib, mut st)
-    if code == std.os.ENOENT {
-        native_field(mut m, "darwin-libLTO:$lib:absent")
-        return true
-    }
-    if code != 0 {
-        return false
-    }
-    if lp_stat_nonempty_regular(lib) is .None {
-        return false
-    }
-    let .Some(lh) = tool_content(cache_dir, lib, "darwin-libLTO") else { return false }
-    native_field(mut m, "darwin-libLTO:$lib:${lh.hex()}")
-    true
 }

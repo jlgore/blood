@@ -18,7 +18,7 @@ pub fn push_body_trap(mut out: str, mut fe: FnEmitter, origin: Option<u32>, kind
     } else if fe.signal_safe {
         emit_ir0(mut out, fe, SIGNAL_TRAP_IR, 0)
     } else {
-        if blames(kind) {
+        if blames(kind) && !fe_compacts_wasm_traps(fe) {
             if kind is BirTrapKind.RequiresViolation {
                 emit_ir0(mut out, fe, "  call void @__blood_blame(ptr nonnull @.blame_caller, ptr nonnull %__blame_fn, i32 %__blame_site)\n", 0)
             } else {
@@ -27,8 +27,7 @@ pub fn push_body_trap(mut out: str, mut fe: FnEmitter, origin: Option<u32>, kind
                 out.push("  call void @__blood_blame(ptr nonnull @.blame_callee, ptr nonnull "); out.push(blame_fn); out.push(", i32 "); out.push_i64(blame_expr); out.push(")"); push_inst_end(mut out, fe)
             }
         }
-        out.push("  call void @__blood_trap_"); out.push(trap_name(kind)); out.push("(ptr "); out.push(emitter_site(mut fe, origin)); out.push(") #1"); push_inst_end(mut out, fe)
-        out.push("  unreachable"); push_inst_end(mut out, fe)
+        push_emitter_trap(mut out, mut fe, trap_name(kind), origin)
     }
 }
 
@@ -45,16 +44,65 @@ pub fn term_branches_back(term: BirTerminator, id: u32) -> bool {
     }
 }
 
-/// One incoming arm of a merged `RetAbi.Coerced` (`{ i64, i64 }`) return block: keeping the two
-/// 64-bit words as separate scalar `i64` PHIs stops LLVM's inliner from building an aggregate
-/// `phi { i64, i64 }` that InstCombine refuses to scalarize (which otherwise leaks dead tag checks
-/// into inlined `Option`/`fails` loops like `Vec.pop() ?? 0`).
-priv struct CoercedRetArm { pred: str, w0: str, w1: str }
-priv struct CoercedMerge { active: bool = false, arms: Vec<CoercedRetArm> = Vec.new() }
+priv const WORD_SINGLE_TY: str = "{ i64 }"
+priv const WORD_TRIPLE_TY: str = "{ i64, i64, i64 }"
+
+priv fn coerced_width_ty(width: CoercedWidth) -> str {
+    match width {
+        .Single => WORD_SINGLE_TY
+        .Pair => WORD_PAIR_TY
+        .Triple => WORD_TRIPLE_TY
+    }
+}
+
+priv fn coerced_width_bytes(width: CoercedWidth) -> u64 {
+    match width {
+        .Single => 8u64
+        .Pair => 16u64
+        .Triple => REG_AGGREGATE_BYTES
+    }
+}
+
+priv fn is_int_words_ret(ret: RetAbi, want: u64) -> bool {
+    if ret is RetAbi.Scalar { value: AbiValue.Words { lanes } } {
+        if lanes.len() != want { return false }
+        for lane in lanes {
+            if !(lane is WordClass.Int) { break false }
+        } else { true }
+    } else {
+        false
+    }
+}
+
+/// One incoming arm of a merged `{ i64 }`, `{ i64, i64 }`, or `{ i64, i64, i64 }` return block:
+/// keeping the 64-bit words as separate scalar `i64` PHIs stops LLVM's inliner from building an
+/// aggregate PHI that InstCombine refuses to scalarize (which otherwise leaks dead tag checks into
+/// inlined `Option`/`fails` loops like `Vec.pop() ?? 0`).
+priv struct CoercedRetArm { pred: str, w0: str, w1: str, w2: str = "" }
+priv struct CoercedMerge {
+    active: bool = false,
+    width: CoercedWidth = CoercedWidth.Pair,
+    arms: Vec<CoercedRetArm> = Vec.new(),
+}
 
 priv fn coerced_merge_plan(run: FnEmit, ret: RetEmit) -> CoercedMerge {
     let c = run.ctx
-    if !(c.abi.ret is RetAbi.Coerced) || !(ret.plan is RetEpilogue.Inline) || c.f.cold || c.f.inline_never || c.f.target_features != 0u16 { return CoercedMerge {} }
+    let width = if c.abi.ret is RetAbi.Coerced {
+        CoercedWidth.Pair
+    } else if is_int_words_ret(c.abi.ret, 1u64) {
+        CoercedWidth.Single
+    } else if is_int_words_ret(c.abi.ret, 3u64) {
+        CoercedWidth.Triple
+    } else {
+        return CoercedMerge {}
+    }
+    if !(ret.plan is RetEpilogue.Inline)
+        || c.f.cold
+        || c.f.inline_never
+        || c.f.target_features != 0u16
+    {
+        return CoercedMerge {}
+    }
     let inlinable: bool = c.f.always_inline
         || c.f.inline_hint
         || run.inline_attr is InlineAttr.Always
@@ -65,30 +113,85 @@ priv fn coerced_merge_plan(run: FnEmit, ret: RetEmit) -> CoercedMerge {
     for bi in 0..c.f.blocks.len() {
         if c.f.blocks[bi].term is BirTerminator.Return {
             returns = returns + 1
-            if returns >= 2 { return CoercedMerge { active: true } }
+            if returns >= 2 { return CoercedMerge { active: true, width } }
         }
     }
     CoercedMerge {}
 }
 
+priv fn push_coerced_phi_line(
+    mut out: str, fe: FnEmitter, lane: u64, n: u64, arms: Vec<CoercedRetArm>,
+) {
+    out.push("  %retc_w"); out.push_u64(lane); out.push("_")
+    out.push_u64(n); out.push(" = phi i64 ")
+    for i in 0..arms.len() {
+        if i > 0 { out.push(", ") }
+        let val = match lane { 0u64 => arms[i].w0, 1u64 => arms[i].w1, _ => arms[i].w2 }
+        out.push("[ "); out.push(val); out.push(", %"); out.push(arms[i].pred); out.push(" ]")
+    }
+    push_inst_end(mut out, fe)
+}
+
 priv fn push_coerced_merge_epilogue(mut out: str, mut fe: FnEmitter, cm: CoercedMerge) {
     if !cm.active || cm.arms.len() == 0 { return }
     let n = fresh_tmp(mut fe)
-    out.push("retc_exit:\n  %retc_w0_"); out.push_u64(n); out.push(" = phi i64 ")
-    for i in 0..cm.arms.len() {
-        if i > 0 { out.push(", ") }
-        out.push("[ "); out.push(cm.arms[i].w0); out.push(", %"); out.push(cm.arms[i].pred); out.push(" ]")
+    let ty = coerced_width_ty(cm.width)
+    let count = match cm.width { .Single => 1u64, .Pair => 2u64, .Triple => 3u64 }
+    out.push("retc_exit:\n")
+    for lane in 0..count { push_coerced_phi_line(mut out, fe, lane, n, cm.arms) }
+    for lane in 0..count {
+        out.push("  %retc_s"); out.push_u64(lane); out.push("_"); out.push_u64(n)
+        out.push(" = insertvalue "); out.push(ty); out.push(" ")
+        if lane == 0u64 {
+            out.push("poison")
+        } else {
+            out.push("%retc_s"); out.push_u64(lane - 1u64); out.push("_"); out.push_u64(n)
+        }
+        out.push(", i64 %retc_w"); out.push_u64(lane); out.push("_"); out.push_u64(n)
+        out.push(", "); out.push_u64(lane)
+        push_inst_end(mut out, fe)
     }
+    out.push("  ret "); out.push(ty); out.push(" %retc_s")
+    out.push_u64(count - 1u64); out.push("_"); out.push_u64(n)
     push_inst_end(mut out, fe)
-    out.push("  %retc_w1_"); out.push_u64(n); out.push(" = phi i64 ")
-    for i in 0..cm.arms.len() {
-        if i > 0 { out.push(", ") }
-        out.push("[ "); out.push(cm.arms[i].w1); out.push(", %"); out.push(cm.arms[i].pred); out.push(" ]")
+}
+
+priv fn push_coerced_lane(
+    mut out: str, fe: FnEmitter, n: u64, lane: u64, src: str, align: u64, mask: u32,
+) -> str {
+    let off = lane * 8u64
+    let wmask = (mask >> off.to_u32()) & 0xFFu32
+    let wname = "%retw${lane}_$n"
+    if wmask == 0xFFu32 {
+        let p = byte_gep(mut out, fe, "%retp${lane}_$n", src, off)
+        push_ir_load(mut out, fe, wname, "i64", p, offset_align(align, off))
+        wname
+    } else {
+        push_abi_word_load(mut out, fe, wname, src, off, align, wmask, WordClass.Int)
     }
-    push_inst_end(mut out, fe)
-    out.push("  %retc_s0_"); out.push_u64(n); out.push(" = insertvalue { i64, i64 } poison, i64 %retc_w0_"); out.push_u64(n); out.push(", 0"); push_inst_end(mut out, fe)
-    out.push("  %retc_s1_"); out.push_u64(n); out.push(" = insertvalue { i64, i64 } %retc_s0_"); out.push_u64(n); out.push(", i64 %retc_w1_"); out.push_u64(n); out.push(", 1"); push_inst_end(mut out, fe)
-    out.push("  ret { i64, i64 } %retc_s1_"); out.push_u64(n); push_inst_end(mut out, fe)
+}
+
+priv fn push_coerced_merge_arm(
+    mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx: TermEmitCtx,
+    n: u64, src: str, align: u64, mask: u32, mut cm: CoercedMerge,
+) fails { BodyGap } {
+    let w0 = push_coerced_lane(mut out, fe, n, 0u64, src, align, mask)
+    let w1: str = if cm.width is .Single {
+        ""
+    } else {
+        push_coerced_lane(mut out, fe, n, 1u64, src, align, mask)
+    }
+    let w2: str = if cm.width is .Triple {
+        push_coerced_lane(mut out, fe, n, 2u64, src, align, mask)
+    } else {
+        ""
+    }
+    cleanup_slots(mut out, mut fe, ctx.c, ctx.m, mut memo)?
+    let arm: str = "retc_arm_${ctx.pred}"
+    out.push("  br label %"); out.push(arm); push_inst_end(mut out, fe)
+    out.push(arm); out.push(":\n")
+    cm.arms.push(CoercedRetArm { pred: arm, w0, w1, w2 })
+    inst_push(mut out, fe, "  br label %retc_exit")
 }
 
 /// Static `.rodata` string literals (`StrConst`) always carry `cap == 0`, so retaining them is a
@@ -159,7 +262,9 @@ priv fn find_bir_block(blocks: Vec<BirBlock>, id: u32) -> Option<u64> {
     Option<u64>.None
 }
 
-priv fn block_enum_tag_def(insts: Vec<BirInst>, reg: u32) -> Option<u32> {
+priv fn block_enum_tag_def(
+    insts: Vec<BirInst>, reg: u32, allow_place: bool = false,
+) -> Option<u32> {
     let n = insts.len()
     for i in 0u64..n {
         let idx = n - 1u64 - i
@@ -173,7 +278,10 @@ priv fn block_enum_tag_def(insts: Vec<BirInst>, reg: u32) -> Option<u32> {
                 let (d0, d1) = op_defs(insts[idx].op)
                 if (d0 is Option.Some(r) && r == reg) || (d1 is Option.Some(r) && r == reg) {
                     return match insts[idx].op {
-                        BirOp.ExtractEnumTag { dst, enum_hash, .. } if dst == reg => Option<u32>.Some(enum_hash),
+                        BirOp.ExtractEnumTag { dst, enum_hash, .. } if dst == reg =>
+                            Option<u32>.Some(enum_hash)
+                        BirOp.ReadRecTag { dst, enum_hash, .. } if allow_place && dst == reg =>
+                            Option<u32>.Some(enum_hash)
                         _ => Option<u32>.None
                     }
                 }
@@ -181,6 +289,101 @@ priv fn block_enum_tag_def(insts: Vec<BirInst>, reg: u32) -> Option<u32> {
         }
     }
     Option<u32>.None
+}
+
+priv fn switch_case_target(cases: Vec<BirSwitchCase>, vi: u64, default_bb: u32) -> u32 {
+    for i in 0u64..cases.len() {
+        if cases[i].case == vi { return cases[i].block }
+    }
+    default_bb
+}
+
+/// Emit `switch` directly on the raw niche word of an in-block multi-unit (`3..=64` variant)
+/// `Default`-repr niche enum tag read, with `dataful_variant`'s target as the default edge. LLVM
+/// fails to fold `switch` over a 2+ `icmp eq`+`select` chain from [[push_niche_tag]], leaving
+/// `cmov`s and dead guarded `__blood_drop` calls on plain arms; switching on the raw word exposes
+/// the exact sentinel equality to both the branch and dominated drop guards.
+priv fn try_push_niche_switch(
+    mut out: str, fe: FnEmitter, mut memo: EmitMemo, ctx: TermEmitCtx,
+    discr: u32, discr_ty: BirScalar, cases: Vec<BirSwitchCase>, default_bb: u32,
+) -> bool {
+    let nt_len = fe.block_niche_tags.len()
+    if nt_len == 0u64 { return false }
+    let Option.Some(b) = ctx.block else { return false }
+    if b >= ctx.c.f.blocks.len() { return false }
+    let has_prof = ctx.prof.len() > 0u64
+    let is_fallible = has_prof && is_fallible_result_switch(memo, ctx.c.f.blocks[b])
+    if has_prof && !is_fallible { return false }
+    let Option.Some(enum_hash) = block_enum_tag_def(ctx.c.f.blocks[b].insts, discr, true) else {
+        return false
+    }
+    let raw_opt: Option<str> = Option<str>.None
+    for i in 0u64..nt_len {
+        let entry = fe.block_niche_tags[nt_len - 1u64 - i]
+        if entry.reg == discr {
+            if entry.enum_hash == enum_hash { raw_opt = Option<str>.Some(entry.raw.clone()) }
+            break
+        }
+    }
+    let Option.Some(raw) = raw_opt else { return false }
+    let Option.Some(row) = memo_enum_row(memo.abi, enum_hash) else { return false }
+    let row_i = row.to_u64()
+    if row_i >= ctx.m.enums.len() { return false }
+    let e = ctx.m.enums[row_i]
+    if !(e.repr is BirRepr.Default) { return false }
+    let nv = e.variants.len()
+    if nv < 3u64 || nv > 64u64 || discr_ty != enum_tag_scalar(e) { return false }
+    let Option.Some(layout) = enum_layout(ctx.m, mut memo.abi, enum_hash) else { return false }
+    let EnumEncoding.Niche { niche } = layout.encoding else { return false }
+    if niche.is_ptr || is_cell_niche(ctx.m, memo.abi, enum_hash, layout) { return false }
+    if !(layout.tag == niche.scalar) || !is_int(layout.tag) || scalar_layout(layout.tag).size > 8u64
+    {
+        return false
+    }
+    let dv = niche.dataful_variant.to_u64()
+    if dv >= nv || niche.unit_count.to_u64() + 1u64 != nv { return false }
+    let def_target = switch_case_target(cases, dv, default_bb)
+    let arm_count: u64 = 0u64
+    for vi in 0u64..nv {
+        if vi != dv && switch_case_target(cases, vi, default_bb) != def_target {
+            if encoded_unit(layout, vi.to_u32()) is Option.None { return false }
+            arm_count = arm_count + 1u64
+        }
+    }
+    if arm_count == 0u64 { return false }
+    let rty = llvm_scalar(layout.tag)
+    out.push("  switch "); out.push(rty); out.push(" "); out.push(raw); out.push(", label ")
+    push_term_target(mut out, ctx.targets, def_target)
+    out.push(" [\n")
+    for vi in 0u64..nv {
+        if vi == dv { continue }
+        let t = switch_case_target(cases, vi, default_bb)
+        if t == def_target { continue }
+        let Option.Some(val) = encoded_unit(layout, vi.to_u32()) else { continue }
+        out.push("    "); out.push(rty); out.push(" ")
+        push_int_literal(mut out, layout.tag, val)
+        out.push(", label ")
+        push_term_target(mut out, ctx.targets, t)
+        out.push("\n")
+    }
+    out.push("  ]")
+    if is_fallible {
+        let ok_in_def = dv == 0u64 || switch_case_target(cases, 0u64, default_bb) == def_target
+        if arm_count == 1u64 {
+            out.push(cold_branch_prof(if ok_in_def { ColdEdge.Else } else { ColdEdge.Then }))
+        } else {
+            out.push(", !prof !{!\"branch_weights\", i32 ")
+            out.push(if ok_in_def { "10000" } else { "1" })
+            for vi in 0u64..nv {
+                if vi != dv && switch_case_target(cases, vi, default_bb) != def_target {
+                    out.push(if vi == 0u64 { ", i32 10000" } else { ", i32 1" })
+                }
+            }
+            out.push("}")
+        }
+    }
+    push_inst_end(mut out, fe)
+    true
 }
 
 /// Whether a switch on `discr` (an in-block `ExtractEnumTag` of a `BirRepr.Default` enum whose
@@ -247,6 +450,10 @@ priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx:
             push_inst_end(mut out, fe)
         }
         BirTerminator.Switch { discr, discr_ty, cases, default_bb } => {
+            if try_push_niche_switch(mut out, fe, mut memo, ctx, discr, discr_ty, cases, default_bb)
+            {
+                return
+            }
             let unreach_default: Option<u64> = if exhaustive_enum_switch_default(ctx, memo.abi, discr, discr_ty, cases, default_bb) {
                 Option<u64>.Some(fresh_tmp(mut fe))
             } else {
@@ -276,7 +483,7 @@ priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx:
         BirTerminator.Interrupt { origin: _ } => push_interrupt(mut out, mut fe, ctx.c, ctx.m, mut memo)?
         BirTerminator.Return { value, origin: _ } => match ctx.c.abi.ret {
             RetAbi.Sret { size, align, .. } => {
-                if !cell_at(fe, value, "%__sret") { push_memcpy(mut out, fe, "%__sret", align, "%areg_$value", align, size) }
+                if !cell_at(fe, value, "%__sret") { push_memcpy(mut out, fe, "%__sret", align, reg_cell(fe, value), align, size) }
                 push_return(mut out, mut fe, ctx.c, ctx.m, mut memo, ctx.pred, "", "", mut ret)?
             }
             RetAbi.Coerced => {
@@ -284,17 +491,13 @@ priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx:
                 let n = fresh_tmp(mut fe)
                 let src: str = if rsa.size < 16 || rsa.align < 8 {
                     emit_ir0(mut out, fe, "  store { i64, i64 } zeroinitializer, ptr %retbuf, align 8\n", 0)
-                    push_memcpy(mut out, fe, "%retbuf", 8, "%areg_$value", rsa.align, rsa.size)
+                    push_memcpy(mut out, fe, "%retbuf", 8, reg_cell(fe, value), rsa.align, rsa.size)
                     "%retbuf"
-                } else { "%areg_$value" }
+                } else { reg_cell(fe, value) }
                 if cm.active {
-                    emit_ir1(mut out, fe, "  %retw0_~n = load i64, ptr ~0, align 8\n  %retp1_~n = getelementptr inbounds i8, ptr ~0, i64 8\n  %retw1_~n = load i64, ptr %retp1_~n, align 8\n", n, src)
-                    cleanup_slots(mut out, mut fe, ctx.c, ctx.m, mut memo)?
-                    let arm: str = "retc_arm_${ctx.pred}"
-                    out.push("  br label %"); out.push(arm); push_inst_end(mut out, fe)
-                    out.push(arm); out.push(":\n")
-                    cm.arms.push(CoercedRetArm { pred: arm, w0: "%retw0_$n", w1: "%retw1_$n" })
-                    inst_push(mut out, fe, "  br label %retc_exit")
+                    push_coerced_merge_arm(
+                        mut out, mut fe, mut memo, ctx, n, src, 8u64, 0xFFFFu32, mut cm,
+                    )?
                 } else {
                     emit_ir1(mut out, fe, "  %retw_~n = load { i64, i64 }, ptr ~0, align 8\n", n, src)
                     push_return(mut out, mut fe, ctx.c, ctx.m, mut memo, ctx.pred, "%retw_$n", "{ i64, i64 }", mut ret)?
@@ -302,11 +505,31 @@ priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx:
             }
             RetAbi.Scalar { value: av } => {
                 let llvm_ty = llvm_value_ty(av)
-                if uses_reg_cell(ctx.m, mut memo.abi, ctx.c.f.return_type) {
+                let rty = ctx.c.f.return_type
+                if uses_reg_cell(ctx.m, mut memo.abi, rty) {
                     let n = fresh_tmp(mut fe)
-                    let ral = type_size_align(ctx.m, mut memo.abi, ctx.c.f.return_type).align
-                    out.push("  %retb_"); out.push_u64(n); out.push(" = load "); out.push(llvm_ty); out.push(", ptr %areg_"); out.push_u64(value.to_u64()); out.push(", align "); out.push_u64(ral); push_inst_end(mut out, fe)
-                    push_return(mut out, mut fe, ctx.c, ctx.m, mut memo, ctx.pred, "%retb_$n", llvm_ty, mut ret)?
+                    let ral = type_size_align(ctx.m, mut memo.abi, rty).align
+                    // Sub-8-aligned 24-byte records (e.g. `[u32; 6]`) keep the direct load;
+                    // `return_type` is fixed per function so `cm.arms` stays empty for them.
+                    let merge_ok = cm.active
+                        && (cm.width is .Single || (cm.width is .Triple && ral == 8u64))
+                    let src = reg_cell(fe, value)
+                    if merge_ok {
+                        let count = match cm.width {
+                            .Single => 1u64, .Pair => 2u64, .Triple => 3u64,
+                        }
+                        let mask = abi_words_defined_mask(ctx.m, mut memo.abi, rty, count)
+                        push_coerced_merge_arm(
+                            mut out, mut fe, mut memo, ctx, n, src, ral, mask, mut cm,
+                        )?
+                    } else {
+                        let rb = ir_id("%retb_", n)
+                        push_abi_load(mut out, fe, ctx.m, mut memo.abi, rb, av, rty, src, ral)
+                        push_return(
+                            mut out, mut fe, ctx.c, ctx.m, mut memo, ctx.pred,
+                            rb, llvm_ty, mut ret,
+                        )?
+                    }
                 } else { push_return(mut out, mut fe, ctx.c, ctx.m, mut memo, ctx.pred, reg_ssa(fe, value), llvm_ty, mut ret)? }
             }
         }

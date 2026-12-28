@@ -170,6 +170,127 @@ priv fn compute_last_uses(ctx: OptCtx, fi: u64) -> (Vec<u32>, Vec<u32>, Vec<u32>
     (fi_first, fi_last, ff_first, ff_last, fv_first, fv_last)
 }
 
+priv const CONCAT_TAKE_SCAN_LIMIT: u64 = 128
+
+@derive(Copy, std.Eq)
+priv enum ScalarSlot {
+    Global { slot: u32 },
+    Local { slot: u32 },
+}
+
+priv fn is_straight_line_stop(kind: IrKind) -> bool {
+    match kind {
+        .Nop | .ConstI | .ConstF | .ConstS | .ConstU
+        | .MovI | .MovF | .MovV
+        | .I2F | .F2I | .V2I | .V2F | .I2V | .F2V | .ToStr | .PinV
+        | .AddI | .SubI | .MulI | .DivModF | .AddF | .SubF | .MulF | .NegF | .PowF
+        | .ConcatAppend | .ConcatTake | .CmpI | .CmpF | .CmpV | .CmpFieldNum
+        | .LdG | .StG | .LdL | .StL | .LdSpec | .StSpec
+        | .LdFldV | .LdFldNum | .StFld | .IncFld
+        | .ArrLd | .ArrSt | .ArrAdd | .ArrIn | .ArrDel | .ArrDelAll | .ArrLen
+        | .MatchConst | .MatchDyn | .CallBuiltin => false,
+        _ => true,
+    }
+}
+
+/// True when `target` is definitely overwritten in the same straight-line block after `start`
+/// with no intervening read of `target`, and `loaded_v` feeds a consuming `ConcatTake` LHS first.
+priv fn slot_overwritten_after_concat(insts: Vec<IrInst>, start: u64, target: ScalarSlot, loaded_v: u32) -> bool {
+    let n = insts.len()
+    let end = if n - start > CONCAT_TAKE_SCAN_LIMIT { start + CONCAT_TAKE_SCAN_LIMIT } else { n }
+    let saw_concat = false
+    for j in start..end {
+        let ins = insts[j]
+        if is_straight_line_stop(ins.kind) { return false }
+        match target {
+            .Global { slot } => match ins.kind {
+                .LdG => if ins.a == slot { return false },
+                .ArrLen => if (ins.flags & 3u8) == ARR_KIND_GLOBAL && ins.a == slot { return false },
+                .StG => if ins.dst == slot {
+                    return saw_concat && (ins.flags & 0x0fu8) == BANK_V
+                },
+                _ => (),
+            },
+            .Local { slot } => match ins.kind {
+                .LdL => if ins.a == slot { return false },
+                .ArrLen => if (ins.flags & 3u8) == ARR_KIND_LOCAL && ins.a == slot { return false },
+                .StL => if ins.dst == slot { return saw_concat },
+                _ => (),
+            },
+        }
+        if ins.kind is .ConcatTake && ins.a == loaded_v && (ins.flags & 1u8) != 0u8 {
+            saw_concat = true
+        } else if !saw_concat {
+            let (db, dr) = inst_def_bank_reg(ins)
+            if db == BANK_V && dr == loaded_v { return false }
+        }
+    }
+    false
+}
+
+/// True when `v` is definitely overwritten in the same straight-line block starting at `start`
+/// before any read of `v`.
+priv fn vreg_overwritten_before_read(
+    ctx: OptCtx,
+    fi: u64,
+    start: u64,
+    v: u32,
+    mut ui: Vec<u32>,
+    mut uf: Vec<u32>,
+    mut uv: Vec<u32>,
+) -> bool {
+    let n = ctx.funcs[fi].insts.len()
+    let end = if n - start > CONCAT_TAKE_SCAN_LIMIT { start + CONCAT_TAKE_SCAN_LIMIT } else { n }
+    if uv.len() == 0 {
+        ui = Vec.filled(ctx.funcs[fi].n_i.to_u64(), 0u32)
+        uf = Vec.filled(ctx.funcs[fi].n_f.to_u64(), 0u32)
+        uv = Vec.filled(ctx.funcs[fi].n_v.to_u64(), 0u32)
+    }
+    let vi = v.to_u64()
+    for j in start..end {
+        let ins = ctx.funcs[fi].insts[j]
+        if is_straight_line_stop(ins.kind) { return false }
+        uv[vi] = 0u32
+        sub_uses_in_inst(ctx, ins, mut ui, mut uf, mut uv)
+        if uv[vi] != 0u32 { return false }
+        let (db, dr) = inst_def_bank_reg(ins)
+        if db == BANK_V && dr == v { return true }
+    }
+    false
+}
+
+/// Moves a scalar out of its global, local, or loop-carried vreg when it feeds a `ConcatTake`
+/// LHS and the same slot is unconditionally overwritten before any intervening read, keeping
+/// `StrPool` refcount at 1 across multi-operand appends like `s = s $1 "\n"` and inlined locals.
+priv fn mark_concat_load_takes(mut ctx: OptCtx, fi: u64) {
+    let n = ctx.funcs[fi].insts.len()
+    let ui: Vec<u32> = Vec.new()
+    let uf: Vec<u32> = Vec.new()
+    let uv: Vec<u32> = Vec.new()
+    for i in 0..n {
+        let ins = ctx.funcs[fi].insts[i]
+        match ins.kind {
+            .LdG => if ins.flags == BANK_V
+                && !is_pure_num_type(ctx.global_ty[ins.a.to_u64()])
+                && slot_overwritten_after_concat(ctx.funcs[fi].insts, i + 1, .Global { slot: ins.a }, ins.dst)
+            {
+                ctx.funcs[fi].insts[i].flags = BANK_V | LOAD_TAKE
+            },
+            .LdL => if ins.flags == BANK_V
+                && slot_overwritten_after_concat(ctx.funcs[fi].insts, i + 1, .Local { slot: ins.a }, ins.dst)
+            {
+                ctx.funcs[fi].insts[i].flags = BANK_V | LOAD_TAKE
+            },
+            .ConcatTake => if (ins.flags & 1u8) == 0u8 && ins.a != ins.b
+                && (ins.dst == ins.a || vreg_overwritten_before_read(ctx, fi, i + 1, ins.a, mut ui, mut uf, mut uv))
+            {
+                ctx.funcs[fi].insts[i].flags = ins.flags | 1u8
+            },
+            _ => (),
+        }
+    }
+}
+
 priv fn pass8_ownership_and_pin(mut ctx: OptCtx, fi: u64) fails { CompileError } {
     let n: u64 = ctx.funcs[fi].insts.len()
     if n == 0 { return }
@@ -214,7 +335,9 @@ priv fn pass8_ownership_and_pin(mut ctx: OptCtx, fi: u64) fails { CompileError }
         }
     }
 
-    // Step 8b: Whole-program-dead `sprintf` + `print` fusion (P1-17).
+    mark_concat_load_takes(mut ctx, fi)
+
+    // Step 8b: Whole-program-dead `sprintf` + `print` fusion.
     let nl: u64 = ctx.funcs[fi].local_names.len()
     let local_reads: Vec<u32> = Vec.filled<u32>(nl, 0u32)
     for i in 0..ctx.funcs[fi].insts.len() {
@@ -326,10 +449,12 @@ priv fn pass8_ownership_and_pin(mut ctx: OptCtx, fi: u64) fails { CompileError }
         if ins.kind is IrKind.Nop { continue }
         let clobbers: bool = match ins.kind {
             .StFld | .IncFld | .Getline => true,
-            .StSpec => SpecialVar.from_u8_tag(ins.dst.to_u8()) is .Some(SpecialVar.Nf) | .Some(SpecialVar.Fs) | .Some(SpecialVar.Rs) | .Some(SpecialVar.Ofs) | .Some(SpecialVar.Convfmt),
+            .StSpec => spec_write_clobbers_rec(ins.dst),
             .SubOp => {
                 let sm: IrSubMeta = ctx.sub_metas[ins.a.to_u64()]
-                sm.tgt_kind == TGT_FLD_CONST || sm.tgt_kind == TGT_FLD_IREG
+                sm.tgt_kind == TGT_FLD_CONST
+                    || sm.tgt_kind == TGT_FLD_IREG
+                    || (sm.tgt_kind == TGT_SPECIAL && spec_write_clobbers_rec(sm.tgt_slot))
             },
             .CallFn => {
                 let cfi: u64 = FN_USER_BASE.to_u64() + ins.a.to_u64()

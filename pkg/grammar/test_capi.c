@@ -521,7 +521,7 @@ static void test_r4_capi_regressions(void) {
         "{\"anyOf\":[{\"allOf\":[{\"allOf\":[]}]},{\"type\":\"string\"}]}",
         "{\"anyOf\":[{\"allOf\":[{\"allOf\":1}]},{\"type\":\"string\"}]}",
         "{\"type\":\"integer\",\"multipleOf\":2,\"multipleOf\":0}",
-        "{\"type\":\"number\",\"multipleOf\":2,\"multipleOf\":3}",
+        "{\"type\":\"number\",\"multipleOf\":0.2,\"multipleOf\":0.3}",
         "{\"type\":[\"integer\",\"string\"],\"minimum\":0,\"maximum\":1000000,\"multipleOf\":1000}",
         "{\"type\":\"integer\",\"minimum\":0,\"exclusiveMinimum\":true,\"exclusiveMinimum\":false}",
         "{\"type\":\"integer\",\"minimum\":0,\"exclusiveMinimum\":false,\"exclusiveMinimum\":true}",
@@ -565,6 +565,24 @@ static void test_r4_capi_regressions(void) {
         uint64_t g = bg_compile_json_schema_ex(vr, (const uint8_t *)bad_schemas[i], strlen(bad_schemas[i]), 0, -1, &err, 1);
         assert(g == 0 && err == BG_ERR_UNSUPPORTED);
         assert(blood_cdylib_last_trap() == 0);
+    }
+    {
+        const char *nlcm = "{\"type\":\"number\",\"multipleOf\":2,\"multipleOf\":3}";
+        int32_t ne = 0;
+        uint64_t gn = bg_compile_json_schema_ex(
+            vr, (const uint8_t *)nlcm, strlen(nlcm), 0, -1, &ne, 1);
+        assert(gn != 0 && ne == BG_OK && blood_cdylib_last_trap() == 0);
+        const char *const cases[3] = {"6", "4", "3"};
+        const int want[3] = {1, 0, 0};
+        for (size_t i = 0; i < 3; i++) {
+            uint64_t mn = bg_matcher_new(gn);
+            assert(mn != 0);
+            int ok = bg_matcher_accept_bytes(mn, (const uint8_t *)cases[i], 1) == 1
+                && bg_matcher_is_complete(mn) == 1;
+            assert(ok == want[i]);
+            bg_matcher_free(mn);
+        }
+        bg_grammar_free(gn);
     }
     /* R5: cyclic allOf array merge hits BG_ERR_LIMIT, $ref siblings enforced, huge multipleOf:0.5 works */
     {

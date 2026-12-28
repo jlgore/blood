@@ -1,6 +1,6 @@
 # Blood packages
 
-Use `blood pkg add csv` to install a matching package and `blood map 'csv.*' --docs` to explore it. Packages marked *early* have limited testing.
+Blood's own packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. Packages marked *early* have had the least testing and use, so expect more bugs and changes there.
 
 > **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited: `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`, `secp256k1`, `tls`, and anything built on them, such as `jwt`. Don't use them in production.
 
@@ -8,7 +8,7 @@ Use `blood pkg add csv` to install a matching package and `blood map 'csv.*' --d
 
 - `arrow` (early): Apache Arrow arrays, record batches, compute kernels and IPC files
 - `cbor` (early): CBOR encoding and decoding
-- `config`: settings merged from `.env` and TOML, with secrets kept out of errors
+- `config`: settings from `.env` (dotenv) and TOML, secrets kept out of errors
 - `csv`: CSV and TSV reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
 - `html` (early): entities and escaping
@@ -25,7 +25,7 @@ Use `blood pkg add csv` to install a matching package and `blood map 'csv.*' --d
 
 ## Compression and archives
 
-- `brotli`: decodes Brotli
+- `brotli`: Brotli codec
 - `lz4` (early): LZ4 blocks and frames
 - `snappy` (early): Snappy blocks and frames
 - `tar`: tar archives (USTAR, PAX and GNU)
@@ -45,7 +45,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Networking
 
 - `grpc`: gRPC clients and servers
-- `http`: HTTP/1.1 and HTTP/2 clients and servers, routing, SSE and WebSockets
+- `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
 - `http.h3` (early): HTTP/3 over `quic`
 - `http.tls`: HTTPS for `http` clients
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
@@ -66,18 +66,18 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 ## Collections and numbers
 
-- `bitmap` (early): dense and Roaring bitmaps
+- `bitmap` (early): Roaring bitmaps
 - `blas`, `blas.cblas` (early): vector and matrix routines, in Blood or on Accelerate and OpenBLAS
-- `cache` (early): bounded caches with LRU or TinyLFU eviction and expiry
+- `cache` (early): bounded LRU/TinyLFU caches with TTL/TTI and single-flight loading
 - `decimal` (early): exact decimal arithmetic for money
 - `graph` (early): graphs, traversals and shortest paths
 - `kmeans`: k-means clustering
 - `math`: 2D and 3D vectors, matrices and quaternions
 - `math.tex`: parses and lays out LaTeX math
 - `pool`: bounded pools for connections and other resources
-- `ratelimit` (early): token-bucket rate limits
+- `ratelimit` (early): token-bucket and GCRA rate limits
 - `rational` (early): exact fractions
-- `schedule`: retry and repeat schedules with jitter
+- `schedule`: retry/repeat schedules: backoff, jitter and 5-field cron
 - `sketch` (early): Bloom and cuckoo filters, HyperLogLog, Count-Min and KLL
 - `trie` (early): radix tries and IP routing tables
 - `uint` (early): 128, 256 and 512-bit unsigned integers
@@ -85,6 +85,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Cryptography
 
 - `bls` (early): BLS12-381 signatures, through the native `blst` library
+- `crypto` (early): swappable `Crypto` service
 - `kzg` (early): KZG polynomial commitments, through `blst`
 - `merkle` (early): Merkle trees and inclusion proofs
 - `secp256k1` (early): ECDSA verification and key recovery, through `libsecp256k1`
@@ -100,7 +101,6 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `terminal`: terminal screens, input decoding and drawing, under `tui`
 - `vt`: a terminal emulator without a window
 - `pty`: starts programs in a pseudo-terminal
-- `ui.inbox`, `ui.inbox.darwin`: bring background results to the UI thread
 - `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`: the parts `ui` and `tui` are built from
 
 ## Graphics, audio and time
@@ -127,13 +127,15 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `ebpf_linux` (early): Linux eBPF loader and maps
 - `blood_core`: shared types for assets, snapshots and caches
 - `git` (early): reads a local Git repository: index, objects, refs, history, diffs and status
+- `git.config` (early): lexes Git config bytes
 - `jni` (early): Java Native Interface bindings
 - `log`: where `std.Log` output goes: stderr, files or memory
-- `log.otlp`: sends `std.Log` output to an OpenTelemetry collector
 - `lua` (early): sandboxed Lua 5.1 interpreter
 - `metrics` (early): Prometheus counters, gauges and histograms
 - `objc`: Objective-C interop
-- `otel` (early): OpenTelemetry tracing
+- `otel` (early): OpenTelemetry tracing and codecs
+- `otel.grpc` (early): OTLP/gRPC export for traces, metrics and logs
+- `otel.http` (early): OTLP/HTTP export and `std.Log` sink
 - `verify`: property tests, model checking and simulation
 - `walk`: walks directories, following `.gitignore`
 - `watch`, `watch.cabi`: watches a directory tree for changes, also from C

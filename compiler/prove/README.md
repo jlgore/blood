@@ -12,7 +12,7 @@ a `VerifiedUnit` token minted solely by `verify_direct_unit` after checking the 
 leaves in `Mode.Check`; non-emitting callers (`compiler/link/link.blood`) scan `types`, `structs`, and
 `enums` (checking `def`/enum-group indices against `refs.len()`, without inspecting `refs` rows) once
 via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `OwnMemo`).
-`compiler/prove/witness.blood` adds an opt-in, pure-Blood, zero-search replay checker.
+`compiler/prove/witness_tests.blood` holds a test-only, pure-Blood, zero-search replay oracle.
 
 ## Invariants and trust boundaries
 
@@ -23,12 +23,11 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   (`Mode.Infer` skips infeasible subtrees that `Mode.Check` still walks to reject forged claims).
   `compiler/emit/dev/projection.blood` skips `verify_direct_unit` only for `.ClosureChecked` units with
   no leaves or services, still calling `verify_module_types`.
-- **Zero-search witness replay.** The trusted core in `compiler/prove/witness.blood`
+- **Zero-search witness replay.** The test-only oracle in `compiler/prove/witness_tests.blood`
   (`replay_diff_witness_scoped`, `replay_neg_cycle_i64`) performs no search,
   recursion, allocation, or calls into `compiler/prove/kernel.blood` or
-  `compiler/prove/kernel/sssp.blood`. Under `DiffScratch.shadow_verify` (off by default), every newly
-  reconstructed path or cycle passes that core, while cached certificates skip replay; fallback
-  searches clamp to `min(check_n, solve_n)` (same vertex domain). Empty path witnesses pass iff
+  `compiler/prove/kernel/sssp.blood`. It serves as a standalone test and property oracle and is
+  not called on the production solver path. Empty path witnesses pass iff
   `active_len <= edges.len() && src == dst && 0 <= bound` (bypassing `node_limit`, as `v - v = 0`),
   and empty negative-cycle witnesses always fail.
 - **`CAP_LIMIT` ceiling (`< 2^48`).** `CAP_LIMIT` (`compiler/codegen/layout.blood`, matching
@@ -36,8 +35,8 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   `buf<T>` (`str` uses `STR_NICHE_FIRST`; `PtrWidth.B32` disables capacity niches), and `vb_len_of`
   mints `str`, `[T]`, and `buf<T>` lengths as `[0, CAP_LIMIT - 1]`. Raw-part constructors and foreign
   slice ingress enforce this across LLVM 64-bit, Wasm 32-bit (`PtrWidth.B32`, adding tighter 32-bit
-  pointer, non-ZST byte-span, and non-SSO `str` bounds), native dev, comptime wire, and the BIR VM
-  (`compiler/eval/value.blood` caps `RtBufFromParts`; `compiler/eval/interp.blood` rejects raw
+  pointer, non-ZST byte-span, and non-SSO `str` bounds), native dev, and the BIR VM
+  (`compiler/eval/value/rt.blood` caps `RtBufFromParts`; `compiler/eval/interp.blood` rejects raw
   slice/string builders). Writable `Bytes`/`Vec` pointers passed to `extern` C callees are trusted to
   keep `len <= cap < CAP_LIMIT` (or `cap == 0` with `len < CAP_LIMIT` for non-empty static buffers);
   production `CCall` epilogues do not recheck buffer capacities.
@@ -51,8 +50,14 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   wrapping ops even when proved in `0..bits`; only their abstract transfer uses `ShlInRange` /
   `ShrInRange` semantics (masking by `bits - 1` agrees only there). Unproved binary wrapping ops stay
   wrapping and yield a fresh register. `uspan_cmp_bound` returns `None` when empty,
-  when `other` is inverted, or on `CmpOp.Ne`: `compiler/check/cfg_passes.blood` skips `Ne` and maps
-  `None` to `range_empty_span()`, while `compiler/check/sig/law.blood` yields `SigLawClause.Unread`.
+  when `other` is inverted, or on `CmpOp.Ne`: both callers handle `Ne` before calling it.
+  `cfg_range_compare_now` in `compiler/check/cfg_passes/range.blood` handles `CmpOp.Ne` for a
+  singleton `other` (emitting `range_empty_span()` when `whole == [k, k]`, trimming a matching
+  endpoint when `whole.lo < whole.hi`, and leaving other spans unchanged) and maps `None` to
+  `range_empty_span()` only for the remaining comparisons. `law_compare` in
+  `compiler/check/sig/law.blood` trims a matching `domain` endpoint for `BinOp.Ne` when
+  `domain.hi > domain.lo` and otherwise returns `None`, which `law_clauses_into` records as
+  `SigLawClause.Unread` (along with `None` from `uspan_cmp_bound`).
 
 ## Code the prover can follow
 

@@ -38,7 +38,7 @@ extern "C" {
 #define SQLITE_EXPERIMENTAL
 #endif
 
-/* Version identity (matches pkg/bsqlite/compat/sqlite3_shim.c). */
+/* Version identity (single source for sqlite3_shim.c, build.sh, and run_drivers.sh). */
 #define SQLITE_VERSION        "3.55.0"
 #define SQLITE_VERSION_NUMBER 3055000
 #define SQLITE_SOURCE_ID      "bsqlite-compat 3.55.0"

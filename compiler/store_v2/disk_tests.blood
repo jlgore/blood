@@ -1,5 +1,10 @@
 namespace blood.store_v2;
 
+/// Full-history test opener shared by `compiler/store_v2/*_tests.blood`.
+priv fn recover(dir: str) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    open_session(dir, false)?
+}
+
 /// A simulated disk that also lets a test place a symbolic link, and answers
 /// `exists` the way POSIX does: an intermediate symbolic link is followed.
 priv service SymlinkSeed {
@@ -237,7 +242,7 @@ test "real SystemFs opens regular store files and refuses symlinks and FIFOs wit
         std.sys.Fs.remove("$dir/objects")?
         std.sys.Fs.rename(real_obj, "$dir/objects")?
 
-        // 2. Write-side FIFO at `journal` during `publish` (`write_segment` / `open_regular_rw_create`):
+        // 2. Write-side FIFO at `journal` during `publish` (`write_segment` / `open_regular_stat`):
         //    must fail Corrupt without blocking.
         let pub_s = recover_tip(dir)?
         let .Ok(_) = pub_s.prepare(pub_s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
@@ -595,19 +600,27 @@ test "real SystemFs publish stays best-effort when a directory occupies owner.in
     assert ok
 }
 
+priv layer Fs.MkdirModeSpy(log: std.sync.Shared<std.sync.Mutex<Vec<(str, u32)>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Vec<(str, u32)>, ()>(log, { mut l => l.push((path.clone(), mode)) })
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
 test "initialize_atomic creates its transient staging wrapper with mode 0o700" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
-        let spy = std.sync.Shared.new_mutex(StagedFsLog {})
+        let spy = std.sync.Shared.new_mutex(Vec.new<(str, u32)>())
         defer std.sync.Shared.release_mutex(move spy)
         let cuts = Cuts {}
-        provide { StagedFsSpy(spy) } {
+        provide { Fs.MkdirModeSpy(spy) } {
             initialize_atomic("/fresh", 7, "main", mut cuts)?
         }
         let flavor = std.path.host_flavor()
         let wrappers: Vec<(str, u32)> = []
         let stage_modes: Vec<u32> = []
         std.sync.Shared.with_mutex(spy, { log =>
-            for (path, mode) in log.mode_mkdirs {
+            for (path, mode) in log {
                 let leaf = std.path.file_name_in(flavor, path) ?? ""
                 if leaf.starts_with("fresh.init.") {
                     wrappers.push((path.clone(), mode))
@@ -619,10 +632,110 @@ test "initialize_atomic creates its transient staging wrapper with mode 0o700" {
                 }
             }
         })
-        assert STAGED_DIR_MODE == 0o700
-        assert wrappers.len() == 1 && wrappers[0].1 == STAGED_DIR_MODE
+        assert blood.host.PRIVATE_DIR_CREATE_MODE == 0o700
+        assert wrappers.len() == 1 && wrappers[0].1 == blood.host.PRIVATE_DIR_CREATE_MODE
         assert stage_modes == [0o755]
         assert (try std.sys.Fs.lstat(wrappers[0].0)) is .Err(err) && err.kind is .NotFound
         let _ = recover_tip("/fresh")?
+    }
+}
+
+/// Forwarding `std.sys.Fs` wrapper that hard-links `target` to `alias` right after
+/// opening `target` for write, exercising the post-open single-link check.
+priv layer Fs.LinkSegmentOnOpen(target: str, alias: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if path == target && !(how is .Read | .ReadNonBlock | .ReadNonBlockNoFollow) {
+            errdefer std.sys.close_quiet(move fd)
+            std.sys.Fs.link_os(
+                std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias),
+            )?
+        }
+        move fd
+    }
+    ..
+}
+
+priv fn assert_hardlinked_store_publish_isolated(root: str)
+needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let orig = "$root/orig"
+    let copy = "$root/copy"
+    let cuts = Cuts {}
+    initialize(orig, 7, "main", mut cuts)?
+    let s0 = recover_tip(orig)?
+    let .Ok(_) = s0.prepare(s0.current(), [k2_create(0, "one", b"one", [])])?
+        else { fail DiskFault.Corrupt }
+    s0.publish(mut cuts)?
+    let anchor0 = disk_anchor(orig)?
+    let orig_obj = part_path(orig, anchor0.format, "objects")
+    let orig_wal = part_path(orig, anchor0.format, "journal")
+    // Append an unsealed tail to `journal` so the next publish exercises truncation too.
+    {
+        let fd = std.sys.Fs.open(orig_wal, .Append)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b"unsealed-tail-bytes")?
+    }
+    let want_obj = std.sys.Fs.read(orig_obj)?
+    let want_wal = std.sys.Fs.read(orig_wal)?
+
+    // Simulate a `cp -al` copy sharing `HEAD`, `objects`, `journal`, and `owner` inodes.
+    std.sys.Fs.make_dir_all(copy)?
+    for name in ["HEAD", "objects", "journal", "owner"] {
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str("$orig/$name"),
+            std.path.OsPath.from_str("$copy/$name"),
+        )?
+    }
+    let copy_obj = part_path(copy, anchor0.format, "objects")
+    let copy_wal = part_path(copy, anchor0.format, "journal")
+    assert std.sys.Fs.lstat(copy_obj)?.nlink == 2
+    assert std.sys.Fs.lstat(copy_wal)?.nlink == 2
+
+    let sc = recover_tip(copy)?
+    let .Ok(_) = sc.prepare(sc.current(), [k2_create(0, "two", b"two-in-copy", [])])?
+        else { fail DiskFault.Corrupt }
+    sc.publish(mut cuts)?
+
+    assert std.sys.Fs.lstat(orig_obj)?.nlink == 1
+    assert std.sys.Fs.lstat(orig_wal)?.nlink == 1
+    assert std.sys.Fs.lstat(copy_obj)?.nlink == 1
+    assert std.sys.Fs.lstat(copy_wal)?.nlink == 1
+    assert std.sys.Fs.read(orig_obj)? == want_obj
+    assert std.sys.Fs.read(orig_wal)? == want_wal
+    assert disk_anchor(orig)? == anchor0
+    assert disk_anchor(copy)?.fence.generation.value == anchor0.fence.generation.value + 1
+    let _ = recover_tip(orig)?
+    let _ = recover_tip(copy)?
+}
+
+test "write_segment detaches hard-linked store segments and rejects post-open linking" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        assert_hardlinked_store_publish_isolated("/hl-store")?
+
+        // A hard link appearing between detach and write fails Superseded without mutating bytes.
+        let seg = "/hl-store/race-seg"
+        let alias = "/hl-store/race-alias"
+        std.sys.Fs.write(seg, b"prefix-extra")?
+        let cuts = Cuts {}
+        let superseded = provide { Fs.LinkSegmentOnOpen(seg.clone(), alias.clone()) } {
+            try {
+                write_segment(seg, 6, b"new", mut cuts)?
+                false
+            } catch {
+                DiskFault.Superseded => true
+                _ => ?
+            }
+        }
+        assert superseded
+        assert std.sys.Fs.read(seg)? == b"prefix-extra"
+        assert std.sys.Fs.read(alias)? == b"prefix-extra"
+    }
+    if !(std.os.target() is .Wasm | .Windows) {
+        provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+            let dir = std.os.temp_dir(std.sys.temp_dir(), "k2-hl-store")?
+            defer { std.os.remove_all(dir) ?? () }
+            assert_hardlinked_store_publish_isolated(dir)?
+        }
     }
 }

@@ -1,11 +1,15 @@
 # brotli
 
-Pure-Blood RFC 7932 Brotli decoder with no capabilities and no FFI.
+Pure-Blood RFC 7932 Brotli encoder and decoder with no capabilities and no FFI.
 
 ## Key exports
 
-- `Error` (`Truncated`, `InvalidStream`, `OutputTooLarge`, `TrailingGarbage`), `DEFAULT_MAX_OUT` (`67_108_864`), and `Bits` (bit-stream reader) live in `brotli.blood`
-- `decompress(input: [u8], max_out: u64) -> Vec<u8> fails { Error }` and `decompress_into(input: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { Error }` live in `brotli/decode.blood` (alongside `fast`, `huffman`, `state`, and `tables` under `brotli/`)
+- Decoding: `Error`, `DEFAULT_MAX_OUT`, `Bits`, `decompress`, and `decompress_into`.
+- Encoding: `EncodeOptions` (`quality = 4`, `window_log = 22`), `EncodeError`, `compress`, `compress_with`, `compress_into`, and `compress_with_into`.
+- Quality `0` stores bytes; qualities `1..=6` increase hash-chain search depth. `window_log` accepts `10..=24`.
+- `compress_into` and `compress_with_into` append one stream and return the number of bytes appended. Invalid explicit options leave the destination unchanged.
+
+Encoding emits meta-blocks of at most 1 MiB and retains match history across those boundaries up to the selected window. History remains available after compressed or uncompressed meta-blocks, and distance-ring state is preserved between compressed meta-blocks.
 
 ## Tests
 

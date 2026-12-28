@@ -22,13 +22,12 @@ What Blood picks when you don't say, what each choice costs, and how to change i
 order on every run, and lets them work at compile time. It also means someone who can choose the keys
 can choose ones that collide, and make every lookup scan the map.
 
-**Don't put keys from users or the network in them.** Use `std.SecureMap<K, V>`, or
-`std.SecureMap<T, ()>` for a set. Each map hashes with SipHash-1-3 and its own random key, so
-`std.SecureMap.new()` needs `std.sys.Random`. `with_key(key)` takes a fixed key, for tests and
-compile-time code.
+**Don't put untrusted keys in them.** Use `std.SecureMap<K, V>` (or `<T, ()>` for a set), which
+uses SipHash-1-3 with a random key (`needs { std.sys.Random }`). In `caps: []` code, prefer
+`std.BTreeMap`/`std.BTreeSet` over a fixed-key `with_key(key)` (tests and compile-time code only).
 
 `pkg/http` never puts request headers in a map. It scans them in order and limits how many it accepts: 32
-for HTTP/1.1, unless you raise `ConnLimits.max_headers`.
+for HTTP/1.1, unless you raise `Config.max_headers`.
 
 ## Memory
 
@@ -48,7 +47,7 @@ Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
 | Set | Effect |
 |---|---|
 | `BLOOD_RT_SCRUB=1` | Fills freed memory with `0xDD` and checks it before reuse |
-| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for `leaks` and Instruments; `--asan` implies it on Linux and macOS |
+| `BLOOD_RT_NOCACHE=1` | System allocator (`leaks`/Instruments; `--asan` implies it on Linux/macOS); 64-bit Linux KDF scratch >=128 KiB may still use `mmap` |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
 ## CPU
@@ -88,20 +87,22 @@ values below 14.4 or unreadable ones keep the default. Builds for iOS and other 
 
 ## Budgets
 
-`@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)` limits a `fn` or a `const` (`test` declarations do not take `@budget`).
+`@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)` limits a `fn` or `const` (not
+`test`).
 
-- **At compile time,** the defaults above apply without it. You can raise them to 500 million steps and
-  10 million allocations.
-- **At run time,** going over stops the program with `step_budget_exceeded`, `heap_budget_exceeded` or
-  `buffer_copy_budget_exceeded`. Only the paths that run are checked. Memory from
-  `provide { std.mem.Arena }` doesn't count.
+- **Compile time:** defaults above apply; caps are 500M steps and 10M allocations.
+- **Run time:** going over traps with `step_budget_exceeded`, `heap_budget_exceeded` or
+  `buffer_copy_budget_exceeded` on executed paths. `provide { std.mem.Arena }` memory is uncounted.
+  Native `max_steps` skips `std` runtime, sync and task internals (not callbacks); the VM counts
+  them.
 
-A budget can block inlining; put it on a small private test wrapper `fn` instead of the hot function.
+Budgets can block inlining; wrap a small private `fn` instead of the hot function.
 
 ## What a package may do
 
-Your own package may do what its `needs {}` say. `caps` in `package.blood` narrows that (`caps: []`
-allows nothing), and `test_caps` adds access for tests. Other packages in your workspace work the same way.
+To limit what a workspace package can `provide` or grant and its `main` can need, set `caps` in its
+`package.blood`. Without it, there's no such limit. Callers can pass more: `needs { std.sys.Env }` works
+with `caps: []`. Tests also get `test_caps`.
 
 A package you fetch gets nothing until you grant it:
 
@@ -114,16 +115,15 @@ A package you fetch gets nothing until you grant it:
 - **C callbacks:** a fetched package may define `@export` or `@c_fn` functions only if you list each
   exact name in `allow_callbacks`.
 
-`package.lock` pins the contents of every fetched package. Blood refuses a copy in `.blood/pkgs/`
-if any pinned file changes or disappears. If the only difference is extra files, such as
-`.DS_Store`, Blood can replace the whole copy from the verified cache on macOS and Linux.
-Keep your own files outside these directories.
+`package.lock` pins every fetched package's contents. Blood verifies and reads fetched packages
+directly from the read-only per-user package cache (`~/.cache/blood/v1/pkgs`,
+`%LOCALAPPDATA%\blood\cache\v1\pkgs` on Windows) without copying them into the checkout, and
+refuses any entry that does not match the lock.
 
 ### Using a dependency's C service
 
-Your root package can `provide` a C service without an `ffi` block of its own when a direct dependency
-owns the service and you gave that dependency `allow_ffi: true`. For example, `provide { ui.WindowHost }`
-for a desktop app.
+Your root package can `provide` a C service without an `ffi` block when a direct dependency owns the
+service and you gave it `allow_ffi: true`. For example, `provide { ui.WindowHost }` for a desktop app.
 
 The `provide` must be written in the body of the root `main` or a test. It doesn't work in a helper, a
 closure or a forked task. It also doesn't cover:
@@ -142,6 +142,7 @@ They have no TLS 1.2 and don't check whether a certificate was revoked. They are
 
 ## The prebuilt standard library
 
-`blood` ships with `std` already compiled and checked, in a `std-store` directory. Inside a checkout
-of Blood itself, it builds from the checkout's `std/`. `BLOOD_STD_STORE=DIR` uses another copy, and fails if
-it can't read it. `BLOOD_STD_STORE=0` uses none.
+`blood` ships a prebuilt `std-store`. With local `std/package.blood`, commands stage `std/`, except
+POSIX writable-store non-`std` `build`/`run` on a cold or backed private cursor matching `std/`.
+`BLOOD_STD_STORE=DIR` picks another copy; `0` stays local here and loads no `std` elsewhere (where
+unreadable `DIR` fails). Unset to restore.

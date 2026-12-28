@@ -84,13 +84,29 @@ effort.
   `match("(?<=é)"; "g")`. `bjq` keeps offsets in order and preserves both letters
   when replacing such matches.
 - The special math functions are implemented in Blood. Rounding and very large
-  Bessel arguments can differ from the system math library. `localtime` and
-  `strflocaltime` read TZif data from `TZ` or `/etc/localtime`, falling back to UTC.
+  Bessel arguments can differ from the system math library. `cbrt` uses
+  `std.f64.cbrt`, so exact cubes such as `27 | cbrt` return `3` rather than a
+  system math library rounded value. `localtime` and `strflocaltime` read TZif
+  data from `TZ` or `/etc/localtime`, falling back to UTC. `strptime` uses a
+  portable POSIX C locale parser across platforms: `%V` accepts `1..=53`, `%Y`
+  overrides an earlier `%C`, `%j` derives missing month and day when another
+  date directive (such as a year) is also parsed (even when a weekday is also
+  parsed), `%U`/`%W` derive missing month and day when a weekday is also
+  parsed, and out-of-year rollovers normalize into the adjacent year only when
+  neither month nor day was explicitly parsed; `%s` interprets seconds in UTC,
+  and embedded NUL bytes do
+  not truncate the input or format.
 - Some long options also accept an attached value, such as `--indent=2`. Use
   `--indent 2` in scripts shared with jq.
 - `bjq` flushes earlier results before reporting a runtime error. If a pipe
   combines stdout and stderr, this can produce a different order from a
   block-buffered jq. Use `jq --unbuffered` for the same ordering.
+- Destructuring patterns inside `path(...)` bind variables without adding keys to
+  the tracked path, matching upstream `jqlang/jq#3602` (which fixes `jqlang/jq#3128`;
+  in jq 1.8.2, destructuring inside `path(...)` can reject non-`null` inputs with
+  `Invalid path expression`, e.g. `path(. as {("a","b"):$x} | .)`).
+- When `HOME` is set to the empty string, `bjq` skips `~/.jq` and `~/` search entries
+  instead of resolving them against the current directory.
 - Version, help, build information and some diagnostics identify `bjq`. Diagnostic
   wording can differ from the installed jq build.
 

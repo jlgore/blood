@@ -841,3 +841,296 @@ test "a refused point projection leaves its seek untraced, and a cold pool split
         assert close_handle(db) == ABI_OK
     }
 }
+
+priv fn close_poisoned_statement(move st: Statement, mut db: Database) needs { std.sys.Fs } {
+    match Statement.finish(move st, mut db) {
+        .Closed | .Failed(.Io) => (),
+        .Failed(_) => assert false,
+        .WrongOwner(orphan) => { release_statement(move orphan); assert false }
+    }
+}
+
+test "native Statement shares range-buffer prefetch, invalidation, and mid-batch reset" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT); CREATE INDEX ix_k ON t(k); BEGIN;")?
+        {
+            let ins = db.prepare("INSERT INTO t VALUES(?1, ?2, ?3)")?
+            defer test_close_statement(move ins, mut db)
+            for i in 1i64..=60i64 {
+                ins.bind(1u32, .Int(i))?
+                ins.bind(2u32, .Int(i % 2i64))?
+                ins.bind(3u32, .Int(i * 10i64))?
+                assert ins.step(mut db)? is .Done
+                ins.reset(mut db)?
+            }
+        }
+        let _ = db.exec("COMMIT;")?
+
+        // 1. .Int2 range scan prefetches into rb_vals with rb_gate kept at 1,
+        //    survives a sibling reader, and flushes cleanly when mutation advances
+        //    or fast_paths drops mid-buffer.
+        {
+            let st = db.prepare("SELECT id, v FROM t WHERE id BETWEEN ?1 AND ?2")?
+            defer test_close_statement(move st, mut db)
+            st.bind(1u32, .Int(1))?
+            st.bind(2u32, .Int(40))?
+            assert st.step(mut db)? is .Row
+            assert st.column(0u32)? is .Int(1)
+            assert st.step(mut db)? is .Row
+            assert st.column(0u32)? is .Int(2)
+            assert st.rb_len > 4u32
+            assert st.rb_kind is .Int2
+            assert st.rb_gate == 1u64
+            assert st.step(mut db)? is .Row
+            assert st.column(0u32)? is .Int(3)
+            assert st.rb_pos == 1u32
+
+            {
+                let sib = db.prepare("SELECT v FROM t WHERE id = 50")?
+                defer test_close_statement(move sib, mut db)
+                assert sib.step(mut db)? is .Row
+                assert sib.column(0u32)? is .Int(500)
+                assert db.session.frame_owner == st.serial
+            }
+
+            // Non-mutating sibling read leaves the buffered batch valid.
+            assert st.step(mut db)? is .Row
+            assert st.column(0u32)? is .Int(4)
+            assert st.rb_pos == 2u32
+
+            // Mutation bump must refuse try_pop_range_buf_db and flush via slow path.
+            let saved_mut = db.session.pager.mutation
+            db.session.pager.mutation = Epoch { raw: saved_mut.raw + 1u64 }
+            assert !try_pop_range_buf_db(db, mut st)
+            assert st.step(mut db)? is .Row
+            assert st.column(0u32)? is .Int(5)
+            assert st.rb_len == 0u32
+            db.session.pager.mutation = saved_mut
+
+            // Re-fill, then drop fast_paths mid-buffer and drain remaining rows in order.
+            let expect: i64 = 6
+            let saw_refill = false
+            while st.step(mut db)? is .Row {
+                let .Int(id) = st.column(0u32)? else { fail Error.Corrupt }
+                let .Int(v) = st.column(1u32)? else { fail Error.Corrupt }
+                assert id == expect
+                assert v == expect * 10
+                if !saw_refill && st.rb_len > 2u32 && st.rb_pos == 1u32 {
+                    saw_refill = true
+                    db.session.pager.fast_paths = false
+                }
+                expect += 1
+            }
+            assert saw_refill
+            assert expect == 41
+            db.session.pager.fast_paths = true
+
+            // Mid-buffer reset clears rb_len and releases frame_owner.
+            st.reset(mut db)?
+            assert st.step(mut db)? is .Row
+            assert st.step(mut db)? is .Row
+            assert st.rb_len > 0u32
+            st.reset(mut db)?
+            assert st.rb_len == 0u32
+            assert db.session.frame_owner == 0u64
+        }
+
+        // 2. .IndexInt2 prefetch and exact row parity.
+        {
+            let ix = db.prepare("SELECT id, v FROM t WHERE k = ?1")?
+            defer test_close_statement(move ix, mut db)
+            ix.bind(1u32, .Int(1))?
+            let ix_sum: i64 = 0
+            let ix_cnt: u64 = 0
+            let saw_ix_buf = false
+            while ix.step(mut db)? is .Row {
+                if ix.rb_len > 0u32 && ix.rb_kind is .IndexInt2 && ix.rb_pos > 0u32 {
+                    saw_ix_buf = true
+                }
+                let .Int(v) = ix.column(1u32)? else { fail Error.Corrupt }
+                ix_sum += v
+                ix_cnt += 1
+            }
+            assert saw_ix_buf
+            assert ix_cnt == 30u64
+            assert ix_sum == 9000i64
+        }
+
+        // 3. .OrderInt2 prefetch and exact descending order.
+        {
+            let ord = db.prepare("SELECT id, v FROM t ORDER BY v DESC")?
+            defer test_close_statement(move ord, mut db)
+            let want: i64 = 60
+            let saw_ord_buf = false
+            while ord.step(mut db)? is .Row {
+                if ord.rb_len > 0u32 && ord.rb_kind is .OrderInt2 && ord.rb_pos > 0u32 {
+                    saw_ord_buf = true
+                }
+                let .Int(id) = ord.column(0u32)? else { fail Error.Corrupt }
+                assert id == want
+                want -= 1
+            }
+            assert saw_ord_buf
+            assert want == 0
+        }
+    }
+}
+
+test "native Statement shares bind, resident read, inline reset, fast DML, and owner checks" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let other = Database.open_memory_rw()?
+        defer Database.close(move other)
+        let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, v INT CHECK(v >= 0)); INSERT INTO u VALUES(1, 10), (2, 20), (3, 30);")?
+
+        // Int bind fast path updates retained byte accounting and validates state/index.
+        {
+            let pk = db.prepare("SELECT v FROM u WHERE id = ?1")?
+            defer test_close_statement(move pk, mut db)
+            pk.bind(1u32, OwnedVal.text("hello"))?
+            assert pk.retained == 5u64
+            pk.bind(1u32, .Int(2))?
+            assert pk.retained == 0u64
+            assert (try pk.bind(0u32, .Int(1))) is .Err(.Usage)
+            assert (try pk.bind(2u32, .Int(1))) is .Err(.Usage)
+
+            // Wrong-owner calls fail with Usage via leased_owner.
+            assert (try pk.step(mut other)) is .Err(.Usage)
+            assert (try pk.reset(mut other)) is .Err(.Usage)
+
+            // Resident point read + inline reset while parked on SingleRow.
+            assert pk.step(mut db)? is .Row
+            assert pk.state is .SingleRow
+            assert pk.column(0u32)? is .Int(20)
+            assert (try pk.bind(1u32, .Int(1))) is .Err(.Usage)
+            db.session.pager.err_ext = 19i32
+            pk.reset(mut db)?
+            assert pk.state is .Ready
+            assert pk.single is .Null
+            assert db.active_readers == 0u32
+            assert db.session.pager.err_ext == 0i32
+
+            // Second step finishes resident and clears stale pager error.
+            assert pk.step(mut db)? is .Row
+            db.session.pager.err_ext = 19i32
+            assert pk.step(mut db)? is .Done
+            assert db.session.pager.err_ext == 0i32
+            assert pk.step(mut db)? is .Done
+        }
+
+        // Resident range-sum aggregate parks on SingleRow and returns exact sum.
+        {
+            let rs = db.prepare("SELECT SUM(v) FROM u WHERE id BETWEEN ?1 AND ?2")?
+            defer test_close_statement(move rs, mut db)
+            rs.bind(1u32, .Int(1))?
+            rs.bind(2u32, .Int(3))?
+            assert rs.step(mut db)? is .Row
+            assert rs.state is .SingleRow
+            assert rs.column(0u32)? is .Int(60)
+            assert rs.step(mut db)? is .Done
+        }
+
+        // In-tx fast DML runs directly; constraint conflicts decline to .Fallback
+        // and preserve last_constraint_kind() through step_owned_in.
+        let _ = db.exec("BEGIN;")?
+        {
+            let ins = db.prepare("INSERT INTO u VALUES(?1, ?2)")?
+            defer test_close_statement(move ins, mut db)
+            assert ins.plan.fast is .Some
+            ins.bind(1u32, .Int(4))?
+            ins.bind(2u32, .Int(40))?
+            assert try_step_fast_dml(mut db, mut ins) is .Done
+            ins.reset(mut db)?
+            ins.bind(1u32, .Int(5))?
+            ins.bind(2u32, .Int(50))?
+            assert ins.step(mut db)? is .Done
+            ins.reset(mut db)?
+            ins.bind(1u32, .Int(4))?
+            ins.bind(2u32, .Int(99))?
+            assert (try ins.step(mut db)) is .Err(.Constraint)
+            let kind = db.last_constraint_kind()
+            assert kind is .Some(_)
+            assert (try ins.step(mut db)) is .Err(.Constraint)
+            assert db.last_constraint_kind() == kind
+            assert (try ins.reset(mut db)) is .Err(.Constraint)
+            assert db.last_constraint_kind() == kind
+            ins.bind(1u32, .Int(6))?
+            ins.bind(2u32, .Int(-1))?
+            assert (try ins.step(mut db)) is .Err(.Constraint)
+            assert (try ins.reset(mut db)) is .Err(.Constraint)
+        }
+        let _ = db.exec("COMMIT;")?
+
+        // Poisoned database still fails a Done statement with Error.Io.
+        {
+            let done_st = db.prepare("SELECT v FROM u WHERE id = 5")?
+            defer close_poisoned_statement(move done_st, mut db)
+            assert done_st.step(mut db)? is .Row
+            assert done_st.column(0u32)? is .Int(50)
+            assert done_st.step(mut db)? is .Done
+            db.session.pager.phase = .Poisoned
+            assert (try done_st.step(mut db)) is .Err(.Io)
+        }
+    }
+}
+
+priv layer UnlockFailFs: std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .RangeUnlock {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, "unlock")
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "native Statement shares rollback-lock finish and clears stale error on poison" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-res-unlock-poison")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT UNIQUE); INSERT INTO t VALUES(1, 10);")?
+
+        let st = db.prepare("SELECT v FROM t WHERE id = ?1")?
+        defer close_poisoned_statement(move st, mut db)
+        st.bind(1u32, .Int(1))?
+        assert st.step(mut db)? is .Row
+        assert st.state is .SingleRow
+        assert db.active_readers == 1u32
+
+        // Fail a sibling autocommit insert with a UNIQUE violation while `st` holds the shared lock.
+        {
+            let ins = db.prepare("INSERT INTO t VALUES(2, 10)")?
+            defer {
+                match Statement.finish(move ins, mut db) {
+                    .Failed(.Constraint) | .Closed => (),
+                    .Failed(_) => assert false,
+                    .WrongOwner(orphan) => { release_statement(move orphan); assert false }
+                }
+            }
+            assert (try ins.step(mut db)) is .Err(.Constraint)
+        }
+        assert db.last_constraint_kind() == .Some(.Unique)
+        assert !in_transaction(db.session.pager)
+        assert pinned_rollback_read(db.session.pager)
+        assert db.session.pager.read_lock_held
+        assert db.active_readers == 1u32
+        assert db.active_serial == st.serial
+
+        // Unlock failure inside finish_single_rollback_ac poisons the pager and must clear stale err_ext.
+        let res = provide { UnlockFailFs } { try st.step(mut db) }
+        assert res is .Err(.Io)
+        assert db.session.pager.phase is .Poisoned
+        assert st.state is .Spent
+        assert db.last_constraint_kind() is .None
+        assert db.session.pager.err_primary == 0i32
+        assert db.session.pager.err_ext == 0i32
+    }
+}

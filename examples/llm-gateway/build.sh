@@ -22,4 +22,4 @@ mkdir -p "$work/examples/llm-gateway"
 cp "$here/package.blood" "$work/examples/llm-gateway/"
 cp -R "$here/src" "$work/examples/llm-gateway/src"
 printf 'Workspace { members: ["std", "pkg/**", "examples/llm-gateway"] }\n' > "$work/workspace.blood"
-(cd "$work" && BLOOD_STD_STORE=0 "$blood" load --stage-only . && BLOOD_STD_STORE=0 "$blood" --frozen build --release llm_gateway.main -o "$out")
+(cd "$work" && BLOOD_STD_STORE=0 "$blood" load --stage-only . && BLOOD_STD_STORE=0 "$blood" --read-only-store build --release llm_gateway.main -o "$out")

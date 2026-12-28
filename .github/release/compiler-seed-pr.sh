@@ -156,6 +156,7 @@ linux_sha=${LINUX_SHA256:?LINUX_SHA256 is required}
 include_linux_arm64=${INCLUDE_LINUX_ARM64:-false}
 linux_arm64_sha=${LINUX_ARM64_SHA256:-}
 macos_sha=${MACOS_SHA256:?MACOS_SHA256 is required}
+windows_sha=${WINDOWS_SHA256:?WINDOWS_SHA256 is required}
 release_body_sha=${RELEASE_BODY_SHA256:?RELEASE_BODY_SHA256 is required}
 run_url=${RUN_URL:-}
 [ -n "${GH_TOKEN:-}" ] || die "GH_TOKEN is required."
@@ -176,11 +177,13 @@ else
   [ -z "$linux_arm64_sha" ] || die "LINUX_ARM64_SHA256 must be empty when INCLUDE_LINUX_ARM64=false."
 fi
 is_sha256 "$macos_sha" || die "Invalid MACOS_SHA256."
+is_sha256 "$windows_sha" || die "Invalid WINDOWS_SHA256."
 is_sha256 "$release_body_sha" || die "Invalid RELEASE_BODY_SHA256."
 
 linux_name="blood-${version}-linux-x86_64.tar.gz"
 linux_arm64_name="blood-${version}-linux-arm64.tar.gz"
 macos_name="blood-${version}-macos-arm64.tar.gz"
+windows_name="blood-${version}-windows-x86_64.zip"
 
 # Confirm the published release exists and serves the exact digests we are about to pin.
 rel_json=$(gh api "repos/$repo/releases/tags/$tag") ||
@@ -189,13 +192,15 @@ jq -e \
   --arg ln "$linux_name" --arg ld "sha256:$linux_sha" \
   --arg lan "$linux_arm64_name" --arg lad "sha256:$linux_arm64_sha" \
   --argjson inc_arm64 "$include_linux_arm64" \
-  --arg mn "$macos_name" --arg md "sha256:$macos_sha" '
+  --arg mn "$macos_name" --arg md "sha256:$macos_sha" \
+  --arg wn "$windows_name" --arg wd "sha256:$windows_sha" '
   .draft == false and
   any(.assets[]; .name == $ln and .state == "uploaded" and (.digest // "") == $ld) and
   (($inc_arm64 | not) or any(.assets[]; .name == $lan and .state == "uploaded" and (.digest // "") == $lad)) and
-  any(.assets[]; .name == $mn and .state == "uploaded" and (.digest // "") == $md)
+  any(.assets[]; .name == $mn and .state == "uploaded" and (.digest // "") == $md) and
+  any(.assets[]; .name == $wn and .state == "uploaded" and (.digest // "") == $wd)
 ' <<< "$rel_json" > /dev/null ||
-  die "Published release $tag does not match the expected Linux/macOS asset digests."
+  die "Published release $tag does not match the expected release asset digests."
 release_url=$(jq -er '.html_url' <<< "$rel_json")
 
 tmp=$(mktemp -d)
@@ -222,13 +227,21 @@ install_versions() {
   sed -nE 's/^[[:space:]]*ver=([^[:space:]]*)[[:space:]]*$/\1/p' "$1" | sort -u
 }
 
-if [ "$include_linux_arm64" = true ]; then
-  jq -n --arg tag "$tag" --arg linux_arm64 "$linux_arm64_sha" --arg linux "$linux_sha" --arg macos "$macos_sha" \
-    '{tag: $tag, sha256: {"linux-arm64": $linux_arm64, "linux-x86_64": $linux, "macos-arm64": $macos}}' > "$tmp/want.0"
-else
-  jq -n --arg tag "$tag" --arg linux "$linux_sha" --arg macos "$macos_sha" \
-    '{tag: $tag, sha256: {"linux-x86_64": $linux, "macos-arm64": $macos}}' > "$tmp/want.0"
-fi
+jq -n \
+  --arg tag "$tag" \
+  --arg linux_arm64 "$linux_arm64_sha" \
+  --argjson inc_arm64 "$include_linux_arm64" \
+  --arg linux "$linux_sha" \
+  --arg macos "$macos_sha" \
+  --arg windows "$windows_sha" '
+  {
+    tag: $tag,
+    sha256: (
+      (if $inc_arm64 then {"linux-arm64": $linux_arm64} else {} end) +
+      {"linux-x86_64": $linux, "macos-arm64": $macos, "windows-x86_64": $windows}
+    )
+  }
+' > "$tmp/want.0"
 validate_seed_manifest "$tmp/want.0"
 
 main_sha=$(gh api "repos/$repo/git/matching-refs/heads/dev" |
@@ -553,6 +566,7 @@ fi
     printf '| `%s` | `%s` |\n' "$linux_arm64_name" "$linux_arm64_sha"
   fi
   printf '| `%s` | `%s` |\n' "$macos_name" "$macos_sha"
+  printf '| `%s` | `%s` |\n' "$windows_name" "$windows_sha"
 } > "$tmp/body.md"
 set +e
 pr_out=$(gh pr create -R "$repo" \

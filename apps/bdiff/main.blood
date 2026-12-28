@@ -28,25 +28,122 @@ priv fn open_arg_read(arg: std.path.OsPath) -> std.os.Fd needs { std.os.Libc } f
     }
 }
 
+/// Whether `arg`'s parent directory is a kernel pseudo-filesystem that cannot hold sibling
+/// `AtomicFile` staging files (Linux kernfs such as `procfs`, or macOS `devfs`). Uses kernel
+/// filesystem identity rather than path-string matching, so non-canonical spellings,
+/// `/proc/<pid>/fd/N`, and relative paths inside `/dev/fd` return `true`, while subpaths through a
+/// directory descriptor (`/dev/fd/3/out.txt`) and `..` escapes into normal mounts return `false`.
+priv fn parent_is_unstageable(arg: std.path.OsPath, devfs: Option<u64>) -> bool needs { std.os.Libc } {
+    if !std.os.linux() && devfs is .None { return false }
+    let .Some(raw_dir) = arg.parent_in(.Posix) else { return false }
+    let dir_path: [u8] = if raw_dir.len == 0u64 { b"." } else { raw_dir }
+    if std.os.linux() {
+        let dir = try { std.os.DirFd.open_path_bytes(dir_path, true)? } catch { std.os.Errno { .. } => return false }
+        defer std.os.DirFd.close_quiet(move dir)
+        return dir.is_linux_kernfs()
+    }
+    if devfs is .Some(d) {
+        return try { std.sys.stat_dev(std.os.stat_bytes(dir_path)?) == d } catch { std.os.Errno { .. } => false }
+    }
+    false
+}
+
+/// Whether symlink `st` (from `stat_os`) is one of Linux's `/dev/std{in,out,err}` symlinks, which
+/// live on `/dev` rather than `procfs` and must not be replaced by `AtomicFile` even on a writable
+/// `/dev`.
+priv fn is_linux_stdio_link(st: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    if !std.os.linux() || st.dev == 0u64 { return false }
+    for name in ["/dev/stdin", "/dev/stdout", "/dev/stderr"] {
+        let res = try std.sys.Fs.stat_os(std.path.OsPath.from_str(name))
+        if res is .Ok(s) && s.kind is .Symlink && s.dev == st.dev && s.inode == st.inode {
+            return true
+        }
+    }
+    false
+}
+
+/// Writes `bytes` to `-o arg` without truncating an existing regular file before write and close
+/// succeed. Special files (FIFOs, `/dev/null`, `/dev/full`, including symlinks to them), entries
+/// in unstageable kernel directories (Linux kernfs/`/dev/fd`, macOS `devfs`), and Linux
+/// `/dev/std{in,out,err}` symlinks are opened with `OpenHow.WriteOnly` and propagate `Fs.close`
+/// errors; on Linux, where reopening `/dev/fd/N` creates a fresh offset-0 descriptor, longer
+/// non-kernfs regular targets are truncated to `bytes.len()` after `write_all` (macOS duplicates
+/// the caller's descriptor and preserves its cursor). Other paths stage through
+/// `std.sys.AtomicFile`: new files and replaced symlinks use mode `0666` (masked by umask), while
+/// existing regular files stage at `0600` and preserve their `0777` mode bits on POSIX.
 priv fn write_arg_file(arg: std.path.OsPath, move bytes: std.bytes.Bytes) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if arg.is_empty() { fail std.sys.io_of(std.os.ENOENT, "''") }
-    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
-    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
-    let res: Result<std.os.Fd, i32> = try {
-        Result.Ok(cwd.open_at_bytes(arg.view_of(), flags, 438u32)?)
-    } catch {
-        std.os.Errno { code } => Result.Err(code),
-    }
-    let _handed_back: i32 = std.os.DirFd.into_raw(move cwd)
-    let fd: std.os.Fd = match res {
-        .Ok(f) => f,
-        .Err(code) => fail std.sys.io_of(code, arg.to_str_lossy()),
-    }
-    defer { let _ = try std.sys.Fs.close(move fd) }
+    let shown = arg.to_str_lossy()
     try {
-        std.sys.Fs.write_all(fd, bytes.view_of())?
+        let devfs = macos_devfs_dev()
+        let direct = false
+        let keep_mode: Option<u32> = .None
+        let lstat: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat_os(arg)?)
+        } catch {
+            err => if err.kind is .NotFound { .None } else { fail err },
+        }
+        match lstat {
+            .Some(st) => match st.kind {
+                .Dir => fail std.sys.io(.IsDir, shown),
+                .Other => { direct = true },
+                .File => {
+                    if (devfs is .Some(d) && st.dev == d) || (st.dev != 0u64 && parent_is_unstageable(arg, devfs)) {
+                        direct = true
+                    } else if !std.os.windows() && st.mode != 0u16 {
+                        keep_mode = .Some((st.mode & 511u16).to_u32())
+                    }
+                },
+                .Symlink => {
+                    let target: Option<std.sys.Stat> = try {
+                        .Some(std.sys.Fs.stat_follow_os(arg)?)
+                    } catch {
+                        err => if err.kind is .NotFound { .None } else { fail err },
+                    }
+                    if target is .Some(ts) {
+                        if ts.kind is .Dir { fail std.sys.io(.IsDir, shown) }
+                        if ts.kind is .Other || (devfs is .Some(d) && ts.dev == d) { direct = true }
+                    }
+                    if !direct && ((devfs is .Some(d) && st.dev == d)
+                        || (st.dev != 0u64 && parent_is_unstageable(arg, devfs))
+                        || is_linux_stdio_link(st)) {
+                        direct = true
+                    }
+                },
+            },
+            .None => { direct = parent_is_unstageable(arg, devfs) },
+        }
+        if direct {
+            let fd = std.sys.Fs.open_mode_os(arg, .WriteOnly, 438u32)?
+            {
+                errdefer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, bytes.view_of())?
+                if std.os.linux() {
+                    let fst = std.sys.Fs.stat_fd(fd)?
+                    if fst.kind is .File && fst.len > bytes.len() {
+                        let is_kern = std.sys.Fs.native_fd(fd) is .Some(_) && fd_is_linux_kernfs(fd.borrow().raw_fd())
+                        if !is_kern { std.sys.Fs.truncate(fd, bytes.len())? }
+                    }
+                }
+            }
+            std.sys.Fs.close(move fd)?
+            return
+        }
+        let open_mode: u32 = if keep_mode is .Some(_) { 384u32 } else { 438u32 }
+        let staged = std.sys.AtomicFile.create_os(arg, open_mode)?
+        {
+            errdefer std.sys.AtomicFile.abort(move staged)
+            std.sys.AtomicFile.write_all(staged, bytes.view_of())?
+            if keep_mode is .Some(mode) {
+                // Route through set_file_mode so Fs.native_fd guards against synthetic layer fds.
+                let view_fd = std.os.from_raw(staged.borrow_fd().raw_fd())
+                defer { let _ = std.os.into_raw(move view_fd) }
+                std.sys.set_file_mode(view_fd, mode)?
+            }
+        }
+        std.sys.AtomicFile.commit(move staged)?
     } catch {
-        err => fail std.sys.IoError.with_path(err, arg.to_str_lossy()),
+        err => fail std.sys.IoError.with_path(err, shown),
     }
 }
 

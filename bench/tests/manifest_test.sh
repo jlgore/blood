@@ -527,5 +527,302 @@ else
     fail "bench/blood-test/README.md missing run.sh --list case IDs" "missing=${bt_missing:-<empty list>}"
 fi
 
+# 23. bench/io-uring/{build,run}.sh syntax, argument validation, and README workload list
+if sh -n "$BENCH_DIR/io-uring/build.sh" && sh -n "$BENCH_DIR/io-uring/run.sh"; then
+    ok "io-uring/{build,run}.sh pass sh -n"
+else
+    fail "io-uring/{build,run}.sh pass sh -n" "syntax error"
+fi
+
+iu_expect_usage() {
+    iu_label=$1
+    iu_needle=$2
+    shift 2
+    iu_rc=0
+    "$@" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+    if [ "$iu_rc" -eq 2 ] && grep -Fq -- "$iu_needle" "$WORK/err"; then
+        ok "$iu_label"
+    else
+        fail "$iu_label" "rc=$iu_rc expected 2 matching '$iu_needle'; stderr=$(cat "$WORK/err")"
+    fi
+}
+
+iu_expect_usage "io-uring/build.sh rejects --bogus" "unknown option" sh "$BENCH_DIR/io-uring/build.sh" --bogus
+
+mkdir -p "$WORK/iu-unowned"
+printf 'keep\n' >"$WORK/iu-unowned/file"
+iu_expect_usage "io-uring/build.sh rejects unowned non-empty STAGE_DIR" "not owned by build.sh" env STAGE_DIR="$WORK/iu-unowned" sh "$BENCH_DIR/io-uring/build.sh" check
+
+mkdir -p "$WORK/iu-sym-target/std" "$WORK/iu-sym-stage"
+printf 'sentinel\n' >"$WORK/iu-sym-target/std/keep"
+printf 'io-uring-bench-stage-v1\n' >"$WORK/iu-sym-stage/.io-uring-bench-stage"
+ln -s "$WORK/iu-sym-target" "$WORK/iu-sym-stage/ws"
+iu_expect_usage "io-uring/build.sh rejects symlinked STAGE_DIR/ws" "must not be a symlink" env STAGE_DIR="$WORK/iu-sym-stage" sh "$BENCH_DIR/io-uring/build.sh" check
+if [ -f "$WORK/iu-sym-target/std/keep" ]; then
+    ok "io-uring/build.sh leaves symlinked STAGE_DIR/ws target intact"
+else
+    fail "io-uring/build.sh leaves symlinked STAGE_DIR/ws target intact" "sentinel deleted"
+fi
+
+mkdir -p "$WORK/iu-db-target" "$WORK/iu-db-stage/db"
+printf 'keep-head\n' >"$WORK/iu-db-target/HEAD"
+printf 'io-uring-bench-stage-v1\n' >"$WORK/iu-db-stage/.io-uring-bench-stage"
+ln -s "$WORK/iu-db-target" "$WORK/iu-db-stage/db/k2"
+iu_expect_usage "io-uring/build.sh rejects symlinked STAGE_DIR/db/k2" "must not contain symlinks" env STAGE_DIR="$WORK/iu-db-stage" sh "$BENCH_DIR/io-uring/build.sh" check
+if [ "$(cat "$WORK/iu-db-target/HEAD")" = "keep-head" ]; then
+    ok "io-uring/build.sh leaves symlinked STAGE_DIR/db/k2 target intact"
+else
+    fail "io-uring/build.sh leaves symlinked STAGE_DIR/db/k2 target intact" "HEAD modified"
+fi
+iu_expect_usage "io-uring/build.sh rejects STAGE_DIR inside repo" "inside the repository" env STAGE_DIR="$REPO/bench/io-uring/out-stage-test" sh "$BENCH_DIR/io-uring/build.sh" check
+
+mkdir -p "$WORK/iu-lp/a/stage" "$WORK/iu-lp/b/sub" "$WORK/iu-lp/b/stage/ws/std"
+printf 'io-uring-bench-stage-v1\n' >"$WORK/iu-lp/a/stage/.io-uring-bench-stage"
+printf 'sentinel\n' >"$WORK/iu-lp/b/stage/ws/std/keep"
+ln -s "$WORK/iu-lp/b/sub" "$WORK/iu-lp/a/link"
+iu_expect_usage "io-uring/build.sh resolves symlink-parent/.. physically (existing)" "not owned by build.sh" env STAGE_DIR="$WORK/iu-lp/a/link/../stage" sh "$BENCH_DIR/io-uring/build.sh" check
+ln -s "$REPO/bench/io-uring" "$WORK/iu-lp/repo-link"
+iu_expect_usage "io-uring/build.sh resolves symlink-parent/.. physically (missing)" "inside the repository" env STAGE_DIR="$WORK/iu-lp/repo-link/../out-stage-test" sh "$BENCH_DIR/io-uring/build.sh" check
+if [ -f "$WORK/iu-lp/b/stage/ws/std/keep" ]; then
+    ok "io-uring/build.sh leaves symlink-parent/.. target intact"
+else
+    fail "io-uring/build.sh leaves symlink-parent/.. target intact" "sentinel deleted"
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    mkdir -p "$WORK/iu-noread/ws/std"
+    printf 'sentinel\n' >"$WORK/iu-noread/ws/std/keep"
+    chmod 0300 "$WORK/iu-noread"
+    iu_expect_usage "io-uring/build.sh rejects unreadable STAGE_DIR" "not readable" env STAGE_DIR="$WORK/iu-noread" sh "$BENCH_DIR/io-uring/build.sh" check
+    chmod 0700 "$WORK/iu-noread"
+    if [ -f "$WORK/iu-noread/ws/std/keep" ]; then
+        ok "io-uring/build.sh leaves unreadable STAGE_DIR contents intact"
+    else
+        fail "io-uring/build.sh leaves unreadable STAGE_DIR contents intact" "sentinel deleted"
+    fi
+fi
+
+while IFS='|' read -r iu_args iu_msg; do
+    [ -n "$iu_args" ] || continue
+    # shellcheck disable=SC2086
+    iu_expect_usage "io-uring/run.sh rejects $iu_args" "$iu_msg" sh "$BENCH_DIR/io-uring/run.sh" $iu_args
+done <<'EOF'
+--rounds 0|--rounds must be >= 1
+--tier bogus|unknown --tier
+--workloads nope|unknown workload in --workloads
+--workloads http_app,|no empty entries
+--workloads http_app,http_app|duplicate workload
+--require-uring nope|unknown workload in --require-uring
+--require-uring=|--require-uring must not be empty
+--conns=|--conns must not be empty
+--server-cpus=|--server-cpus must not be empty
+--workloads http_exchange --require-uring http_app|not in --workloads
+--conns 70000|--conns must be <= 65536
+--conns 08|without leading zeros
+--warmup 00|without leading zeros
+--server-cpus 0;id|taskset CPU list
+--max-load abc|--max-load must be a non-negative number
+--max-load .|--max-load must be a non-negative number
+--unknown|unknown argument
+EOF
+iu_expect_usage 'io-uring/run.sh rejects --require-uring ""' "--require-uring must not be empty" sh "$BENCH_DIR/io-uring/run.sh" --require-uring ""
+iu_expect_usage "io-uring/run.sh rejects --workloads '*'" "unknown workload in --workloads: '*'" sh "$BENCH_DIR/io-uring/run.sh" --workloads '*'
+
+if [ "$(uname -s)" = "Linux" ] && command -v jq >/dev/null 2>&1; then
+    iu_fake="$WORK/iu-fake-bin"
+    cat >"$iu_fake" <<'EOF'
+#!/bin/sh
+set -eu
+sub=$1; shift
+case "$sub" in
+    probe)
+        printf '{"linux":true,"uring_available":true}\n'
+        ;;
+    serve)
+        rf=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --ready-file) rf=$2; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        case "${IU_FAKE_SRV:-sleep}" in
+            exit)
+                printf 'READY port=12345\n' >"$rf.tmp"
+                mv "$rf.tmp" "$rf"
+                exit 0
+                ;;
+            epoll1)
+                exec "$IU_EPOLL_HOLD" "$rf"
+                ;;
+            sleep)
+                printf 'READY port=12345\n' >"$rf.tmp"
+                mv "$rf.tmp" "$rf"
+                exec sleep 30
+                ;;
+        esac
+        ;;
+    load)
+        wl="http_exchange"
+        conns=16
+        threads=2
+        streams=16
+        warmup=200
+        reqs=10
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --workload) wl=$2; shift 2 ;;
+                --conns) conns=$2; shift 2 ;;
+                --threads) threads=$2; shift 2 ;;
+                --streams) streams=$2; shift 2 ;;
+                --warmup) warmup=$2; shift 2 ;;
+                --requests) reqs=$2; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        if [ "$threads" -gt "$conns" ]; then threads=$conns; fi
+        if [ "$wl" != "grpc_unary" ]; then streams=1; fi
+        if [ "${IU_FAKE_SRV:-sleep}" = "exit" ]; then sleep 0.05; fi
+        mode=${IU_FAKE_CLI:-ok}
+        if [ "$mode" = "fail_second" ]; then
+            cnt=$(cat "$IU_FAKE_CNT" 2>/dev/null || printf '0')
+            cnt=$((cnt + 1))
+            printf '%s\n' "$cnt" >"$IU_FAKE_CNT"
+            if [ "$cnt" -gt 2 ]; then mode="exec_err"; else mode="ok"; fi
+        fi
+        case "$mode" in
+            ok)
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":%s,"completed":%s,"errors":0,"elapsed_ns":1000000,"rps":100,"p50_us":10,"p95_us":20,"p99_us":30,"min_us":5,"max_us":40,"digest":"0000000000000001","expected_digest":"0000000000000001","outcome":"ok","parity_ok":true,"error":null}\n' "$wl" "$conns" "$threads" "$streams" "$warmup" "$reqs" "$reqs"
+                ;;
+            exec_err)
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":%s,"completed":1,"errors":1,"elapsed_ns":1000000,"rps":999999,"p50_us":999,"p95_us":999,"p99_us":999,"min_us":999,"max_us":999,"digest":"0000000000000000","expected_digest":"0000000000000001","outcome":"error","parity_ok":false,"error":"timed out"}\n' "$wl" "$conns" "$threads" "$streams" "$warmup" "$reqs"
+                exit 1
+                ;;
+            parity_err)
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":%s,"completed":1,"errors":1,"elapsed_ns":1000000,"rps":999999,"p50_us":999,"p95_us":999,"p99_us":999,"min_us":999,"max_us":999,"digest":"0000000000000002","expected_digest":"0000000000000001","outcome":"parity_failed","parity_ok":false,"error":"mismatch"}\n' "$wl" "$conns" "$threads" "$streams" "$warmup" "$reqs"
+                exit 1
+                ;;
+            missing_digest)
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":%s,"completed":%s,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"outcome":"ok","parity_ok":true}\n' "$wl" "$conns" "$threads" "$streams" "$warmup" "$reqs" "$reqs"
+                ;;
+            newline_digest)
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":%s,"completed":%s,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"digest":"0000000000000001\\njunk","expected_digest":"0000000000000001\\njunk","outcome":"ok","parity_ok":true}\n' "$wl" "$conns" "$threads" "$streams" "$warmup" "$reqs" "$reqs"
+                ;;
+            wrong_reqs)
+                printf '{"workload":"%s","conns":%s,"threads":%s,"streams":%s,"warmup":%s,"requests":0,"completed":0,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"digest":"0000000000000001","expected_digest":"0000000000000001","outcome":"ok","parity_ok":true}\n' "$wl" "$conns" "$threads" "$streams" "$warmup"
+                ;;
+            wrong_cfg)
+                printf '{"workload":"%s","conns":1,"threads":1,"streams":1,"warmup":0,"requests":%s,"completed":%s,"errors":0,"elapsed_ns":1,"rps":1,"p50_us":1,"p95_us":1,"p99_us":1,"min_us":1,"max_us":1,"digest":"0000000000000001","expected_digest":"0000000000000001","outcome":"ok","parity_ok":true}\n' "$wl" "$reqs" "$reqs"
+                ;;
+        esac
+        ;;
+esac
+EOF
+    chmod +x "$iu_fake"
+
+    iu_rc=0
+    IU_FAKE_SRV=exit sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-dead.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+    if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "error" and .workloads[0].fallback_to_poll == null and .workloads[0].uring.actual_backends == ["unknown"] and (.trials | all(.server_alive == false and .backend_verified == false)) and .workloads[0].uring.median_rps == null and .workloads[0].parity_ok == null and .parity.mismatches == 0 and .parity.incomplete == 1 and .parity.ok == false' "$WORK/iu-dead.json" >/dev/null 2>&1; then
+        ok "io-uring/run.sh flags exited server as error (not fallback)"
+    else
+        fail "io-uring/run.sh flags exited server as error (not fallback)" "rc=$iu_rc"
+    fi
+
+    iu_rc=0
+    IU_FAKE_SRV=sleep sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-nofd.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+    if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "error" and .workloads[0].uring.actual_backends == ["unknown"] and .workloads[0].uring.median_rps == null and .workloads[0].parity_ok == null and .parity.mismatches == 0 and .parity.incomplete == 1 and .parity.ok == false' "$WORK/iu-nofd.json" >/dev/null 2>&1; then
+        ok "io-uring/run.sh flags live server with 0 reactor fds as error (not fallback)"
+    else
+        fail "io-uring/run.sh flags live server with 0 reactor fds as error (not fallback)" "rc=$iu_rc"
+    fi
+
+    iu_rc=0
+    IU_FAKE_SRV=sleep IU_FAKE_CLI=exec_err sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-exec.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+    if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "error" and .workloads[0].parity_ok == null and .parity.mismatches == 0 and .parity.incomplete == 1 and .workloads[0].poll.median_rps == null' "$WORK/iu-exec.json" >/dev/null 2>&1; then
+        ok "io-uring/run.sh classifies client execution error as error (not parity_failed)"
+    else
+        fail "io-uring/run.sh classifies client execution error as error (not parity_failed)" "rc=$iu_rc"
+    fi
+
+    iu_rc=0
+    IU_FAKE_SRV=sleep IU_FAKE_CLI=parity_err sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-par.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+    if [ "$iu_rc" -eq 1 ] && jq -e '.status == "parity_failed" and .workloads[0].status == "parity_failed" and .workloads[0].parity_ok == false and .parity.mismatches == 1 and .workloads[0].poll.median_rps == null' "$WORK/iu-par.json" >/dev/null 2>&1; then
+        ok "io-uring/run.sh classifies parity mismatch as parity_failed and excludes it from medians"
+    else
+        fail "io-uring/run.sh classifies parity mismatch as parity_failed and excludes it from medians" "rc=$iu_rc"
+    fi
+
+    for iu_bad_cli in missing_digest newline_digest wrong_reqs wrong_cfg; do
+        iu_rc=0
+        IU_FAKE_SRV=sleep IU_FAKE_CLI="$iu_bad_cli" sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-$iu_bad_cli.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+        if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and (.trials | length) == 0 and .parity.mismatches == 0 and .parity.incomplete == 1 and .parity.ok == false' "$WORK/iu-$iu_bad_cli.json" >/dev/null 2>&1; then
+            ok "io-uring/run.sh rejects malformed client report ($iu_bad_cli)"
+        else
+            fail "io-uring/run.sh rejects malformed client report ($iu_bad_cli)" "rc=$iu_rc"
+        fi
+    done
+
+    if command -v cc >/dev/null 2>&1; then
+        cat >"$WORK/iu-epoll.c" <<'EOF'
+#include <stdio.h>
+#include <sys/epoll.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    int fd = epoll_create1(0);
+    if (fd < 0) return 1;
+    char tmp[4096];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", argv[1]) >= (int)sizeof(tmp)) return 1;
+    FILE *f = fopen(tmp, "w");
+    if (!f) return 1;
+    if (fputs("READY port=12345\n", f) == EOF) return 1;
+    if (fclose(f) != 0) return 1;
+    if (rename(tmp, argv[1]) != 0) return 1;
+    for (;;) pause();
+}
+EOF
+        if cc "$WORK/iu-epoll.c" -o "$WORK/iu-epoll-hold" 2>/dev/null; then
+            iu_rc=0
+            IU_FAKE_SRV=epoll1 IU_EPOLL_HOLD="$WORK/iu-epoll-hold" sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --shards 2 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-partial.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+            if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "error" and .workloads[0].uring.actual_backends == ["partial"] and .workloads[0].fallback_to_poll == null and .workloads[0].parity_ok == null and .parity.mismatches == 0 and .parity.incomplete == 1 and .parity.ok == false' "$WORK/iu-partial.json" >/dev/null 2>&1; then
+                ok "io-uring/run.sh flags partial shard reactor fds as error"
+            else
+                fail "io-uring/run.sh flags partial shard reactor fds as error" "rc=$iu_rc"
+            fi
+
+            iu_rc=0
+            IU_FAKE_SRV=epoll1 IU_EPOLL_HOLD="$WORK/iu-epoll-hold" sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 1 --shards 1 --workloads http_exchange --require-uring http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-req-fb.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+            if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].status == "fallback_error" and .workloads[0].poll.ok_runs == 1 and .workloads[0].poll.median_rps == 100 and .workloads[0].uring.runs == 1 and .workloads[0].uring.ok_runs == 0 and .workloads[0].uring.median_rps == null and .workloads[0].uring.epoll_fds == 1 and .workloads[0].ratio_uring_over_poll == null and (.trials | length) == 2' "$WORK/iu-req-fb.json" >/dev/null 2>&1; then
+                ok "io-uring/run.sh excludes --require-uring fallback trials from uring medians"
+            else
+                fail "io-uring/run.sh excludes --require-uring fallback trials from uring medians" "rc=$iu_rc"
+            fi
+
+            iu_rc=0
+            printf '0\n' >"$WORK/iu-cnt"
+            IU_FAKE_SRV=epoll1 IU_EPOLL_HOLD="$WORK/iu-epoll-hold" IU_FAKE_CLI=fail_second IU_FAKE_CNT="$WORK/iu-cnt" sh "$BENCH_DIR/io-uring/run.sh" --tier smoke --rounds 2 --shards 1 --workloads http_exchange --requests 10 --bin "$iu_fake" --no-table --out "$WORK/iu-excl.json" >"$WORK/out" 2>"$WORK/err" || iu_rc=$?
+            if [ "$iu_rc" -eq 1 ] && jq -e '.status == "error" and .workloads[0].poll.runs == 2 and .workloads[0].poll.ok_runs == 1 and .workloads[0].poll.median_rps == 100 and .workloads[0].uring.median_rps == 100 and .parity.mismatches == 0 and .parity.incomplete == 1' "$WORK/iu-excl.json" >/dev/null 2>&1; then
+                ok "io-uring/run.sh excludes failed trials from performance medians"
+            else
+                fail "io-uring/run.sh excludes failed trials from performance medians" "rc=$iu_rc"
+            fi
+        fi
+    fi
+fi
+
+sh "$BENCH_DIR/io-uring/run.sh" --list >"$WORK/iu-cases.txt"
+iu_missing=
+while IFS= read -r iu_cid; do
+    [ -n "$iu_cid" ] || continue
+    if ! grep -Fq -- "${bt_bt}${iu_cid}${bt_bt}" "$REPO/bench/io-uring/README.md"; then
+        iu_missing="${iu_missing:+$iu_missing }$iu_cid"
+    fi
+done <"$WORK/iu-cases.txt"
+if [ -s "$WORK/iu-cases.txt" ] && [ -z "$iu_missing" ]; then
+    ok "bench/io-uring/README.md documents every workload ID from run.sh --list"
+else
+    fail "bench/io-uring/README.md missing run.sh --list workload IDs" "missing=${iu_missing:-<empty list>}"
+fi
+
 printf 'summary: %s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

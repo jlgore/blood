@@ -25,30 +25,129 @@ priv struct GlueInternIndex {
     priv rows: TableIndex = TableIndex.new()
 }
 
-pub fn glue_id(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
-    intern_glue_indexed(mut fe.glue, mut fe.glue_index, m, mut memo, ty)
+/// Per-type ownership glue operation referenced by a unit; sets use `std.Flags8<TypeGlueOp>`.
+@derive(Copy, std.Eq, std.BitFlags)
+priv enum TypeGlueOp { Retain, Drop, BufCow, Rehome }
+
+/// Shard-cache key for one type glue operation on `tag`.
+priv fn glue_op_shard_key(op: TypeGlueOp, tag: str) -> str {
+    let pfx = match op {
+        .Retain => "tr:"
+        .Drop => "td:"
+        .BufCow => "tc:"
+        .Rehome => "th:"
+    }
+    "${pfx}${tag}"
 }
 
-priv fn intern_glue_indexed(mut ids: Vec<u32>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
+/// Element type of a `std.Box<T>` struct, shared by glue demand walking and composite emission.
+priv fn memo_std_box_elem(m: BirModule, memo: AbiMemo, ty: u32) -> Option<u32> {
+    let BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return Option.None }
+    let Option.Some(srow) = memo_struct_row(memo, def) else { return Option.None }
+    let sd = m.structs[srow.to_u64()]
+    std_box_fields_elem(sd.fields, sd.field_ranges, m.types)
+}
+
+priv fn glue_id(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, ty: u32, op: TypeGlueOp) -> u64 {
+    intern_glue_indexed(mut fe.glue, mut fe.glue_ops, mut fe.glue_index, m, mut memo, ty, std.Flags8.of(op))
+}
+
+/// Child glue operations demanded when `ty` newly requires `added`, matching the callee edges of
+/// `write_type_glue_in` and `write_cell_disposers_in`.
+priv fn glue_child_ops(m: BirModule, mut memo: AbiMemo, ty: u32, added: std.Flags8<TypeGlueOp>) -> std.Flags8<TypeGlueOp> {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Buf => {
+            let out = std.Flags8.empty<TypeGlueOp>()
+            if added.contains(.Retain) || added.contains(.BufCow) { out = out.with(.Retain) }
+            if added.contains(.Drop) { out = out.with(.Drop) }
+            out
+        }
+        BirTypeNode.RuntimeCell { kind, .. } => {
+            // Retain bumps only the refcount (or traps for SlabArena); only drop visits elem.
+            if !(kind is RuntimeCellKind.SlabArena) && added.contains(.Drop) { std.Flags8.of(TypeGlueOp.Drop) } else { std.Flags8.empty<TypeGlueOp>() }
+        }
+        BirTypeNode.Array | BirTypeNode.Tuple | BirTypeNode.Struct | BirTypeNode.Enum => {
+            let rd = added.intersection(std.Flags8.of(TypeGlueOp.Retain).with(.Drop))
+            if added.contains(.Rehome) && holds_inline_str(m, ty, mut memo) { rd.with(.Rehome) } else { rd }
+        }
+        _ => std.Flags8.empty<TypeGlueOp>()
+    }
+}
+
+priv fn intern_glue_child(mut ids: Vec<u32>, mut ops: Vec<std.Flags8<TypeGlueOp>>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, kid: u32, child_ops: std.Flags8<TypeGlueOp>) {
+    let own_ops = child_ops.intersection(std.Flags8.of(TypeGlueOp.Retain).with(.Drop))
+    let kops = if !own_ops.is_empty() && owns_buf(m, kid, mut memo) { own_ops } else { std.Flags8.empty<TypeGlueOp>() }
+    if child_ops.contains(.Rehome) && holds_inline_str(m, kid, mut memo) { kops = kops.with(.Rehome) }
+    if !kops.is_empty() {
+        let _ = intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, kid, kops)
+    }
+}
+
+/// Interns `ty` in `ids` and widens `ops[id]` by `want`, propagating only newly added bits to
+/// children so recursive types terminate (at most 4 expansions per type). External pushes (assumed
+/// already transitively closed) or shrinks on `ids` resync `ops` with `std.Flags8.all()` without
+/// re-walking existing entries.
+priv fn intern_glue_indexed(mut ids: Vec<u32>, mut ops: Vec<std.Flags8<TypeGlueOp>>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, ty: u32, want: std.Flags8<TypeGlueOp>) -> u64 {
     let n = ids.len()
-    if n >= GLUE_INDEX_THRESHOLD || !idx.rows.is_empty() {
-        let id = idx.rows.intern<u32>(mut ids, ty)
-        if id < n { return id }
+    if ops.len() > n {
+        ops.truncate(n)
+    } else if ops.len() < n {
+        ops.reserve(n - ops.len())
+        while ops.len() < n { ops.push(std.Flags8.all<TypeGlueOp>()) }
+    }
+    let id: u64 = if n >= GLUE_INDEX_THRESHOLD || !idx.rows.is_empty() {
+        idx.rows.intern<u32>(mut ids, ty)
     } else {
-        for i in 0..n { if ids[i] == ty { return i } }
-        ids.push(ty)
+        let found = for i in 0..n { if ids[i] == ty { break i } } else { n }
+        if found == n { ids.push(ty) }
+        found
+    }
+    let added = if id == n {
+        ops.push(want)
+        want
+    } else {
+        let prev = ops[id]
+        let delta = want.difference(prev)
+        if delta.is_empty() { return id }
+        ops[id] = prev.union(want)
+        delta
+    }
+    if added.is_empty() { return id }
+    let child_ops = glue_child_ops(m, mut memo, ty, added)
+    if child_ops.is_empty() { return id }
+    if m.types[ty.to_u64()] is BirTypeNode.Enum { def } {
+        if memo_enum_row(memo, def) is Option.Some(at) {
+            let e = m.enums[at.to_u64()]
+            for vi in 0..e.variants.len() {
+                // Rehome never walks into recursive heap-cell variants.
+                let v_ops = if child_ops.contains(.Rehome) && is_cell(e, m, vi.to_u32()) {
+                    child_ops.without(.Rehome)
+                } else {
+                    child_ops
+                }
+                if v_ops.is_empty() { continue }
+                for f in e.variants[vi].fields {
+                    intern_glue_child(mut ids, mut ops, mut idx, m, mut memo, f.ty, v_ops)
+                }
+            }
+        }
+        return id
+    }
+    if memo_std_box_elem(m, memo, ty) is Option.Some(elem_ty) {
+        // Box<T> glue visits T directly rather than its physical buf<T> slot, and never rehomes.
+        intern_glue_child(mut ids, mut ops, mut idx, m, mut memo, elem_ty, child_ops.without(.Rehome))
+        return id
     }
     let kids = owned_children_memo(m, memo, ty)
     for j in 0..kids.len() {
-        let kid = kids[j]
-        if owns_buf(m, kid, mut memo) { let _ = intern_glue_indexed(mut ids, mut idx, m, mut memo, kid) }
+        intern_glue_child(mut ids, mut ops, mut idx, m, mut memo, kids[j], child_ops)
     }
-    n
+    id
 }
 
 pub fn glue_retain(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) fails { BodyGap } {
     if owns_buf(m, ty, mut memo.abi) {
-        let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+        let id = glue_id(mut fe, c, m, mut memo.abi, ty, .Retain)
         let tag = memo_glue_tag(m, memo, id, ty)?
         let str_guarded = emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, ty, tag, ptr, GlueOp.Retain)
         if !str_guarded && !emit_guarded_enum_glue_if_eligible(mut out, mut fe, m, mut memo, ty, tag, ptr, GlueOp.Retain) {
@@ -59,7 +158,7 @@ pub fn glue_retain(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
 
 /// Points the borrowed copy at `dst` back at the `str` bytes of its lender at `src` ([[rehome_borrowed_strs]]).
 pub fn glue_rehome(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, dst: str, src: str) fails { BodyGap } {
-    let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+    let id = glue_id(mut fe, c, m, mut memo.abi, ty, .Rehome)
     let tag = memo_glue_tag(m, memo, id, ty)?
     inst_ir3(mut out, fe, "  call void @__blood_rehome_~0(ptr nonnull ~1, ptr nonnull ~2)", tag, dst, src)
 }
@@ -79,6 +178,11 @@ priv enum StrCapGuardStyle { Inline { n: u64 }, Glue }
 /// (inline, `%srcp_N` / `%sdcp_N` names, carrying `fe`'s `!dbg` metadata) and `write_type_glue_in`'s
 /// `__blood_retain_*` / `__blood_drop_*` bodies (passed `plain_frame()`, exact `%cp` / `%cap`
 /// names).
+/// Inline 16:1 branch weights matching LLVM's `cold`-call heuristic (94.12% / 5.88%) without
+/// needing reserved `!0`/`!1` nodes or propagating `cold` to callers with known-heap strings.
+priv const STR_GUARD_FAST_THEN_PROF: str = "!{!\"branch_weights\", i32 16, i32 1}"
+priv const STR_GUARD_FAST_ELSE_PROF: str = "!{!\"branch_weights\", i32 1, i32 16}"
+
 priv fn push_str_cap_guard_ir(mut out: str, fe: FnEmitter, ptr: str, sty: str, ci: u64, kind: GlueOp, style: StrCapGuardStyle, slow: str, fast: str) {
     let (cp, cap) = match (kind, style) {
         (GlueOp.Drop, StrCapGuardStyle.Inline { n }) => (ir_id("%sdcp_", n), ir_id("%sdcap_", n))
@@ -91,7 +195,10 @@ priv fn push_str_cap_guard_ir(mut out: str, fe: FnEmitter, ptr: str, sty: str, c
         GlueOp.Drop => {
             let stat = match style { StrCapGuardStyle.Inline { n } => ir_id("%sdst_", n), StrCapGuardStyle.Glue => "%stat" }
             push_ir_icmp(mut out, fe, stat, IcmpPred.Sle, "i64", cap, "0")
-            push_ir_cond_br(mut out, fe, stat, fast, slow)
+            inst_ir4(
+                mut out, fe, "  br i1 ~0, label %~1, label %~2, !prof ~3",
+                stat, fast, slow, STR_GUARD_FAST_THEN_PROF,
+            )
         }
         GlueOp.Retain => {
             let (own, bor, deep) = match style {
@@ -101,7 +208,10 @@ priv fn push_str_cap_guard_ir(mut out: str, fe: FnEmitter, ptr: str, sty: str, c
             push_ir_icmp(mut out, fe, own, IcmpPred.Sgt, "i64", cap, "0")
             push_ir_icmp(mut out, fe, bor, IcmpPred.Eq, "i64", cap, str_cap_borrowed_word())
             inst_ir3(mut out, fe, "  ~0 = or i1 ~1, ~2", deep, own, bor)
-            push_ir_cond_br(mut out, fe, deep, slow, fast)
+            inst_ir4(
+                mut out, fe, "  br i1 ~0, label %~1, label %~2, !prof ~3",
+                deep, slow, fast, STR_GUARD_FAST_ELSE_PROF,
+            )
         }
     }
 }
@@ -130,7 +240,10 @@ priv fn emit_guarded_str_glue_if_eligible(mut out: str, mut fe: FnEmitter, m: Bi
 }
 
 /// Inline niche-word guard around `__blood_drop_$tag` / `__blood_retain_$tag` glue for an eligible
-/// payload-niche enum whose only owning variant is its dataful one. A top-of-range `str` capacity
+/// payload-niche enum (either only its dataful variant owns, including a single-variant `str`
+/// wrapper, or a mixed-owning shared-niche enum of at most [[NICHE_MIXED_GUARD_MAX_VARIANTS]]
+/// variants with at most [[GLUE_GUARD_MAX_ARMS]] sentinels opposite the dataful variant). A
+/// top-of-range `str` capacity
 /// niche (`niche.first >= 0x8000_0000_0000_0000`) reuses [[emit_guarded_str_glue_if_eligible]]'s
 /// `str` capacity predicate ([[push_str_cap_guard_ir]]): `Drop` skips every signed `cap <= 0` in
 /// one signed compare (static `cap == 0`, SSO, borrowed `STR_CAP_BORROWED`, and any high-bit niche
@@ -138,46 +251,228 @@ priv fn emit_guarded_str_glue_if_eligible(mut out: str, mut fe: FnEmitter, m: Bi
 /// borrowed `STR_CAP_BORROWED` strings (which must clone their bytes) via a two-part check
 /// (`cap > 0 || cap == STR_CAP_BORROWED`), NOT a single signed compare, skipping static
 /// `cap == 0` and other negative capacities (SSO and niches `!= STR_CAP_BORROWED`). So `None` at
-/// `STR_NICHE_FIRST`, `Some("")`, and SSO skip both ops, a borrowed `Some` drops nothing but
+/// `u64.MAX` (in `STR_NICHE_FIRST..=u64.MAX`), `Some("")`, and SSO skip both ops, a borrowed `Some`
+/// drops nothing but
 /// still retains, and a synthetic niche whose value equals `STR_CAP_BORROWED` still conservatively
-/// calls `Retain` glue while `Drop` skips every signed `cap <= 0`. Every other eligible
-/// payload-niche enum emits the inline niche-word guard via [[push_niche_live_ir]].
+/// calls `Retain` glue while `Drop` skips every signed `cap <= 0`. When only the dataful variant
+/// owns, every other eligible payload-niche enum emits [[push_niche_live_ir]]; when a shared-niche
+/// enum mixes owning and plain variants across sentinels (at most 4 sentinels on the side opposite
+/// the dataful variant), it shares [[push_enum_glue_guard_dispatch]] over
+/// [[compiler.encoded_unit]].
+/// Plain-`Ok` (variant 0) `Result` enums attach cold-drop `!prof` weights, matching tagged enums.
 priv fn emit_guarded_niche_glue_if_eligible(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, def: u32, layout: EnumLayout, niche: NicheEncoding, tag: str, ptr: str, kind: GlueOp) -> bool {
     if layout.payload_offset != 0 || !(layout.tag == niche.scalar) { return false }
     let Option.Some(row) = memo_enum_row(memo.abi, def) else { return false }
     let e = m.enums[row.to_u64()]
+    let nv = e.variants.len()
     let dv = niche.dataful_variant.to_u64()
-    if dv >= e.variants.len() || !variant_needs_glue(m, mut memo.abi, e, dv) { return false }
-    for vi in 0..e.variants.len() {
-        if vi != dv && variant_needs_glue(m, mut memo.abi, e, vi) { return false }
-    }
-    let Option.Some(pay) = niche_payload_ty(m, memo.abi, def, layout) else { return false }
-    let tops = niche_run_tops(m, mut memo.abi, e, layout)
-    if pay.to_u64() < m.types.len() && m.types[pay.to_u64()] is BirTypeNode.Str && memo.abi.ptr is PtrWidth.B64 && niche.offset == 16 && niche.scalar is BirScalar.U64 && niche.first >= 0x8000_0000_0000_0000u64 && tops {
-        return emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, pay, tag, ptr, kind)
+    if dv >= nv { return false }
+    let mix = enum_glue_mix(mut fe, m, mut memo.abi, def, e, Option<u64>.Some(dv))
+    if mix.no == 0u64 { return false }
+    let only_dv = mix.dv_owned && mix.no == 1u64
+    let tops = false
+    let cold_drop = mix.ok_plain && is_result_enum_in(memo, def)
+    let mixed_arms: Option<GlueGuardArms> = Option<GlueGuardArms>.None
+    if only_dv {
+        let Option.Some(pay) = niche_payload_ty(m, memo.abi, def, layout) else { return false }
+        tops = niche_run_tops(m, mut memo.abi, e, layout)
+        if pay.to_u64() < m.types.len() && m.types[pay.to_u64()] is BirTypeNode.Str
+            && memo.abi.ptr is PtrWidth.B64 && niche.offset == 16 && niche.scalar is BirScalar.U64
+            && niche.first >= 0x8000_0000_0000_0000u64 && tops
+        {
+            return emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, pay, tag, ptr, kind)
+        }
+        if mix.np == 0u64 { return false }
+    } else {
+        let list_count = if mix.dv_owned { mix.np } else { mix.no }
+        if mix.np == 0u64 || nv > NICHE_MIXED_GUARD_MAX_VARIANTS
+            || list_count > GLUE_GUARD_MAX_ARMS || !is_int(layout.tag) || layout.tag_size > 8u64
+            || niche.unit_count.to_u64() + 1u64 != nv
+            || layout.tag_size == 0u64
+            || (layout.tag_size < 8u64 && nv > (1u64 << (layout.tag_size * 8u64)))
+        {
+            return false
+        }
+        let Option.Some(arms) = enum_glue_guard_arms(
+            mix, !mix.dv_owned, cold_drop, Option<EnumLayout>.Some(layout),
+        ) else { return false }
+        mixed_arms = Option<GlueGuardArms>.Some(arms)
     }
     let ity = llvm_scalar(layout.tag)
     let n = fresh_tmp(mut fe)
     let ednp = ir_id("%ednp_", n)
     let ednw = ir_id("%ednw_", n)
-    let edwn = ir_id("%edwn_", n)
     let verb = glue_op_name(kind)
-    let erp = ir_id(if kind is GlueOp.Drop { "edrp_" } else { "errp_" }, n)
-    let eddn = ir_id(if kind is GlueOp.Drop { "eddn_" } else { "erdn_" }, n)
+    let call_pfx = if kind is GlueOp.Drop { "edrp_" } else { "errp_" }
+    let done_pfx = if kind is GlueOp.Drop { "eddn_" } else { "erdn_" }
     inst_ir3(mut out, fe, "  %ednp_~0 = getelementptr inbounds i8, ptr ~1, i64 ~2", ir_id("", n), ptr, ir_id("", niche.offset))
     push_ir_load(mut out, fe, ednw, ity, ednp, layout.tag_size)
-    push_niche_live_ir(mut out, fe, ity, niche, tops, NicheLiveStyle.Inline { n })
-    push_ir_cond_br(mut out, fe, edwn, erp, eddn)
-    push_ir_label(mut out, erp)
+    match mixed_arms {
+        Option.None => {
+            push_niche_live_ir(mut out, fe, ity, niche, tops, NicheLiveStyle.Inline { n })
+            let prof = if cold_drop { cold_branch_prof(ColdEdge.Then) } else { "" }
+            emit_ir3(
+                mut out, fe, "  br i1 %edwn_~n, label %~0~n, label %~1~n~2\n",
+                n, call_pfx, done_pfx, prof,
+            )
+        }
+        Option.Some(arms) => {
+            push_enum_glue_guard_dispatch(
+                mut out, fe, arms, ity, ednw, n, call_pfx, done_pfx,
+            )
+        }
+    }
+    push_ir_label_id(mut out, call_pfx, n)
     inst_ir3(mut out, fe, "  call void @__blood_~0_~1(ptr nonnull ~2)", verb, tag, ptr)
+    let eddn = ir_id(done_pfx, n)
     push_ir_br(mut out, fe, eddn)
     push_ir_label(mut out, eddn)
     true
 }
 
+priv const GLUE_GUARD_MAX_ARMS: u64 = 4u64
+priv const NICHE_MIXED_GUARD_MAX_VARIANTS: u64 = 64u64
+
+@derive(Copy)
+priv struct EnumGlueMix {
+    priv no: u64
+    priv np: u64
+    priv owned: [u32; 4]
+    priv plain: [u32; 4]
+    priv ok_plain: bool
+    priv dv_owned: bool
+}
+
+@derive(Copy)
+priv struct GlueGuardArms {
+    priv vals: [u64; 4]
+    priv count: u64
+    priv ok_idx: u64
+    priv list_owned: bool
+    priv cold_drop: bool
+}
+
+/// Bounded, per-function-cached owning/plain variant summary for inline enum glue guards.
+/// For niche enums (`niche_dv = Some(dv)`), `dv` is counted up front so non-owning `dv` above
+/// [[NICHE_MIXED_GUARD_MAX_VARIANTS]] exits without scanning, owning `dv` above the cap stops at
+/// the first second owning variant, and smaller mixed niches stop as soon as the side opposite `dv`
+/// exceeds [[GLUE_GUARD_MAX_ARMS]] (preserving `only_dv` when `no == 1`). Tagged enums (`None`)
+/// stop once both sides exceed [[GLUE_GUARD_MAX_ARMS]]. Counts reflect only the scanned prefix on
+/// early exit; callers check the same caps before reading `owned`/`plain`.
+priv fn enum_glue_mix(
+    mut fe: FnEmitter, m: BirModule, mut abi: AbiMemo, def: u32, e: BirEnumDef,
+    niche_dv: Option<u64>,
+) -> EnumGlueMix {
+    if fe.enum_glue_mix.get_cloned(def) is Option.Some(hit) { return hit }
+    let nv = e.variants.len()
+    let owned: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let plain: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let is_niche = false
+    let dv: u64 = 0u64
+    let dv_owned = false
+    let no: u64 = 0u64
+    let np: u64 = 0u64
+    let ok_plain = false
+    if niche_dv is Option.Some(d) {
+        is_niche = true
+        dv = d
+        dv_owned = variant_needs_glue(m, mut abi, e, d)
+        if dv_owned { no = 1u64; owned[0] = d.to_u32() }
+        else { np = 1u64; plain[0] = d.to_u32(); if d == 0u64 { ok_plain = true } }
+    }
+    let skip_scan = is_niche && !dv_owned && nv > NICHE_MIXED_GUARD_MAX_VARIANTS
+    if !skip_scan {
+        for vi in 0u64..nv {
+            if is_niche && vi == dv { continue }
+            if variant_needs_glue(m, mut abi, e, vi) {
+                if no < GLUE_GUARD_MAX_ARMS { owned[no] = vi.to_u32() }
+                no = no + 1u64
+            } else {
+                if vi == 0u64 { ok_plain = true }
+                if np < GLUE_GUARD_MAX_ARMS { plain[np] = vi.to_u32() }
+                np = np + 1u64
+            }
+            if is_niche {
+                if dv_owned {
+                    let over = nv > NICHE_MIXED_GUARD_MAX_VARIANTS || np > GLUE_GUARD_MAX_ARMS
+                    if no >= 2u64 && over { break }
+                } else if no > GLUE_GUARD_MAX_ARMS {
+                    break
+                }
+            } else if no > GLUE_GUARD_MAX_ARMS && np > GLUE_GUARD_MAX_ARMS {
+                break
+            }
+        }
+    }
+    let mix = EnumGlueMix { no, np, owned, plain, ok_plain, dv_owned }
+    fe.enum_glue_mix.insert(def, mix)
+    mix
+}
+
+/// Resolve the `1..=GLUE_GUARD_MAX_ARMS` discriminant values to compare in
+/// [[push_enum_glue_guard_dispatch]] before emitting any guard IR, returning `None` if a niche
+/// sentinel cannot be encoded.
+priv fn enum_glue_guard_arms(
+    mix: EnumGlueMix, list_owned: bool, cold_drop: bool, niche_layout: Option<EnumLayout>,
+) -> Option<GlueGuardArms> {
+    let count = if list_owned { mix.no } else { mix.np }
+    if count == 0u64 || count > GLUE_GUARD_MAX_ARMS { return Option<GlueGuardArms>.None }
+    let vis = if list_owned { mix.owned } else { mix.plain }
+    let vals: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let ok_idx: u64 = GLUE_GUARD_MAX_ARMS
+    for i in 0u64..count {
+        let vi = vis[i]
+        vals[i] = match niche_layout {
+            Option.Some(nl) => encoded_unit(nl, vi) ?? return Option<GlueGuardArms>.None
+            Option.None => vi.to_u64()
+        }
+        if !list_owned && vi == 0u32 { ok_idx = i }
+    }
+    Option<GlueGuardArms>.Some(GlueGuardArms { vals, count, ok_idx, list_owned, cold_drop })
+}
+
+/// Emit the single `icmp`+`br` or `switch` (with cold-drop `!prof` weights for plain-`Ok` `Result`
+/// enums) branching from loaded discriminant `discr` to `%<call_pfx><n>` or `%<done_pfx><n>`.
+/// Shared by tagged and mixed-owning payload-niche guards over pre-resolved [[GlueGuardArms]].
+priv fn push_enum_glue_guard_dispatch(
+    mut out: str, fe: FnEmitter, arms: GlueGuardArms,
+    lty: str, discr: str, n: u64, call_pfx: str, done_pfx: str,
+) {
+    if arms.count == 1u64 {
+        let pred = if arms.list_owned { "eq" } else { "ne" }
+        let prof = if arms.cold_drop { cold_branch_prof(ColdEdge.Then) } else { "" }
+        emit_ir4(
+            mut out, fe, "  %edwn_~n = icmp ~0 ~1 ~2, ~3\n",
+            n, pred, lty, discr, ir_id("", arms.vals[0]),
+        )
+        emit_ir3(
+            mut out, fe, "  br i1 %edwn_~n, label %~0~n, label %~1~n~2\n",
+            n, call_pfx, done_pfx, prof,
+        )
+        return
+    }
+    let def_pfx = if arms.list_owned { done_pfx } else { call_pfx }
+    let arm_pfx = if arms.list_owned { call_pfx } else { done_pfx }
+    let prof: str = if arms.cold_drop {
+        let def_w = if arms.list_owned { "10000" } else { "1" }
+        ", !prof !{!\"branch_weights\", i32 $def_w"
+    } else { "" }
+    out.push("  switch "); out.push(lty); out.push(" "); out.push(discr)
+    out.push(", label %"); out.push(def_pfx); out.push_u64(n); out.push(" [\n")
+    for i in 0u64..arms.count {
+        out.push("    "); out.push(lty); out.push(" "); out.push_u64(arms.vals[i])
+        out.push(", label %"); out.push(arm_pfx); out.push_u64(n); out.push("\n")
+        if arms.cold_drop {
+            prof.push(if i == arms.ok_idx { ", i32 10000" } else { ", i32 1" })
+        }
+    }
+    if arms.cold_drop { prof.push("}") }
+    inst_ir1(mut out, fe, "  ]~0", prof)
+}
+
 /// Inline guard around `__blood_drop_$tag` / `__blood_retain_$tag` glue for enums that can skip their glue on non-owning
 /// values: `is_cell_niche` enums check for a non-null cell pointer, eligible payload-niche
-/// (`niche_in_payload`) enums when only the dataful variant owns memory check the niche word
+/// (`niche_uses_payload_cell`) enums mixing owning and plain variants check the niche word
 /// (reusing [[emit_guarded_str_glue_if_eligible]] for top-of-range `str` capacity niches with
 /// `niche.first >= 0x8000_0000_0000_0000`; see [[emit_guarded_niche_glue_if_eligible]] for the
 /// drop-versus-retain capacity predicate, and emitting the inline niche-word guard via
@@ -213,18 +508,17 @@ priv fn emit_guarded_enum_glue_if_eligible(mut out: str, mut fe: FnEmitter, m: B
     if !(layout.encoding is EnumEncoding.Tagged) || uses_cell { return false }
     let Option.Some(row) = memo_enum_row(memo.abi, def) else { return false }
     let e = m.enums[row.to_u64()]
-    let nv = e.variants.len()
-    if nv < 2 { return false }
-    let no: u64 = 0
-    let np: u64 = 0
-    let last_owned: u64 = 0
-    let last_plain: u64 = 0
-    let ok_plain = false
-    for vi in 0..nv {
-        if variant_needs_glue(m, mut memo.abi, e, vi) { no = no + 1; last_owned = vi }
-        else { if vi == 0 { ok_plain = true }; np = np + 1; last_plain = vi }
+    if e.variants.len() < 2 { return false }
+    let mix = enum_glue_mix(mut fe, m, mut memo.abi, def, e, Option<u64>.None)
+    if mix.no == 0 || mix.np == 0
+        || (mix.no > GLUE_GUARD_MAX_ARMS && mix.np > GLUE_GUARD_MAX_ARMS)
+    {
+        return false
     }
-    if no == 0 || np == 0 || (no > 4 && np > 4) { return false }
+    let cold_drop = mix.ok_plain && is_result_enum_in(memo, def)
+    let Option.Some(arms) = enum_glue_guard_arms(
+        mix, mix.no <= mix.np, cold_drop, Option<EnumLayout>.None,
+    ) else { return false }
     // Only the tag slot of `%E_` is indexed below, so request the head alone after all early
     // exits to avoid emitting unused `%E_` or `%EV_` typedefs and variant-field structs.
     let Option.Some(tagged) = tagged_enum_head(m, mut memo, def) else { return false }
@@ -233,34 +527,9 @@ priv fn emit_guarded_enum_glue_if_eligible(mut out: str, mut fe: FnEmitter, m: B
     let edtg = ir_id("%edtg_", n)
     let ety = enum_type_name(tagged)
     let tag_lty = llvm_scalar(tagged.layout.tag)
-    let cold_drop = ok_plain && is_result_enum_in(memo, def)
     push_ir_gep_field(mut out, fe, edtp, ety, ptr, 0)
     push_ir_load(mut out, fe, edtg, tag_lty, edtp, tagged.layout.tag_size)
-    if no == 1 || np == 1 {
-        let pred = if no == 1 { "eq" } else { "ne" }
-        let target = if no == 1 { last_owned } else { last_plain }
-        let prof = if cold_drop { cold_branch_prof(ColdEdge.Then) } else { "" }
-        let target_str = ir_id("", target)
-        emit_ir3(mut out, fe, "  %edwn_~n = icmp ~0 ~1 %edtg_~n, ~2\n", n, pred, tag_lty, target_str)
-        emit_ir3(mut out, fe, "  br i1 %edwn_~n, label %~0~n, label %~1~n~2\n", n, call_pfx, done_pfx, prof)
-    } else {
-        let list_owned = no <= np
-        let def_pfx = if list_owned { done_pfx } else { call_pfx }
-        let arm_pfx = if list_owned { call_pfx } else { done_pfx }
-        let prof: str = if cold_drop {
-            let def_w = if list_owned { "10000" } else { "1" }
-            ", !prof !{!\"branch_weights\", i32 $def_w"
-        } else { "" }
-        out.push("  switch "); out.push(tag_lty); out.push(" "); out.push(edtg); out.push(", label %"); out.push(def_pfx); out.push_u64(n); out.push(" [\n")
-        for vi in 0..nv {
-            if variant_needs_glue(m, mut memo.abi, e, vi) == list_owned {
-                out.push("    "); out.push(tag_lty); out.push(" "); out.push_u64(vi); out.push(", label %"); out.push(arm_pfx); out.push_u64(n); out.push("\n")
-                if cold_drop { prof.push(if !list_owned && vi == 0 { ", i32 10000" } else { ", i32 1" }) }
-            }
-        }
-        if cold_drop { prof.push("}") }
-        inst_ir1(mut out, fe, "  ]~0", prof)
-    }
+    push_enum_glue_guard_dispatch(mut out, fe, arms, tag_lty, edtg, n, call_pfx, done_pfx)
     push_ir_label_id(mut out, call_pfx, n)
     inst_ir3(mut out, fe, "  call void @__blood_~0_~1(ptr nonnull ~2)", verb, tag, ptr)
     let eddn_end = ir_id(done_pfx, n)
@@ -328,7 +597,7 @@ priv fn emit_flat_buf_drop_if_eligible(mut out: str, mut fe: FnEmitter, m: BirMo
 
 priv fn emit_drop_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) fails { BodyGap } {
     if emit_flat_buf_drop_if_eligible(mut out, mut fe, m, mut memo, ty, ptr)? { return }
-    let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+    let id = glue_id(mut fe, c, m, mut memo.abi, ty, .Drop)
     let tag = memo_glue_tag(m, memo, id, ty)?
     let str_guarded = emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, ty, tag, ptr, GlueOp.Drop)
     if !str_guarded && !emit_guarded_enum_glue_if_eligible(mut out, mut fe, m, mut memo, ty, tag, ptr, GlueOp.Drop) {
@@ -368,7 +637,7 @@ pub fn drop_reg(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut mem
         let ty = body_reg_ty(c, reg)
         let owned = owns_buf(m, ty, mut memo.abi)
         if owned || flags.needs_zero {
-            let ptr = "%areg_$reg"
+            let ptr = reg_cell(fe, reg)
             if owned { emit_drop_call(mut out, mut fe, c, m, mut memo, ty, ptr)? }
             if flags.needs_zero { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Register) }
         }
@@ -621,7 +890,7 @@ pub fn moving(fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, r: u32) 
 
 pub fn mark_move(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, r: u32) {
     fe.moved.push(r)
-    if c.ownership.regs[r.to_u64()].needs_zero { zero_value(mut out, fe, c, m, mut memo, body_reg_ty(c, r), "%areg_$r", ValueStorage.Register) }
+    if c.ownership.regs[r.to_u64()].needs_zero { zero_value(mut out, fe, c, m, mut memo, body_reg_ty(c, r), reg_cell(fe, r), ValueStorage.Register) }
 }
 
 pub fn finish_copy(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, src: u32, ptr: str, movable: CopyMode) fails { BodyGap } {
@@ -671,29 +940,6 @@ priv fn replace_value(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
     }
 }
 
-/// Three-color DFS (`1` active on path, `2` finished) backed by `abi`'s nominal row indexes.
-priv fn type_is_cyclic_dfs_in(m: BirModule, abi: AbiMemo, ty: u32, mut state: Map<u32, u8>) -> bool {
-    if state.get_cloned(ty) is .Some(st) { return st == 1u8 }
-    let idx = ty.to_u64()
-    if idx >= m.types.len() { return false }
-    state.insert(ty, 1u8)
-    let kids = owned_children_memo(m, abi, ty)
-    if m.types[idx] is BirTypeNode.Slice { elem } { kids.push(elem) }
-    for kid in kids {
-        if type_is_cyclic_dfs_in(m, abi, kid, mut state) { return true }
-    }
-    state.insert(ty, 2u8)
-    false
-}
-
-/// Whether any cycle is reachable from `ty` through what it owns or a slice's element, using
-/// `abi`'s memoized struct and enum row indexes. Out-of-range type ids return `false`.
-priv fn type_is_cyclic_in(m: BirModule, abi: AbiMemo, ty: u32) -> bool {
-    if ty.to_u64() >= m.types.len() { return false }
-    let state: Map<u32, u8> = Map.new()
-    type_is_cyclic_dfs_in(m, abi, ty, mut state)
-}
-
 /// The generated op selects the load, never a last-use query. Loan effects have no
 /// machine instruction. Other families must reach their own lowering, not a no-op.
 /// A projected Take leaves its root occupied: the solver drops the remaining fields.
@@ -706,7 +952,7 @@ pub fn push_ownership_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModu
                 invalidate_union_caps(mut out, fe, at)
                 let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, at, false)?
                 if compact is .Some(count) {
-                    copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, ir_id("%areg_", dst.to_u64()))
+                    copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, reg_cell(fe, dst))
                     return
                 }
                 if place_has_union_field(at) { push_frozen_load(mut out, mut fe, c, m, mut memo, dst, ptr)? }
@@ -742,7 +988,7 @@ pub fn push_solved_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
             let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, place, true)?
             let r = operand_reg(src)
             if compact is .Some(count) {
-                copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, ir_id("%areg_", r.to_u64()))
+                copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, reg_cell(fe, r))
                 return
             }
             let is_replace = op is OwnershipOp.Replace

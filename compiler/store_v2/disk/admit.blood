@@ -5,7 +5,6 @@ namespace blood.store_v2
 priv enum SidecarState {
     Inactive
     Active {
-        backing_admitted_len: u64
         verified_backing_at: Option<(u64, blood_core.SnapshotId)>
     }
 }
@@ -58,10 +57,7 @@ pub fn Session.lend_sidecar(mut s: Session) -> (Store, SidecarMark) {
         return (move image, SidecarMark.none())
     }
     let mark = SidecarMark {
-        state: .Active {
-            backing_admitted_len: s.backing_admitted.len()
-            verified_backing_at: s.verified_backing_at
-        }
+        state: .Active { verified_backing_at: s.verified_backing_at }
     }
     s.verified_backing_at = .None
     let side = store_sidecar(s.store)
@@ -72,21 +68,16 @@ pub fn Session.lend_sidecar(mut s: Session) -> (Store, SidecarMark) {
 /// Restore `image` returned from [[Session.lend_sidecar]], transferring any fallback verified
 /// `$dir/backing` pack and any verified pages faulted into the sidecar (local or indexed backing)
 /// not already resident on `image` back onto `image`, then dropping the disposable sidecar.
-/// Truncates `backing_admitted` to its pre-lend length, then re-records each distinct backing
-/// digest actually transferred into `s.store.pages.objects`, as [[Session.load_backing_page]] does,
-/// so restore adds only newly transferred backing pages to the existing eviction list for a failed
-/// `audit()`. Digests not transferred, already resident on `image`, or covered by the transferred
+/// Each `Forest` owns its own `backing_admitted` set, so untransferred sidecar admissions are
+/// dropped with the sidecar and only backing digests actually transferred into
+/// `s.store.pages.objects` are inserted into the restored eviction set for a failed `audit()`.
+/// Digests not transferred, already resident on `image`, or covered by the transferred
 /// pack are not recorded. Leaves `verified_backing_at` cleared when
 /// a fallback pack is transferred, and restores its pre-lend value otherwise.
 pub fn Session.restore_sidecar(mut s: Session, move image: Store, move mark: SidecarMark) {
     let prev = move s.store
     s.store = move image
-    if mark.state is .Active { backing_admitted_len, verified_backing_at } {
-        let from_backing: Set<blood_core.ContentDigest> = []
-        while s.backing_admitted.len() > backing_admitted_len {
-            let h = s.backing_admitted.pop() ?? break
-            let _ = from_backing.insert(h)
-        }
+    if mark.state is .Active { verified_backing_at } {
         let need_routing = false
         if !s.store.pages.mounted() && prev.pages.std_prefix is .None && prev.pages.backing.len() != 0 {
             s.store.pages.attach(std.mem.take(mut prev.pages.backing), std.mem.take(mut prev.pages.ranges))
@@ -102,7 +93,9 @@ pub fn Session.restore_sidecar(mut s: Session, move image: Store, move mark: Sid
                 if !s.store.pages.has(h) {
                     if prev.pages.objects.remove(h) is .Some(bytes) {
                         forest_admit_verified(mut s.store.pages, h, move bytes)
-                        if from_backing.contains(h) { s.backing_admitted.push(h) }
+                        if prev.pages.backing_admitted.contains(h) {
+                            let _ = s.store.pages.backing_admitted.insert(h)
+                        }
                         need_routing = true
                     }
                 }
@@ -293,6 +286,16 @@ priv fn prepare_admit(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
         let chain = ancestors(s.store, tip) ?? return
         if !chain.contains(base.id()) { return }
     }
+    prepare_admit_at(mut s, fd, mut bfd, base, tip, edits)?
+}
+
+/// Shared radix-page and body pre-admission walk for [[prepare_admit]] and lazy
+/// [[Session.prepare_genesis]] (which passes `tip = base` at `serial == 0`, `issued == 0`).
+priv fn prepare_admit_at(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    base: blood_core.Snapshot, tip: blood_core.Snapshot, edits: [blood_core.EditOp],
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let rebasing = base != tip
     if !(admit_page_soft(mut s, fd, mut bfd, tip.indexes)?) { return }
     let ix = s.store.pages.indexes(tip) ?? return
     let pa = prepare_admit_new()
@@ -374,7 +377,10 @@ priv fn prepare_admit(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
 }
 
 priv fn prepare_counted(mut s: Session, base: blood_core.Snapshot, move edits: Vec<blood_core.EditOp>) -> (Result<blood_core.Snapshot, blood_core.Conflict>, u64) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    errdefer { s.store.cancel_retry() }
+    errdefer {
+        s.store.retry.clear()
+        s.store.demand = .None
+    }
     let fd = read_part(s.dir, s.anchor.format, "objects")?
     defer std.sys.close_quiet(move fd)
     let bfd: Option<std.os.Fd> = .None
@@ -385,9 +391,9 @@ priv fn prepare_counted(mut s: Session, base: blood_core.Snapshot, move edits: V
     let result = loop (ops: Vec<blood_core.EditOp> = move edits) {
         attempts += 1
         let outcome = blood_core.BloodStore.commit_batch(mut s.store, base, move ops)
-        if s.store.missing() is .Some(miss) {
+        if s.store.demand is .Some(miss) {
             s.satisfy(fd, mut bfd, miss)?
-            continue(s.store.interrupted()?)
+            continue(s.store.retry.pop() ?? fail DiskFault.Corrupt)
         }
         break outcome
     }
@@ -511,23 +517,304 @@ pub fn Session.admit_input(mut s: Session, key: blood_core.InputKey) needs { std
     admit_input_with(mut s, fd, mut bfd, key)?
 }
 
+priv enum AdmitBatchFault {
+    Disk(DiskFault)
+    Io(std.sys.IoError)
+}
+
+/// Run [[Session.admit_objects_batch]] without touching `bfd` or backing state;
+/// on any fault, replay `keys[start..]` in caller order so the first failing key
+/// and its exact fault win, re-raising the original fault if replay does not
+/// reproduce it (for example, a transient read error or a batch-only tied-prefix
+/// boundary check).
+priv fn admit_objects_or_replay(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    keys: [blood_core.InputKey], start: u64, digests: [blood_core.ContentDigest],
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    let outcome: Result<bool, AdmitBatchFault> = try {
+        Result<bool, AdmitBatchFault>.Ok(s.admit_objects_batch(fd, digests)?)
+    } catch {
+        DiskFault.Corrupt => .Err(.Disk(.Corrupt))
+        DiskFault.Superseded => .Err(.Disk(.Superseded))
+        DiskFault.Interrupted => .Err(.Disk(.Interrupted))
+        DiskFault.Limit => .Err(.Disk(.Limit))
+        DiskFault.Unavailable => .Err(.Disk(.Unavailable))
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path }))
+    }
+    match move outcome {
+        .Ok(all_found) => all_found
+        .Err(orig) => {
+            for j in start..keys.len() { admit_input_with(mut s, fd, mut bfd, keys[j])? }
+            match move orig {
+                .Disk(d) => fail d
+                .Io(e) => fail e
+            }
+        }
+    }
+}
+
 /// Admit every missing page across `keys` while holding at most one scoped
 /// `objects` descriptor (zero opens when every key is already resident).
-/// Preserves `DiskFault.Superseded` via `read_part` when the incarnation retired.
+/// Preserves `DiskFault.Superseded` via `read_part` when the incarnation retired,
+/// resolves backing-pack misses in `keys` order outside the speculative batch,
+/// and replays in `keys` order on any batch fault (re-raising the original fault
+/// if replay does not reproduce it).
 pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
-    for i in 0..keys.len {
+    if keys.len() >= ADMIT_BATCH_MIN { s.store.prepare_routing() }
+    for i in 0..keys.len() {
         let .Some(address) = input_demand(s, keys[i])? else { continue }
         let fd = read_part(s.dir, s.anchor.format, "objects")?
         defer std.sys.close_quiet(move fd)
         let bfd: Option<std.os.Fd> = .None
         defer close_backing_fd(move bfd)
-        s.load_page(fd, mut bfd, address)?
-        admit_input_with(mut s, fd, mut bfd, keys[i])?
-        for j in i + 1..keys.len {
-            admit_input_with(mut s, fd, mut bfd, keys[j])?
+        let rem = keys.len() - i
+        if rem < ADMIT_BATCH_MIN {
+            s.load_page(fd, mut bfd, address)?
+            admit_input_with(mut s, fd, mut bfd, keys[i])?
+            for j in i + 1..keys.len() {
+                admit_input_with(mut s, fd, mut bfd, keys[j])?
+            }
+            return
+        }
+        if try_admit_names_batch(mut s, fd, mut bfd, keys, i)? { return }
+        let pending: Vec<u64> = Vec.with_capacity(rem)
+        for j in i..keys.len() { pending.push(j) }
+        let next: Vec<(u64, blood_core.ContentDigest)> = []
+        let level: Vec<blood_core.ContentDigest> = []
+        let deferred: Vec<u64> = []
+        let min_deferred = keys.len()
+        while pending.len() != 0u64 {
+            next.clear()
+            level.clear()
+            let probe_failed = for idx in pending.view_of() {
+                let probed: Option<Option<blood_core.ContentDigest>> = try input_demand(s, keys[idx])
+                let .Some(miss) = probed else { break true }
+                if miss is .Some(addr) {
+                    next.push((idx, addr))
+                    // Deduplicate exactly until `ADMIT_BATCH_MIN` distinct digests are seen so
+                    // scalar-vs-batch selection uses the true distinct count in caller order.
+                    if level.len() < ADMIT_BATCH_MIN {
+                        let dup = for h in level.view_of() { if h == addr { break true } } else { false }
+                        if !dup { level.push(addr) }
+                    } else if level[level.len() - 1u64] != addr {
+                        level.push(addr)
+                    }
+                }
+            } else { false }
+            if probe_failed {
+                for j in i..keys.len() { admit_input_with(mut s, fd, mut bfd, keys[j])? }
+                return
+            }
+            if level.len() == 0u64 { break }
+            if level.len() < ADMIT_BATCH_MIN {
+                // Fewer than `ADMIT_BATCH_MIN` distinct pages: resolve required scalar reads in
+                // exact caller order without speculative replay, stopping before any later key
+                // once a key still needs a deeper page (so deeper levels can batch next round).
+                if min_deferred < next[0].0 {
+                    deferred.sort_unstable()
+                    let keep: Vec<u64> = []
+                    for d in deferred.view_of() {
+                        if d < next[0].0 { admit_input_with(mut s, fd, mut bfd, keys[d])? }
+                        else { keep.push(d) }
+                    }
+                    deferred = move keep
+                    min_deferred = if deferred.len() == 0u64 { keys.len() } else { deferred[0] }
+                }
+                pending.clear()
+                let stopped = for t in 0..next.len() {
+                    let (idx, addr) = next[t]
+                    if idx > min_deferred { break t }
+                    if !s.store.pages.has(addr) && !load_objects_page_into(
+                        s.frames.view_of(), s.base, fd, addr,
+                        mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+                    )? {
+                        admit_input_with(mut s, fd, mut bfd, keys[idx])?
+                        continue
+                    }
+                    if input_demand(s, keys[idx])? is .Some(_) { break t }
+                } else { next.len() }
+                for t in stopped..next.len() { pending.push(next[t].0) }
+                s.store.prepare_routing()
+                continue
+            }
+            let all_found = admit_objects_or_replay(mut s, fd, mut bfd, keys, i, level.view_of())?
+            pending.clear()
+            if all_found {
+                for (idx, _) in next.view_of() { pending.push(idx) }
+            } else {
+                for (idx, addr) in next.view_of() {
+                    if s.store.pages.has(addr) {
+                        pending.push(idx)
+                    } else {
+                        if idx < min_deferred { min_deferred = idx }
+                        deferred.push(idx)
+                    }
+                }
+            }
+            if pending.len() != 0u64 { s.store.prepare_routing() }
+        }
+        if deferred.len() != 0u64 {
+            deferred.sort_unstable()
+            for idx in deferred.view_of() { admit_input_with(mut s, fd, mut bfd, keys[idx])? }
+            s.store.prepare_routing()
         }
         return
     }
+}
+
+/// Radix slot count (`DIR_FANOUT * DIR_FANOUT = 4096`) and minimum remaining key count before
+/// [[Session.admit_inputs]] routes a pure `ix.names` batch once into an exact 4,096-bit slot mask
+/// instead of re-probing `input_demand` (and re-hashing `route`) per key at every tree level.
+priv const ADMIT_NAMES_BUCKETS: u64 = DIR_FANOUT * DIR_FANOUT
+
+/// Whether `keys` has at least `ADMIT_NAMES_BUCKETS` entries and every entry is a pure `ix.names`
+/// candidate lookup (`.Bucket(_)`, `.Candidates`, `argument: .None`).
+priv fn is_pure_wide_names_batch(keys: [blood_core.InputKey]) -> bool {
+    if keys.len() < ADMIT_NAMES_BUCKETS { return false }
+    for k in keys {
+        if !(k.kind is .Candidates) || !(k.argument is .None) || !(k.subject is .Bucket(_)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Record the exact 12-bit [[route]] slot of every key in a pure `ix.names` batch into `seen`
+/// (word `r >> 6` is the mid slot, bit `r & 63` is the leaf slot), returning the distinct slot
+/// count. Stops hashing once all 4,096 slots are set.
+priv fn collect_names_routes(keys: [blood_core.InputKey], mut seen: [u64; 64]) -> u64 {
+    let distinct: u64 = 0
+    let buf: [u8; 40] = [0u8; 40]
+    for k in keys {
+        if distinct == ADMIT_NAMES_BUCKETS { break }
+        let .Bucket(h) = k.subject else { continue }
+        let klen = pack_digest(h, mut buf)
+        let r = route(buf[0..klen])
+        let word = r >> 6
+        let bit = 1u64 << (r & 63)
+        if (seen[word] & bit) == 0 {
+            seen[word] = seen[word] | bit
+            distinct += 1
+        }
+    }
+    distinct
+}
+
+/// Whether every mid and leaf slot marked in `seen` is decoded and either empty or indexed in `rr`
+/// (so [[Forest.read]] serves every key in those slots via [[leaf_range_indexed]] without failing).
+priv fn names_route_valid_for(
+    rr: RootRoute, root: blood_core.ContentDigest, seen: [u64; 64],
+) -> bool {
+    if rr.root != root || !(rr.top is .Ready) { return false }
+    for m in 0..DIR_FANOUT {
+        let mask = seen[m]
+        if mask == 0 { continue }
+        match rr.mids[m] {
+            .Empty => ()
+            .Pending(_) | .Damaged(_) => return false
+            .Ready(base) => {
+                for l in 0..DIR_FANOUT {
+                    if (mask & (1u64 << l)) == 0 { continue }
+                    let idx = base + l
+                    if idx >= rr.leaf_states.len() { return false }
+                    if !(rr.leaf_states[idx] is .Empty | .Ready { .. }) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Admit `head.indexes`, `ix.names`, and strictly the `mid` and `leaf` pages requested by
+/// `keys[start..]` from `objects` (never reading unrequested slots), then index resident leaves
+/// once via [[store_prepare_routing_for_wave]] so subsequent lookups binary-search validated leaf
+/// spans instead of scanning every cell. Because every batched digest is required by at least one
+/// key in `keys[start..]`, both levels reuse [[admit_objects_or_replay]] unchanged: faults on
+/// `head.indexes` and `ix.names` propagate directly (both are required by `keys[start]`), batch
+/// faults replay `keys[start..]` in caller order and re-raise if replay does not reproduce them,
+/// and levels with fewer than `ADMIT_BATCH_MIN` distinct missing digests, backing misses, or
+/// unindexed/damaged requested slots return `false` for the caller-order loop.
+priv fn try_admit_names_batch(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    keys: [blood_core.InputKey], start: u64,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    let tail = keys[start..keys.len()]
+    if !is_pure_wide_names_batch(tail) { return false }
+    let head = s.current()
+    if head.indexes.is_zero() { return false }
+    if !s.store.pages.has(head.indexes) && !load_objects_page_into(
+        s.frames.view_of(), s.base, fd, head.indexes,
+        mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+    )? {
+        return false
+    }
+    let ix_opt: Option<Indexes> = try s.store.pages.indexes(head)
+    let .Some(ix) = ix_opt else { return false }
+    if ix.names.is_zero() {
+        s.store.prepare_routing()
+        return true
+    }
+    if !s.store.pages.has(ix.names) && !load_objects_page_into(
+        s.frames.view_of(), s.base, fd, ix.names,
+        mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+    )? {
+        return false
+    }
+    s.store.prepare_routing()
+    if s.store.pages.route.names.root != ix.names || !(s.store.pages.route.names.top is .Ready) {
+        return false
+    }
+    let seen: [u64; 64] = [0; 64]
+    if collect_names_routes(tail, mut seen) < ADMIT_BATCH_MIN { return false }
+    let need_mids: Vec<blood_core.ContentDigest> = []
+    for m in 0..DIR_FANOUT {
+        if seen[m] == 0 { continue }
+        match s.store.pages.route.names.mids[m] {
+            .Empty | .Ready(_) => ()
+            .Damaged(_) => return false
+            .Pending(mid_h) => {
+                if !s.store.pages.has(mid_h) {
+                    let dup = for h in need_mids.view_of() { if h == mid_h { break true } } else { false }
+                    if !dup { need_mids.push(mid_h) }
+                }
+            }
+        }
+    }
+    if need_mids.len() != 0 {
+        if need_mids.len() < ADMIT_BATCH_MIN { return false }
+        if !admit_objects_or_replay(mut s, fd, mut bfd, keys, start, need_mids.view_of())? {
+            return false
+        }
+        s.store.prepare_routing()
+    }
+    let need_leaves: Vec<blood_core.ContentDigest> = []
+    for m in 0..DIR_FANOUT {
+        let mask = seen[m]
+        if mask == 0 { continue }
+        match s.store.pages.route.names.mids[m] {
+            .Empty => ()
+            .Pending(_) | .Damaged(_) => return false
+            .Ready(base) => {
+                for l in 0..DIR_FANOUT {
+                    if (mask & (1u64 << l)) == 0 { continue }
+                    let leaf_h = s.store.pages.route.names.leaves[base + l]
+                    if !leaf_h.is_zero() && !s.store.pages.has(leaf_h) {
+                        need_leaves.push(leaf_h)
+                    }
+                }
+            }
+        }
+    }
+    if need_leaves.len() != 0 {
+        need_leaves.sort_unstable_by { a, b => digest_order(a, b) }
+        need_leaves.dedup()
+        if need_leaves.len() < ADMIT_BATCH_MIN { return false }
+        if !admit_objects_or_replay(mut s, fd, mut bfd, keys, start, need_leaves.view_of())? {
+            return false
+        }
+    }
+    store_prepare_routing_for_wave(mut s.store)
+    names_route_valid_for(s.store.pages.route.names, ix.names, seen)
 }
 
 /// Minimum missing digests before `admit_batch` switches from per-page loads to sorted
@@ -684,13 +971,16 @@ priv fn maybe_flush_admit(mut s: Session, mut st: AdmitBatchState) fails { DiskF
 
 priv fn admit_load_block_index(mut s: Session, fd: std.os.Fd, block: Block, start: u64, page: Option<IndexPage>) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if page is .Some(p) {
-        let _ = find_row_in_leaf(fd, p, p.first, [], mut s.blocks, mut s.reads)?
+        let _ = find_row_in_leaf(fd, p, p.first, mut s.blocks, mut s.reads)?
     } else {
-        let _ = find_row_in_block(fd, block, start, blood_core.ContentDigest.zero(), [], mut s.blocks, mut s.reads)?
+        let _ = find_row_in_block(fd, block, start, blood_core.ContentDigest.zero(), mut s.blocks, mut s.reads)?
     }
 }
 
-priv fn admit_batch_block(mut s: Session, fd: std.os.Fd, block: Block, start: u64, page: Option<IndexPage>, wants: [(u64, blood_core.ContentDigest)], mut st: AdmitBatchState) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn admit_batch_block(
+    mut s: Session, fd: std.os.Fd, block: Block, start: u64, move page: Option<IndexPage>,
+    wants: [(u64, blood_core.ContentDigest)], mut st: AdmitBatchState,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if wants.len() == 0u64 { return }
     let cached = s.blocks.contains(block.index.address)
     if !cached && wants.len() >= 2u64 && block.index.at >= start && block.index.len <= MAX_OBJECT && block.index.at - start <= MAX_OBJECT - block.index.len {
@@ -701,7 +991,9 @@ priv fn admit_batch_block(mut s: Session, fd: std.os.Fd, block: Block, start: u6
             s.reads.pages += 1u64
             s.reads.bytes += total
             st.bytes += total
-            st.jobs.push(.BlockWithIndex { block, start, page, raw: move raw, wants: wants.to_vec() })
+            st.jobs.push(.BlockWithIndex {
+                block, start, page: move page, raw: move raw, wants: wants.to_vec(),
+            })
             maybe_flush_admit(mut s, mut st)?
             return
         }
@@ -810,30 +1102,44 @@ priv fn admit_batch_base(mut s: Session, fd: std.os.Fd, tree: IndexTree, missing
         }
         let block = Block { first: p.first.a, last: p.last.a, index: p.index }
         if wants.len() != 0u64 {
-            admit_batch_block(mut s, fd, block, p.start, .Some(p), wants.view_of(), mut st)?
+            let p_start = p.start
+            admit_batch_block(mut s, fd, block, p_start, .Some(move p), wants.view_of(), mut st)?
         }
         mi = j
     }
     flush_admit_jobs(mut s, mut st)?
 }
 
-/// Admit every non-zero digest in `digests` not yet resident in `s.store.pages`. For small lists
-/// delegates to [[Session.load_page]]; for large batches sorts by `digest_order`, reads
-/// overlapping 128-object blocks in contiguous spans following [[object_lookup_tier]], and verifies
-/// digests in bounded parallel chunks before inserting via [[forest_admit_verified]].
-priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+/// Admit every non-zero digest in `digests` present in `objects` and not yet resident in
+/// `s.store.pages`, returning `true` when every non-zero digest is resident afterward. Never
+/// touches `backing` or a backing descriptor, so callers can resolve remaining misses in their
+/// own order. For small lists (including after deduplication) delegates to
+/// [[load_objects_page_into]]; for large batches sorts by `digest_order`, reads overlapping
+/// 128-object blocks in contiguous spans following [[object_lookup_tier]], and verifies digests
+/// in bounded parallel chunks before inserting via [[forest_admit_verified]].
+priv fn Session.admit_objects_batch(mut s: Session, fd: std.os.Fd, digests: [blood_core.ContentDigest]) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let missing: Vec<blood_core.ContentDigest> = []
     for h in digests {
         if !h.is_zero() && !s.store.pages.has(h) { missing.push(h) }
     }
-    if missing.len() == 0u64 { return }
-    if missing.len() < ADMIT_BATCH_MIN {
-        for h in missing.view_of() { s.load_page(fd, mut bfd, h)? }
-        return
+    if missing.len() == 0u64 { return true }
+    if missing.len() >= ADMIT_BATCH_MIN {
+        missing.sort_unstable_by { a, b => digest_order(a, b) }
+        missing.dedup()
     }
-    missing.sort_unstable_by { a, b => digest_order(a, b) }
-    missing.dedup()
     let unique = missing.len()
+    if unique < ADMIT_BATCH_MIN {
+        let all_found = true
+        for h in missing.view_of() {
+            if !s.store.pages.has(h) && !load_objects_page_into(
+                s.frames.view_of(), s.base, fd, h,
+                mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+            )? {
+                all_found = false
+            }
+        }
+        return all_found
+    }
     s.store.pages.objects.reserve(unique)
     let width: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
     let st = AdmitBatchState { done: Vec.filled(unique, false), rem: unique, width }
@@ -843,14 +1149,27 @@ priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.o
         step += 1u64
         match tier {
             .Frame { index } => admit_batch_segment(mut s, fd, index, missing.view_of(), mut st)?
-            .Base => if s.base is .Some(b) { admit_batch_base(mut s, fd, b.objects, missing.view_of(), mut st)? }
+            .Base => {
+                let objs: Option<IndexTree> = if s.base is .Some(b) {
+                    .Some(b.objects.clone())
+                } else { .None }
+                if objs is .Some(tree) {
+                    admit_batch_base(mut s, fd, tree, missing.view_of(), mut st)?
+                }
+            }
         }
     }
-    if st.rem != 0u64 {
-        for i in 0u64..unique {
-            if !st.done[i] && !s.store.pages.has(missing[i]) {
-                s.load_page(fd, mut bfd, missing[i])?
-            }
+    st.rem == 0u64
+}
+
+/// Admit every non-zero digest in `digests` not yet resident in `s.store.pages`, batching
+/// `objects` reads via [[Session.admit_objects_batch]] and resolving any remaining misses
+/// (backing-pack pages or missing/corrupt digests) through [[Session.load_page]].
+priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.admit_objects_batch(fd, digests)? { return }
+    for h in digests {
+        if !h.is_zero() && !s.store.pages.has(h) {
+            s.load_page(fd, mut bfd, h)?
         }
     }
 }
@@ -899,9 +1218,14 @@ priv fn admit_image_inner(mut s: Session) needs { std.sys.Fs } fails { DiskFault
 
 /// Best-effort cold image pre-admission: loads the head's index and the radix trees a cold DAG
 /// wave needs, plus every definition form blob, returning `false` on the first unreadable or
-/// damaged page instead of raising. Genesis (`durable_count <= 1`, `gen == 0`) and empty-dir
-/// sessions are already resident and return `true` without opening `objects`.
+/// damaged page instead of raising. A mounted lazy genesis prefix is read and verified in one
+/// pass; other genesis (`durable_count <= 1`, `gen == 0`) and empty-dir sessions are already
+/// resident and return `true` without opening `objects`.
 pub fn Session.admit_image(mut s: Session) -> bool needs { std.sys.Fs } {
+    if has_lazy_std_prefix(s.store.pages) {
+        let loaded: Option<()> = try admit_std_prefix_full(mut s.store.pages)
+        if loaded is .None { return false }
+    }
     if s.durable_count <= 1 || s.anchor.fence.generation.value == 0 || s.dir == "" { return true }
     let ok: Option<()> = try admit_image_inner(mut s)
     ok is .Some(_)
@@ -920,6 +1244,91 @@ priv fn copy_input<S: blood_core.SnapshotSource>(source: S, head: blood_core.Sna
     let input = blood_core.SnapshotSource.fetch(source, head, key)?
     let bytes: Option<Vec<u8>> = if input.bytes is .Some(b) { .Some(b.to_vec()) } else { .None }
     InputValue { bytes, stability: input.stability }
+}
+
+/// Refresh the resident store's routing table before parallel `SnapshotSource.fetch` reads.
+pub fn Session.prepare_routing(mut s: Session) { s.store.prepare_routing() }
+
+priv enum ResidentIncoming {
+    Ready(Vec<i64>)
+    Missing
+    Corrupt
+}
+
+/// Read incoming slot counts for `ids` from already-resident pages only,
+/// separating an absent page (`.Missing`, worth admitting from disk) from a
+/// damaged page or non-positive reference row (`.Corrupt`, fail immediately).
+priv fn read_resident_incoming(
+    f: Forest, tip: blood_core.Snapshot, ids: [blood_core.DefId],
+) -> ResidentIncoming {
+    let ix = match (try f.indexes(tip)) {
+        .Ok(v) => v
+        .Err(Demand { damaged: true, .. }) => return .Corrupt
+        .Err(Demand { damaged: false, .. }) => return .Missing
+    }
+    if ix.references.is_zero() { return .Ready(Vec.filled(ids.len(), 0i64)) }
+    let out: Vec<i64> = Vec.with_capacity(ids.len())
+    let saw_missing = false
+    for id in ids {
+        let key = blood_core.packed(id)
+        let r = route(key.view_of())
+        let val = match (try f.find_at<i64>(ix.references, key.view_of(), r)) {
+            .Ok(v) => v
+            .Err(Demand { damaged: true, .. }) => return .Corrupt
+            .Err(Demand { damaged: false, .. }) => {
+                saw_missing = true
+                continue
+            }
+        }
+        let n = match val {
+            .Some(v) => if v <= 0 { return .Corrupt } else { v }
+            .None => 0i64
+        }
+        if !saw_missing { out.push(n) }
+    }
+    if saw_missing { .Missing } else { .Ready(move out) }
+}
+
+/// Read incoming slot reference counts for `ids` at `fence` without mutating
+/// the store cursor or staging pages. Already-resident pages (and empty `ids`
+/// or zero `tip.indexes`) succeed without opening `objects`, even when
+/// `s.dir == ""`. Returns `.None` when `fence` no longer matches
+/// `s.view().fence()`, `s.durable_count == 0`, `s.sparse && !s.latest`, a
+/// resident page is damaged or holds a non-positive row (without reopening
+/// `objects`), a resident miss occurs with `s.dir == ""`, or soft admission
+/// fails. Note that `admit_page_soft` shares `load_backing_page`'s best-effort
+/// `backing.idx` rebuild when missing or stale.
+pub fn Session.incoming_counts(
+    mut s: Session, fence: blood_core.PublishFence, ids: [blood_core.DefId],
+) -> Option<Vec<i64>> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.view().fence() != fence || s.durable_count == 0 || (s.sparse && !s.latest) { return .None }
+    if ids.len() == 0 { return .Some([]) }
+    let tip = s.current()
+    if tip.indexes.is_zero() { return .Some(Vec.filled(ids.len(), 0i64)) }
+    match read_resident_incoming(s.store.pages, tip, ids) {
+        .Ready(cached) => return .Some(move cached)
+        .Corrupt => return .None
+        .Missing => ()
+    }
+    if s.dir == "" { return .None }
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    let bfd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move bfd)
+    if !(admit_page_soft(mut s, fd, mut bfd, tip.indexes)?) { return .None }
+    let .Ok(ix) = (try s.store.pages.indexes(tip)) else { return .None }
+    if ix.references.is_zero() { return .Some(Vec.filled(ids.len(), 0i64)) }
+    let pa = prepare_admit_new()
+    for id in ids {
+        let key = blood_core.packed(id)
+        if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.references, key.view_of())?) {
+            return .None
+        }
+    }
+    match read_resident_incoming(s.store.pages, tip, ids) {
+        .Ready(vals) => .Some(move vals)
+        .Missing | .Corrupt => .None
+    }
 }
 
 /// Single-key adapter for a host with its own scheduler. Never broaden a

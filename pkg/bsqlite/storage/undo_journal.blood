@@ -130,7 +130,7 @@ priv fn journal_header(bytes: [u8], at: u64, length: u64) -> Option<Segment> fai
     for i in 0..8 {
         if bytes[at + i] != UJ_JOURNAL_MAGIC[i] { fail Error.Unsupported }
     }
-    // An armed header cut short is never a clean end (INTERFACE 1062).
+    // An armed header cut short is never a clean end.
     if avail < UJ_HEAD_BYTES { fail Error.Truncated }
     let count = be32(bytes, at + 8)?
     let nonce = be32(bytes, at + 12)?
@@ -195,11 +195,17 @@ priv fn journal_sum(seed: u32, page: [u8]) -> u32 {
 }
 
 /// One sector-aligned segment header read from the journal, or .None once the
-/// validated chain has no further segment.
+/// validated chain has no further segment. Offset 0 fails closed on any
+/// unrecognized prefix; at later sector boundaries a non-magic prefix ends the
+/// chain, matching SQLite's `readJournalHdr` when `PERSIST` mode leaves stale
+/// bytes from an earlier transaction past the last segment.
 priv fn uj_read_header(file: FileRef, at: u64, length: u64, mut dst: std.bytes.Bytes) -> Option<Segment> needs { std.sys.Fs } fails { Error } {
     if at >= length { return .None }
     let n = std.num.min(UJ_TAGGED_HEAD, length - at)
     read_slot(file, at, n, mut dst)?
+    if at > 0 && (n < 8 || !dst.view_range(0, 8).eq(UJ_JOURNAL_MAGIC[0..8])) {
+        return .None
+    }
     // The header was copied to offset 0 of dst; the segment starts at at.
     match journal_header(dst.view_of(), 0, n)? {
         .Some(s) => {
@@ -363,8 +369,10 @@ priv fn uj_scan_chain(journal: FileRef, length: u64, first: Segment, zero_only: 
 
 /// Validate a hot journal completely before exposing a single preimage.
 /// An empty journal slot is not hot; a recognized unarmed prefix is inert.
-/// Every byte after the first header is either another checked segment or
-/// an inert end; nothing else is skipped (INTERFACE 1061-1063, P09).
+/// After the first header, every armed continuation segment (starting with
+/// `UJ_JOURNAL_MAGIC`) is validated in full, a trailing super-journal footer is
+/// refused, and a non-magic sector boundary ends the chain as in SQLite
+/// `PERSIST` reuse (P09).
 priv fn scan_hot(mut p: Pager) -> Option<Recovery> needs { std.sys.Fs } fails { Error } {
     let .Some(journal) = p.files.journal else { return .None }
     let length = slot_len(p.files.journal)?
@@ -518,9 +526,9 @@ priv fn restore_hot(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         _ => .None
     }
     if hot is .None {
-        // Only a virtual genesis can own an armed zero-page journal.
+        // Only a virtual genesis can own an armed zero-page or deferred stale journal.
         if !(p.snap.base is .Virtual) || !is_virtual(p) { return }
-        if uj_replay_genesis(mut p)? {
+        if retire_virtual_journal(mut p)? {
             p.snap.id = tick(mut p.clock)?
             if proven { p.proof = .Closed(p.lease.id, p.snap.id) } else { p.proof = .Needed }
             set_phase(mut p, .Snapshot)?
@@ -545,7 +553,7 @@ priv fn restore_hot(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     p.io.proof_run = .None
 }
 
-/// The shared install/drain/retire tail of a restoration (INTERFACE 1068).
+/// The shared install/drain/retire tail of a restoration.
 /// main ends byte-identical to the logical snapshot the hot journal exposed,
 /// so the caller's snapshot id, head and open batch stay valid; only the
 /// physical source moves from .Hot to a fresh main epoch.
@@ -684,12 +692,6 @@ priv fn uj_bands(p: Pager, batch: Sealed, old_pages: u32, with_tail: bool) -> Ba
     }
 }
 
-/// The immutable full sector-closure iterator over a sealed batch, including
-/// any removed shrink suffix (`with_tail = true`).
-priv fn bands(p: Pager, batch: Sealed, old_pages: u32) -> Bands fails { Error } {
-    uj_bands(p, batch, old_pages, true)?
-}
-
 /// The raw band stream: page 1's closure first, then the increasing closures of
 /// the changed pages, then the removed tail. Never a page-count vector.
 priv fn uj_raw_next(mut p: Pager, batch: Sealed, mut it: Bands) -> Option<Band> needs { std.sys.Fs } fails { Error } {
@@ -757,7 +759,7 @@ priv fn band_records(b: Band, lock_page: u32) -> u64 fails { Error } {
 priv fn uj_ensure_main(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if p.files.main is .Some { return }
     let path = p.files.path
-    let main = create_exclusive_file(path, .AllowAliases)?
+    let main = create_exclusive_file(path, .AllowAliases, DEFAULT_FILE_MODE)?
     let id = main.id
     let raw = main.raw
     p.files.main = .Some(main)
@@ -771,6 +773,7 @@ priv fn uj_ensure_main(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         close_slot(mut p.files.main)
         fail e
     }
+    p.files.main_rw = true
     p.lease.guard = .Private
     p.main_lock = .Exclusive
     if regular_stat("${path}-shm")? is .Some { fail Error.Busy }
@@ -802,18 +805,38 @@ priv fn uj_prepare_journal(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         sync_parent(path)?
         close_slot(mut p.files.journal)
     }
-    p.files.journal = .Some(create_exclusive_file("${p.files.path}-journal", .Single)?)
+    let mode = sidecar_mode(p.files.main)?
+    p.files.journal = .Some(create_exclusive_file("${p.files.path}-journal", .Single, mode)?)
+}
+
+/// Settle a pinned journal on a `.Virtual` snapshot. A zero-length main file
+/// is drained before unlinking a deferred stale journal so an unsynced truncate
+/// from an interrupted genesis rollback cannot revert across power loss; a torn
+/// non-empty main validates and replays its armed genesis journal instead.
+priv fn retire_virtual_journal(mut p: Pager) -> bool needs { std.sys.Fs } fails { Error } {
+    if p.snap.main_bytes == 0 && p.files.main is .Some(main) {
+        if slot_len(p.files.main)? != 0 { fail Error.Busy }
+        if slot_len(p.files.journal)? == 0 { return false }
+        uj_sync_ref(main)?
+        if !remove_stale_sidecar(p.files.path, main, p.files.journal_name, p.files.journal, .Required)? {
+            return false
+        }
+        close_slot(mut p.files.journal)
+        sync_parent(p.files.path)?
+        return true
+    }
+    uj_replay_genesis(mut p)?
 }
 
 /// Before any rollback publication: a nonempty WAL beside a rollback main is
 /// never silently ignored (P10), a hot journal is restored onto main first so
-/// preimages come from the verified old main (INTERFACE 1066, 1068), and an
+/// preimages come from the verified old main, and an
 /// inherited zero WAL is drained so an unsynced truncate cannot resurrect
-/// committed frames after power loss (INTERFACE 1067).
+/// committed frames after power loss.
 priv fn uj_settle_sidecars(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if slot_len(p.files.wal)? != 0 { fail Error.Corrupt }
     if p.snap.base is .Recovered(r) { uj_replay_hot(mut p, r)? }
-    if p.snap.base is .Virtual && p.files.journal is .Some { let _ = uj_replay_genesis(mut p)? }
+    if p.snap.base is .Virtual && p.files.journal is .Some { let _ = retire_virtual_journal(mut p)? }
     let .Some(wal) = p.files.wal else { return }
     uj_sync_ref(wal)?
 }

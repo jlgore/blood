@@ -39,22 +39,26 @@ reads a literal file named `-`. Multiple files are followed by a `total` row.
   on Linux when `st_blocks` is zero so pseudo-filesystems are still read), and a seekable standard
   input is seeked to its end so the answer still consumes the stream. `-m` (alone or with `-c`) in
   the single-byte locale is the byte count and takes the same `fstat` shortcut.
-- **Large regular files use parallel striped `read_at` reads, not `mmap`.** On non-Windows
-  systems, regular file operands of at least 8 MiB whose `fstat` size holds are split into up to
-  four contiguous stripes (clamped to the worker pool width) when counting UTF-8 characters
-  (`-m`, `-lm`, `-cm`, `-lcm`) or lines (`-l`, `-lc`). Each stripe scans its slice in 512 KiB
-  positioned reads (`read_at` / `pread`) without moving the file offset. Every UTF-8 character
-  belongs to the stripe containing its lead byte: an open sequence at a stripe boundary reads ahead
-  up to its remaining continuation bytes (up to three for standard UTF-8, or up to five on Linux for
-  glibc's 5- and 6-byte extended sequences, clamped to EOF) and stops at the first non-continuation
-  byte, while the next stripe starts fresh and skips those leading continuations as stray bytes, so
-  bytes and newlines are never double-counted. Any short read (such as concurrent truncation) or
-  `Errno` falls back cleanly to the sequential 256 KiB streaming loop from byte zero. Runs
-  requesting `-w` or `-L` (or other non-additive flag sets) on non-Windows regular files of at
-  least 8 MiB also scan concurrently when `cpus > 1`, `Tasks.width() > 1`, and `plan_newline_cuts`
-  places verified `'\n'`-aligned interior cuts (`count_stripes_nl_cuts` / `count_stripes_nl`),
-  falling back sequentially if any cut fails or `fstat` changes. Standard input, Windows, files
-  under 8 MiB, and single-worker runs stream sequentially through one 256 KiB buffer.
+- **Large regular files and multi-file runs use parallel reads, not `mmap`.** On non-Windows
+  systems, regular file operands of at least 8 MiB whose `fstat` size holds are scanned across up to
+  `min(Tasks.width(), 8)` workers (`MAX_STRIPES = 8`) over dynamic 4 MiB tiles (2 MiB floor for
+  smaller spans, capped at 4096 tiles), reusing one 512 KiB `read_at` (`pread`) buffer per worker
+  without moving the file offset. Additive flag sets (`-l`, `-lc`, `-m`, `-lm`, `-cm`, `-lcm`)
+  reduce per-worker counts directly; a UTF-8 lead byte open at a tile boundary reads ahead up to its
+  remaining continuation bytes (up to three for standard UTF-8, or up to five on Linux for glibc's
+  5- and 6-byte extended sequences) and stops at the first non-continuation byte, while the next
+  tile skips leading continuations as stray bytes. Non-additive runs (`-w`, `-L`) merge
+  UTF-8-aligned segments in order (`count_range_segments`), preserving word boundaries and exact
+  `-L` tab-stop phases without falling back sequentially when a file lacks newlines. Any short read,
+  `Errno`, or `fstat` size mismatch falls back to the sequential 256 KiB loop. Seekable regular-file
+  standard input with at least 8 MiB remaining uses the same parallel path from its current offset
+  and calls `SEEK_SET` to EOF on success (leaving the offset unchanged on fallback). On Linux,
+  multi-file runs batch consecutive regular files under 8 MiB (up to 256 files or 32 MiB) across
+  persistent per-worker buffers, pinning each target with `O_PATH` before reopening
+  `/proc/self/fd/<fd>` and stopping at stdin, descriptor aliases, missing or non-regular paths, and
+  large files while preserving output order and early `EPIPE` exits; non-Linux multi-file runs stay
+  sequential. Windows, non-seekable stdin, and single-worker runs stream sequentially through one
+  256 KiB buffer.
 - **The locale decides what a character is.** `LC_ALL`, then `LC_CTYPE`, then `LANG`; an explicit
   `.UTF-8`/`.utf8` codeset means UTF-8, and anything else — including unset, `C` or `POSIX` — means
   the single-byte locale, where every byte is a character and only printable ASCII has width.

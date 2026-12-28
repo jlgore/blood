@@ -47,7 +47,7 @@ directory. Under `--check`, a missing or regressed baseline prints the report an
 | corpus | bytes | why |
 |---|---:|---|
 | BVR frame | 1,214,333 → 4,194,304 | the apples-to-apples zstd fixture (real Huffman + FSE), from `bench/bvr/fixtures` |
-| text | varies (531,279 B for the reference rows) | `README.md`, `AGENTS.md`, `docs/blood-style.md`, three `std/` sources, and `pkg/brotli/brotli.blood`, concatenated (see `corpora.blood`) |
+| text | varies (531,279 B for the reference rows) | `README.md`, `AGENTS.md`, `docs/style.md`, three `std/` sources, and `pkg/brotli/brotli.blood`, concatenated (see `corpora.blood`) |
 | binary | 1 MiB | structured fixed-width records: counters, ids, short names — index/log shaped, not prose |
 | random | 1 MiB | a 32-bit LCG with no matches, for the stored-block fallback |
 | brotli fixture | 58,194 → 188,392 | `corpora/brotli_text.br`, a committed snapshot of an earlier text corpus compressed by `brotli -q 5`; `brotli_text.crc` pins the plaintext CRC-32 |

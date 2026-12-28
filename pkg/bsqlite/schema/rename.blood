@@ -101,23 +101,278 @@ priv fn table_uses(schema: Schema, table: TableId) -> Vec<BoundUse> fails { Erro
     refs
 }
 
+/// Charges the worst-case backing-block growth for appending `add` elements of
+/// `elem_size` bytes to a `Vec` against `MAX_RETAINED`.
+priv fn charge_vec_grow(
+    mut bytes: u64, len: u64, cap: u64, add: u64, elem_size: u64,
+) fails { Error } {
+    let .Some(delta) = vec_grow_delta_bytes(len, cap, add, elem_size) else {
+        fail Error.ResourceLimit
+    }
+    charge(mut bytes, delta)?
+}
+
+/// Charges the worst-case heap backing block of an owned `str` against
+/// `MAX_RETAINED`, including short blocks and power-of-two `buf_cap` rounding.
+priv fn charge_str_heap(mut bytes: u64, s: str) fails { Error } {
+    charge_vec_grow(mut bytes, 0, 0, s.len(), 1)?
+}
+
+/// Reachable schema object names: a single folded target, or a sorted unique
+/// `(folded_name, id)` index paired with BFS reachability flags.
+priv enum DependentObjects {
+    Single(str),
+    Graph { names: Vec<(str, u32)>, visited: Vec<bool> },
+}
+
+/// Finds the canonical (lowest) node id for `name` without allocating.
+priv fn lookup_object_id(names: [(str, u32)], name: str) -> Option<u32> {
+    if (try names.binary_search_by { e => name_cmp(e.0, name) }) is .Ok(i) {
+        return .Some(names[i].1)
+    }
+    .None
+}
+
+/// Whether `name` matches any reachable schema object (ASCII case-insensitive).
+priv fn dependent_contains(deps: DependentObjects, name: str) -> bool {
+    match deps {
+        .Single(only) => name_eq(only, name),
+        .Graph { names, visited } =>
+            lookup_object_id(names.view_of(), name) is .Some(id) && visited[id.to_u64()],
+    }
+}
+
+/// Appends a reverse edge `src -> dst` (packed to 8 bytes via
+/// `Option<std.NonMaxU32>`), charging backing growth against `MAX_RETAINED`.
+priv fn push_reverse_edge(
+    src: u32, dst: u32,
+    mut head: [Option<std.NonMaxU32>],
+    mut edges: Vec<(u32, Option<std.NonMaxU32>)>,
+    mut bytes: u64,
+) fails { Error } {
+    if src == dst { return }
+    let si = src.to_u64()
+    // Each object is scanned in one pass, so `head[si]` deduplicates repeated sources.
+    if head[si] is .Some(prev) && edges[prev.to_u64()].0 == dst { return }
+    let len = edges.len()
+    if len >= std.u32.MAX.to_u64() { fail Error.ResourceLimit }
+    let .Some(edge_id) = std.NonMaxU32.new(len.to_u32()) else { fail Error.ResourceLimit }
+    let elem = std.mem.size_of<(u32, Option<std.NonMaxU32>)>()
+    charge_vec_grow(mut bytes, len, edges.cap(), 1, elem)?
+    edges.push((dst, head[si]))
+    head[si] = .Some(edge_id)
+}
+
+/// Adds reverse edges from every parsed relation source in a view body `sql` to
+/// `dst`. Returns `false` if `sql` is empty or fails to parse within the
+/// stored-read limits so callers fail closed; propagates `Error.ResourceLimit`
+/// when scratch or edge allocations exceed `MAX_RETAINED`.
+priv fn collect_reverse_edges(
+    sql: str, dst: u32, ids: [(str, u32)],
+    mut head: [Option<std.NonMaxU32>],
+    mut edges: Vec<(u32, Option<std.NonMaxU32>)>,
+    mut bytes: u64,
+) -> bool fails { Error } {
+    if sql.len() == 0 { return false }
+    let statements = 0u64
+    let out = ReadSources { mode: .Collect, bytes }
+    let parsed = try walk_read_tree(sql, .None, .Stored, 0, mut statements, mut out)
+    if out.mode is .OverBudget { fail Error.ResourceLimit }
+    if parsed is .Err { return false }
+    let scratch = out.bytes - bytes
+    let live = out.bytes
+    for name in out.names {
+        if lookup_object_id(ids, name) is .Some(src) {
+            push_reverse_edge(src, dst, mut head, mut edges, mut live)?
+        }
+    }
+    bytes = live - scratch
+    true
+}
+
+/// Conservative syntactic closure of `table` through parsed view relation
+/// sources and external-content FTS5 tables (stored SQL dependencies only, not
+/// runtime FK cascade actions; CTE shadowing is not subtracted). Charges all
+/// node tables and edge growth against `MAX_RETAINED` via `bytes`.
+priv fn dependent_object_names(
+    schema: Schema, table: str, mut bytes: u64,
+) -> DependentObjects fails { Error } {
+    let n_views = schema.views.len()
+    let n_fts = schema.fts.len()
+    if n_views == 0 && n_fts == 0 {
+        charge_str_heap(mut bytes, table)?
+        return .Single(std.text.ascii_lower_str(table))
+    }
+    let max_extra = std.u32.MAX.to_u64() - 1
+    if n_views > max_extra || n_fts > max_extra - n_views { fail Error.ResourceLimit }
+    let total = 1 + n_views + n_fts
+    charge_vec_grow(mut bytes, 0, 0, total, std.mem.size_of<(str, u32)>())?
+    charge_vec_grow(mut bytes, 0, 0, total, std.mem.size_of<Option<std.NonMaxU32>>())?
+    charge_vec_grow(mut bytes, 0, 0, total, std.mem.size_of<bool>())?
+    charge_vec_grow(mut bytes, 0, 0, total, std.mem.size_of<u32>())?
+    let names: Vec<(str, u32)> = Vec.with_capacity(total)
+    charge_str_heap(mut bytes, table)?
+    names.push((std.text.ascii_lower_str(table), 0))
+    for i in 0..n_views {
+        charge_str_heap(mut bytes, schema.views[i].name)?
+        names.push((std.text.ascii_lower_str(schema.views[i].name), (1 + i).to_u32()))
+    }
+    for i in 0..n_fts {
+        charge_str_heap(mut bytes, schema.fts[i].name)?
+        names.push((std.text.ascii_lower_str(schema.fts[i].name), (1 + n_views + i).to_u32()))
+    }
+    names.sort_unstable_by { a, b =>
+        let ord = name_cmp(a.0, b.0)
+        if ord is .Equal { a.1.cmp(b.1) } else { ord }
+    }
+    names.dedup_by { a, b => name_eq(a.0, b.0) }
+    let head: Vec<Option<std.NonMaxU32>> = Vec.filled(total, Option<std.NonMaxU32>.None)
+    let edges: Vec<(u32, Option<std.NonMaxU32>)> = []
+    let visited: Vec<bool> = Vec.filled(total, false)
+    let queue: Vec<u32> = Vec.with_capacity(total)
+    visited[0] = true
+    queue.push(0)
+    let ids = names.view_of()
+    for i in 0..n_views {
+        let v = schema.views[i]
+        let dst = lookup_object_id(ids, v.name) ?? (1 + i).to_u32()
+        let ok = if v.sql.len() != 0 {
+            collect_reverse_edges(v.sql, dst, ids, mut head, mut edges, mut bytes)?
+        } else if v.definition.len() != 0 {
+            if (try bind_view(v.definition)) is .Ok(parsed) {
+                collect_reverse_edges(parsed.sql, dst, ids, mut head, mut edges, mut bytes)?
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !ok && !visited[dst.to_u64()] {
+            visited[dst.to_u64()] = true
+            queue.push(dst)
+        }
+    }
+    for i in 0..n_fts {
+        if schema.fts[i].content is .External(base) {
+            if lookup_object_id(ids, base) is .Some(src) {
+                let dst = lookup_object_id(ids, schema.fts[i].name) ?? (1 + n_views + i).to_u32()
+                push_reverse_edge(src, dst, mut head, mut edges, mut bytes)?
+            }
+        }
+    }
+    let cursor = 0u64
+    while cursor < queue.len() {
+        let src = queue[cursor].to_u64()
+        cursor += 1
+        let cur = head[src]
+        while cur is .Some(edge_id) {
+            let (dst, prev) = edges[edge_id.to_u64()]
+            if !visited[dst.to_u64()] {
+                visited[dst.to_u64()] = true
+                queue.push(dst)
+            }
+            cur = prev
+        }
+    }
+    .Graph { names, visited }
+}
+
+/// Whether `q` (or any nested CTE, subquery, compound arm, or derived table)
+/// names a relation source in `names`. Fails closed on parse or nesting-cap
+/// errors; propagates `Error.ResourceLimit` when scratch exceeds `MAX_RETAINED`.
+priv fn query_references_any(
+    q: Query, names: DependentObjects, bytes: u64,
+) -> bool fails { Error } {
+    let statements = 0u64
+    let out = ReadSources { mode: .Collect, bytes }
+    let walked = try walk_query_tree(q, .Stored, 0, mut statements, mut out)
+    if out.mode is .OverBudget { fail Error.ResourceLimit }
+    if walked is .Err { return true }
+    for name in out.names {
+        if dependent_contains(names, name) { return true }
+    }
+    false
+}
+
+/// Whether `rule` is attached to or syntactically references any relation in
+/// `names` as a DML target or read source (including `WHEN` and subqueries).
+/// Fails closed on empty bodies or any parse error.
+priv fn trigger_mentions_any(
+    rule: TriggerRule, names: DependentObjects, bytes: u64,
+) -> bool fails { Error } {
+    if dependent_contains(names, rule.owner) { return true }
+    if rule.body.len() == 0 { return true }
+    if rule.guard.len() != 0 {
+        let .Ok(toks) = try trigger_tokens(rule.guard) else { return true }
+        let p = Parser {
+            b: rule.guard, toks: move toks, params: [], pos: 0,
+            syntax: .StoredRead, slots: .Some(SlotSource { uses: [], base: .None }),
+        }
+        let q = empty_query()
+        if (try parse_expr(mut p, mut q, 0)) is .Err { return true }
+        if (try end_statement(p)) is .Err { return true }
+        if query_references_any(q, names, bytes)? { return true }
+    }
+    for stmt in rule.body {
+        let .Ok(syntax) = try trigger_syntax(stmt, .StoredRead) else { return true }
+        match syntax.verb {
+            .Insert | .Update | .Delete => {
+                if syntax.table.len() == 0 || dependent_contains(names, syntax.table) {
+                    return true
+                }
+            }
+            .Select | .Raise => (),
+        }
+        if query_references_any(syntax.arena, names, bytes)? { return true }
+    }
+    false
+}
+
+/// Whether any stored trigger has a possible stored-SQL dependency on `table`,
+/// directly or through a view or external-content FTS5 table.
+priv fn triggers_may_reference(cat: Catalog, table: str) -> bool fails { Error } {
+    let .Some(objects) = cat.objects else { return true }
+    if objects.triggers.len() == 0 { return false }
+    let bytes = 0u64
+    let names = dependent_object_names(cat.schema, table, mut bytes)?
+    for rule in objects.triggers {
+        if trigger_mentions_any(rule, names, bytes)? { return true }
+    }
+    false
+}
+
 /// Write definitions have already passed admission; the additional spans
 /// are only needed by a dependency edit. View uses were bound by describe.
-priv fn resolve_objects(cat: Catalog, rows: [SchemaLine]) -> SqlObjects fails { Error } {
+priv fn resolve_objects(
+    cat: Catalog, rows: [SchemaLine], target_table: TableId, part: RefPart,
+) -> SqlObjects fails { Error } {
     let .Some(input) = cat.objects else { fail Error.Corrupt }
     if input.order.len() != rows.len { fail Error.Corrupt }
     if input.state is .Deferred && cat.schema.views.len() > 0 { fail Error.Usage }
+    // Trigger bodies need a pager-backed bind pass to track token spans;
+    // fail closed before cloning catalog objects unless this is a column rename
+    // with no trigger referencing the target table.
+    if input.triggers.len() != 0 {
+        let target_name = cat.schema.tables[target_table.raw].name
+        if part is .Object || triggers_may_reference(cat, target_name)? {
+            fail Error.Unsupported
+        }
+    }
     let ids = table_ids(input)?
-    let objects = SqlObjects { triggers: input.triggers.clone(), references: input.references.clone(), order: input.order.clone(), names: input.names.clone(), joins: input.joins.clone(), state: input.state }
+    let objects = SqlObjects {
+        triggers: input.triggers.clone(), references: input.references.clone(),
+        order: input.order.clone(), names: input.names.clone(), state: input.state,
+    }
     for i in 0..rows.len {
         let entry = input.order[i]
         if entry.id != rows[i].id { fail Error.Corrupt }
         let refs = match entry.slot {
             .Table(table) => table_uses(cat.schema, table)?,
             .Index(index) => index_uses(cat.schema, cat.schema.indexes[index.raw])?,
-            // Trigger bodies need a pager-backed bind pass to track token spans;
-            // fail closed instead of emitting a delta with stale trigger SQL.
-            .Trigger => fail Error.Unsupported,
+            .Trigger(ti) => {
+                if ti.to_u64() >= input.triggers.len() { fail Error.Corrupt }
+                continue
+            }
             .View | .Virtual => continue,
         }
         bind_uses(mut objects, ids.view_of(), entry.id, refs.view_of())?
@@ -202,16 +457,18 @@ priv fn plan_rename(cat: Catalog, rows: [SchemaLine], table: TableId, part: RefP
             fail Error.Sql { at: 0 }
         }
     } else if shadows_rowid(t, name) { fail Error.Sql { at: 0 } }
-    let objects = resolve_objects(cat, rows)?
+    let objects = resolve_objects(cat, rows, table, part)?
     let ids = table_ids(objects)?
     let target = ids[table.raw]
-    let rule = AlterRule { table, dependencies: true, renamed: true, rejected: objects.state is .InvalidView }
+    // resolve_objects already enforced triggers_may_reference for column renames.
+    let trigger_gate: AlterTriggerGate = if part is .Column { .Allow } else { .Refuse }
+    let rule = AlterRule {
+        table, dependencies: true, renamed: true,
+        rejected: objects.state is .InvalidView, trigger_gate,
+    }
     if part is .Object {
         rule.rename_from = t.name.clone()
         rule.rename_to = name.clone()
-    }
-    for pair in objects.joins {
-        if pair.0 == target && part == .Column(pair.1) { rule.rejected = true }
     }
     let edits: Vec<LineEdit> = []
     let pos = 0u64
@@ -221,7 +478,10 @@ priv fn plan_rename(cat: Catalog, rows: [SchemaLine], table: TableId, part: RefP
         spans.clear()
         while pos < objects.names.len() && objects.names[pos].source == row.id {
             let item = objects.names[pos]
-            if item.target == target && item.part == part { spans.push(item.span) }
+            if item.target == target && item.part == part {
+                if item.span.len == 0 && item.part is .Column { rule.rejected = true }
+                else { spans.push(item.span) }
+            }
             pos += 1
         }
         let owned = part is .Object && name_eq(row.owner, t.name)

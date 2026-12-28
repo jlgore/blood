@@ -9,7 +9,7 @@ no file I/O: CLI handling, import loading from disk, and output writes live in
 - **`<stem>.pb.blood`** (`generate/generate.blood`, `generate/types.blood`, `generate/codec.blood`): open
   enums, message structs with `write`/`encode`/`decode`/`merge_reader` calling
   [`pkg/proto`](../README.md), oneof enums, synthetic map-entry structs, and per-service
-  method descriptors (`<SERVICE>_SERVICE`, `<Service>MethodDesc`, `<SERVICE>_METHODS`).
+  method descriptors (`<SERVICE>_SERVICE`, `proto.MethodDesc` constants, `<SERVICE>_METHODS`).
   A declared `UNKNOWN` becomes `Unknown_` and a field or oneof named `unknown` becomes
   `unknown_`, leaving `Unknown(i32)` and `unknown` for unrecognized wire data. Enum and
   oneof variants starting with a digit after conversion take a `V` prefix.

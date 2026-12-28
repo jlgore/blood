@@ -766,20 +766,59 @@ priv fn eocd_zip64(
     (bounds, valid_struct)
 }
 
+/// Index immediately after the last non-zero byte in `data`, or `0` if all bytes are zero.
+@inline
+@overflow(wrap)
+priv fn trailing_zero_end(data: [u8]) -> u64 {
+    let end = data.len()
+    while end >= 64 {
+        let base = end - 64
+        let nonzeros = std.bytes.mask64(data, base, 0) ^ std.u64.MAX
+        if nonzeros != 0 {
+            return base + 64 - nonzeros.leading_zeros()
+        }
+        end = base
+    }
+    while end > 0 && data[end - 1] == 0 {
+        end -= 1
+    }
+    end
+}
+
+/// Whether the EOCD at `p` fits its comment in `data` and reaches at least `min_end`.
+@inline
+priv fn comment_reaches_end(
+    data: [u8],
+    p: u64,
+    min_end: u64,
+) -> bool requires data.len() >= 22 && p <= data.len() - 22 {
+    let clen = std.bytes.load_u16_le(data, p + 20).to_u64()
+    clen <= data.len() - 22 - p && p + 22 + clen >= min_end
+}
+
 priv fn eocd_candidate(data: [u8], p: u64) -> EocdCandidate {
     let cache = dir_walk_cache_empty()
-    eocd_candidate_cached(data, p, true, mut cache)
+    eocd_candidate_cached(data, p, data.len(), true, mut cache)
 }
 
-priv fn eocd_candidate_mode(data: [u8], p: u64, allow_locator_fallback: bool) -> EocdCandidate {
+priv fn eocd_candidate_mode(
+    data: [u8],
+    p: u64,
+    min_end: u64,
+    allow_locator_fallback: bool,
+) -> EocdCandidate {
     let cache = dir_walk_cache_empty()
-    eocd_candidate_cached(data, p, allow_locator_fallback, mut cache)
+    eocd_candidate_cached(data, p, min_end, allow_locator_fallback, mut cache)
 }
 
-priv fn eocd_candidate_cached(data: [u8], p: u64, allow_locator_fallback: bool, mut cache: DirWalkCache) -> EocdCandidate {
-    if std.bytes.load_u32_le(data, p) != SIG_EOCD
-        || std.bytes.load_u16_le(data, p + 20).to_u64() != data.len() - 22 - p
-    {
+priv fn eocd_candidate_cached(
+    data: [u8],
+    p: u64,
+    min_end: u64,
+    allow_locator_fallback: bool,
+    mut cache: DirWalkCache,
+) -> EocdCandidate {
+    if std.bytes.load_u32_le(data, p) != SIG_EOCD || !comment_reaches_end(data, p, min_end) {
         return .Reject
     }
     let disk = std.bytes.load_u16_le(data, p + 4)
@@ -824,7 +863,7 @@ priv fn resolve_empty_vs_locator(
     data: [u8],
     opts: Options,
     min_p: u64,
-    last_p: u64,
+    target_end: u64,
     first_dir: Directory,
     first_p: u64,
     ldir: Directory,
@@ -832,6 +871,7 @@ priv fn resolve_empty_vs_locator(
     if ldir.count == 0u64 || first_dir.offset < 31u64 || first_p + 22u64 > ldir.offset {
         return first_dir
     }
+    let target_last_p = target_end - 22
     let empties: Vec<(Directory, u64)> = Vec.new<(Directory, u64)>()
     empties.push((first_dir, first_p))
     let p: u64 = first_p
@@ -839,9 +879,11 @@ priv fn resolve_empty_vs_locator(
         p -= 1u64
         if data[p] == 0x50u8
             && std.bytes.load_u32_le(data, p) == SIG_EOCD
-            && std.bytes.load_u16_le(data, p + 20u64).to_u64() == last_p - p
+            && std.bytes.load_u16_le(data, p + 20).to_u64() == target_last_p - p
         {
-            if eocd_candidate_mode(data, p, false) is .Fallback { dir } && dir.count == 0u64 {
+            if eocd_candidate_mode(data, p, target_end, false) is .Fallback { dir }
+                && dir.count == 0
+            {
                 if dir.offset < 31u64 || p + 22u64 > ldir.offset { return dir }
                 empties.push((dir, p))
             }
@@ -894,68 +936,196 @@ priv fn resolve_empty_vs_locator(
     ldir
 }
 
+/// Highest-precedence primary EOCD candidate seen at a single end offset.
+@derive(Copy)
+priv enum EocdPrimary {
+    Exact { dir: Directory }
+    Fallback { dir: Directory }
+    Locator { dir: Directory }
+}
+
+/// Primary EOCD candidates observed in the padded range `[min_end, data.len())`.
+@derive(Copy)
+priv enum PaddedPrimary {
+    None
+    One { end: u64, best: EocdPrimary }
+    Ambiguous
+}
+
+/// Exact-EOF and padded EOCD candidates accumulated during a backward scan.
+priv struct EocdScan {
+    priv eof_fallback: Option<Directory>
+    priv eof_locator: Option<Directory>
+    priv eof_empty: Option<(Directory, u64)>
+    priv eof_split: bool
+    priv pad: PaddedPrimary
+    priv pad_empty: Option<Directory>
+    priv pad_split: bool
+}
+
+/// Merge two primary candidates sharing an end offset, keeping the higher-offset `prev` on ties.
+priv fn eocd_primary_merge(prev: EocdPrimary, next: EocdPrimary) -> EocdPrimary {
+    match prev {
+        .Exact => prev
+        .Fallback => if next is .Exact { next } else { prev }
+        .Locator => if next is .Locator { prev } else { next }
+    }
+}
+
+/// Fold a padded primary candidate ending at `cand_end` into the padded-range state.
+priv fn eocd_record_padded(pad: PaddedPrimary, cand_end: u64, next: EocdPrimary) -> PaddedPrimary {
+    match pad {
+        .None => .One { end: cand_end, best: next }
+        .One { end, best } => {
+            if end == cand_end {
+                .One { end, best: eocd_primary_merge(best, next) }
+            } else {
+                .Ambiguous
+            }
+        }
+        .Ambiguous => .Ambiguous
+    }
+}
+
+/// Resolve a sole padded `.LocatorFallback` at `target_end` against `.Split` and empty `.Fallback`
+/// candidates sharing that exact end offset.
+@cold
+priv fn resolve_padded_locator(
+    data: [u8],
+    opts: Options,
+    max_p: u64,
+    target_end: u64,
+    ldir: Directory,
+) -> Directory fails { Error } requires target_end >= 22 && target_end <= data.len() {
+    let target_last_p = target_end - 22
+    let target_min_p = if target_end > COMMENT_SCAN_MAX { target_end - COMMENT_SCAN_MAX } else { 0 }
+    let start_p = if target_last_p < max_p { target_last_p } else { max_p }
+    let first_empty: Option<(Directory, u64)> = .None
+    let cur = start_p + 1
+    while cur > target_min_p {
+        cur -= 1
+        if data[cur] == 0x50
+            && std.bytes.load_u32_le(data, cur) == SIG_EOCD
+            && std.bytes.load_u16_le(data, cur + 20).to_u64() == target_last_p - cur
+        {
+            match eocd_candidate_mode(data, cur, target_end, false) {
+                .Split => fail Error.Unsupported { feature: .SplitArchive }
+                .Fallback { dir } => {
+                    if dir.count == 0 && first_empty is .None {
+                        first_empty = .Some((dir, cur))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if first_empty is .Some((dir, first_p)) {
+        return resolve_empty_vs_locator(data, opts, target_min_p, target_end, dir, first_p, ldir)?
+    }
+    ldir
+}
+
+/// Record one EOCD candidate at `p` whose signature and `comment_reaches_end(data, p, min_end)`
+/// already matched. Returns `.Some(dir)` immediately for an exact-EOF `.Exact` candidate.
 @cold
 priv fn eocd_record_candidate(
     data: [u8],
     p: u64,
-    mut fallback: Option<Directory>,
-    mut fallback_p: u64,
-    mut locator_fallback: Option<Directory>,
-    mut saw_split: bool,
+    min_end: u64,
+    mut scan: EocdScan,
     mut cache: DirWalkCache,
-) -> Option<Directory> {
-    let want_loc: bool = locator_fallback is .None && !saw_split && !(fallback is .Some(fb) && fb.count != 0u64)
-    match eocd_candidate_cached(data, p, want_loc, mut cache) {
-        .Exact { dir } => .Some(dir),
-        .Fallback { dir } => {
-            match fallback {
-                .None => {
-                    fallback = .Some(dir)
-                    fallback_p = p
-                }
-                .Some(prev) => {
-                    if prev.count == 0 && dir.count != 0 {
-                        fallback = .Some(dir)
-                        fallback_p = p
-                    }
+) -> Option<Directory> requires data.len() >= 22 && p <= data.len() - 22 {
+    let n = data.len()
+    let cand_end = p + 22 + std.bytes.load_u16_le(data, p + 20).to_u64()
+    if cand_end == n {
+        let want_loc = scan.eof_fallback is .None
+            && scan.eof_locator is .None
+            && (min_end < n || !scan.eof_split)
+        match eocd_candidate_cached(data, p, n, want_loc, mut cache) {
+            .Exact { dir } => return .Some(dir)
+            .Fallback { dir } => {
+                if dir.count != 0 {
+                    if scan.eof_fallback is .None { scan.eof_fallback = .Some(dir) }
+                } else if scan.eof_empty is .None {
+                    scan.eof_empty = .Some((dir, p))
                 }
             }
-            .None
+            .LocatorFallback { dir } => {
+                if scan.eof_locator is .None { scan.eof_locator = .Some(dir) }
+            }
+            .Split => { scan.eof_split = true }
+            .Reject => {}
+        }
+        return .None
+    }
+    if scan.eof_fallback is .Some || scan.eof_locator is .Some { return .None }
+    let want_loc = match scan.pad {
+        .None => true
+        .One { end, best } => {
+            if end == cand_end && best is .Exact { return .None }
+            end != cand_end
+        }
+        .Ambiguous => return .None
+    }
+    match eocd_candidate_cached(data, p, min_end, want_loc, mut cache) {
+        .Exact { dir } => { scan.pad = eocd_record_padded(scan.pad, cand_end, .Exact { dir }) }
+        .Fallback { dir } => {
+            if dir.count != 0 {
+                scan.pad = eocd_record_padded(scan.pad, cand_end, .Fallback { dir })
+            } else if scan.pad_empty is .None {
+                scan.pad_empty = .Some(dir)
+            }
         }
         .LocatorFallback { dir } => {
-            if locator_fallback is .None { locator_fallback = .Some(dir) }
-            .None
+            scan.pad = eocd_record_padded(scan.pad, cand_end, .Locator { dir })
         }
-        .Split => {
-            saw_split = true
-            .None
-        }
-        .Reject => .None,
+        .Split => { scan.pad_split = true }
+        .Reject => {}
     }
+    .None
 }
 
+/// Scan backward for the winning EOCD whose comment fits in `data` and reaches at least `min_end`.
+/// Callers ensure every byte in `data[min_end..]` is `0x00`, so no `SIG_EOCD` can end past it.
+/// Exact-EOF (`end == data.len()`) primary candidates (`.Exact`, non-empty `.Fallback`, and
+/// `.LocatorFallback`) resolve first with existing same-EOF precedence. Only when none matches at
+/// exact EOF does the scan fall back to `[min_end, data.len())`, failing with `Error.Malformed` if
+/// primary candidates compete at distinct end offsets and otherwise resolving the single padded end
+/// offset (ahead of exact-EOF empty `.Fallback` or `.Split`).
 @overflow(wrap)
-priv fn zip_directory_scan(data: [u8], opts: Options) -> Directory fails { Error } requires data.len >= 22u64 {
-    let n: u64 = data.len()
-    let last_p: u64 = n - 22u64
-    let min_p: u64 = if n > COMMENT_SCAN_MAX { n - COMMENT_SCAN_MAX } else { 0u64 }
-    let end: u64 = n - 21u64
-    let fallback: Option<Directory> = .None
-    let fallback_p: u64 = 0u64
-    let locator_fallback: Option<Directory> = .None
-    let saw_split: bool = false
-    let walk_cache: DirWalkCache = dir_walk_cache_empty()
-    while end - min_p >= 64u64 {
-        let base: u64 = end - 64u64
-        let hits: u64 = std.bytes.mask64(data, base, 0x50u8) & std.bytes.mask64(data, base + 3u64, 0x06u8)
-        while hits != 0u64 {
-            let bit: u64 = 63u64 - hits.leading_zeros()
-            hits ^= 1u64 << bit
-            let p: u64 = base + bit
+priv fn zip_directory_scan(
+    data: [u8],
+    opts: Options,
+    min_end: u64,
+) -> Directory fails { Error } requires data.len() >= 22 && min_end <= data.len() {
+    let n = data.len()
+    let last_p = n - 22
+    if min_end < 4 { fail .Malformed }
+    let max_p = if min_end - 4 < last_p { min_end - 4 } else { last_p }
+    let min_p = if min_end > COMMENT_SCAN_MAX { min_end - COMMENT_SCAN_MAX } else { 0 }
+    let end = max_p + 1
+    let scan = EocdScan {
+        eof_fallback: .None,
+        eof_locator: .None,
+        eof_empty: .None,
+        eof_split: false,
+        pad: .None,
+        pad_empty: .None,
+        pad_split: false,
+    }
+    let walk_cache = dir_walk_cache_empty()
+    while end - min_p >= 64 {
+        let base = end - 64
+        let hits = std.bytes.mask64(data, base, 0x50)
+            & std.bytes.mask64(data, base + 3, 0x06)
+        while hits != 0 {
+            let bit = 63 - hits.leading_zeros()
+            hits ^= 1 << bit
+            let p = base + bit
             if std.bytes.load_u32_le(data, p) == SIG_EOCD
-                && (std.bytes.load_u32_le(data, p + 18u64) >> 16u32).to_u64() == last_p - p
+                && comment_reaches_end(data, p, min_end)
             {
-                if eocd_record_candidate(data, p, mut fallback, mut fallback_p, mut locator_fallback, mut saw_split, mut walk_cache) is .Some(dir) {
+                if eocd_record_candidate(data, p, min_end, mut scan, mut walk_cache) is .Some(dir) {
                     return dir
                 }
             }
@@ -963,40 +1133,60 @@ priv fn zip_directory_scan(data: [u8], opts: Options) -> Directory fails { Error
         end = base
     }
     while end > min_p {
-        end -= 1u64
-        if data[end] == 0x50u8
+        end -= 1
+        if data[end] == 0x50
             && std.bytes.load_u32_le(data, end) == SIG_EOCD
-            && (std.bytes.load_u32_le(data, end + 18u64) >> 16u32).to_u64() == last_p - end
+            && comment_reaches_end(data, end, min_end)
         {
-            if eocd_record_candidate(data, end, mut fallback, mut fallback_p, mut locator_fallback, mut saw_split, mut walk_cache) is .Some(dir) {
+            if eocd_record_candidate(data, end, min_end, mut scan, mut walk_cache) is .Some(dir) {
                 return dir
             }
         }
     }
-    if fallback is .Some(dir) {
-        if dir.count != 0 { return dir }
-        if !saw_split {
-            if locator_fallback is .Some(ldir) {
-                return resolve_empty_vs_locator(data, opts, min_p, last_p, dir, fallback_p, ldir)?
-            }
-            return dir
+    if scan.eof_fallback is .Some(dir) { return dir }
+    if scan.eof_locator is .Some(ldir) {
+        if scan.eof_split { fail Error.Unsupported { feature: .SplitArchive } }
+        if scan.eof_empty is .Some((dir, first_p)) {
+            let eof_min_p = if n > COMMENT_SCAN_MAX { n - COMMENT_SCAN_MAX } else { 0 }
+            return resolve_empty_vs_locator(data, opts, eof_min_p, n, dir, first_p, ldir)?
         }
+        return ldir
     }
-    if saw_split {
-        fail Error.Unsupported { feature: .SplitArchive }
+    match scan.pad {
+        .Ambiguous => fail .Malformed
+        .One { end: pad_end, best } => {
+            match best {
+                .Exact { dir } => return dir
+                .Fallback { dir } => return dir
+                .Locator { dir: ldir } => {
+                    if scan.pad_split || scan.pad_empty is .Some {
+                        return resolve_padded_locator(data, opts, max_p, pad_end, ldir)?
+                    }
+                    return ldir
+                }
+            }
+        }
+        .None => {}
     }
-    if locator_fallback is .Some(dir) { return dir }
-    fail Error.Malformed
+    if scan.eof_split { fail Error.Unsupported { feature: .SplitArchive } }
+    if scan.eof_empty is .Some((dir, _)) { return dir }
+    if scan.pad_split { fail Error.Unsupported { feature: .SplitArchive } }
+    if scan.pad_empty is .Some(dir) { return dir }
+    fail .Malformed
 }
 
 @inline
 priv fn zip_directory_with(data: [u8], opts: Options) -> Directory fails { Error } {
-    if data.len() < 22u64 { fail Error.Truncated }
-    let last_p: u64 = data.len() - 22u64
-    if std.bytes.load_u32_le(data, last_p) == SIG_EOCD && (std.bytes.load_u32_le(data, last_p + 18u64) >> 16u32) == 0u32 {
-        if eocd_candidate_mode(data, last_p, false) is .Exact { dir } { return dir }
+    if data.len() < 22 { fail .Truncated }
+    let n = data.len()
+    let last_p = n - 22
+    if std.bytes.load_u32_le(data, last_p) == SIG_EOCD
+        && (std.bytes.load_u32_le(data, last_p + 18) >> 16) == 0
+    {
+        if eocd_candidate_mode(data, last_p, n, false) is .Exact { dir } { return dir }
     }
-    zip_directory_scan(data, opts)?
+    let min_end = if data[n - 1] == 0 { trailing_zero_end(data) } else { n }
+    zip_directory_scan(data, opts, min_end)?
 }
 
 @inline

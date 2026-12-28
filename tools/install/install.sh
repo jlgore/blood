@@ -108,14 +108,51 @@ sha256_of() {
   fi
 }
 
+# Prefer an absolute binary under /usr/bin, /bin, or system `getconf PATH` so a
+# shell builtin or caller PATH entry cannot shadow the installer's default-PATH
+# utilities. Falls back to `command -p` only when none is found there.
+run_system_cmd() (
+  _sys_cmd=$1
+  shift
+  for _sys_dir in /usr/bin /bin; do
+    if [ -f "$_sys_dir/$_sys_cmd" ] && [ -x "$_sys_dir/$_sys_cmd" ]; then
+      exec "$_sys_dir/$_sys_cmd" ${1+"$@"}
+    fi
+  done
+  _sys_path=""
+  if [ -f /usr/bin/getconf ] && [ -x /usr/bin/getconf ]; then
+    _sys_path=$(/usr/bin/getconf PATH 2>/dev/null) || _sys_path=""
+  elif [ -f /bin/getconf ] && [ -x /bin/getconf ]; then
+    _sys_path=$(/bin/getconf PATH 2>/dev/null) || _sys_path=""
+  fi
+  if [ -n "$_sys_path" ]; then
+    _sys_rest="$_sys_path:"
+    while [ -n "$_sys_rest" ]; do
+      _sys_dir=${_sys_rest%%:*}
+      _sys_rest=${_sys_rest#*:}
+      case "$_sys_dir" in
+        //*) ;;
+        /*)
+          normalize_root_tail "$_sys_dir"
+          _sys_bin="${root_norm%/}/$_sys_cmd"
+          if [ -f "$_sys_bin" ] && [ -x "$_sys_bin" ]; then
+            exec "$_sys_bin" ${1+"$@"}
+          fi
+          ;;
+      esac
+    done
+  fi
+  command -p "$_sys_cmd" ${1+"$@"}
+)
+
 # An inherited Darwin ACL may grant access even to a mode-0700 directory.
 # Lock it down before trusting its contents, then reject anything planted early.
 secure_temp_dir() {
   if [ "$system_os" = Darwin ]; then
     # Use the system tools for Darwin ACLs even when GNU coreutils is on PATH.
-    command -p chmod -N "$1" || die "cannot remove inherited $2 ACLs"
-    command -p chmod 0700 "$1" || die "cannot secure $2"
-    temp_access=$(command -p stat -f '%u:%Lp' "$1") || die "cannot inspect $2"
+    run_system_cmd chmod -N "$1" || die "cannot remove inherited $2 ACLs"
+    run_system_cmd chmod 0700 "$1" || die "cannot secure $2"
+    temp_access=$(run_system_cmd stat -f '%u:%Lp' "$1") || die "cannot inspect $2"
     [ "$temp_access" = "$(id -u):700" ] || die "$2 must be owner-only"
   fi
   first_entry=$(find -P "$1" -mindepth 1 -maxdepth 1 -print -quit) || die "cannot inspect $2"
@@ -453,7 +490,7 @@ main() {
   is_semver "$ver" || die "invalid version '$ver': expected X.Y.Z (e.g. 0.1.0)"
 
   host=$(detect_host)
-  system_os=$(command -p uname -s) || die "failed to detect host operating system"
+  system_os=$(run_system_cmd uname -s) || die "failed to detect host operating system"
   archive_name="blood-$ver-$host.tar.gz"
   target_dir="$root/toolchains/v$ver"
 
@@ -581,23 +618,53 @@ main() {
     stage_abs=$(CDPATH='' cd -P -- "$stage_payload" && pwd -P) || die "cannot resolve staging directory: $stage_payload"
     smoke_cwd=$(CDPATH='' cd -P -- "$work_tmp" && pwd -P) || die "cannot resolve temporary directory: $work_tmp"
     smoke_err="$smoke_cwd/.smoke.err"
+    smoke_mark="$smoke_cwd/.smoke.mark"
+    rm -f -- "$smoke_err" "$smoke_mark" 2>/dev/null || :
     smoke_rc=0
     # Clear caller-relative loader and command paths before changing directory.
     # Use the private workspace, never the potentially shared TMPDIR, as the cwd.
+    # Record a checkpoint right before exec so a pre-exec env/sh failure is
+    # reported separately from an exec, loader, or binary failure.
     # shellcheck disable=SC2016  # Expand the positional arguments in the clean shell.
-    smoke_out=$(command -p env -i PATH=/usr/bin:/bin HOME="$smoke_cwd" TMPDIR="$smoke_cwd" \
+    smoke_out=$(run_system_cmd env -i PATH=/usr/bin:/bin HOME="$smoke_cwd" TMPDIR="$smoke_cwd" \
       BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 BLOOD_CALLS=off \
-      sh -c 'cd -- "$1" && exec "$2" --version' sh "$smoke_cwd" "$stage_abs/blood" 2>"$smoke_err") || smoke_rc=$?
-    smoke_stderr=$(cat "$smoke_err" 2>/dev/null || true)
-    rm -f "$smoke_err"
-    if [ "$smoke_rc" -ne 0 ]; then
-      smoke_detail=${smoke_stderr:-$smoke_out}
+      /bin/sh -c 'cd -- "$1" && : > "$3" && exec "$2" --version' sh "$smoke_cwd" "$stage_abs/blood" "$smoke_mark" 2>"$smoke_err") || smoke_rc=$?
+    smoke_stderr=""
+    if [ -f "$smoke_err" ] && [ ! -L "$smoke_err" ]; then
+      smoke_stderr=$(cat -- "$smoke_err" 2>/dev/null || true)
+    fi
+    smoke_attempted=0
+    if [ -f "$smoke_mark" ] && [ ! -L "$smoke_mark" ]; then
+      smoke_attempted=1
+    fi
+    rm -f -- "$smoke_err" "$smoke_mark" 2>/dev/null || :
+    case "$smoke_stderr" in *[![:space:]]*) ;; *) smoke_stderr="" ;; esac
+    smoke_out_detail=$smoke_out
+    case "$smoke_out_detail" in *[![:space:]]*) ;; *) smoke_out_detail="" ;; esac
+    if [ "$smoke_rc" -ne 0 ] || [ "$smoke_attempted" -eq 0 ]; then
+      if [ -n "$smoke_stderr" ] && [ -n "$smoke_out_detail" ]; then
+        smoke_detail=$(printf 'stderr: %s\nstdout: %s' "$smoke_stderr" "$smoke_out_detail")
+      elif [ -n "$smoke_stderr" ]; then
+        smoke_detail=$smoke_stderr
+      elif [ -n "$smoke_out_detail" ]; then
+        smoke_detail=$smoke_out_detail
+      else
+        smoke_detail="<empty>"
+      fi
+      if [ "$smoke_attempted" -eq 0 ]; then
+        die "failed to launch smoke check for staged blood binary (exit $smoke_rc; env or sh exited before running blood): $smoke_detail"
+      fi
       die "staged blood binary failed to run --version (exit $smoke_rc; incompatible CPU/libc or corrupt archive): $smoke_detail"
     fi
     smoke_first=$(printf '%s\n' "$smoke_out" | head -n 1)
     case "$smoke_first" in
       "blood $ver" | "blood $ver "*) ;;
-      *) die "staged blood --version produced unexpected output: ${smoke_first:-<empty>}" ;;
+      *)
+        if [ -n "$smoke_stderr" ]; then
+          die "staged blood --version produced unexpected output: ${smoke_first:-<empty>} (stderr: $smoke_stderr)"
+        fi
+        die "staged blood --version produced unexpected output: ${smoke_first:-<empty>}"
+        ;;
     esac
     rm -f "$stage_payload/.source-repo"
     printf '%s\n' "$repo" > "$stage_payload/.source-repo"
@@ -680,6 +747,22 @@ main() {
       rm -f "$root/bin/blood-dev"
     fi
     say "Set default toolchain to $ver ($root/bin/blood)"
+  fi
+
+  if [ ! -L "$target_dir" ] && [ -d "$target_dir/share" ] && [ ! -L "$target_dir/share" ]; then
+    if [ -d "$target_dir/share/migrations" ] && [ ! -L "$target_dir/share/migrations" ]; then
+      if [ -f "$target_dir/share/migrations/UPGRADE.md" ] && [ ! -L "$target_dir/share/migrations/UPGRADE.md" ]; then
+        say "Upgrade guide: $target_dir/share/migrations/UPGRADE.md"
+      fi
+      if [ -f "$target_dir/share/migrations/api-diff.txt" ] && [ ! -L "$target_dir/share/migrations/api-diff.txt" ]; then
+        say "API diff: $target_dir/share/migrations/api-diff.txt"
+      fi
+    fi
+    if [ -d "$target_dir/share/skill" ] && [ ! -L "$target_dir/share/skill" ]; then
+      if [ -f "$target_dir/share/skill/SKILL.md" ] && [ ! -L "$target_dir/share/skill/SKILL.md" ]; then
+        say "Agent skill: $target_dir/share/skill/SKILL.md"
+      fi
+    fi
   fi
 
   if [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/blood" ] && [ ! -L "$HOME/.local/bin/blood" ]; then

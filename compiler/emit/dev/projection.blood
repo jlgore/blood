@@ -5,6 +5,9 @@ namespace blood.emit;
 
 priv struct DevClosure {
     priv optimized: Set<blood.link.UnitId> = Set.new()
+    /// Non-root `std` units absent from `layer1`, kept so `dev_checked_closure` routes `std`
+    /// `signal_safe` units to the LLVM companion independently of `layer1`.
+    priv std_missed: Set<blood.link.UnitId> = Set.new()
     priv companion: Map<blood.link.UnitId, str> = Map.new()
     priv owner: Map<blood.link.UnitId, str> = Map.new()
     /// Units that passed `dev_checked_closure`'s full `link_bir_named` check (`UnitFaults.Refuse`),
@@ -16,7 +19,7 @@ priv struct DevClosure {
     priv simple_main_no_site: bool = false
 }
 
-priv const DEV_VERIFIED_UNIT_DOMAIN: str = "b2.emit.dev-verified-unit.v1"
+priv const DEV_VERIFIED_UNIT_DOMAIN: str = "b2.emit.dev-verified-unit.v2"
 priv const DEV_VERIFIED_UNIT_CV: [u32; 8] = std.hash.derive_key_cv_short(DEV_VERIFIED_UNIT_DOMAIN)
 
 priv fn dev_verified_unit_digest_into(
@@ -77,6 +80,8 @@ priv fn dev_closure_labels_with(prog: blood.query.ClosedBundle, layer1: Option<L
                     let raw = compiler.sym_ident(compiler.unit_sym_text(sym))
                     if l1.units.get_cloned(raw) == .Some(u.content) {
                         let _ = check.optimized.insert(id)
+                    } else {
+                        let _ = check.std_missed.insert(id)
                     }
                 }
             }
@@ -100,7 +105,7 @@ priv fn dev_checked_closure(prog: blood.query.ClosedBundle, move check: DevClosu
     let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
     let rt: Vec<blood.link.RtBinding> = [blood.link.RtBinding { name: r.name.clone(), id: prog.units[r.unit_index].content } for r in prog.runtime]
     let linked = try {
-        blood.link.link_bir_named(units, prog.sigs, consts, [], rt, prog.target, abi, .Some(entry), .AllowWithProof, .Refuse)?
+        blood.link.link_bir_named(units, prog.sigs, consts, [], rt, prog.target, abi, .Some(entry), .AllowWithProof, .Refuse, .Require, prog.nominal_keys)?
     } catch {
         compiler.InvalidBir { rule } => fail EmitFault.BodyGap { item: "dev", reason: "invalid BIR: rule ${compiler.rule_code(rule)}" }
         std.Malformed { at } => fail EmitFault.Malformed { item: "dev", at }
@@ -149,12 +154,17 @@ priv fn dev_checked_closure(prog: blood.query.ClosedBundle, move check: DevClosu
                 _ => ()
             }
         }
-        if dev_route_gap(f) is .Some(why) {
+        let in_opt = check.optimized.contains(unit.id)
+        let std_signal_safe = f.signal_safe && (in_opt || check.std_missed.contains(unit.id))
+        let gap = if std_signal_safe { dev_op_route_gap(f) } else { dev_route_gap(f) }
+        if gap is .Some(why) {
             let label = check.owner.get(unit.id) ?? ""
             return DevClosure { decline: "$why: $label" }
         }
-        if check.optimized.contains(unit.id) { continue }
-        if targets.contains(f.def) {
+        if in_opt { continue }
+        if std_signal_safe {
+            let _ = check.companion.insert(unit.id, DEV_SIGNAL_SAFE_GAP.clone())
+        } else if targets.contains(f.def) {
             let _ = check.companion.insert(unit.id, "C callback target")
         } else if unit.unit.id == unit.content {
             let refs = emit_unit_refs_with(unit.unit, prog, const_by_hash)
@@ -178,22 +188,25 @@ pub fn dev_step_cone_unit_name(id: blood.link.UnitId) -> str {
     }
 }
 
-/// Lowering side of the step-cone rule: any callee the program-counted cone names runs with the
-/// shared step counter, so its frozen summary and the input's own hoisted declaration claim
-/// nothing, matching `compiler/emit/shard/plan/scan.blood`'s cleared frozen table.
+/// Lowering side of the step-cone rule: any callee in `cone_names` (counted, or an uncounted
+/// body marked `step_impure` because it can reach counted code) may touch the shared step
+/// counter, so its frozen summary and the input's own hoisted declaration claim nothing,
+/// matching `compiler/emit/shard/plan/scan.blood`'s cleared frozen table.
 pub fn dev_clear_step_cone_input(mut input: compiler.UnitInput, cone_names: Set<str>) {
     for callee in mut input.callees {
         if cone_names.contains(callee.syms.unit_name) {
-            callee.memory = compiler.FnMemory.Impure
+            callee.memory = .Impure
             callee.willreturn = false
         }
     }
-    if !(input.steps is compiler.StepCount.Off) { input.decl_attrs = "" }
+    if !(input.steps is .Off) || cone_names.contains(input.self_sym.unit_name) {
+        input.decl_attrs = ""
+    }
 }
 
-/// Clear step-cone callee summaries and counted units' hoisted declarations across `inputs` in
-/// place, skipping the mutable traversal when `cone_names` is empty and every settled input is
-/// `StepCount.Off`.
+/// Clear step-impure callee summaries and counted or step-impure units' hoisted declarations
+/// across `inputs` in place, skipping the mutable traversal when `cone_names` is empty and
+/// every settled input is `StepCount.Off`.
 pub fn dev_clear_step_cone_selection(
     move inputs: Map<blood.Hash, (compiler.UnitInput, bool)>,
     cone_names: Set<str>
@@ -557,7 +570,11 @@ priv fn dev_direct_range(ctx: DirectWorkerCtx, work: Vec<DevWork>, order: Vec<u6
 priv fn dev_direct_parts(ctx: DirectWorkerCtx, work: Vec<DevWork>, leaf_pool: DevLeafPool, workers: u64) -> Vec<Result<DevPart, EmitFault>> {
     let weights: Vec<u64> = [u.unit.unit.body.len() + 256 for u in work]
     let (order, spans) = partition_weighted(weights, workers)
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    // Callers (e.g. `dev_image_for` -> `selection_cold` when `stream` is `.Some`) can hold an
+    // exclusive `dev_lock` flock; `std.rt.OffPoolTasks` only helps jobs from its own scope while
+    // lending back the caller's pool token, avoiding unrelated-sibling lock-reentry deadlocks
+    // under pool saturation.
+    provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
         std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Result<DevPart, EmitFault> {
             try { .Ok(dev_direct_range(ctx, work, order, span, leaf_pool)?) } catch { f => .Err(f) }
         })
@@ -615,31 +632,71 @@ priv fn dev_merge_glue(mut pool: GluePool, group: GluePool) fails { EmitFault } 
     emit_record_glue_pool_view(mut pool, group.defs.values_view(), support)?
 }
 
+/// Returns every unit in `optimized` that must leave Layer 1 because it is in the step cone
+/// (`counted || step_impure`) or transitively references such a unit through `DirectFnUnit.refs`
+/// (including `MakeFn`/`MakeStackFn` targets, which `step_impure` omits). Layer 1 links with
+/// `-Bsymbolic` over hidden internal bodies, so a retained caller or closure builder would
+/// otherwise capture Layer 1's uncounted copy of a demoted target.
+priv fn dev_layer1_demoted(
+    optimized: Set<blood.link.UnitId>,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+) -> Set<blood.link.UnitId> {
+    let out = Set.new<blood.link.UnitId>()
+    if optimized.len() == 0 { return out }
+    let vals = fn_units.values_view()
+    let n = vals.len()
+    let any_seed = for i in 0..n {
+        if vals[i].counted || vals[i].step_impure { break true }
+    } else { false }
+    if !any_seed { return out }
+    let idx_by_id = Map.with_capacity<blood.link.UnitId, u64>(n)
+    let queue = std.Worklist.with_capacity(n)
+    for i in 0..n {
+        idx_by_id.insert(vals[i].id, i)
+        if vals[i].counted || vals[i].step_impure {
+            let _ = queue.push(i)
+        }
+    }
+    let rev: Vec<Vec<u64>> = [Vec.new<u64>() for _: u64 in 0..n]
+    for i in 0..n {
+        for r in vals[i].refs {
+            if r is .Some(.Unit { id }) && idx_by_id.lookup(id) is .Some(ti) && ti != i {
+                rev[ti].push(i)
+            }
+        }
+    }
+    while queue.pop() is .Some(cur) {
+        let id = vals[cur].id
+        if optimized.contains(id) { let _ = out.insert(id) }
+        for parent in rev[cur] {
+            let _ = queue.push(parent)
+        }
+    }
+    out
+}
+
 priv fn dev_partition_with(mut check: DevClosure, ctx: DirectWorkerCtx, mut inp: DirectEmitInput, sources: Map<blood.link.UnitId, compiler.UnitSource>, selection: Option<Map<blood.Hash, (compiler.UnitInput, bool)>>, has_layer1: bool) -> DevUnits fails { EmitFault } {
     let (plan, demoted) = dev_partition_core(check, ctx, mut inp, sources, selection, has_layer1)?
-    for id in demoted { let _ = check.optimized.remove(id) }
+    for id in demoted.items_view() { let _ = check.optimized.remove(id) }
     plan
 }
 
-priv fn dev_partition_core(check: DevClosure, ctx: DirectWorkerCtx, mut inp: DirectEmitInput, sources: Map<blood.link.UnitId, compiler.UnitSource>, selection: Option<Map<blood.Hash, (compiler.UnitInput, bool)>>, has_layer1: bool) -> (DevUnits, Vec<blood.link.UnitId>) fails { EmitFault } {
+priv fn dev_partition_core(check: DevClosure, ctx: DirectWorkerCtx, mut inp: DirectEmitInput, sources: Map<blood.link.UnitId, compiler.UnitSource>, selection: Option<Map<blood.Hash, (compiler.UnitInput, bool)>>, has_layer1: bool) -> (DevUnits, Set<blood.link.UnitId>) fails { EmitFault } {
     let plan = DevUnits {}
-    let demoted: Vec<blood.link.UnitId> = []
+    let demoted = if has_layer1 { dev_layer1_demoted(check.optimized, inp.fn_units) } else { Set.new<blood.link.UnitId>() }
     let native = Set.new<str>()
     let by_name = Map.new<str, compiler.ObjImage>()
-    let work_cap = if inp.fn_units.len() > check.optimized.len() { inp.fn_units.len() - check.optimized.len() } else { 0u64 }
+    let kept_opt = check.optimized.len() - demoted.len()
+    let work_cap = if inp.fn_units.len() > kept_opt { inp.fn_units.len() - kept_opt } else { 0u64 }
     let work: Vec<DevWork> = Vec.with_capacity(work_cap)
     let vbuf: Vec<u8> = []
     for node in inp.fn_units.keys() {
         let .Some(u) = inp.fn_units.remove(node) else { continue }
         u.source = sources.lookup(u.id)
-        if check.optimized.contains(u.id) {
-            if has_layer1 && u.counted {
-                demoted.push(u.id)
-            } else {
-                plan.std_units += 1
-                inp.fn_units.insert(node, u)
-                continue
-            }
+        if check.optimized.contains(u.id) && !demoted.contains(u.id) {
+            plan.std_units += 1
+            inp.fn_units.insert(node, u)
+            continue
         }
         if check.companion.lookup(u.id) is .Some(reason) { dev_add_gap(mut plan, reason) }
         else {
@@ -857,12 +914,34 @@ priv fn dev_finish_provider_with(target: DevProviderTarget, move checked: DevClo
     DevProjection { objects: units.objects, request, glue, exports, timings, reverified: units.reverified }
 }
 
-priv fn dev_project_checked(bundle: DevBundleSummary, move checked: DevClosure, move inp: DirectEmitInput, move sources: Map<blood.link.UnitId, compiler.UnitSource>, move publish: DevPublish, mut dir: DevDirectory, start: u64, planned: u64, verified: u64) -> DevProjection needs { std.os.Libc } fails { EmitFault, blood.dev.Fallback } {
-    let job = DevProjectJob { publish, start, planned, verified }
-    dev_project_checked_with(bundle, move checked, move inp, move sources, move job, mut dir, .None)?
+/// Separates snapshot-deterministic cold declines (safe to cache in `.k2.receipt`) from
+/// transient I/O, toolchain, or strict-only fallbacks that must be retried on the next run.
+@derive(Copy, Eq)
+priv enum DevDeclineKind {
+    /// Deterministic from the closed bundle alone (independent of `cc` and Layer 1).
+    Closure
+    /// Deterministic from the closed bundle, `cc`, and Layer 1 (`no direct functions`).
+    Partition
+    /// Deterministic from arm64 cold layout (`LayoutOverflow` or non-arm64 target).
+    Layout
+    /// Transient, I/O, corrupt-cache, or strict-only fallback; never persisted.
+    Transient
 }
 
-priv fn dev_project_checked_with(bundle: DevBundleSummary, move checked: DevClosure, move inp: DirectEmitInput, move sources: Map<blood.link.UnitId, compiler.UnitSource>, move job: DevProjectJob, mut dir: DevDirectory, layer1: Option<(ResolvedLayer1, Layer1Index)>) -> DevProjection needs { std.os.Libc } fails { EmitFault, blood.dev.Fallback } {
+priv struct DevColdDecline {
+    priv kind: DevDeclineKind
+    priv reason: str
+}
+
+priv fn dev_project_checked_with(
+    bundle: DevBundleSummary,
+    move checked: DevClosure,
+    move inp: DirectEmitInput,
+    move sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    move job: DevProjectJob,
+    mut dir: DevDirectory,
+    layer1: Option<(ResolvedLayer1, Layer1Index)>,
+) -> DevProjection needs { std.os.Libc } fails { EmitFault, DevColdDecline } {
     let DevProjectJob { publish, start, planned, verified } = move job
     let x64 = compiler.target_from_triple(bundle.target) is .Some(.X86_64Linux)
     let backend = if x64 { "x64" } else { "arm64" }
@@ -876,7 +955,7 @@ priv fn dev_project_checked_with(bundle: DevBundleSummary, move checked: DevClos
         .Some { value: inputs } => {
             let cone_names = Set.new<str>()
             for u in inp.fn_units.values_view() {
-                if u.counted {
+                if u.counted || u.step_impure {
                     let name = dev_step_cone_unit_name(u.id)
                     if name.len > 0 { let _ = cone_names.insert(name); () }
                 }
@@ -890,10 +969,20 @@ priv fn dev_project_checked_with(bundle: DevBundleSummary, move checked: DevClos
     let units = dev_partition_with(mut checked, ctx, mut inp, sources, selection, has_layer1)?
     let native = std.rt.monotonic_ns()
     let extra = "workers=${units.workers} std=${units.std_units} companion=${units.companion_units} gaps=${dev_gaps(units)}"
-    if units.objects.len() == 0 { fail blood.dev.Fallback { reason: "no direct functions: $extra" } }
+    if units.objects.len() == 0 {
+        fail DevColdDecline { kind: .Partition, reason: "no direct functions: $extra" }
+    }
     let target = DevProviderTarget { bundle, ctx, backend, x64 }
     let timings = DevProviderTimings { start, planned, verified, lower, native }
-    dev_finish_provider_with(target, move checked, move inp, move units, move sources, mut dir, timings, layer1)?
+    // The only `Fallback` inside `dev_finish_provider_with` is `dev_x64.cache_root` I/O.
+    try {
+        dev_finish_provider_with(
+            target, move checked, move inp, move units, move sources, mut dir, timings, layer1,
+        )?
+    } catch {
+        blood.dev.Fallback { reason } => fail DevColdDecline { kind: .Transient, reason }
+        e => fail e
+    }
 }
 
 priv enum DevPublish {
@@ -1031,7 +1120,7 @@ priv fn dev_try_standalone_prepared(prep: DevPreparedSelection, selection: DevSe
     }
     // Standalone builds emit no provider `.so` and stage `.unit`/`.const` blobs under `inp.objs_dir`
     // so they never write into a shared provider cache or tie receipts to `host_cache`.
-    let root = blood.dev_x64.cache_root("${inp.objs_dir}/dev-x64/provider")?
+    let root = blood.dev_x64.cache_root("${inp.objs_dir}/$DEV_X64_LEAF/$DEV_X64_PROVIDER_LEAF")?
     let sdir = base_dir.clone()
     let direct = dev_bind_symbols(mut sdir, units.direct, units.inlined_deps)
     if direct.items_view().len != units.objects.len() { fail EmitFault.BodyGap { item: "dev", reason: "missing direct member" } }
@@ -1045,12 +1134,27 @@ priv fn dev_try_standalone_prepared(prep: DevPreparedSelection, selection: DevSe
 /// Only a cold miss needs the entry, constants and provider modules. This
 /// closure is assembled from the pin's sealed answers, without another
 /// evaluation or workspace read.
-priv fn dev_select_projection_layer1(mut cs: blood.query.QuerySession, mut selection: DevSelection, cc: CcIdentity, mut dir: DevDirectory, start: u64, host_cache: Option<str>, host_cache_access: HostCacheAccess, layer1: Option<(ResolvedLayer1, Layer1Index)>) -> (DevRoots, DevProjection) needs { std.os.Libc, std.sys.Fs } fails { EmitFault, blood.dev.Fallback } {
+priv fn dev_select_projection_layer1(
+    mut cs: blood.query.QuerySession,
+    mut selection: DevSelection,
+    cc: CcIdentity,
+    mut dir: DevDirectory,
+    start: u64,
+    host_cache: Option<str>,
+    host_cache_access: HostCacheAccess,
+    layer1: Option<(ResolvedLayer1, Layer1Index)>,
+) -> (DevRoots, DevProjection)
+    needs { std.os.Libc, std.sys.Fs } fails { EmitFault, DevColdDecline } {
     let l1_idx: Option<Layer1Index> = match layer1 {
         .Some((_, idx)) => .Some(idx.clone())
         .None => .None
     }
-    let DevPreparedSelection { prog, checked, roots, planned, verified } = dev_prepare_selection_with(mut cs, mut selection, mut dir, start, l1_idx)?
+    let DevPreparedSelection { prog, checked, roots, planned, verified } = try {
+        dev_prepare_selection_with(mut cs, mut selection, mut dir, start, l1_idx)?
+    } catch {
+        blood.dev.Fallback { reason } => fail DevColdDecline { kind: .Closure, reason }
+        e => fail e
+    }
     let bundle = dev_bundle_summary(prog)
     let c = selection.contract.clone()
     let (_, inp, _, _) = emit_build_direct_input(move prog, c.purpose, c.clang, cc, c.cache, c.emitter, c.jobs, host_cache)?

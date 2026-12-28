@@ -65,17 +65,6 @@ priv fn main_reraise_signal(sig: i32) needs { std.sys.Process } {
     }
 }
 
-/// Embedded callers never re-raise a signal against the host process.
-priv fn exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
-    let (code, _) = exec_with_prog_status(CLI_PROG, words)
-    code
-}
-
-priv fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
-    let (code, _) = exec_raw_with_prog_status(CLI_PROG, raw)
-    code
-}
-
 priv const DARWIN_CTL_HW: i32 = 6
 priv const DARWIN_HW_MEMSIZE: i32 = 24
 
@@ -97,20 +86,20 @@ priv fn main_has_percent_arg(raw: [std.bytes.Bytes]) -> bool {
 }
 
 priv service DarwinHostMem default FallbackDarwinHostMem {
-    fn memsize() -> u64;
+    fn memsize() -> Option<u64>;
 }
 
 priv layer FallbackDarwinHostMem: DarwinHostMem {
-    fn memsize() -> u64 { CLI_PHYS_BYTES }
+    fn memsize() -> Option<u64> { .None }
 }
 
 priv layer SystemDarwinHostMem: DarwinHostMem needs { DarwinMemSys } {
-    fn memsize() -> u64 { main_darwin_physical_bytes() }
+    fn memsize() -> Option<u64> { main_darwin_physical_bytes() }
 }
 
-/// Read macOS physical memory via `sysctl(CTL_HW, HW_MEMSIZE)`, returning `CLI_PHYS_BYTES` on error.
-priv fn main_darwin_physical_bytes() -> u64 needs { DarwinMemSys } {
-    if std.os.target() != .MacOs { return CLI_PHYS_BYTES }
+/// Read macOS physical memory via `sysctl(CTL_HW, HW_MEMSIZE)`, returning `.None` on error.
+priv fn main_darwin_physical_bytes() -> Option<u64> needs { DarwinMemSys } {
+    if std.os.target() != .MacOs { return .None }
     let mib: [i32; 2] = [DARWIN_CTL_HW, DARWIN_HW_MEMSIZE]
     let buf: DarwinMemBuf = DarwinMemBuf { b: [0u8; 8] }
     let len: u64 = 8
@@ -122,29 +111,69 @@ priv fn main_darwin_physical_bytes() -> u64 needs { DarwinMemSys } {
     }
     if ok && len == 8 {
         let bytes = std.bytes.load_u64_le(buf.b, 0)
-        if bytes > 0 { return bytes }
+        if bytes > 0 { return .Some(bytes) }
     }
-    CLI_PHYS_BYTES
+    .None
+}
+
+/// Parses a `Key: <kib> kB` line from Linux `/proc/meminfo` text, returning bytes on success
+/// (including `.Some(0)` so `MemAvailable: 0 kB` is not mistaken for a missing field).
+priv fn main_meminfo_bytes(text: str, key: str) -> Option<u64> {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let nl = std.bytes.find_byte(text, pos, text.len(), '\n')
+        let line = text[pos..nl]
+        if line.starts_with(key) {
+            let i = key.len()
+            if cli_digits(line, mut i) is .Some(count) {
+                let kib = count.value
+                if !count.overflow && kib <= std.u64.MAX / 1024 { return .Some(kib * 1024) }
+            }
+            return .None
+        }
+        pos = if nl < text.len() { nl + 1 } else { text.len() }
+    }
+    .None
 }
 
 /// Read actual physical memory only when a percentage argument could be present
 /// (Linux `/proc/meminfo`, macOS `hw.memsize`); other hosts use the portable 16 GiB fallback.
 priv fn main_physical_bytes_raw(raw: [std.bytes.Bytes]) -> u64 needs { std.sys.Fs, DarwinHostMem } {
     if !main_has_percent_arg(raw) { return CLI_PHYS_BYTES }
-    if std.os.macos() { return DarwinHostMem.memsize() }
+    if std.os.macos() { return match DarwinHostMem.memsize() { .Some(b) if b > 0 => b, _ => CLI_PHYS_BYTES } }
     if !std.os.linux() { return CLI_PHYS_BYTES }
     let mem = try { std.sys.Fs.read("/proc/meminfo")? } catch {
         std.sys.IoError { .. } => return CLI_PHYS_BYTES,
     }
     let text = std.bytes.to_str(mem.view_of()) ?? ""
-    if text.starts_with("MemTotal:") {
-        let i: u64 = 9
-        if cli_digits(text, mut i) is .Some(count) {
-            let kib = count.value
-            if kib > 0 && kib <= std.u64.MAX / 1024 { return kib * 1024 }
+    match main_meminfo_bytes(text, "MemTotal:") { .Some(b) if b > 0 => b, _ => CLI_PHYS_BYTES }
+}
+
+/// Probes host-reported memory to bound a single run below both reported RAM and its ceiling.
+/// Default runs stay capped at `EXT_BASE_CHUNK` (512 MiB) because host `/proc/meminfo` omits
+/// Linux cgroup limits, shrinking to half of `MemAvailable` (a quarter of total RAM) only on
+/// low-memory hosts. Explicit `-S` is honored up to three quarters of host-reported RAM within
+/// `EXT_MAX_CHUNK` to leave headroom for runtime and I/O buffers.
+priv fn main_probe_chunk_cap(opts: Options) -> u64 needs { std.sys.Fs, DarwinHostMem } {
+    let explicit = opts.buffer_size != 0
+    let ceiling = if explicit { EXT_MAX_CHUNK } else { EXT_BASE_CHUNK }
+    let (mem, is_avail): (u64, bool) = if std.os.macos() {
+        match DarwinHostMem.memsize() { .Some(b) if b > 0 => (b, false), _ => return ceiling }
+    } else if std.os.linux() {
+        let raw = try { std.sys.Fs.read("/proc/meminfo")? } catch { std.sys.IoError { .. } => return ceiling }
+        let text = std.bytes.to_str(raw.view_of()) ?? ""
+        match main_meminfo_bytes(text, "MemAvailable:") {
+            .Some(b) => (b, true),
+            .None => match main_meminfo_bytes(text, "MemTotal:") {
+                .Some(b) if b > 0 => (b, false),
+                _ => return ceiling,
+            },
         }
+    } else {
+        return ceiling
     }
-    CLI_PHYS_BYTES
+    let budget = if explicit { mem - mem / 4 } else if is_avail { mem / 2 } else { mem / 4 }
+    std.num.clamp<u64>(budget, EXT_PAR_SPILL_MIN, ceiling)
 }
 
 /// The embedded status and, separately, a signal to re-raise at the
@@ -170,11 +199,6 @@ priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes]) -> (u8, Opt
     } catch {
         fault => main_report(prog, fault),
     }
-}
-
-priv fn exec_with_prog_status(prog: str, words: Vec<str>) -> (u8, Option<i32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
-    let raw: Vec<std.bytes.Bytes> = cli_raw_of_words(words.view_of())
-    exec_raw_with_prog_status(prog, raw.view_of())
 }
 
 /// Shell-convention exit status for a process terminated by `sig`.
@@ -223,21 +247,31 @@ priv fn main_report(prog: str, fault: SortFault) -> (u8, Option<i32>) needs { st
 /// Mapping an overlapping output would invalidate our own input. Otherwise
 /// try a read-only mapping, accepting it only if both the data and the exact
 /// index fit the run budget. Unknown inputs (including pipes) stream.
-priv fn exec_opts(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+priv fn exec_opts(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
     if !(opts.check is .None) { return eng_check_inputs(opts)? }
     let overlaps = match opts.output_path {
         .Some(path) => io_output_overlaps_inputs_os(path, opts.files),
         .None => false,
     }
+    let cap_hint: Option<u64> = .None
     if !opts.merge {
         let total = io_total_input_size(opts.files)
-        let limits = ext_limits(opts, eng_effective_workers(opts))
-        if opts.files.len() == 1 && total >= main_MMAP_MIN && !overlaps {
-            if main_mapped(opts, limits)? { return 0 }
-        }
-        if total > 0 && total <= limits.work {
-            if total <= limits.work / (limits.per_line + 1) && opts.files.len() <= limits.work - total {
-                main_memory(opts, total)?
+        if total > 0 {
+            let limits = ext_limits(opts, EXT_BASE_CHUNK)
+            // Probe once worst-case charged work (all 1-byte records plus per-file trailing
+            // delimiters) can exceed `EXT_PAR_SPILL_MIN`, so tiny inputs skip `/proc/meminfo`.
+            if limits.work > EXT_PAR_SPILL_MIN
+                && total.saturating_add(opts.files.len()) > EXT_PAR_SPILL_MIN / (limits.per_line + 1) {
+                let c = main_probe_chunk_cap(opts)
+                cap_hint = .Some(c)
+                limits = ext_limits(opts, c)
+            }
+            if opts.files.len() == 1 && total >= main_MMAP_MIN && !overlaps {
+                if main_mapped(opts, limits)? { return 0 }
+            }
+            let fits_lines = total <= limits.work / (limits.per_line + 1)
+            if total <= limits.work && fits_lines && opts.files.len() <= limits.work - total {
+                main_memory(opts, total, ext_sort_work_cap(limits, cap_hint is .Some(_)))?
                 return 0
             }
         }
@@ -269,7 +303,7 @@ priv fn exec_opts(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         if opts.merge {
             ext_merge_files(opts, mut sink, watch)?
         } else {
-            ext_sort_external(opts, mut sink, watch)?
+            ext_sort_external(opts, cap_hint, mut sink, watch)?
         }
     }
     io_sink_finish(move sink)?
@@ -289,8 +323,9 @@ priv fn main_mapped(opts: Options, limits: RunLimits) -> bool needs { std.sys.Fs
             let map: std.ReadMap = move m
             defer { let _closed: bool = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }; () }
             let data: [u8] = std.ReadMap.view_of(map)
-            if data.len > limits.work - limits.per_line {
-                let end = rdx_find_byte_par(data, limits.delim, limits.workers)
+            if data.len > limits.work.saturating_sub(limits.per_line) {
+                let workers = ext_run_workers(opts, limits, data.len())
+                let end = rdx_find_byte_par(data, limits.delim, workers)
                 if end < data.len - 1 {
                     if opts.buffer_size != 0 || data.len > std.u32.MAX.to_u64() { return false }
                     return main_sparse(opts, data, end, limits)?
@@ -304,7 +339,7 @@ priv fn main_mapped(opts: Options, limits: RunLimits) -> bool needs { std.sys.Fs
                 return true
             }
             let rows = (limits.work - data.len) / limits.per_line
-            match rdx_sort_bounded(data, opts, eng_effective_workers(opts), rows) {
+            match rdx_sort_bounded(data, opts, eng_sort_workers(opts, data.len()), rows, limits.work) {
                 .Some(run) => {
                     main_emit(opts, data, run)?
                     true
@@ -342,8 +377,8 @@ priv fn main_sparse(opts: Options, data: [u8], first_end: u64, limits: RunLimits
 
 /// Indexes `data`'s records across the run's workers, sorts them in place, and writes them through
 /// the run's output.
-priv fn main_sort_emit(opts: Options, data: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
-    let run = rdx_sort(data, opts, eng_effective_workers(opts))
+priv fn main_sort_emit(opts: Options, data: [u8], work_cap: u64) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    let run = rdx_sort(data, opts, eng_sort_workers(opts, data.len()), work_cap)
     main_emit(opts, data, run)?
 }
 
@@ -362,10 +397,10 @@ priv fn main_emit(opts: Options, data: [u8], run: SortedRun) needs { std.sys.Fs,
 }
 
 /// Reads every input into one buffer and sorts it there.
-priv fn main_memory(opts: Options, total: u64) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+priv fn main_memory(opts: Options, total: u64, work_cap: u64) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
     let buf: std.bytes.Bytes = io_read_files(opts.files, types_delim(opts), total)?
     let data: [u8] = buf.view_of()
-    main_sort_emit(opts, data)?
+    main_sort_emit(opts, data, work_cap)?
 }
 
 /// Copies the staged file `tmp` into `out` in place via `O_WRONLY | O_CREAT | O_TRUNC`,
