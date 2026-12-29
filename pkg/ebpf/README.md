@@ -758,7 +758,7 @@ For a correctness check without timing thresholds, run
 | `core_field` | Parse the ELF and target BTF and relocate one field from byte 4 to byte 8. |
 | `vm_pass` | Run the loaded filter by descriptor on one allowed packet metadata record. |
 | `vm_drop_poll` | Run the blocked path with an existing counter and drain and decode one ring event. |
-| `hash_lookup_256`, `hash_update_256` | Read or overwrite one existing VM hash entry, cycling through 256 four-byte keys with eight-byte values. |
+| `hash_lookup_256`, `hash_lookup_view_256`, `hash_update_256` | Copy, borrow, or overwrite one existing VM hash entry, cycling through 256 four-byte keys with eight-byte values. |
 | `reconcile_swap_64`, `reconcile_swap_1024` | Exchange one address at full capacity and republish every limit. |
 | `reconcile_replace_1024` | Alternate between two disjoint full policies of 1,024 addresses each. |
 
