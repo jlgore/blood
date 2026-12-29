@@ -1423,7 +1423,7 @@ static bool test_live_key_parity(void) {
     return ok;
 }
 
-static bool test_live_hidden_win32_dcomp_and_leaks(void) {
+static bool test_live_hidden_win32_dcomp_and_leaks(bool warmup) {
     static const uint8_t title[] = "Blood Hidden DComp";
     // Warm up one window cycle so one-time OS loader/DXGI/DComp/DWM handles settle.
     uint64_t warm = blood_ui_open(256uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
@@ -1791,7 +1791,7 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
 
     (void)GetProcessHandleCount(GetCurrentProcess(), &h_after);
     int64_t h_delta = (int64_t)h_after - (int64_t)h_before;
-    bool leak_ok = (h_delta <= 0);
+    bool leak_ok = warmup || (h_delta <= 0);
 
     // Headless shells skip STA COM / HWND and may be adopted, polled, and closed from another
     // thread when externally serialized; 18 sequential transfers exceed UI_MAX_WINDOWS (16)
@@ -1945,8 +1945,8 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
            && off_thread_close_ok && off_thread_adopt_ok && headless_xfer_ok
            && theme_dwm_ok && open_close_ok && anim_pace_ok && key_parity_ok
            && leak_ok && (d3d_errs == 0uLL);
-    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d anim_pace=%d key_parity=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
-           disp_ok, (double)dm_win.scale, pre_dims_ok, dwm_ok, off_ok, utf8_png_ok, menu_ok, clickthrough_ok, wake_ok, (unsigned long long)elapsed,
+    printf("smoke_shell_win[%s]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d anim_pace=%d key_parity=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
+           warmup ? "win32_dcomp_warmup" : "win32_dcomp", disp_ok, (double)dm_win.scale, pre_dims_ok, dwm_ok, off_ok, utf8_png_ok, menu_ok, clickthrough_ok, wake_ok, (unsigned long long)elapsed,
            wm_borrow_ok, sibling_close_ok, f11_live_close_ok, f11_toggle_ok, off_thread_close_ok, off_thread_adopt_ok, headless_xfer_ok, theme_dwm_ok, open_close_ok, anim_pace_ok, key_parity_ok,
            (long long)h_delta, (unsigned long long)d3d_errs, ok ? "ok" : "FAILED");
     return ok;
@@ -3791,7 +3791,10 @@ int main(int argc, char **argv) {
     ok &= test_clamp_rect_to_work();
     ok &= test_uia_provider_com();
     ok &= test_clipboard_utf8();
-    ok &= test_live_hidden_win32_dcomp_and_leaks();
+    // Exercise the full lifecycle once before measuring steady-state handle
+    // growth. Opening a hidden window alone leaves menu, IME and theme paths cold.
+    ok &= test_live_hidden_win32_dcomp_and_leaks(true);
+    ok &= test_live_hidden_win32_dcomp_and_leaks(false);
     ok &= test_set_logical_size_clamp();
     ok &= test_pointer_leave_and_wheel();
     ok &= test_lifecycle_poll_and_dpi();
