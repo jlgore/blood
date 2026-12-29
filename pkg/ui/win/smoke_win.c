@@ -2883,20 +2883,26 @@ int main(int argc, char **argv) {
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(true) && all_ok;
         all_ok = test_cleartype_render(true) && all_ok;
     }
-    // Keep testing automatic selection and recovery, then pin the observed
-    // adapter for ClearType and shader reloads across device recreations.
+    // Automatic selection can resolve to the same WARP adapter. Always
+    // exercise its separate shared-device slot, including recovery and leaks.
+    // Run adapter-specific rendering and shader checks once per adapter.
     bool hw_fell_back = false;
     if (run_hw) {
         all_ok = test_odd_width_257x193(false, &hw_fell_back) && all_ok;
-        all_ok = test_text_shift_and_multiframe(false, run_warp ? NULL : png_path, frames) && all_ok;
-        all_ok = test_unicode_png_path(false) && all_ok;
         all_ok = test_two_window_shared_recovery(false) && all_ok;
         all_ok = test_tdr_image_retention(false) && all_ok;
         all_ok = test_zero_handle_leaks(false) && all_ok;
+    }
+    const bool distinct_hw_run = run_hw && !(run_warp && hw_fell_back);
+    if (distinct_hw_run) {
+        all_ok = test_text_shift_and_multiframe(false, run_warp ? NULL : png_path, frames) && all_ok;
+        all_ok = test_unicode_png_path(false) && all_ok;
         all_ok = test_dcomp_resize_zero_handle_leaks(false) && all_ok;
         all_ok = test_live_readback_dcomp_alpha_and_png(false) && all_ok;
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(false) && all_ok;
         all_ok = test_cleartype_render(hw_fell_back) && all_ok;
+    } else if (run_hw) {
+        puts("smoke_win[auto]: selected WARP, rendering covered by explicit WARP run");
     }
     all_ok = test_text_opsz_offsets_and_growth() && all_ok;
     all_ok = test_cleartype_atlas_and_union_bounds() && all_ok;
@@ -2908,7 +2914,7 @@ int main(int argc, char **argv) {
         checked_lazy = true;
         all_ok = test_cleartype_shader_reload(true) && all_ok;
     }
-    if (run_hw) {
+    if (distinct_hw_run) {
         all_ok = test_shader_reload(hw_fell_back, !checked_lazy) && all_ok;
         all_ok = test_cleartype_shader_reload(hw_fell_back) && all_ok;
     }
