@@ -102,6 +102,9 @@ priv fn create_linux_map(m: ebpf.MapDef, dir_raw: Option<i32>, obj_btf_fd: i32) 
         m.flags
     }
     if dir_raw is .Some(dir_fd) {
+        if m.map_type.requires_btf() {
+            fail ebpf.Error.MalformedElf { reason: "pinned BTF-required map ${m.name} is not supported; use an unpinned map" }
+        }
         return Sys.pinned(dir_fd, m.name, m.map_type.id(), m.key_size, m.value_size, m.max_entries, flags)
     }
     if m.btf_key_type_id != 0u32 && m.btf_value_type_id != 0u32 && obj_btf_fd >= 0i32 {
@@ -250,15 +253,16 @@ priv fn load_maps(obj: ebpf.Object, loader: ebpf.Loader, path: Option<str>, kind
     validate_object(obj, kind, native_endian())?
     let attach: ProgLoadAttach = match kind {
         .Tracing(a) => a
-        .Xdp => {
+        .Xdp | .Tc => {
             let entry = entry_program(obj)?
-            let flags = match try ebpf.parse_section_spec(entry.section()) {
-                .Ok(sp) => sp.prog_flags,
-                .Err(_) => 0u32,
+            match try ebpf.parse_section_spec(entry.section()) {
+                .Ok(sp) => ProgLoadAttach {
+                    expected_attach_type: sp.expected_attach_id(),
+                    prog_flags: sp.prog_flags,
+                },
+                .Err(_) => ProgLoadAttach {},
             }
-            ProgLoadAttach { prog_flags: flags }
         }
-        .Tc => ProgLoadAttach {}
     }
     let dir_raw: Option<i32> = if path is .Some(dir) {
         let bytes = std.bytes.of_str(dir)
@@ -362,31 +366,35 @@ priv fn check_not_percpu_def(def: ebpf.MapDef) fails { ebpf.Error } {
 }
 
 /// Parses Linux `/sys/devices/system/cpu/possible` (e.g. `"0"`, `"0-3"`, `"0-1,4-7"`) into the
-/// required per-CPU value slot count (`max_cpu_id + 1`).
+/// actual possible-CPU count (cardinality of `cpu_possible_mask`, matching `num_possible_cpus()`).
 pub fn parse_possible_cpu_count(spec: str) -> u64 fails { ebpf.Error } {
     let trimmed = spec.trim()
     if trimmed == "" { fail ebpf.Error.MalformedElf { reason: "empty CPU range specification" } }
-    let max_cpu = 0u64
-    let seen = false
+    let cpus = Set.new<u64>()
     for part in trimmed.split(",") {
         let p = part.trim()
         if p == "" { continue }
         let bounds = p.split("-")
-        let hi: u64 = if bounds.len() == 1u64 {
-            std.text.parse_u64(bounds[0u64]) ?? fail ebpf.Error.MalformedElf { reason: "invalid CPU id $p" }
+        let (lo, hi): (u64, u64) = if bounds.len() == 1u64 {
+            let id = std.text.parse_u64(bounds[0u64]) ?? fail ebpf.Error.MalformedElf { reason: "invalid CPU id $p" }
+            (id, id)
         } else if bounds.len() == 2u64 {
-            let lo = std.text.parse_u64(bounds[0u64]) ?? fail ebpf.Error.MalformedElf { reason: "invalid CPU range start $p" }
+            let start = std.text.parse_u64(bounds[0u64]) ?? fail ebpf.Error.MalformedElf { reason: "invalid CPU range start $p" }
             let end = std.text.parse_u64(bounds[1u64]) ?? fail ebpf.Error.MalformedElf { reason: "invalid CPU range end $p" }
-            if end < lo { fail ebpf.Error.MalformedElf { reason: "descending CPU range $p" } }
-            end
+            if end < start { fail ebpf.Error.MalformedElf { reason: "descending CPU range $p" } }
+            (start, end)
         } else {
             fail ebpf.Error.MalformedElf { reason: "invalid CPU range $p" }
         }
-        if !seen || hi > max_cpu { max_cpu = hi }
-        seen = true
+        if hi >= 65536u64 || (hi - lo) >= 65536u64 {
+            fail ebpf.Error.MalformedElf { reason: "CPU range $p exceeds maximum supported CPU count" }
+        }
+        for id in lo..=hi {
+            let _ = cpus.insert(id)
+        }
     }
-    if !seen { fail ebpf.Error.MalformedElf { reason: "no CPUs in specification $spec" } }
-    max_cpu + 1u64
+    if cpus.len() == 0u64 { fail ebpf.Error.MalformedElf { reason: "no CPUs in specification $spec" } }
+    cpus.len()
 }
 
 /// Reads the kernel's possible CPU count from `/sys/devices/system/cpu/possible` (needed for per-CPU maps).
@@ -396,19 +404,31 @@ pub fn possible_cpu_count() -> u64 needs { std.sys.Fs } fails { ebpf.Error, std.
     parse_possible_cpu_count(text)?
 }
 
-/// Looks up one key in a per-CPU map (`PerCpuArray`, `PerCpuHash`, `LruPerCpuHash`), returning
-/// `nr_cpus` raw value slices using Linux's 8-byte-aligned per-CPU stride.
-pub fn Program.percpu_get_raw(p: Program, name: str, key: [u8], nr_cpus: u64) -> Option<Vec<Vec<u8>>> needs { Sys } fails { ebpf.Error } {
+priv fn percpu_buffer_bytes(value_size: u32, nr_cpus: u64) -> (u64, u64) fails { ebpf.Error } {
+    let vsz = value_size.to_u64()
+    if vsz == 0u64 || nr_cpus == 0u64 {
+        fail ebpf.Error.InvalidSize { expected: 1u64, actual: 0u64 }
+    }
+    let stride = ((vsz + 7u64) / 8u64) * 8u64
+    let max_total = 64u64 * 1024u64 * 1024u64
+    if stride > max_total / nr_cpus {
+        fail ebpf.Error.MalformedElf { reason: "per-CPU map buffer size overflow (${stride} * ${nr_cpus})" }
+    }
+    (stride, stride * nr_cpus)
+}
+
+/// Looks up one key in a per-CPU map (`PerCpuArray`, `PerCpuHash`, `LruPerCpuHash`), sizing the
+/// kernel transfer buffer internally from `/sys/devices/system/cpu/possible` (`num_possible_cpus()`).
+pub fn Program.percpu_get_raw(p: Program, name: str, key: [u8]) -> Option<Vec<Vec<u8>>> needs { Sys, std.sys.Fs } fails { ebpf.Error, std.sys.IoError } {
     let idx = find_map_index(p.maps, name, .Data)?
     let def = p.maps[idx].def
     if !def.map_type.is_percpu() {
         fail ebpf.Error.MalformedElf { reason: "map $name is not a per-CPU map" }
     }
-    if nr_cpus == 0u64 { fail ebpf.Error.InvalidSize { expected: 1u64, actual: 0u64 } }
     check_width(def.key_size, key.len())?
+    let nr_cpus = possible_cpu_count()?
     let vsz = def.value_size.to_u64()
-    let stride = ((vsz + 7u64) / 8u64) * 8u64
-    let total = stride * nr_cpus
+    let (stride, total) = percpu_buffer_bytes(def.value_size, nr_cpus)?
     let buf = Vec.filled<u8>(total, 0u8)
     let rc = Sys.lookup(p.maps[idx].fd.borrow().raw_fd(), key, mut buf.slice_mut(0u64, total))
     if rc == -ebpf.Errno.NoEnt.code() { return .None }
@@ -422,19 +442,22 @@ pub fn Program.percpu_get_raw(p: Program, name: str, key: [u8], nr_cpus: u64) ->
 }
 
 /// Updates one key in a per-CPU map (`PerCpuArray`, `PerCpuHash`, `LruPerCpuHash`) with one
-/// raw value per possible CPU (packed at Linux's 8-byte-aligned per-CPU stride).
-pub fn Program.percpu_insert_raw(p: Program, name: str, key: [u8], values: Vec<Vec<u8>>, mode: ebpf.UpdateMode = .Any) needs { Sys } fails { ebpf.Error } {
+/// raw value per possible CPU (validated against `/sys/devices/system/cpu/possible`).
+pub fn Program.percpu_insert_raw(p: Program, name: str, key: [u8], values: Vec<Vec<u8>>, mode: ebpf.UpdateMode = .Any) needs { Sys, std.sys.Fs } fails { ebpf.Error, std.sys.IoError } {
     let idx = find_map_index(p.maps, name, .Data)?
     let def = p.maps[idx].def
     if !def.map_type.is_percpu() {
         fail ebpf.Error.MalformedElf { reason: "map $name is not a per-CPU map" }
     }
-    if values.len() == 0u64 { fail ebpf.Error.InvalidSize { expected: 1u64, actual: 0u64 } }
     check_width(def.key_size, key.len())?
+    let nr_cpus = possible_cpu_count()?
+    if values.len() != nr_cpus {
+        fail ebpf.Error.InvalidSize { expected: nr_cpus, actual: values.len() }
+    }
     let vsz = def.value_size.to_u64()
-    let stride = ((vsz + 7u64) / 8u64) * 8u64
-    let buf = Vec.filled<u8>(stride * values.len(), 0u8)
-    for cpu in 0u64..values.len() {
+    let (stride, total) = percpu_buffer_bytes(def.value_size, nr_cpus)?
+    let buf = Vec.filled<u8>(total, 0u8)
+    for cpu in 0u64..nr_cpus {
         check_width(def.value_size, values[cpu].len())?
         let base = cpu * stride
         for j in 0u64..vsz { buf[base + j] = values[cpu][j] }

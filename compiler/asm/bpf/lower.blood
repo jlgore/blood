@@ -36,7 +36,8 @@ pub struct BpfLowerConfig {
     /// Mapping from BIR const `def` -> `RelocKind.MapFd` map symbol name.
     pub map_symbols: Map<u32, str> = Map.new()
     /// Enable Linux CPUv4 ISA instructions (`BPF_SDIV`, `BPF_SMOD`, `BPF_MEMSX`, `BPF_MOVSX`).
-    pub cpu_v4: bool = true
+    /// Defaults to `false` (v3); enable with `--bpf-cpu v4`.
+    pub cpu_v4: bool = false
 }
 
 /// Convenience constructor for `BpfLowerConfig`.
@@ -108,7 +109,7 @@ priv fn bpf_is_packet_hook_section(section: str) -> bool {
 
 priv fn bpf_check_helper_allowed(hid: i32, cfg: BpfLowerConfig) fails { BpfLowerError } {
     let restriction = ebpf.helper_restriction(hid)
-    if (restriction is .NonPacket | .NonPacketGpl | .SleepableGpl) && bpf_is_packet_hook_section(cfg.section) {
+    if (restriction is .NonPacket | .NonPacketGpl | .Sleepable | .SleepableGpl) && bpf_is_packet_hook_section(cfg.section) {
         fail BpfLowerError.ForbiddenInEbpf {
             reason: "BPF helper #${hid} is not available in packet-hook section ${cfg.section}",
         }
@@ -118,7 +119,7 @@ priv fn bpf_check_helper_allowed(hid: i32, cfg: BpfLowerConfig) fails { BpfLower
             reason: "BPF helper #${hid} requires a GPL-compatible license",
         }
     }
-    if restriction is .SleepableGpl && !ebpf.section_is_sleepable(cfg.section) {
+    if (restriction is .Sleepable | .SleepableGpl) && !ebpf.section_is_sleepable(cfg.section) {
         fail BpfLowerError.ForbiddenInEbpf {
             reason: "BPF helper #${hid} requires a sleepable section (such as lsm.s/* or fentry.s/*), not ${cfg.section}",
         }
@@ -587,6 +588,7 @@ priv fn bpf_plan_frame_with(
     let touch: Vec<Vec<u64>> = [Vec.filled<u64>(words, 0u64) for _ in 0u64..nb]
     let live_in: Vec<Vec<u64>> = [Vec.filled<u64>(words, 0u64) for _ in 0u64..nb]
     let live_out: Vec<Vec<u64>> = [Vec.filled<u64>(words, 0u64) for _ in 0u64..nb]
+    let escaped_slots: Vec<bool> = Vec.filled<bool>(ns, false)
     let reach = reachable_blocks(f)
 
     // Entry parameter registers are spilled to parameter slots at the top of block 0.
@@ -614,9 +616,17 @@ priv fn bpf_plan_frame_with(
                 }
             }
             match inst.op {
-                .LoadPlace { place, .. } | .LendPlace { place, .. } | .CheckBounds { place, .. } | .SliceLen { place, .. } => {
+                .LoadPlace { place, .. } | .CheckBounds { place, .. } | .SliceLen { place, .. } => {
                     let si = place.root.to_u64()
                     if si < ns {
+                        bpf_bs_set(mut touch[bi], si)
+                        if !bpf_bs_has(def_set[bi], si) { bpf_bs_set(mut ue_use[bi], si) }
+                    }
+                },
+                .LendPlace { place, .. } => {
+                    let si = place.root.to_u64()
+                    if si < ns {
+                        escaped_slots[si] = true
                         bpf_bs_set(mut touch[bi], si)
                         if !bpf_bs_has(def_set[bi], si) { bpf_bs_set(mut ue_use[bi], si) }
                     }
@@ -635,11 +645,19 @@ priv fn bpf_plan_frame_with(
                         if !bpf_bs_has(def_set[bi], si) { bpf_bs_set(mut ue_use[bi], si) }
                     }
                 },
-                .Call { args, .. } => {
+                .Call { callee, args, .. } => {
+                    let can_escape = match bpf_resource(m, callee)? {
+                        .Some(.StackPtr | .Kfunc { .. }) => true,
+                        _ => match bpf_intrinsic(m, callee) {
+                            .Some(.HelperCall0 | .HelperCall1 | .HelperCall2 | .HelperCall3 | .HelperCall4 | .HelperCall5 | .BpfLoop | .ForEachMapElem) => true,
+                            _ => false,
+                        },
+                    }
                     for a in args {
                         if a is .ByPlace { place, .. } {
                             let si = place.root.to_u64()
                             if si < ns {
+                                if can_escape { escaped_slots[si] = true }
                                 bpf_bs_set(mut touch[bi], si)
                                 if !bpf_bs_has(def_set[bi], si) { bpf_bs_set(mut ue_use[bi], si) }
                             }
@@ -738,6 +756,16 @@ priv fn bpf_plan_frame_with(
         }
     }
 
+    // Slots whose address escaped (via `stack_ptr(mut x)`, `LendPlace`, or external pointer calls)
+    // stay live across every reachable block so stack-slot packing never aliases another local onto them.
+    for si in 0u64..ns {
+        if escaped_slots[si] {
+            for bi in 0u64..nb {
+                if reach[bi] { bpf_bs_set(mut var_blocks[si], bi) }
+            }
+        }
+    }
+
     // Identify read-only `u64` slots (unwritten params or block-0 single-write locals never mutated
     // via address) and alias single-def `.LoadPlace` vregs straight to their stack home.
     let is_param_slot = Vec.filled<bool>(ns, false)
@@ -760,7 +788,7 @@ priv fn bpf_plan_frame_with(
     let slot_writes = Vec.filled<u32>(ns, 0u32)
     let slot_write_bb = Vec.filled<u64>(ns, 0u64)
     let slot_write_ii = Vec.filled<u64>(ns, 0u64)
-    let slot_mutated = Vec.filled<bool>(ns, false)
+    let slot_mutated = escaped_slots.clone()
     let reg_def_cnt = Vec.filled<u32>(nr, 0u32)
     let reg_use_cnt = Vec.filled<u32>(nr, 0u32)
     let reg_use_bb = Vec.filled<Option<u64>>(nr, .None)
@@ -2433,8 +2461,8 @@ priv fn bpf_lower_inst(
                         let .Some(hid) = bpf_i32_imm(fr, id_reg) else {
                             fail BpfLowerError.UnsupportedOp { reason: "helper_call helper ID must be a compile-time constant" }
                         }
-                        if hid <= 0i32 {
-                            fail BpfLowerError.UnsupportedOp { reason: "invalid BPF helper ID ${hid}" }
+                        if hid <= 0i32 || hid > ebpf.BPF_FUNC_MAX_ID {
+                            fail BpfLowerError.UnsupportedOp { reason: "invalid BPF helper ID ${hid} (valid range: 1..=${ebpf.BPF_FUNC_MAX_ID})" }
                         }
                         bpf_check_helper_allowed(hid, cfg)?
                         for i in 0u64..arity {
@@ -2450,9 +2478,7 @@ priv fn bpf_lower_inst(
                         }
                         pb.call_helper_id(hid)
                         if !(dst.to_u64() < fr.unused_reg.len() && fr.unused_reg[dst.to_u64()]) {
-                            if hid == ebpf.BPF_FUNC_SPIN_LOCK || hid == ebpf.BPF_FUNC_SPIN_UNLOCK
-                                || hid == ebpf.BPF_FUNC_RINGBUF_SUBMIT || hid == ebpf.BPF_FUNC_RINGBUF_DISCARD
-                                || hid == ebpf.BPF_FUNC_RINGBUF_SUBMIT_DYNPTR || hid == ebpf.BPF_FUNC_RINGBUF_DISCARD_DYNPTR {
+                            if ebpf.bpf_helper_is_void(hid) {
                                 pb.mov64_imm(.R0, 0i32)
                             }
                             bpf_emit_store_reg(mut pb, fr, dst, .R0)?
@@ -2483,11 +2509,6 @@ priv fn bpf_lower_inst(
                         }
                         pb.call_helper_id(hid)
                         if !(dst.to_u64() < fr.unused_reg.len() && fr.unused_reg[dst.to_u64()]) {
-                            if hid == ebpf.BPF_FUNC_SPIN_LOCK || hid == ebpf.BPF_FUNC_SPIN_UNLOCK
-                                || hid == ebpf.BPF_FUNC_RINGBUF_SUBMIT || hid == ebpf.BPF_FUNC_RINGBUF_DISCARD
-                                || hid == ebpf.BPF_FUNC_RINGBUF_SUBMIT_DYNPTR || hid == ebpf.BPF_FUNC_RINGBUF_DISCARD_DYNPTR {
-                                pb.mov64_imm(.R0, 0i32)
-                            }
                             bpf_emit_store_reg(mut pb, fr, dst, .R0)?
                         }
                         return false
@@ -2544,7 +2565,8 @@ priv fn bpf_lower_inst(
                         } else {
                             pb.atomic_xchg64(.R1, 0i16, .R2)
                         }
-                        bpf_emit_store_reg(mut pb, fr, dst, .R2)?
+                        pb.mov64_reg(.R0, .R2)
+                        bpf_emit_store_reg(mut pb, fr, dst, .R0)?
                         return false
                     },
                     .AtomicCmpxchg64 => {
@@ -2639,7 +2661,7 @@ priv fn bpf_lower_inst(
                         bpf_packet_read_option(mut pb, m, mut memo, f.reg_types[dst.to_u64()], fr.reg_offs[dst.to_u64()], width, bpf_data_offset(cfg.section))?
                         return false
                     },
-                    .HeaderMarker | .ResourceMarker | .ResourceOptionMarker | .ByteMapMarker | .MapFdMarker | .KfuncMarker | .StackPtrMarker | .CoreMarker | .TypeMarker => {
+                    .HeaderMarker | .ResourceMarker | .ResourceOptionMarker | .ByteMapMarker | .MapFdMarker | .KfuncMarker | .KfuncVoidMarker | .StackPtrMarker | .CoreMarker | .TypeMarker => {
                         fail bpf_resource_error("marker intrinsic cannot be called directly from eBPF code")
                     },
                 }
@@ -2715,44 +2737,10 @@ priv fn bpf_lower_inst(
             fail BpfLowerError.UnsupportedOp { reason: "callee $detail ($callee) is not a registered BPF helper" }
         },
         .MakeFn { dst, code, captures } => {
-            if captures.len() != 0u64 {
-                fail BpfLowerError.ForbiddenInEbpf { reason: "capturing closures are forbidden in eBPF; use a non-capturing function callback" }
-            }
-            if !(subprogs.fn_by_def.get_view(code) is .Some) {
-                fail BpfLowerError.MissingFunction { def: code }
-            }
-            let target_lbl = match subprogs.labels.get_cloned(code) {
-                .Some(lbl) => lbl
-                .None => {
-                    let lbl = pb.label()
-                    subprogs.labels.insert(code, lbl)
-                    subprogs.queue.push(code)
-                    lbl
-                }
-            }
-            subprogs.has_func_addr = true
-            pb.ld_func_addr(.R0, target_lbl)
-            bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+            bpf_lower_callback_fn(mut subprogs, mut pb, m, fr, cfg, dst, code, captures.len())?
         },
         .MakeStackFn { dst, code, captures } => {
-            if captures.len() != 0u64 {
-                fail BpfLowerError.ForbiddenInEbpf { reason: "capturing closures are forbidden in eBPF; use a non-capturing function callback" }
-            }
-            if !(subprogs.fn_by_def.get_view(code) is .Some) {
-                fail BpfLowerError.MissingFunction { def: code }
-            }
-            let target_lbl = match subprogs.labels.get_cloned(code) {
-                .Some(lbl) => lbl
-                .None => {
-                    let lbl = pb.label()
-                    subprogs.labels.insert(code, lbl)
-                    subprogs.queue.push(code)
-                    lbl
-                }
-            }
-            subprogs.has_func_addr = true
-            pb.ld_func_addr(.R0, target_lbl)
-            bpf_emit_store_reg(mut pb, fr, dst, .R0)?
+            bpf_lower_callback_fn(mut subprogs, mut pb, m, fr, cfg, dst, code, captures.len())?
         },
         .BufNew | .BufFilled | .BufPush | .BufGrowU8 | .RtAlloc | .RtFree | .ArenaAllocSlice | .StrConcat => {
             fail BpfLowerError.ForbiddenInEbpf { reason: "heap or arena allocation is forbidden in eBPF" }
@@ -2762,6 +2750,48 @@ priv fn bpf_lower_inst(
         },
     }
     false
+}
+
+priv fn bpf_lower_callback_fn(
+    mut subprogs: BpfSubprogTable,
+    mut pb: ebpf.ProgramBuilder,
+    m: BirModule,
+    fr: BpfFrame,
+    cfg: BpfLowerConfig,
+    dst: u32,
+    code: u32,
+    capture_count: u64,
+) fails { BpfLowerError } {
+    if capture_count != 0u64 {
+        fail BpfLowerError.ForbiddenInEbpf { reason: "capturing closures are forbidden in eBPF; use a non-capturing function callback" }
+    }
+    let .Some(fi) = subprogs.fn_by_def.get_cloned(code) else {
+        fail BpfLowerError.MissingFunction { def: code }
+    }
+    let cb_fn = m.functions[fi].function
+    let cb_params_ok = for p in cb_fn.params {
+        if !bpf_subprog_ty_ok(m, p.ty) { break false }
+    } else { true }
+    if !(cb_fn.fails is .None) || cb_fn.blocks.len() == 0u64 || cb_fn.params.len() > 5u64
+        || !bpf_subprog_ty_ok(m, cb_fn.return_type) || !cb_params_ok
+        || bpf_fn_uses_packet_ctx(m, cfg, subprogs.fn_by_def, code, cb_fn)?
+        || bpf_fn_can_trap(m, cfg, subprogs.fn_by_def, code, cb_fn)? {
+        fail BpfLowerError.ForbiddenInEbpf {
+            reason: "eBPF callback function cannot access entry context (ctx_ptr/ctx_arg/packet), trap, or use non-scalar parameters",
+        }
+    }
+    let target_lbl = match subprogs.labels.get_cloned(code) {
+        .Some(lbl) => lbl
+        .None => {
+            let lbl = pb.label()
+            subprogs.labels.insert(code, lbl)
+            subprogs.queue.push(code)
+            lbl
+        }
+    }
+    subprogs.has_func_addr = true
+    pb.ld_func_addr(.R0, target_lbl)
+    bpf_emit_store_reg(mut pb, fr, dst, .R0)?
 }
 
 priv fn bpf_place_has_static_oob(m: BirModule, f: BirFunction, fr: BpfFrame, place: BirPlace) -> bool {
@@ -3204,6 +3234,7 @@ pub fn lower_bpf_elf(
         ob.add_program(move prog)
     }
     resources.emit_core(mut ob)?
+    if resources.use_btf_maps { ob.set_use_btf_maps(true) }
     for md in resources.maps { ob.add_map(md.clone()) }
     for g in resources.globals { ob.add_global_u64(g.name, g.value) }
     try { ob.build_elf(endian)? } catch { err => fail BpfLowerError.EbpfBuild { err } }
