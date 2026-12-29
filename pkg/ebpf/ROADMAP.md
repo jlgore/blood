@@ -126,7 +126,7 @@ The highest-leverage changes for making eBPF feel truly native to Blood.
   - Widened `AmbientLibc` from `pkg/http/` & `pkg/ui/` to all of `pkg/` and `apps/` (skipping `std/` and test files) and eliminated the last `std.os.Libc` uses in `apps/bxdp/{daemon,tc_cli,sim,main}.blood`.
   - Extended `BoolParamFlag` to flag single boolean mode parameters (`big_endian`, `native`, `is_*`, `*_mode`, excluding setters/toggles) and structs with mutually-exclusive `is_*` boolean flag clusters; migrated `ProgramBuilder.endian` from `to_be: bool` to `endian: Endian`.
   - Added five semantic lint rules (`manual_errdefer`, `raw_handle_field`, `raw_duration_unit`, `raw_errno_literal`, and whole-branch `test_only_service`) with positive and negative test coverage in `compiler/lint/api_idioms_tests.blood` and `ok: 0 lint findings` on `pkg/binfmt/elf64*.blood`, `pkg/ebpf/`, `pkg/ebpf_linux/`, `compiler/asm/bpf/`, `compiler/drive/build/bpf.blood`, `apps/bxdp/`, and the new/modified lint rule files (`compiler/lint/rules.blood`, `compiler/lint/rules/api_idioms.blood`, `compiler/lint/rules/service_wiring.blood`, `compiler/lint/api_idioms_tests.blood`).
-  - Added an inline FFI symbol count (`<= 24` total, `0` in `pkg/ebpf/`) and C bridge line count (`<= 499` total, `0` in `pkg/ebpf/`) ratchet plus branch-built `blood-ebpf lint` zero-finding enforcement to `.github/workflows/ebpf.yml`.
+  - Added an inline FFI symbol count (`<= 26` total, `0` in `pkg/ebpf/`) and C bridge line count (`<= 567` total, `0` in `pkg/ebpf/`) ratchet plus branch-built `blood-ebpf lint` zero-finding enforcement to `.github/workflows/ebpf.yml`.
 
 ---
 

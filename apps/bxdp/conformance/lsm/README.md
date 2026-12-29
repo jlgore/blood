@@ -454,7 +454,7 @@ hardcoded per-kernel struct offsets):
     for the 3-hop pointer chase `bprm -> file -> f_inode -> {i_ino, i_sb -> s_dev}`.
   - `ExecAllow` (1160B `DenyList` hash `ByteMap`), `exec_allow_pins`, `exec_match_subtree`,
     `exec_matches_any`, and `bprm_check_security_filter` (4,040 B, `.BTF` + `.BTF.ext`).
-  - Userspace `--exec-allow /prefix` and `--exec-allow pin:/path` (or `!/path`) with Linux glibc
+  - Userspace `--exec-allow /prefix` and `--exec-allow pin:/path` with Linux glibc
     `st_dev` → kernel `s_dev` (`(major << 20) | minor`) conversion (`linux_kernel_dev`).
 - `apps/bxdp/{main,trace_demo}.blood` — repeatable `--exec-allow` seeding `exec_allow` on
   `bxdp lsm-attach`.
@@ -641,7 +641,7 @@ single invocation:
   `0, 64, 192` so Linux `BPF_BTF_LOAD` accepts the merged struct), global audit helpers
   (`lsm_emit_audit_net`, `lsm_mediate_pathbuf_write_audit`, `lsm_mediate_exec_audit`,
   `lsm_mediate_net_audit`), all 7 `bundle_*` hooks + `lsm_bundle_anchor`, and `--scope-net` /
-  `--scope-exec` CLI flags in `apps/bxdp/{main,trace_demo,lsm_audit}.blood`.
+  `--scope-exec` CLI flags in `apps/bxdp/{main,trace_demo,lsm/audit}.blood`.
 - `pkg/ebpf_linux/tracing_tests.blood` (`17/17`) and `compiler/check/ebpf_tests.blood` (`26/26`) —
   multi-hook ELF lowering, shared-map specialization, and independent `.BTF.ext` `func_info` tests.
 
@@ -769,7 +769,7 @@ Expands the single unified ELF `bee_lsm.o` (197 KiB) from 7 hooks to **all 15/15
   `exfil_taint[cgid] = 1` latches and blocks **even allowlisted** `connect()` and `sendto()`/`sendmsg()`
   calls with `-EPERM` and `OP_EXFIL` (`op=exfil`) 304B `AuditRecord`s.
 - **Userspace probes & VM parity test:** added `bxdp sendto-probe`, `bxdp ftruncate-probe` (path or
-  inherited `fd:<N>`), and `bxdp truncate-probe` (raw `truncate(2)` syscall) in `apps/bxdp/{lsm_net,main,package}.blood`,
+  inherited `fd:<N>`), and `bxdp truncate-probe` (raw `truncate(2)` syscall) in `apps/bxdp/{lsm/net,main,package}.blood`,
   plus Rung 6 shifted-BTF CO-RE `msghdr` + exfil taint VM test in `compiler/check/ebpf_tests.blood` (`27/27`).
 
 ### Verified on a real kernel

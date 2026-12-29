@@ -1006,7 +1006,15 @@ bxdp lsm-run /bee_lsm.o --cgroup-root /sys/fs/cgroup --scope-name g22_enforce \
 g22_enf_rc=$?
 bxdp lsm-run /bee_lsm.o --cgroup-root /sys/fs/cgroup --scope-name g22_observe \
   --mode observe --fs-rule subtree:deny:/harness_secret \
-  -- /bin/cat /harness_secret/flag >/gate22_obs.out 2>&1
+  -- /bin/sh -c '
+    cat /harness_secret/flag || exit 1
+    # The observed audit must reach stdout before this child returns.
+    for attempt in 1 2 3 4 5; do
+        grep -q "^AUDIT .*decision=observed .*target=/harness_secret/flag$" /gate22_obs.out && exit 0
+        sleep 1
+    done
+    exit 2
+  ' >/gate22_obs.out 2>&1
 g22_obs_rc=$?
 set -e
 cat /gate22_enf.out
@@ -1023,9 +1031,73 @@ grep -q "^AUDIT op=file_open decision=observed access=read errno=0 cgid=[0-9].* 
 grep -q "^HARNESS cgid=[0-9].* exit=code(0) audited=1 denied=0 observed=1 scope_removed=1$" /gate22_obs.out || fail "gate22 observe HARNESS summary wrong"
 [ ! -d /sys/fs/cgroup/g22_observe ] || fail "gate22 observe cgroup directory was not removed"
 
+# Exercise the actual supervised process group, not just the signal test layer.
+for sig in INT TERM; do
+  bxdp lsm-run /bee_lsm.o --scope-name "g22_$sig" -- /bin/sh -c 'echo $$ > /leader; exec sleep 10' >/signal.out 2>&1 &
+  runner=$!
+  for attempt in 1 2 3 4 5; do [ -s /leader ] && break; sleep 1; done
+  [ -s /leader ] || { cat /signal.out; fail "gate22 child never started"; }
+  kill -"$sig" "$runner" || fail "gate22 signal delivery failed"
+  if wait "$runner"; then fail "gate22 ignored $sig"; fi
+  if kill -0 "$(cat /leader)" 2>/dev/null; then fail "gate22 $sig left child running"; fi
+  [ ! -d "/sys/fs/cgroup/g22_$sig" ] || fail "gate22 $sig left scope"
+  rm /leader
+  echo "gate22 $sig cleaned up child and scope"
+done
+
+# Pace more than one ring of opens, and check received counts independently.
+bxdp lsm-run /bee_lsm.o --scope-name g22_burst --mode observe --fs-rule subtree:deny:/harness_secret \
+  -- /bin/sh -c '
+    i=0
+    while [ "$i" -lt 1000 ]; do
+      read value < /harness_secret/flag || exit 1
+      i=$((i + 1))
+      if [ $((i % 50)) -eq 0 ]; then sleep 0.03; fi
+    done
+  ' >/burst.out || fail "gate22 burst command failed"
+[ "$(grep -c "^AUDIT " /burst.out)" -eq 1000 ] || fail "gate22 paced burst lost records"
+grep -q '^HARNESS .* audited=1000 denied=0 observed=1000 scope_removed=1$' /burst.out || fail "gate22 burst summary"
+echo "gate22 paced burst received 1000 audits"
+
+# Both paths need a real FIFO. Keep the reader open without consuming for
+# the timeout case. The closed reader exits after receiving the first line.
+mkfifo /audit-pipe
+for scenario in closed full; do
+  if [ "$scenario" = closed ]; then
+    head -n 1 </audit-pipe >/first &
+  else
+    sleep 10 </audit-pipe &
+  fi
+  reader=$!
+  if bxdp lsm-run /bee_lsm.o --scope-name "g22_$scenario" --mode observe --fs-rule subtree:deny:/harness_secret \
+      -- /bin/sh -c '
+        echo $$ > /leader
+        i=0
+        while [ "$i" -lt 1500 ]; do
+          read value < /harness_secret/flag || exit 1
+          i=$((i + 1))
+          if [ $((i % 50)) -eq 0 ]; then sleep 0.02; fi
+        done
+        exec sleep 5
+      ' >/audit-pipe 2>/pipe.err; then fail "gate22 accepted $scenario reader"; fi
+  kill "$reader" 2>/dev/null || true
+  wait "$reader" 2>/dev/null || true
+  cat /pipe.err
+  if [ "$scenario" = closed ]; then
+    grep -q '^AUDIT ' /first && grep -qi "broken pipe" /pipe.err || fail "gate22 closed pipe"
+  else
+    grep -qi "timed out" /pipe.err || fail "gate22 full pipe"
+  fi
+  [ -s /leader ] || fail "gate22 pipe child never started"
+  if kill -0 "$(cat /leader)" 2>/dev/null; then fail "gate22 $scenario left child running"; fi
+  [ ! -d "/sys/fs/cgroup/g22_$scenario" ] || fail "gate22 $scenario left scope"
+  rm /leader
+done
+
 echo "RESULT: PASS rung1+2+3+4+5+6+hardening+dropin17+harness (all 22 gates verified on Linux $(uname -r))"
 poweroff -f
 INIT
+"$busybox" sh -n "$R/init"
 chmod +x "$R/init"
 
 ( cd "$R" && find . -print0 | "$busybox" cpio --null -o -H newc 2>/dev/null ) | gzip -9 > "$out/initramfs.cpio.gz"
