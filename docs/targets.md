@@ -19,6 +19,8 @@ on both TCX hooks, use `--bpf-section tc`. The directional sections
 For Linux tracing hooks, use `--bpf-section tracepoint/<cat>/<name>`,
 `raw_tp/<name>`, `kprobe/<fn>`, `kretprobe/<fn>`, `fentry/<fn>`, or
 `fexit/<fn>` with `--bpf-license GPL` and `ebpf_linux.load_tracing`.
+For multiple hooks, pass `--bpf-section SECTION=FN,SECTION=FN`. Each section and
+each unqualified function name must be unique.
 This build-only backend uses the Linux x86-64 profile for frontend layout
 and target selection, then emits eBPF directly from BIR. Avoid architecture-
 specific code. Native link, optimization and instrumentation flags are refused.

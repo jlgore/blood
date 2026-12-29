@@ -49,6 +49,8 @@ pub struct VmKernel {
     priv progs: Vec<LoadedVmProg>
     priv links: Vec<AttachedVmLink>
     priv cfg: VmConfig
+    priv next_kfunc_id: u32 = 100_000u32
+    priv kfunc_id_by_name: Map<str, u32> = Map.new()
 }
 
 pub fn VmKernel.new() -> VmKernel {
@@ -103,8 +105,17 @@ pub fn VmKernel.map_close(mut st: VmKernel, fd: i32) {
 }
 
 pub fn VmKernel.map_lookup(st: VmKernel, fd: i32, key: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let .Some(bytes) = st.map_lookup_view(fd, key)? else { return .None }
+    .Some(bytes.to_vec())
+}
+
+/// Borrows the entry from the VM. Use map_lookup for a snapshot across mutations.
+pub fn VmKernel.map_lookup_view(st: VmKernel, fd: i32, key: [u8]) -> Option<[u8]> from { st } fails { Error } {
     for i in 0u64..st.maps.len() {
-        if st.maps[i].id == fd { return st.maps[i].lookup(key) }
+        if st.maps[i].id == fd {
+            let .Some(idx) = st.maps[i].find_entry(key) else { return .None }
+            return .Some(st.maps[i].values[idx].view_of())
+        }
     }
     fail Error.KernelError { code: Errno.BadFd.code(), reason: "unknown map fd ${fd}" }
 }
@@ -144,8 +155,8 @@ pub fn VmKernel.prog_load(mut st: VmKernel, prog: CompiledProgram, endian: Endia
     while i < insns.len() {
         let insn = insns[i]
         if insn.is_ld_imm64() {
-            if insn.src != 0u8 {
-                if insn.src != BPF_PSEUDO_MAP_FD {
+            if insn.src != 0u8 && insn.src != BPF_PSEUDO_FUNC {
+                if insn.src != BPF_PSEUDO_MAP_FD && insn.src != BPF_PSEUDO_MAP_VALUE {
                     fail Error.MalformedElf { reason: "unresolved pseudo load" }
                 }
                 let has_map = for m in st.maps {
@@ -328,10 +339,11 @@ pub layer Kernel.VmWith(config: VmConfig): Kernel, Kernel.VmControl {
 // Aya-style `Loader` and `Ebpf` runtime handle
 // ---------------------------------------------------------------------------
 
-/// Aya-style loader: configures dynamic global overrides, creates kernel maps, patches map-FD and
-/// global constant relocations, and loads every program in an `Object` or `.bpf.o` ELF image.
+/// Aya-style loader: configures dynamic global overrides and kfunc BTF IDs, creates kernel maps,
+/// patches map-FD / global / kfunc relocations, and loads every program in an `Object` or `.bpf.o`.
 pub struct Loader {
     priv global_overrides: Map<str, u64>
+    priv kfunc_ids: Map<str, (u32, i16)> = Map.new()
 }
 
 pub fn Loader.new() -> Loader {
@@ -341,6 +353,11 @@ pub fn Loader.new() -> Loader {
 /// Overrides a named 64-bit global constant (`ld_const_u64`) before loading programs.
 pub fn Loader.set_global_u64(mut l: Loader, name: str, value: u64) {
     l.global_overrides.insert(name.clone(), value)
+}
+
+/// Binds a resolved kernel kfunc BTF function ID and optional `fd_array` module offset (`0` = vmlinux).
+pub fn Loader.set_kfunc_btf_id(mut l: Loader, symbol: str, btf_id: u32, module_off: i16 = 0i16) {
+    l.kfunc_ids.insert(symbol.clone(), (btf_id, module_off))
 }
 
 priv fn Loader.effective_globals(l: Loader, obj: Object) -> Map<str, u64> {
@@ -388,7 +405,7 @@ priv fn validate_program_relocs(prog: CompiledProgram) fails { Error } {
     let insn_len = prog.insns_view().len()
     let sites = Set.new<u64>()
     for r in prog.relocs_view() {
-        if r.insn_index >= insn_len || sites.contains(r.insn_index) || r.addend != 0i32 {
+        if r.insn_index >= insn_len || sites.contains(r.insn_index) || (r.addend != 0i32 && !(r.kind is .MapValue)) {
             fail Error.MalformedElf { reason: "invalid or duplicate relocation for ${r.symbol}" }
         }
         let _ = sites.insert(r.insn_index)
@@ -457,7 +474,13 @@ priv fn link_subprogs(orig: CompiledProgram, subprogs: Map<str, CompiledProgram>
 }
 
 @overflow(wrap)
-priv fn relocate_program(orig: CompiledProgram, subprogs: Map<str, CompiledProgram>, map_fds: Map<str, i32>, globals: Map<str, u64>) -> CompiledProgram fails { Error } {
+priv fn relocate_program(
+    orig: CompiledProgram,
+    subprogs: Map<str, CompiledProgram>,
+    map_fds: Map<str, i32>,
+    globals: Map<str, u64>,
+    kfunc_ids: Map<str, (u32, i16)> = Map.new(),
+) -> CompiledProgram fails { Error } {
     let linked = link_subprogs(orig, subprogs)?
     let relocs_view = linked.relocs_view()
     let insns: Vec<Insn> = [insn for insn in linked.insns_view()]
@@ -466,7 +489,7 @@ priv fn relocate_program(orig: CompiledProgram, subprogs: Map<str, CompiledProgr
     let map_sites = Set.new<u64>()
     // Patch every relocation site in a single O(R) pass before `Kernel.prog_load`.
     for r in relocs {
-        if r.insn_index >= insns.len() || sites.contains(r.insn_index) || r.addend != 0i32 {
+        if r.insn_index >= insns.len() || sites.contains(r.insn_index) || (r.addend != 0i32 && !(r.kind is .MapValue)) {
             fail Error.MalformedElf { reason: "invalid or duplicate relocation for ${r.symbol}" }
         }
         let _ = sites.insert(r.insn_index)
@@ -486,6 +509,21 @@ priv fn relocate_program(orig: CompiledProgram, subprogs: Map<str, CompiledProgr
                 insns[r.insn_index] = Insn { code: first.code, dst: first.dst, src: BPF_PSEUDO_MAP_FD, off: 0i16, imm: mfd }
                 insns[r.insn_index + 1u64] = Insn { code: 0u8, dst: 0u8, src: 0u8, off: 0i16, imm: r.addend }
             }
+            .MapValue => {
+                let .Some(mfd) = map_fds.get_cloned(r.symbol) else {
+                    fail Error.MissingMap { name: r.symbol.clone() }
+                }
+                if insns.len() - r.insn_index < 2u64 {
+                    fail Error.VerifyFailed { at: r.insn_index, reason: "map_value relocation out of bounds" }
+                }
+                let first = insns[r.insn_index]
+                if !first.is_ld_imm64() || (first.src != 0u8 && first.src != BPF_PSEUDO_MAP_VALUE) {
+                    fail Error.VerifyFailed { at: r.insn_index, reason: "map_value relocation must target LD_IMM64" }
+                }
+                let _ = map_sites.insert(r.insn_index)
+                insns[r.insn_index] = Insn { code: first.code, dst: first.dst, src: BPF_PSEUDO_MAP_VALUE, off: 0i16, imm: mfd }
+                insns[r.insn_index + 1u64] = Insn { code: 0u8, dst: 0u8, src: 0u8, off: 0i16, imm: r.addend }
+            }
             .RodataConst => {
                 if insns.len() - r.insn_index < 2u64 {
                     fail Error.VerifyFailed { at: r.insn_index, reason: "rodata_const relocation out of bounds" }
@@ -494,22 +532,42 @@ priv fn relocate_program(orig: CompiledProgram, subprogs: Map<str, CompiledProgr
                 if !first.is_ld_imm64() {
                     fail Error.VerifyFailed { at: r.insn_index, reason: "rodata_const relocation must target LD_IMM64" }
                 }
-                if globals.get_cloned(r.symbol) is .Some(val) {
-                    let lo: i32 = (val & 0xFFFF_FFFFu64).to_u32().to_i32()
-                    let hi: i32 = ((val >> 32u32) & 0xFFFF_FFFFu64).to_u32().to_i32()
-                    insns[r.insn_index] = Insn { code: first.code, dst: first.dst, src: 0u8, off: 0i16, imm: lo }
-                    insns[r.insn_index + 1u64] = Insn { code: 0u8, dst: 0u8, src: 0u8, off: 0i16, imm: hi }
+                let .Some(val) = globals.get_cloned(r.symbol) else {
+                    fail Error.MissingSymbol { name: r.symbol.clone() }
+                }
+                let lo: i32 = (val & 0xFFFF_FFFFu64).to_u32().to_i32()
+                let hi: i32 = ((val >> 32u32) & 0xFFFF_FFFFu64).to_u32().to_i32()
+                insns[r.insn_index] = Insn { code: first.code, dst: first.dst, src: 0u8, off: 0i16, imm: lo }
+                insns[r.insn_index + 1u64] = Insn { code: 0u8, dst: 0u8, src: 0u8, off: 0i16, imm: hi }
+            }
+            .KfuncCall => {
+                let .Some((btf_id, mod_off)) = kfunc_ids.get_cloned(r.symbol) else {
+                    fail Error.MissingSymbol { name: r.symbol.clone() }
+                }
+                if btf_id == 0u32 {
+                    fail Error.VerifyFailed { at: r.insn_index, reason: "kfunc ${r.symbol} resolved to invalid BTF id 0" }
+                }
+                let call = insns[r.insn_index]
+                if call.code != (BPF_JMP | JmpOp.Call.code()) || call.src != BPF_PSEUDO_KFUNC_CALL || call.dst != 0u8 {
+                    fail Error.VerifyFailed { at: r.insn_index, reason: "kfunc relocation must target BPF_PSEUDO_KFUNC_CALL" }
+                }
+                insns[r.insn_index] = Insn {
+                    code: call.code,
+                    dst: 0u8,
+                    src: BPF_PSEUDO_KFUNC_CALL,
+                    off: mod_off,
+                    imm: btf_id.to_i32(),
                 }
             }
-            .MapValue | .SubprogCall => fail Error.VerifyFailed { at: r.insn_index, reason: "unsupported relocation" },
+            .SubprogCall => fail Error.VerifyFailed { at: r.insn_index, reason: "unsupported relocation" },
         }
     }
-    // Reject any LD_IMM64 pseudo load not backed by a MapFd relocation (e.g. stripped relocations).
+    // Reject any LD_IMM64 pseudo load not backed by a MapFd or MapValue relocation.
     let i = 0u64
     while i < insns.len() {
         let insn = insns[i]
         if insn.is_ld_imm64() {
-            if insn.src != 0u8 && (insn.src != BPF_PSEUDO_MAP_FD || !map_sites.contains(i)) {
+            if insn.src != 0u8 && insn.src != BPF_PSEUDO_FUNC && ((insn.src != BPF_PSEUDO_MAP_FD && insn.src != BPF_PSEUDO_MAP_VALUE) || !map_sites.contains(i)) {
                 fail Error.MalformedElf { reason: "unresolved pseudo load" }
             }
             i += 2u64
@@ -518,7 +576,9 @@ priv fn relocate_program(orig: CompiledProgram, subprogs: Map<str, CompiledProgr
         }
     }
     if relocs_view.len() == 0u64 { return linked }
-    CompiledProgram.from_verified(linked.name(), linked.section(), linked.prog_type(), move insns, move relocs, linked.license())?
+    // All relocations have been resolved; pass an empty relocation list so `from_verified`
+    // enforces strict preverification (`allow_unresolved_calls = false`).
+    CompiledProgram.from_verified(linked.name(), linked.section(), linked.prog_type(), move insns, [], linked.license())?
 }
 
 priv fn close_kernel_maps(fds: Vec<i32>) needs { Kernel } {
@@ -553,6 +613,27 @@ pub fn Loader.load_object(l: Loader, obj: Object) -> Ebpf needs { Kernel } fails
         map_fds.insert(m.name.clone(), fd)
         map_defs.insert(m.name.clone(), m.clone())
     }
+    for ds in obj.data_sections {
+        if ds.data.len() == 0u64 || ds.data.len() > 0xFFFF_FFFFu64 { continue }
+        if map_fds.get_cloned(ds.name) is .Some {
+            fail Error.MalformedElf { reason: "duplicate map/data section name: ${ds.name}" }
+        }
+        let dflags: u32 = if ds.readonly { BPF_F_RDONLY_PROG } else { 0u32 }
+        let ddef = MapDef {
+            name: ds.name.clone(),
+            map_type: .Array,
+            key_size: 4u32,
+            value_size: ds.data.len().to_u32(),
+            max_entries: 1u32,
+            flags: dflags,
+        }
+        let fd = Kernel.map_create(ddef, obj.endian)?
+        created_maps.push(fd)
+        let zero_key: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        Kernel.map_update(fd, zero_key, ds.data.view_of(), .Any)?
+        map_fds.insert(ds.name.clone(), fd)
+        map_defs.insert(ds.name.clone(), ddef)
+    }
 
     let globals = l.effective_globals(obj)
     let subprogs = collect_subprogs(obj.programs)?
@@ -566,7 +647,17 @@ pub fn Loader.load_object(l: Loader, obj: Object) -> Ebpf needs { Kernel } fails
         if prog_fds.get_cloned(orig_name) is .Some {
             fail Error.MalformedElf { reason: "duplicate program name: ${orig_name}" }
         }
-        let prog = relocate_program(orig, subprogs, map_fds, globals)?
+        let prog = relocate_program(orig, subprogs, map_fds, globals, l.kfunc_ids)?
+        let prog = if obj.btf.len() > 0u64 && obj.btf_ext.len() > 0u64 {
+            let func_infos = parse_btf_ext_func_info(obj.btf.view_of(), obj.btf_ext.view_of(), prog.section())?
+            if prog_needs_btf_func_info(prog, obj.btf.view_of(), func_infos.view_of())? {
+                prog.with_requires_btf(true)
+            } else {
+                prog
+            }
+        } else {
+            prog
+        }
         let pfd = Kernel.prog_load(prog, obj.endian)?
         loaded_progs.push(pfd)
         prog_fds.insert(prog.name(), pfd)
@@ -886,6 +977,27 @@ pub fn Loader.load_object_vm(l: Loader, mut k: VmKernel, obj: Object) -> Ebpf fa
         map_fds.insert(m.name.clone(), fd)
         map_defs.insert(m.name.clone(), m.clone())
     }
+    for ds in obj.data_sections {
+        if ds.data.len() == 0u64 || ds.data.len() > 0xFFFF_FFFFu64 { continue }
+        if map_fds.get_cloned(ds.name) is .Some {
+            fail Error.MalformedElf { reason: "duplicate map/data section name: ${ds.name}" }
+        }
+        let dflags: u32 = if ds.readonly { BPF_F_RDONLY_PROG } else { 0u32 }
+        let ddef = MapDef {
+            name: ds.name.clone(),
+            map_type: .Array,
+            key_size: 4u32,
+            value_size: ds.data.len().to_u32(),
+            max_entries: 1u32,
+            flags: dflags,
+        }
+        let fd = k.map_create(ddef, obj.endian)
+        created_maps.push(fd)
+        let zero_key: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        k.map_update(fd, zero_key, ds.data.view_of(), .Any)?
+        map_fds.insert(ds.name.clone(), fd)
+        map_defs.insert(ds.name.clone(), ddef)
+    }
 
     let globals = l.effective_globals(obj)
     let subprogs = collect_subprogs(obj.programs)?
@@ -893,13 +1005,36 @@ pub fn Loader.load_object_vm(l: Loader, mut k: VmKernel, obj: Object) -> Ebpf fa
     let prog_types = Map.new<str, ProgType>()
     let loaded_progs: Vec<i32> = []
     errdefer close_vm_progs(mut k, loaded_progs)
+    let effective_kfuncs = l.kfunc_ids.clone()
+    for orig in obj.programs {
+        for r in orig.relocs_view() {
+            if r.kind is .KfuncCall && effective_kfuncs.get_view(r.symbol) is .None {
+                if k.cfg.kfunc_name_stubs.get_cloned(r.symbol) is .Some(ret) {
+                    let kid: u32 = match k.kfunc_id_by_name.get_cloned(r.symbol) {
+                        .Some(existing) => existing
+                        .None => {
+                            while k.cfg.kfunc_stubs.contains(k.next_kfunc_id.to_i32()) {
+                                k.next_kfunc_id += 1u32
+                            }
+                            let id = k.next_kfunc_id
+                            k.next_kfunc_id += 1u32
+                            k.kfunc_id_by_name.insert(r.symbol.clone(), id)
+                            id
+                        }
+                    }
+                    effective_kfuncs.insert(r.symbol.clone(), (kid, 0i16))
+                    k.cfg.kfunc_stubs.insert(kid.to_i32(), ret)
+                }
+            }
+        }
+    }
     for orig in obj.programs {
         if orig.section() == ".text" && orig.prog_type() is .Unspec && obj.programs.len() > 1u64 { continue }
         let orig_name = orig.name()
         if prog_fds.get_cloned(orig_name) is .Some {
             fail Error.MalformedElf { reason: "duplicate program name: ${orig_name}" }
         }
-        let prog = relocate_program(orig, subprogs, map_fds, globals)?
+        let prog = relocate_program(orig, subprogs, map_fds, globals, effective_kfuncs)?
         let pfd = k.prog_load(prog, obj.endian)?
         loaded_progs.push(pfd)
         prog_fds.insert(prog.name(), pfd)
@@ -941,10 +1076,12 @@ pub fn Ebpf.map_get_vm<K: Struct, V: Struct>(e: Ebpf, k: VmKernel, map_name: str
     check_map_width(def.key_size, kbytes.len())?
     check_map_width(def.value_size, size_of<V>().to_u64())?
     if e.endian.is_big() { layout_of<K>().swap_bytes(mut kbytes.slice_mut(0, kbytes.len()))? }
-    let .Some(vbytes) = k.map_lookup(fd, kbytes.view_of())? else { return .None }
-    check_map_width(def.value_size, vbytes.len())?
-    if e.endian.is_big() { layout_of<V>().swap_bytes(mut vbytes.slice_mut(0, vbytes.len()))? }
-    .Some(Struct.from_ebpf_bytes(vbytes.view_of())?)
+    let .Some(bytes) = k.map_lookup_view(fd, kbytes.view_of())? else { return .None }
+    check_map_width(def.value_size, bytes.len())?
+    if !e.endian.is_big() { return .Some(Struct.from_ebpf_bytes(bytes)?) }
+    let swapped = bytes.to_vec()
+    layout_of<V>().swap_bytes(mut swapped.slice_mut(0, swapped.len()))?
+    .Some(Struct.from_ebpf_bytes(swapped.view_of())?)
 }
 
 pub fn Ebpf.ringbuf_poll_raw(e: Ebpf, map_name: str, width: Option<u32> = .None) -> Vec<Vec<u8>> needs { Kernel } fails { Error } {
@@ -1012,7 +1149,7 @@ pub fn Loader.specialize(l: Loader, obj: Object, fds: Map<str, i32>) -> Compiled
         fail Error.MalformedElf { reason: "expected exactly one program" }
     }
     l.check_global_overrides(obj)?
-    relocate_program(entries[0], subprogs, fds, l.effective_globals(obj))?
+    relocate_program(entries[0], subprogs, fds, l.effective_globals(obj), l.kfunc_ids)?
 }
 
 /// Bind every non-`.text` program in a multi-hook ELF object to shared map descriptors and globals.
@@ -1030,7 +1167,7 @@ pub fn Loader.specialize_all(l: Loader, obj: Object, fds: Map<str, i32>) -> Vec<
     let globals = l.effective_globals(obj)
     let out: Vec<CompiledProgram> = Vec.with_capacity<CompiledProgram>(entries.len())
     for e in entries {
-        out.push(relocate_program(e, subprogs, fds, globals)?)
+        out.push(relocate_program(e, subprogs, fds, globals, l.kfunc_ids)?)
     }
     out
 }

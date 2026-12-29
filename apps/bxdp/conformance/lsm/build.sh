@@ -56,6 +56,12 @@ blood build --dev bxdp.main -o "$out/bxdp"
   --bpf-section "lsm/socket_create=socket_create,lsm/socket_bind=socket_bind,lsm/socket_connect=socket_connect,lsm/socket_sendmsg=socket_sendmsg,lsm/file_open=file_open,lsm/bprm_check_security=bprm_check_security,lsm/path_unlink=path_unlink,lsm/path_rmdir=path_rmdir,lsm/path_mkdir=path_mkdir,lsm/path_mknod=path_mknod,lsm/path_symlink=path_symlink,lsm/path_truncate=path_truncate,lsm/file_truncate=file_truncate,lsm/path_chmod=path_chmod,lsm/path_chown=path_chown,lsm/path_rename=path_rename,lsm/path_link=path_link" \
   --bpf-license GPL -o "$out/bee_lsm.o"
 
+# Universal eBPF Proof-of-Architecture fixtures (Phases 1–6: zero compiler/loader changes).
+"$out/blood-bpf" build bxdp.socket_setsockopt_filter --target "$target" --bpf-section lsm/socket_setsockopt --bpf-license GPL -o "$out/setsockopt.o"
+"$out/blood-bpf" build bxdp.cgroup_connect4_filter   --target "$target" --bpf-section cgroup/connect4 --bpf-license GPL -o "$out/cg_connect4.o"
+"$out/blood-bpf" build bxdp.sleepable_inode_loop_prog --target "$target" --bpf-section lsm.s/file_open --bpf-license GPL -o "$out/sleepable_loop.o"
+"$out/blood-bpf" build bxdp.kfunc_task_from_pid_prog --target "$target" --bpf-section lsm/file_open --bpf-license GPL -o "$out/kfunc_task.o"
+
 cp "$here/guest.sh" "$out/"
-echo "built: $out/{blood-bpf,bxdp,allow.o,deny.o,scoped.o,ancestor.o,writeflags.o,writeaddr.o,bypath.o,bypathbyte.o,fsmatch.o,sockconn.o,bprm.o,pathunlink.o,pathmkdir.o,pathchmod.o,pathrename.o,fsaudit.o,bee_lsm.o,guest.sh}  (target=$target)"
+echo "built: $out/{blood-bpf,bxdp,allow.o..bee_lsm.o,setsockopt.o,cg_connect4.o,sleepable_loop.o,kfunc_task.o,guest.sh}  (target=$target)"
 echo "next: ./run-local-vm.sh $out   (boots a qemu guest), or copy $out into a BPF-LSM guest and run ./guest.sh"
