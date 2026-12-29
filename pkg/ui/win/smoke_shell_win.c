@@ -1530,13 +1530,23 @@ static bool test_live_hidden_win32_dcomp_and_leaks(bool warmup) {
     ULONGLONG t0 = GetTickCount64();
     HANDLE th = CreateThread(NULL, 0u, wake_thread_proc, &wa, 0u, NULL);
     HostEvent evs[4];
-    uint64_t wn = blood_ui_poll(host, 1500uLL, evs, 4uLL);
+    // A queued window message can finish a poll before the worker posts.
+    // Require the worker's payload within the original 500 ms budget.
+    bool saw_wake = false;
+    while (th && !saw_wake) {
+        ULONGLONG spent = GetTickCount64() - t0;
+        if (spent >= 500uLL) break;
+        uint64_t wn = blood_ui_poll(host, 500uLL - spent, evs, 4uLL);
+        for (uint64_t i = 0; i < wn; ++i) {
+            if (evs[i].kind == 1u && evs[i].a == 77 && evs[i].b == 88) saw_wake = true;
+        }
+    }
     ULONGLONG elapsed = GetTickCount64() - t0;
     if (th) {
         WaitForSingleObject(th, 2000u);
         CloseHandle(th);
     }
-    bool wake_ok = (wn >= 1uLL && elapsed < 500uLL);
+    bool wake_ok = saw_wake && elapsed < 500uLL;
 
     // P0/c122 + P1/c124/c125: real-HWND WM_SIZE paths borrow WinShell by HWND and defer
     // sibling teardown until the active window procedure borrow exits.
