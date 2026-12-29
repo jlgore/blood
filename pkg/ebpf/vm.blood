@@ -14,6 +14,13 @@ pub const VM_MAPVAL_BASE: u64 = 0x0004_0000_0000_0000u64
 priv const VM_REGION_MASK: u64 = 0xFFFF_0000_0000_0000u64
 priv const VM_MAPFD_TAG: u64 = 0x0005_0000_0000_0000u64
 
+// Circular list of live LRU slots. The predecessor of the oldest is the newest.
+@derive(Copy)
+priv struct LruLinks {
+    priv prev: u64
+    priv next: u64
+}
+
 /// One in-memory BPF map hosted by the VM (supports Hash, Array, PerCpuArray, RingBuf, etc.).
 pub struct VmMap {
     priv endian: Endian = .Little
@@ -30,8 +37,8 @@ pub struct VmMap {
     priv slots: Map<Vec<u8>, u64> = Map.new()
     priv alive: Vec<bool> = []
     priv live_count: u64 = 0
-    priv recency: Vec<u64> = []
-    priv tick: u64 = 0
+    priv recency: Vec<LruLinks> = []
+    priv oldest: u64 = 0
     priv tombstone_mode: bool = false
     priv ring_used_bytes: u64 = 0
 }
@@ -86,10 +93,28 @@ pub fn VmMap.lookup(m: VmMap, key: [u8]) -> Option<Vec<u8>> {
     .Some(m.values[idx].clone())
 }
 
+priv fn VmMap.unlink_lru(mut m: VmMap, index: u64) {
+    let link = m.recency[index]
+    m.recency[link.prev].next = link.next
+    m.recency[link.next].prev = link.prev
+    if m.oldest == index { m.oldest = link.next }
+}
+
+priv fn VmMap.link_newest(mut m: VmMap, index: u64) {
+    let first = m.oldest
+    let last = m.recency[first].prev
+    m.recency[index] = LruLinks { prev: last, next: first }
+    m.recency[last].next = index
+    m.recency[first].prev = index
+}
+
 priv fn VmMap.touch(mut m: VmMap, index: u64) {
-    if m.def.map_type is .LruHash {
-        m.tick += 1
-        m.recency[index] = m.tick
+    if !(m.def.map_type is .LruHash) { return }
+    if index == m.oldest {
+        m.oldest = m.recency[index].next
+    } else if m.recency[index].next != m.oldest {
+        m.unlink_lru(index)
+        m.link_newest(index)
     }
 }
 
@@ -106,7 +131,16 @@ priv fn VmMap.index_slot(mut m: VmMap, idx: u64) {
 }
 
 priv fn VmMap.relocate(mut m: VmMap, old: u64, dest: u64) {
-    if m.slots.len() == 0 || old == dest { return }
+    if old == dest { return }
+    if m.def.map_type is .LruHash {
+        // Redirect before copying so a singleton's self-links move too.
+        let link = m.recency[old]
+        m.recency[link.prev].next = dest
+        m.recency[link.next].prev = dest
+        m.recency[dest] = m.recency[old]
+        if m.oldest == old { m.oldest = dest }
+    }
+    if m.slots.len() == 0 { return }
     if m.slots.index_of_opt(m.keys[old]) is .Some(pos) {
         let slots = m.slots.values_view_mut()
         slots[pos] = dest
@@ -120,20 +154,18 @@ priv fn VmMap.compact(mut m: VmMap) {
     let new_keys: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(m.live_count)
     let new_values: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(m.live_count)
     let new_alive: Vec<bool> = Vec.with_capacity<bool>(m.live_count)
-    let new_recency: Vec<u64> = if is_lru { Vec.with_capacity<u64>(m.live_count) } else { [] }
     for i in 0u64..m.alive.len() {
         if m.alive[i] {
             m.relocate(i, new_keys.len())
             new_keys.push(std.mem.take(mut m.keys[i]))
             new_values.push(std.mem.take(mut m.values[i]))
             new_alive.push(true)
-            if is_lru { new_recency.push(m.recency[i]) }
         }
     }
     m.keys = move new_keys
     m.values = move new_values
     m.alive = move new_alive
-    m.recency = move new_recency
+    if is_lru { m.recency.truncate(m.live_count) }
 }
 
 /// Drains captured ring buffer records and resets tracked ring buffer byte occupancy.
@@ -181,35 +213,28 @@ pub fn VmMap.update(mut m: VmMap, key: [u8], value: [u8], flags: u64) -> i64 {
             let kcopy: Vec<u8> = key.to_vec()
             let vcopy: Vec<u8> = value.to_vec()
             if full {
-                let oldest: Option<u64> = .None
-                for i in 0u64..m.alive.len() {
-                    if !m.alive[i] { continue }
-                    match oldest {
-                        .None => oldest = .Some(i),
-                        .Some(best) => if m.recency[i] < m.recency[best] { oldest = .Some(i) },
-                    }
-                }
-                let .Some(evict) = oldest else { return -7i64 }
+                let evict = m.oldest
                 let _ = m.slots.remove(m.keys[evict])
                 if !m.tombstone_mode {
                     // Outside VM execution no map-value pointers can exist, so overwrite in place.
                     m.keys[evict] = move kcopy
                     m.values[evict] = move vcopy
                     m.index_slot(evict)
-                    m.tick += 1u64
-                    m.recency[evict] = m.tick
+                    m.oldest = m.recency[evict].next
                     return 0i64
                 }
                 // Tombstone the least-recently-used slot rather than overwriting it in place
                 // so any held map-value pointer to the evicted entry faults instead of aliasing.
+                m.unlink_lru(evict)
                 m.alive[evict] = false
                 m.keys[evict] = []
                 m.values[evict] = []
                 m.live_count -= 1u64
             }
             if m.def.map_type is .LruHash {
-                m.tick += 1u64
-                m.recency.push(m.tick)
+                let idx = m.keys.len()
+                m.recency.push(LruLinks { prev: idx, next: idx })
+                if m.live_count == 0 { m.oldest = idx } else { m.link_newest(idx) }
             }
             m.keys.push(move kcopy)
             m.values.push(move vcopy)
@@ -226,6 +251,7 @@ pub fn VmMap.delete(mut m: VmMap, key: [u8]) -> i64 {
     if m.def.map_type is .Array || m.def.map_type is .PerCpuArray { return -22i64 }
     let .Some(idx) = m.find_entry(key) else { return -2i64 }
     let _ = m.slots.remove(m.keys[idx])
+    if m.def.map_type is .LruHash { m.unlink_lru(idx) }
     if !m.tombstone_mode {
         // Outside VM execution no map-value pointers can exist, so swap-remove immediately.
         let last = m.keys.len() - 1u64
@@ -234,7 +260,6 @@ pub fn VmMap.delete(mut m: VmMap, key: [u8]) -> i64 {
             m.keys.swap(idx, last)
             m.values.swap(idx, last)
             m.alive.swap(idx, last)
-            if m.def.map_type is .LruHash { m.recency.swap(idx, last) }
         }
         m.keys.truncate(last)
         m.values.truncate(last)
