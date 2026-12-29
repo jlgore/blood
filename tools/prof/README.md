@@ -1,6 +1,6 @@
 # prof
 
-Lightweight Linux `LD_PRELOAD` profiling helpers used by `blood profile` and `bdev bench --collect-counters`.
+Lightweight Linux `LD_PRELOAD` profiling helpers used by `blood profile` and `blood-dev bench-run --collect-counters`.
 
 - `cnt_auto.c` (`libcnt.so`): counts `malloc`, `calloc`, `realloc`, `free`, allocated bytes, and `memcpy` / `memmove` / `memset` calls and bytes.
 - `prof_auto.c` (`libprof.so`): samples instruction pointers via `SIGPROF` (`ITIMER_PROF`) and resolves text symbols (`[tTwW]`) with `nm -n` (falling back to `dladdr`).

@@ -8,13 +8,12 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | --- | --- |
 | [`bconform/`](bconform/) | Conformance harness (`bconform.main`) for checking built CLI binaries |
 | [`binsec/`](binsec/) | BINSEC/Rel binary-level constant-time verification (`-sse -checkct`) |
-| [`blood-suggest/`](blood-suggest/) | Suggests local names at a typed hole in a temporary project copy |
 | [`blood-swift/`](blood-swift/) | Generates Swift 6 SwiftPM packages from a Blood package's C ABI |
 | [`bsqlite-trust/`](bsqlite-trust/) | Coverage-guided libFuzzer + ASan harnesses for `pkg/bsqlite` |
 | [`ctgrind/`](ctgrind/) | Dynamic constant-time verification (Valgrind Memcheck) driver |
 | [`diff-fuzz/`](diff-fuzz/) | Deterministic cross-backend and incremental-vs-fresh differential fuzzer |
 | [`install/`](install/) | POSIX and Windows installer, uninstaller, and Windows packaging scripts |
-| [`prof/`](prof/) | Lightweight Linux `LD_PRELOAD` profiling helpers and wrapper |
+| [`prof/`](prof/) | Lightweight Linux `LD_PRELOAD` profiling helpers |
 | [`tls-bogo/`](tls-bogo/) | BoringSSL BoGo TLS 1.3 protocol conformance shim for `pkg/tls` |
 | [`tls-limbo/`](tls-limbo/) | Pure-Blood verifier for pinned C2SP `x509-limbo` vectors |
 | [`ui-preview/`](ui-preview/) | Stages a single-file `ui.App` preview in the browser |

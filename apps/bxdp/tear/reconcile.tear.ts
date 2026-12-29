@@ -9,9 +9,8 @@ function ipKey(oct: number): string {
   return String((0xc0000200 | oct) >>> 0);
 }
 
-function encodePolicy(rate: number, burst = 0): number {
-  return Number((BigInt(burst) << 32n) | BigInt(rate));
-}
+type Rules = Record<string, { rate: number; burst: number }>;
+type Counters = Record<string, string>;
 
 interface RuleSpec {
   oct: number;
@@ -35,10 +34,10 @@ interface ReloadReply {
   applyCalls: number;
   e2bigHits: number;
   missingCounterViolation: boolean;
-  stateRules: Record<string, number>;
-  limits: Record<string, number>;
-  attempts: Record<string, number>;
-  buckets: Record<string, number>;
+  stateRules: Rules;
+  limits: Rules;
+  attempts: Counters;
+  buckets: Counters;
   ops: string[];
   out: string;
   err: string;
@@ -62,16 +61,16 @@ interface WritePlan {
 }
 
 interface State {
-  activeRules: Record<string, number>;
+  activeRules: Rules;
   fileValid: boolean;
   filePolicyText: string;
   activePolicyText: string;
-  fileRules: Record<string, number>;
+  fileRules: Rules;
   mapDirty: boolean;
   fault: FaultMode;
-  prevLimits: Record<string, number>;
-  prevAttempts: Record<string, number>;
-  prevBuckets: Record<string, number>;
+  prevLimits: Rules;
+  prevAttempts: Counters;
+  prevBuckets: Counters;
   // Coverage flags
   hitFullCapSwap: boolean;
   hitDisjointReplace: boolean;
@@ -137,45 +136,45 @@ function rulesToText(rules: RuleSpec[], clear?: boolean): string {
   return rules.map((r) => (r.burst ? `192.0.2.${r.oct} ${r.rate} ${r.burst}\n` : `192.0.2.${r.oct} ${r.rate}\n`)).join("");
 }
 
-function rulesToMap(rules: RuleSpec[], clear?: boolean): Record<string, number> {
-  const m: Record<string, number> = {};
+function rulesToMap(rules: RuleSpec[], clear?: boolean): Rules {
+  const m: Rules = {};
   if (clear) return m;
   for (const r of rules) {
-    m[ipKey(r.oct)] = encodePolicy(r.rate, r.burst ?? 0);
+    m[ipKey(r.oct)] = { rate: r.rate, burst: r.burst ?? 0 };
   }
   return m;
 }
 
-function sortedKeys(m: Record<string, number>): string[] {
+function sortedKeys(m: Record<string, unknown>): string[] {
   return Object.keys(m).sort();
 }
 
-function unionSize(a: Record<string, number>, b: Record<string, number>): number {
+function unionSize(a: Record<string, unknown>, b: Record<string, unknown>): number {
   const s = new Set([...Object.keys(a), ...Object.keys(b)]);
   return s.size;
 }
 
-function intersectKeys(a: Record<string, number>, b: Record<string, number>): string[] {
+function intersectKeys(a: Record<string, unknown>, b: Record<string, unknown>): string[] {
   return Object.keys(a)
     .filter((k) => k in b)
     .sort();
 }
 
-function mapsEqual(a: Record<string, number>, b: Record<string, number>): boolean {
+function mapsEqual(a: Rules, b: Rules): boolean {
   const ak = sortedKeys(a);
   const bk = sortedKeys(b);
   if (ak.length !== bk.length) return false;
   for (let i = 0; i < ak.length; i++) {
-    if (ak[i] !== bk[i] || a[ak[i]] !== b[bk[i]]) return false;
+    if (ak[i] !== bk[i] || a[ak[i]].rate !== b[bk[i]].rate || a[ak[i]].burst !== b[bk[i]].burst) return false;
   }
   return true;
 }
 
 function planWrites(
-  limits: Record<string, number>,
-  attempts: Record<string, number>,
-  buckets: Record<string, number>,
-  target: Record<string, number>,
+  limits: Rules,
+  attempts: Counters,
+  buckets: Counters,
+  target: Rules,
   cap: number,
 ): WritePlan {
   const limKeys = Object.keys(limits);
@@ -183,9 +182,9 @@ function planWrites(
   const bktKeys = Object.keys(buckets);
   const tgtKeys = Object.keys(target);
 
-  const countNew = (existing: Record<string, number>): number =>
+  const countNew = (existing: Record<string, unknown>): number =>
     tgtKeys.filter((k) => !(k in existing)).length;
-  const excess = (existing: Record<string, number>): number => {
+  const excess = (existing: Record<string, unknown>): number => {
     const tot = Object.keys(existing).length + countNew(existing);
     return tot > cap ? tot - cap : 0;
   };
@@ -318,7 +317,7 @@ const PRESET_HALF_B: RuleSpec[] = [
   { oct: 2, rate: 9, burst: 12 },
   { oct: 3, rate: 12 },
 ];
-const PRESET_SINGLE: RuleSpec[] = [{ oct: 1, rate: 7 }];
+const PRESET_SINGLE: RuleSpec[] = [{ oct: 1, rate: 7, burst: 4294967295 }];
 
 export default test<Act, State, { rec: typeof recHost }>({
   id: "blood-ebpf-reconcile",
@@ -396,8 +395,8 @@ export default test<Act, State, { rec: typeof recHost }>({
   act(w, a) {
     if (a.op === "bump") {
       const k = ipKey(a.oct);
-      if (k in w.state.prevAttempts) w.state.prevAttempts[k] = a.att;
-      if (k in w.state.prevBuckets) w.state.prevBuckets[k] = a.bkt;
+      if (k in w.state.prevAttempts) w.state.prevAttempts[k] = String(a.att);
+      if (k in w.state.prevBuckets) w.state.prevBuckets[k] = String(a.bkt);
       w.hosts.rec.send(a);
       return;
     }
@@ -492,7 +491,7 @@ export default test<Act, State, { rec: typeof recHost }>({
             assert(!d.ops.includes(`remove:limits:${k}`), `untouched-limit-${k}-never-removed`);
             expect(d.attempts[k], `untouched-attempts-${k}-preserved`).toEqual(oldAttempts[k]);
             expect(d.buckets[k], `untouched-buckets-${k}-preserved`).toEqual(oldBuckets[k]);
-            if (oldAttempts[k] > 0 || oldBuckets[k] > 0) {
+            if (oldAttempts[k] !== "0" || oldBuckets[k] !== "0") {
               st.hitCounterPreserved = true;
             }
           }
@@ -558,8 +557,8 @@ export default test<Act, State, { rec: typeof recHost }>({
                 } else if (plan1.s0 === 0) {
                   // Call #1 failed mid-Step-4 after deleting some obsolete counters: deleted counters
                   // are recreated at 0 by rollback; counters not yet deleted retain their old value.
-                  const wantAtt = d.ops.includes(`remove:attempts:${k}`) ? 0 : oldAttempts[k];
-                  const wantBkt = d.ops.includes(`remove:buckets:${k}`) ? 0 : oldBuckets[k];
+                  const wantAtt = d.ops.includes(`remove:attempts:${k}`) ? "0" : oldAttempts[k];
+                  const wantBkt = d.ops.includes(`remove:buckets:${k}`) ? "0" : oldBuckets[k];
                   expect(d.attempts[k], `rollback-step4-attempts-${k}`).toEqual(wantAtt);
                   expect(d.buckets[k], `rollback-step4-buckets-${k}`).toEqual(wantBkt);
                 }

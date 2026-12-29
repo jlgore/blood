@@ -87,6 +87,193 @@ test "Stdio.read_all_bytes reads an empty standard input as no bytes" {
     provide { StdioEmpty } { assert std.sys.Stdio.read_all_bytes(std.u64.MAX)?.len() == 0u64 }
 }
 
+@derive(Copy)
+priv struct PatternSpec {
+    priv total: u64,
+    priv chunk_cap: u64,
+    priv fail_at: Option<u64>,
+}
+
+priv fn stdio_pattern_read(
+    pos: std.sync.Shared<std.sync.Mutex<u64>>,
+    spec: PatternSpec,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> u64 fails { std.sys.IoError } {
+    if max_bytes == 0 { return 0 }
+    let span = std.sync.Shared.with_mutex<u64, Option<(u64, u64)>>(pos, { mut at =>
+        if spec.fail_at is .Some(stop) && at == stop { return .None }
+        if at >= spec.total { return .Some((at, 0)) }
+        let left = spec.total - at
+        let by_chunk = if left > spec.chunk_cap { spec.chunk_cap } else { left }
+        let want = if by_chunk > max_bytes { max_bytes } else { by_chunk }
+        let s = at
+        at = at + want
+        .Some((s, want))
+    })
+    let .Some((start, take)) = span else { fail std.sys.io_of(std.os.EIO, "<stdin>") }
+    if take > 0 { into.reserve(take) }
+    let done: u64 = 0
+    let block: [u8; 64] = [0; 64]
+    while done < take {
+        let step = if take - done > 64 { 64 } else { take - done }
+        for i in 0..step { block[i] = ((start + done + i) & 255).to_u8() }
+        into.push_bytes(block[0..step])
+        done += step
+    }
+    take
+}
+
+/// Zero-allocation deterministic `Stdio` reader that optionally fails `EIO` at `spec.fail_at`.
+priv layer StdioPattern(spec: PatternSpec): std.sys.Stdio {
+    let pos: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        stdio_pattern_read(pos, spec, mut into, spec.chunk_cap)?
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        stdio_pattern_read(pos, spec, mut into, max_bytes)?
+    }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn assert_pattern_bytes(data: [u8], expected_len: u64) {
+    assert data.len() == expected_len
+    for i in 0..expected_len { assert data[i] == (i & 255).to_u8() }
+}
+
+test "Stdio.read_all_bytes probes EOF before doubling full or nearly full buffers" {
+    let base = std.sys.READ_SPARE
+    // Exact capacity and 1..=3 spare bytes at EOF must not double or allocate a probe buffer.
+    for size in [base - 3, base - 1, base] {
+        provide { StdioPattern(PatternSpec { total: size, chunk_cap: base, fail_at: .None }) } {
+            let a0 = std.perf.heap_allocs()
+            let b0 = std.perf.heap_bytes()
+            let got = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            assert std.perf.heap_allocs() - a0 == 1
+            assert std.perf.heap_bytes() - b0 < base * 2
+            assert got.cap() == base
+            assert_pattern_bytes(got.view_of(), size)
+        }
+    }
+    // Larger power-of-two EOFs keep exact capacity without an extra doubling allocation.
+    for size in [base * 2, 65536] {
+        provide { StdioPattern(PatternSpec { total: size, chunk_cap: size, fail_at: .None }) } {
+            let b0 = std.perf.heap_bytes()
+            let got = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+            assert got.len() == size
+            assert got.cap() == size
+            assert std.perf.heap_bytes() - b0 < size * 2 + 1024
+        }
+    }
+    // Clamped cap at EOF, in-spare 2-byte tail, cap + 1, multi-chunk, and exact clamped cap.
+    let cases = [
+        (base, base, base + 904, base),
+        (base - 1, base - 3, std.u64.MAX, base),
+        (base + 1, base, std.u64.MAX, base * 2),
+        (base * 2 + 40, 1000, std.u64.MAX, base * 4),
+        (base + 4, base, base + 4, base + 4),
+    ]
+    for (size, chunk, limit, expect_cap) in cases {
+        provide { StdioPattern(PatternSpec { total: size, chunk_cap: chunk, fail_at: .None }) } {
+            let got = std.sys.Stdio.read_all_bytes(limit)?
+            assert got.cap() == expect_cap
+            assert_pattern_bytes(got.view_of(), size)
+        }
+    }
+    provide { StdioPattern(PatternSpec { total: base + 5, chunk_cap: base, fail_at: .None }) } {
+        let refused = try { let _ = std.sys.Stdio.read_all_bytes(base + 4)?; false } catch {
+            std.sys.IoError { kind, path } => kind is .Invalid && path == "<stdin>",
+        }
+        assert refused
+    }
+    // An error on the EOF probe propagates without doubling the full buffer first.
+    provide { StdioPattern(PatternSpec { total: base, chunk_cap: base, fail_at: .Some(base) }) } {
+        let b0 = std.perf.heap_bytes()
+        let failed = try { let _ = std.sys.Stdio.read_all_bytes(std.u64.MAX)?; false } catch {
+            std.sys.IoError { kind, path } =>
+                kind is .Other { code } && code == std.os.EIO && path == "<stdin>",
+        }
+        assert failed
+        assert std.perf.heap_bytes() - b0 < base * 2
+    }
+}
+
+priv fn stdio_pipe_read_all_case(size: u64, expect_cap: u64, max_allocs: u64) -> i32
+    needs { std.os.Libc, std.r#test.TrapChild, std.sys.Stdio }
+{
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    try {
+        let _ = std.r#test.TrapChild.pipe(mut fds)?
+        let payload = Vec.filled<u8>(size, 'p')
+        if size > 0 { payload[size - 1] = 'z' }
+        // Write from a forked child so sizes above a 4 KiB pipe capacity never block before read.
+        let pid = try { std.r#test.TrapChild.fork()? } catch {
+            std.os.Errno => {
+                std.os.close_quiet(move std.os.from_raw(fds.read))
+                std.os.close_quiet(move std.os.from_raw(fds.write))
+                return 1
+            },
+        }
+        if pid == 0 {
+            let _ = std.r#test.TrapChild.alarm(5)
+            std.os.close_quiet(move std.os.from_raw(fds.read))
+            let wfd = std.os.from_raw(fds.write)
+            let ok = (try std.os.write_all(wfd, payload.view_of())).is_ok()
+            std.os.close_quiet(move wfd)
+            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(if ok { 0 } else { 1 }) }
+        }
+        std.os.close_quiet(move std.os.from_raw(fds.write))
+        let dup_ok = (try std.r#test.TrapChild.dup2(fds.read, 0)).is_ok()
+        if fds.read != 0 || !dup_ok { std.os.close_quiet(move std.os.from_raw(fds.read)) }
+        if !dup_ok {
+            let _ = std.r#test.wait_status(pid)?
+            return 2
+        }
+        let a0 = std.perf.heap_allocs()
+        let read_res = try std.sys.Stdio.read_all_bytes(std.u64.MAX)
+        let allocs = std.perf.heap_allocs() - a0
+        if read_res is .Err { std.os.close_quiet(move std.os.from_raw(0)) }
+        let wst = std.r#test.wait_status(pid)?
+        let .Ok(got) = read_res else { return 8 }
+        if (wst & 127) != 0 || ((wst >> 8) & 255) != 0 { return 9 }
+        if got.len() != size { return 3 }
+        if got.cap() != expect_cap { return 4 }
+        if allocs > max_allocs { return 5 }
+        if !got.view_of().eq(payload.view_of()) { return 6 }
+        0
+    } catch {
+        std.os.Errno => 7,
+    }
+}
+
+test "SystemStdio.read_all_bytes avoids doubling on exact-capacity POSIX pipe EOF" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let base = std.sys.READ_SPARE
+    provide { std.r#test.TrapChild } {
+        let status = std.r#test.run_child() {
+            if std.os.target() is .Windows | .Wasm { return }
+            let rc = provide { std.os.Libc, std.r#test.TrapChild, std.sys.SystemStdio } {
+                let r0 = stdio_pipe_read_all_case(0, base, 1)
+                if r0 != 0 { r0 }
+                else {
+                    let r1 = stdio_pipe_read_all_case(base, base, 1)
+                    if r1 != 0 { r1 + 10 }
+                    else {
+                        let r2 = stdio_pipe_read_all_case(base + 1, base * 2, 3)
+                        if r2 != 0 { r2 + 20 } else { 0 }
+                    }
+                }
+            }
+            if rc != 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(rc) } }
+        }?
+        assert (status & 127) == 0
+        assert ((status >> 8) & 255) == 0
+    }
+}
+
 test "win_decode_console_units preserves embedded and leading U+0000 without false EOF" {
     let pending: u16 = 0u16;
     let out: std.bytes.Bytes = std.bytes.Bytes.new();

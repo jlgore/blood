@@ -70,7 +70,7 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   `glob_at_plain_bytes` (with opt-in `GlobstarMode.MultiStar` for whole-segment `***`+ runs).
 - `Walk` / `Options` / `Entry` — `GitIgnorePolicy`, `IgnoreOptions`, `Options.new` (`Vec<std.path.OsPath>`),
   `Options.from_strs` (`[str]`), `max_depth: Option<u64>`, `tool`, `one_file_system`, `resolve_global_ignore`,
-  `root_stat`, `Walk.new`, `Walk.next` (`std.sys.Fs`), `Walk.next_raw` (raw `DirFd`), `Walk.all_errors`, `dir_dev`.
+  `root_stat`, `Walk.new`, `Walk.next` (`std.sys.Fs`), `Walk.next_raw` (raw `DirFd`), `Walk.all_errors`, `dir_dev`, `dir_file_id`.
   `Entry.{path,rel,name}` are `std.path.OsPath`. An explicit non-regular root (`/dev/null`, a FIFO) is yielded
   like `rg --files /dev/null` answers it; do not interleave `next` and `next_raw` on one `Walk`.
 - `RootIgnore` / `DirIgnore` — `is_ignored_entry` and `entry_verdict` (taking `EntryKind`; `Some(true)` ignored,

@@ -117,4 +117,4 @@ here, so this harness does not measure the remaining gap to `zstd -3` or its cau
   A run is only comparable to a baseline from the same host class: set `COMPRESS_BENCH_LABEL=linux-x86_64` (or your class) so the file is named by class, never by the machine's private name.
 - A corpus is not a codec. Ratio on one text mix does not predict Silesia or enwik8; those are
   fetched by hand for depth work and never committed.
-- The brotli row is decode-only, by design (`pkg/brotli/brotli.blood` has no encoder).
+- The brotli row currently measures only `brotli.decompress` (`Job.BrotliDecode` in `bench/compress/run.blood`).

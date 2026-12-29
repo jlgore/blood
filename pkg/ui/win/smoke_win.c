@@ -104,7 +104,7 @@ static double ink_centre_bgra(const uint8_t *bgra, uint32_t w, uint32_t h, float
     return sum;
 }
 
-static bool test_odd_width_257x193(bool prefer_warp) {
+static bool test_odd_width_257x193(bool prefer_warp, bool *used_warp) {
     const uint32_t W = 257u, H = 193u;
     UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = prefer_warp };
     UiGpu *g = ui_gpu_create(&surf, W, H, 1.0f);
@@ -266,6 +266,7 @@ static bool test_odd_width_257x193(bool prefer_warp) {
     bool clr_ext = ui_gpu_clear_external_texture(g, 1u) && (ui_gpu_frame_latency_handle(g) == NULL);
     uint64_t dbg_errs = ui_gpu_debug_error_count(g);
     bool is_warp = ui_gpu_is_warp(g);
+    if (used_warp) *used_warp = is_warp;
     free(bgra);
     ui_gpu_destroy(g);
 
@@ -2867,7 +2868,7 @@ int main(int argc, char **argv) {
     (void)CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool all_ok = true;
     if (run_warp) {
-        all_ok = test_odd_width_257x193(true) && all_ok;
+        all_ok = test_odd_width_257x193(true, NULL) && all_ok;
         all_ok = test_text_shift_and_multiframe(true, png_path, frames) && all_ok;
         all_ok = test_unicode_png_path(true) && all_ok;
         all_ok = test_two_window_shared_recovery(true) && all_ok;
@@ -2882,17 +2883,26 @@ int main(int argc, char **argv) {
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(true) && all_ok;
         all_ok = test_cleartype_render(true) && all_ok;
     }
+    // Automatic selection can resolve to the same WARP adapter. Always
+    // exercise its separate shared-device slot, including recovery and leaks.
+    // Run adapter-specific rendering and shader checks once per adapter.
+    bool hw_fell_back = false;
     if (run_hw) {
-        all_ok = test_odd_width_257x193(false) && all_ok;
-        all_ok = test_text_shift_and_multiframe(false, run_warp ? NULL : png_path, frames) && all_ok;
-        all_ok = test_unicode_png_path(false) && all_ok;
+        all_ok = test_odd_width_257x193(false, &hw_fell_back) && all_ok;
         all_ok = test_two_window_shared_recovery(false) && all_ok;
         all_ok = test_tdr_image_retention(false) && all_ok;
         all_ok = test_zero_handle_leaks(false) && all_ok;
+    }
+    const bool distinct_hw_run = run_hw && !(run_warp && hw_fell_back);
+    if (distinct_hw_run) {
+        all_ok = test_text_shift_and_multiframe(false, run_warp ? NULL : png_path, frames) && all_ok;
+        all_ok = test_unicode_png_path(false) && all_ok;
         all_ok = test_dcomp_resize_zero_handle_leaks(false) && all_ok;
         all_ok = test_live_readback_dcomp_alpha_and_png(false) && all_ok;
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(false) && all_ok;
-        all_ok = test_cleartype_render(false) && all_ok;
+        all_ok = test_cleartype_render(hw_fell_back) && all_ok;
+    } else if (run_hw) {
+        puts("smoke_win[auto]: selected WARP, rendering covered by explicit WARP run");
     }
     all_ok = test_text_opsz_offsets_and_growth() && all_ok;
     all_ok = test_cleartype_atlas_and_union_bounds() && all_ok;
@@ -2904,9 +2914,9 @@ int main(int argc, char **argv) {
         checked_lazy = true;
         all_ok = test_cleartype_shader_reload(true) && all_ok;
     }
-    if (run_hw) {
-        all_ok = test_shader_reload(false, !checked_lazy) && all_ok;
-        all_ok = test_cleartype_shader_reload(false) && all_ok;
+    if (distinct_hw_run) {
+        all_ok = test_shader_reload(hw_fell_back, !checked_lazy) && all_ok;
+        all_ok = test_cleartype_shader_reload(hw_fell_back) && all_ok;
     }
     CoUninitialize();
     printf("smoke_win: overall -> %s\n", all_ok ? "ok" : "FAILED");

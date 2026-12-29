@@ -4,6 +4,10 @@ Build an instruction stream at runtime or lower a function from a linked Blood
 BIR module. Both paths can produce little- or big-endian eBPF ELF objects and run them
 in the in-process simulator. No kernel privileges are needed.
 
+`ebpf.decode_insns` reports `ebpf.InvalidInsn` with a byte offset and reason
+for an incomplete instruction stream. When decoding an ELF object, the loader
+reports `ebpf.Error.MalformedElf` with the section name and byte offset.
+
 ## Specialize a program at load time
 
 This Blood test assembles one program and changes its return value without

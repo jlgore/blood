@@ -31,7 +31,7 @@ let r = timeline.TimeRamp.compile([timeline.time_pin(0.0, 1.0, 1.0), timeline.ti
   overflow (saturating at `std.u64.MAX`); `ns_to_frame` is its exact integer inverse. Pure functions allocate nothing and
   are deterministic across machines.
 - **Shutter sampling.** Sub-frame taps are symmetric around each frame centre, clamp safely at
-  frame 0, and weights sum to 1 bit-for-bit symmetrically.
+  frame 0, and weights are bit-for-bit symmetric and sum to 1 up to per-tap `f32` rounding.
 - **Edit clocks.** Takes advance by at least one captured frame per output tick; reversals are
   refused before any frame is duplicated. `exposure` rounds only at the captured-frame boundary.
 - **Time ramps.** Pins need finite values, strictly increasing output times, and no hidden

@@ -342,6 +342,131 @@ priv fn cli_symlinked_store_refusal(disk: blood.drive_core.Disk, db: str, fmt: b
     Option<blood.diag.Rendered>.Some(rendered)
 }
 
+priv enum StdStoreMatch {
+    Root
+    Inside { root: str }
+    Unresolvable
+}
+
+/// Walk an already-resolved (or verbatim) path `start` and its ancestors for a `sysroot.k2` file
+/// or symlink. Uses `lstat` without opening or following the leaf, so unreadable, empty, or stale
+/// manifests still match, FIFOs never block, and a directory named `sysroot.k2` is ignored.
+/// Benign absence/unsearchable errors continue upward; unexpected errors (such as `ENAMETOOLONG`
+/// or `EIO`) fail closed as `.Unresolvable`.
+priv fn find_sysroot_ancestor(
+    flavor: std.path.PathFlavor,
+    start: str,
+) -> Option<StdStoreMatch> needs { std.sys.Fs } {
+    let cur = start.clone()
+    let at_start = true
+    while cur != "" {
+        let manifest = std.path.join_in(flavor, cur, K2_MANIFEST_NAME)
+        match (try std.sys.Fs.lstat(manifest)) {
+            .Ok(st) => if st.kind is .File | .Symlink {
+                return .Some(if at_start { .Root } else { .Inside { root: cur } })
+            }
+            .Err(err) => if !(err.kind is .NotFound | .NotDir | .Denied | .NotPermitted) {
+                return .Some(.Unresolvable)
+            }
+        }
+        let .Ok(next) = (try std.path.parent_in(flavor, cur)) else { break }
+        if next == "" || next == cur { break }
+        cur = next
+        at_start = false
+    }
+    .None
+}
+
+/// Checks whether `db` names or lies inside a K2 `std-store` (identified by `K2_MANIFEST_NAME`
+/// as in [[blood.drive_core.probe_std_store_dir]], using leaf `lstat` so empty, unreadable, or
+/// symlinked manifests also match), or cannot be resolved safely. On Windows, returns the
+/// lexically folded path when `db` contains `..` so downstream callers cannot diverge from Win32
+/// `..`-before-reparse semantics; otherwise returns `.Ok(.None)` to preserve `db`.
+priv fn check_std_store_db(db: str) -> Result<Option<str>, StdStoreMatch> needs { std.os.Libc, std.sys.Fs } {
+    if db == "" || db.contains("\0") { return .Ok(.None) }
+    let flavor = std.path.host_flavor()
+    let trimmed = std.path.trim_dir_in(flavor, db)
+    let base_cwd: Option<str> = if std.sys.resolve_needs_cwd_in(flavor, trimmed) {
+        let .Some(cwd) = blood.drive_core.call_cwd() else { return .Err(.Unresolvable) }
+        if cwd == "" { return .Err(.Unresolvable) }
+        .Some(cwd)
+    } else {
+        .None
+    }
+    let folded: Option<str> = .None
+    let effective_db = if flavor is .Windows {
+        if !std.path.win_prefix_is_complete(db, std.path.parse_win_prefix(db)) {
+            return .Err(.Unresolvable)
+        }
+        let .Some(eff) = k2_win_lock_effective_path(base_cwd, trimmed) else {
+            return .Err(.Unresolvable)
+        }
+        // Reject missing, non-directory, or dangling prefixes before `..` (matching POSIX), and
+        // return the folded path so downstream `Fs.resolve` cannot expand a junction before `..`.
+        let pp = std.path.parse_win_prefix(trimmed)
+        if std.path.win_has_parent_segment(trimmed, pp) {
+            if !k2_system_check_prefixes(trimmed, pp.root_end, .WinRaw) {
+                return .Err(.Unresolvable)
+            }
+            folded = .Some(eff.clone())
+        }
+        eff
+    } else {
+        trimmed
+    }
+    let (canon_cur, missing, _) = try { k2_resolve_store_dir_plan(effective_db)? } catch {
+        blood.drive_core.IoFailed { code, .. } => {
+            if code == std.os.EACCES || code == std.os.EPERM || code == std.os.ENOTDIR {
+                return .Ok(folded)
+            }
+            return .Err(.Unresolvable)
+        }
+    }
+    // Expand the existing anchor on Windows so `subst` drives reveal their backing path; fail
+    // closed on error (including `ENOENT` from dangling or `subst`-clamped symlink targets).
+    let anchor = if flavor is .Windows {
+        let .Ok(phys) = (try std.os.physical_path(canon_cur)) else { return .Err(.Unresolvable) }
+        phys
+    } else {
+        canon_cur
+    }
+    let .Some(hit) = find_sysroot_ancestor(flavor, anchor) else { return .Ok(folded) }
+    if hit is .Root && !missing.is_empty() {
+        return .Err(.Inside { root: anchor })
+    }
+    .Err(hit)
+}
+
+/// Refuse a `--db` or `BLOOD_DB` path that points at or inside a `std-store` (such as
+/// `<std-store>` or `<std-store>/k2-std`), or cannot be resolved safely, before any store lock,
+/// directory, or `v1/bin-id` write. Only `EACCES`, `EPERM`, and `ENOTDIR` from
+/// `k2_resolve_store_dir_plan` pass through so downstream opens report their own diagnostic; all
+/// other errors fail closed as unresolvable. Returns the accepted
+/// store path (lexically folded on Windows when `inv.db` contains `..`).
+priv fn validate_store_db(
+    disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+) -> Result<str, blood.diag.Rendered> needs { std.os.Libc } {
+    if !disk.is_system() { return .Ok(inv.db.clone()) }
+    let checked = provide { std.sys.SystemFs } { check_std_store_db(inv.db) }
+    let hit = match checked {
+        .Ok(folded) => return .Ok(folded ?? inv.db.clone())
+        .Err(hit) => hit
+    }
+    let label = query_v2_db_label(inv)
+    let safe_db = qv2_sanitize_ctrl(inv.db)
+    let relation = match hit {
+        .Root => "is a std-store"
+        .Inside { root } => "is inside std-store '${qv2_sanitize_ctrl(root)}'"
+        .Unresolvable => return .Err(cli_usage_refusal(
+            "$label '$safe_db' cannot be resolved as a valid store path",
+            inv.format,
+        ))
+    }
+    let message = "$label '$safe_db' $relation, not a workspace store; set BLOOD_STD_STORE to select the std-store, and run from a workspace or package without $label (or point $label at a workspace store)"
+    .Err(cli_usage_refusal(message, inv.format))
+}
+
 priv const SLOT_DB_CONFLICT_MSG: str = "--slot cannot be used with --db or BLOOD_DB"
 
 priv fn cli_slot_db_conflict_refusal(fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
@@ -861,16 +986,20 @@ priv fn cli_resolve_invocation_db_with(
             if cli_symlinked_store_refusal(disk, inv.db, inv.format) is .Some(refusal) {
                 return .Err(refusal)
             }
-            if query_v2_marker_root(mut disk, inv.db, inv.branch, project_root) is .Some(recorded)
+            let resolved_db = match validate_store_db(disk, inv) {
+                .Ok(db) => db
+                .Err(refusal) => return .Err(refusal)
+            }
+            if query_v2_marker_root(mut disk, resolved_db, inv.branch, project_root) is .Some(recorded)
                 && !(boundary_root is .Some(br) && br == recorded)
                 && !(extra_project_root is .Some(ep) && ep == recorded) {
-                if cli_check_explicit_db_boundary(inv.db, db_from_env, recorded, inv.format) is .Some(refusal) {
+                if cli_check_explicit_db_boundary(resolved_db, db_from_env, recorded, inv.format) is .Some(refusal) {
                     return .Err(refusal)
                 }
                 if !id_boundaries.contains(recorded) { id_boundaries.push(recorded) }
             }
             let identity_access = cli_resolved_identity_access(inv, cwd_start, id_boundaries.view_of())
-            return .Ok((CliResolvedDb { db: inv.db.clone(), identity_access }, .None))
+            return .Ok((CliResolvedDb { db: resolved_db, identity_access }, .None))
         }
         if cli_symlinked_store_refusal(disk, inv.db, inv.format) is .Some(refusal) {
             return .Err(refusal)
@@ -943,8 +1072,12 @@ priv fn cli_resolve_invocation_db_with(
     if cli_symlinked_store_refusal(disk, inv.db, inv.format) is .Some(refusal) {
         return .Err(refusal)
     }
+    let resolved_db = match validate_store_db(disk, inv) {
+        .Ok(db) => db
+        .Err(refusal) => return .Err(refusal)
+    }
     let identity_access = cli_resolved_identity_access(inv, cwd_start, id_boundaries.view_of())
-    .Ok((CliResolvedDb { db: inv.db.clone(), identity_access }, .None))
+    .Ok((CliResolvedDb { db: resolved_db, identity_access }, .None))
 }
 
 priv fn lsp_resolve_default_db(

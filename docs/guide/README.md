@@ -9,7 +9,7 @@ Short reference cards shipped with `blood` in `share/guide/` (`share/blood/guide
 | [`language`](language.md) | Syntax, types, structs/enums, pattern matching, traits, generics, loops, closures, visibility |
 | [`ownership`](ownership.md) | Borrows, mut/move at call sites, linear types, 24-byte buffers, views, clone ladder |
 | [`effects`](effects.md) | needs/fails/provide, try/catch, ?/??, defer/errdefer, diagnostic codes |
-| [`bytes`](bytes.md) | Bytes, [u8], str vs Vec<u8>, what copies vs borrows, UTF-8, Reader, bind.Pack |
+| [`bytes`](bytes.md) | Bytes, [u8], str vs `Vec<u8>`, what copies vs borrows, UTF-8, Reader, bind.Pack |
 | [`packages`](packages.md) | package.blood, workspace.blood, blood pkg, blood toolchain, and a list of Blood's own packages |
 | [`concurrency`](concurrency.md) | Tasks, PoolTasks, scoped parallelism, channels, Mutex, atomics, cancellation |
 | [`testing`](testing.md) | test blocks, assert, dbg(), TempDir, MemFs, blood test flags, --seeds, pkg/verify |

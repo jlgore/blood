@@ -405,7 +405,7 @@ In a string, `$name` inserts a variable and `${expr}` any expression (its type n
   A `$` before anything else is plain text (`"5$"`, `"$5"`).
 
 `str` is UTF-8 text. Build one in place with `push`, `push_u64`, `push_i64` and format literals
-`"hi $name (${n + 1})"`; raw strings (`r"..."`, `r#"..."#`) are verbatim with no escapes or interpolation, and `"""` block strings require a newline after the opener, strip the closing line's indentation, and still interpolate. There is no `+` on strings and no `$` interpolation in a byte literal
+`"hi $name (${n + 1})"`; raw strings (`r"..."`, `r#"..."#`) are verbatim (no escapes/interpolation); `"""` block strings need a newline after the opener, strip the closing line's indent and the newline before it, and still interpolate. No `+` on strings; no `$` interpolation in byte literals
 (`$` is a literal byte). Single-quoted character literals (`'\n'`, `','`, `'"'`, `'0'`, `'\0'`, `'\''`) are ASCII code points typed by their
 slot like any integer (`let c: u8 = ','`, `let w: u32 = 'a'`; values above 127 are rejected); there is no `b'x'`. With no slot
 (`'a'.to_u64()`, `('?' - ' ').to_u64()`) a literal is `untyped_literal`: bind it first

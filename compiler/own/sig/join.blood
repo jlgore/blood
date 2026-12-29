@@ -115,6 +115,109 @@ priv fn sg_merge_paths_batch(mut dst: Vec<blood.ParamPath>, move extra: Vec<bloo
     sg_canonicalize_paths(mut dst, through)
 }
 
+@derive(Copy, Eq)
+priv enum SgEscFold { Primary, FoldedHandle }
+
+@derive(Copy, Eq, std.Hash)
+priv struct SgFoldEdge { priv node: u32, priv step: blood.PathStep }
+
+/// Collapsed-prefix trie over a parameter's multi-`Element` `changes` entries so
+/// `sg_join_widen_into` queries only candidates that `sg_folded_store` can match (`O(|slot| +
+/// matches)` per single-`Element` escape row, and zero nodes when no change has >= 2 `Element`s).
+priv struct SgFoldIndex {
+    priv edges: Map<SgFoldEdge, u32>
+    priv children: Vec<Vec<u32>> = []
+    priv exact: Vec<Vec<u32>> = []
+}
+
+priv fn sg_fold_index_build(changes: Vec<blood.ParamPath>) -> SgFoldIndex {
+    let ix = SgFoldIndex { edges: Map.new<SgFoldEdge, u32>() }
+    for ci in 0..changes.len() {
+        let steps = changes[ci].steps
+        if sg_element_count(steps) < 2 { continue }
+        if ix.exact.len() == 0 {
+            ix.children.push([])
+            ix.exact.push([])
+        }
+        let cur: u32 = 0u32
+        let seen = false
+        for step in steps {
+            if step is .Element {
+                if seen { continue }
+                seen = true
+            }
+            let key = SgFoldEdge { node: cur, step }
+            cur = match ix.edges.lookup(key) {
+                .Some(next) => next
+                .None => {
+                    let next = ix.exact.len().to_u32()
+                    ix.edges.insert(key, next)
+                    ix.children[cur.to_u64()].push(next)
+                    ix.children.push([])
+                    ix.exact.push([])
+                    next
+                }
+            }
+        }
+        ix.exact[cur.to_u64()].push(ci.to_u32())
+    }
+    ix
+}
+
+/// Appends indices of every indexed change whose collapsed path is a prefix of `slot` or has
+/// `slot` as a prefix (the exact domain where `sg_folded_store` returns `.Some`).
+priv fn sg_fold_index_matches(ix: SgFoldIndex, slot: Vec<blood.PathStep>, mut out: Vec<u32>) {
+    out.truncate(0)
+    if ix.exact.len() == 0 { return }
+    let cur: u32 = 0u32
+    for step in slot {
+        for ci in ix.exact[cur.to_u64()] { out.push(ci) }
+        let .Some(next) = ix.edges.lookup(SgFoldEdge { node: cur, step }) else { return }
+        cur = next
+    }
+    let work: Vec<u32> = [cur]
+    while work.len() > 0 {
+        let u = (work.pop() ?? break).to_u64()
+        for ci in ix.exact[u] { out.push(ci) }
+        for ch in ix.children[u] { work.push(ch) }
+    }
+}
+
+priv fn sg_note_widened_escape(
+    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut origin_cache: OriginMemo,
+    mut s: blood.FactsSig, mut wstate: SgWidenState, mut esc_saw_handle: Vec<bool>,
+    r: blood.EscapeRow, raw_steps: Vec<blood.PathStep>, srcs_in: Vec<blood.OriginSource>,
+    max_depth: u64, fold: SgEscFold,
+) {
+    let dh = g.header.hash
+    let into = r.into_param.to_u64()
+    let ty = sg_param_ty(g, into)
+    let behind = r.transfer is .StoreBehind
+    let (into_steps, wi, has_h) = match wstate.esc_top[into] {
+        SgEscTop.HandleTop => (sg_escape_root_trunc(dh, g.types, env, mut memo, ty), true, true)
+        SgEscTop.StorageTop => {
+            let hh = behind || sg_path_has_escape_handle(dh, g.types, env, mut memo, mut origin_cache, ty, raw_steps)
+            if hh {
+                wstate.esc_top[into] = SgEscTop.HandleTop
+                (sg_escape_root_trunc(dh, g.types, env, mut memo, ty), true, true)
+            } else {
+                (Vec.new<blood.PathStep>(), true, false)
+            }
+        }
+        SgEscTop.Open => {
+            let (ws_steps, wk, hh) = sg_widen_escape_steps(dh, g.types, env, mut memo, mut origin_cache, ty, raw_steps, max_depth)
+            (ws_steps, !(wk is SgWidenKind.Unchanged), hh || behind)
+        }
+    }
+    if fold is .FoldedHandle && !has_h { return }
+    if wi || fold is .FoldedHandle { wstate.esc_widened[into] = true }
+    if has_h { esc_saw_handle[into] = true }
+    let transfer: blood.EscapeTransfer = if behind { .StoreBehind }
+        else if fold is .Primary && !wi && srcs_in == r.sources { r.transfer }
+        else { .Borrow }
+    sg_note_escape(mut s.escapes, r.into_param, into_steps, r.kind, srcs_in, transfer)
+}
+
 priv fn sg_join_widen_into(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut s: blood.FactsSig, src: blood.FactsSig, mut wstate: SgWidenState) {
     let dh = g.header.hash
     let max_depth = MAX_TYPE_DEPTH.to_u64()
@@ -252,33 +355,42 @@ priv fn sg_join_widen_into(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo
     }
     let origin_cache = origin_memo_new()
     let esc_saw_handle: Vec<bool> = []
+    let fold_slot: Vec<u32> = []
+    let fold_ix: Vec<SgFoldIndex> = []
+    let fold_added: Vec<u64> = []
+    let fold_hits: Vec<u32> = []
     for r in src.escapes {
         let into = r.into_param.to_u64()
         compiler.grow_to(mut wstate.esc_top, into + 1, SgEscTop.Open)
         compiler.grow_to(mut wstate.esc_widened, into + 1, false)
         compiler.grow_to(mut esc_saw_handle, into + 1, false)
-        let ty = sg_param_ty(g, into)
-        let (into_steps, wi, has_h) = match wstate.esc_top[into] {
-            SgEscTop.HandleTop => (sg_escape_root_trunc(dh, g.types, env, mut memo, ty), true, true)
-            SgEscTop.StorageTop => {
-                let hh = sg_path_has_escape_handle(dh, g.types, env, mut memo, mut origin_cache, ty, r.into_steps)
-                if hh {
-                    wstate.esc_top[into] = SgEscTop.HandleTop
-                    (sg_escape_root_trunc(dh, g.types, env, mut memo, ty), true, true)
-                } else {
-                    (Vec.new<blood.PathStep>(), true, false)
-                }
+        let (srcs_in, _) = sg_widen_sources_in(g, env, mut memo, r.sources, max_depth, false)
+        sg_note_widened_escape(g, env, mut memo, mut origin_cache, mut s, mut wstate, mut esc_saw_handle, r, r.into_steps, srcs_in, max_depth, .Primary)
+        // Multi-`Element` extra paths folded onto a single-`Element` type slot keep no separate
+        // `ViewSlotId`; recover deeper handle-crossing writes from `src.changes[into]` (matching
+        // `sg_folded_stores` at call sites) so `sg_widen_escape_steps` preserves trailing `Deref`.
+        if !(wstate.esc_top[into] is SgEscTop.HandleTop)
+            && into < src.changes.len() && sg_element_count(r.into_steps) == 1 {
+            compiler.grow_to(mut fold_slot, into + 1, std.u32.MAX)
+            compiler.grow_to(mut fold_added, into + 1, 0u64)
+            if fold_slot[into] == std.u32.MAX {
+                fold_slot[into] = fold_ix.len().to_u32()
+                fold_ix.push(sg_fold_index_build(src.changes[into]))
             }
-            SgEscTop.Open => {
-                let (ws_steps, wk, hh) = sg_widen_escape_steps(dh, g.types, env, mut memo, mut origin_cache, ty, r.into_steps, max_depth)
-                (ws_steps, !(wk is SgWidenKind.Unchanged), hh)
+            sg_fold_index_matches(fold_ix[fold_slot[into].to_u64()], r.into_steps, mut fold_hits)
+            for ci in fold_hits {
+                let .Some(folded) = sg_folded_store(r.into_steps, src.changes[into][ci.to_u64()].steps) else { continue }
+                let prev_len = s.escapes.len()
+                sg_note_widened_escape(g, env, mut memo, mut origin_cache, mut s, mut wstate, mut esc_saw_handle, r, folded, srcs_in, max_depth, .FoldedHandle)
+                if s.escapes.len() > prev_len {
+                    fold_added[into] += 1
+                    // Every added `.FoldedHandle` row sets `esc_widened` and `esc_saw_handle`, so
+                    // exceeding `MAX_VIEW_PATHS` guarantees collapse to `HandleTop` below.
+                    if fold_added[into] > MAX_VIEW_PATHS { wstate.esc_top[into] = SgEscTop.HandleTop }
+                }
+                if wstate.esc_top[into] is SgEscTop.HandleTop { break }
             }
         }
-        if wi { wstate.esc_widened[into] = true }
-        if has_h { esc_saw_handle[into] = true }
-        let (srcs_in, _) = sg_widen_sources_in(g, env, mut memo, r.sources, max_depth, false)
-        let transfer: blood.EscapeTransfer = if r.transfer is .StoreBehind { .StoreBehind } else if !wi && srcs_in == r.sources { r.transfer } else { .Borrow }
-        sg_note_escape(mut s.escapes, r.into_param, into_steps.clone(), r.kind, srcs_in, transfer)
     }
     for into in 0..wstate.esc_top.len() {
         compiler.grow_to(mut wstate.esc_widened, into + 1, false)
@@ -294,7 +406,7 @@ priv fn sg_join_widen_into(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo
             let ty = sg_param_ty(g, into)
             let use_trunc = wstate.esc_top[into] is SgEscTop.HandleTop
                 || (into < esc_saw_handle.len() && esc_saw_handle[into])
-                || s.escapes.any(|row| row.into_param == into_u32 && sg_path_has_escape_handle(dh, g.types, env, mut memo, mut origin_cache, ty, row.into_steps))
+                || s.escapes.any(|row| row.into_param == into_u32 && (row.transfer is .StoreBehind || sg_path_has_escape_handle(dh, g.types, env, mut memo, mut origin_cache, ty, row.into_steps)))
             wstate.esc_top[into] = if use_trunc { SgEscTop.HandleTop } else { SgEscTop.StorageTop }
             let collapsed_steps = if use_trunc { sg_escape_root_trunc(dh, g.types, env, mut memo, ty) } else { Vec.new<blood.PathStep>() }
             s.escapes = sg_collapse_escape_param(s.escapes, into_u32, collapsed_steps)

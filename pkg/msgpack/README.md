@@ -28,8 +28,10 @@ r.expect_end()?
 
 // Compact owned flat-tape DOM
 let d: msgpack.Doc = msgpack.Doc.decode(w.view_of())?
-let id_node: msgpack.Node = d.get(d.root(), "id")?
-assert d.as_uint64(id_node) == .Some(42u64)
+match d.get(d.root(), "id") {
+    .Some(id_node) => assert d.as_uint64(id_node) == .Some(42u64),
+    .None => assert false,
+}
 
 // Mutable owned tree round-trip
 let v: msgpack.Value = msgpack.decode_value(w.view_of())?

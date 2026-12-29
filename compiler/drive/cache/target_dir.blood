@@ -127,11 +127,7 @@ priv fn run_open_or_create_db_dir(
         }
         {
             errdefer std.os.DirFd.close_quiet(move db_fd)
-            let st = match (try db_fd.borrow().fstat()) {
-                .Ok(v) => v
-                .Err(_) => fail run_refuse_db_dir(clean_db)
-            }
-            if !run_db_dir_stat_ok(st, uid) { fail run_refuse_db_dir(clean_db) }
+            run_check_db_dir_fd(db_fd, clean_db, uid)?
         }
         return move db_fd
     }
@@ -139,9 +135,35 @@ priv fn run_open_or_create_db_dir(
         .Ok(d) => d
         .Err(std.os.Errno { code }) => fail run_open_db_err(anchor, code)
     }
+    run_walk_or_create_db_leaves(move cur, anchor, leaves.view_of(), uid)?
+}
+
+/// Verify an already-opened POSIX store directory descriptor satisfies [[run_db_dir_stat_ok]].
+priv fn run_check_db_dir_fd(
+    dir: std.os.DirFd,
+    path: str,
+    uid: u32,
+) needs { std.os.Libc } fails { HostRefusal } {
+    let st = match (try dir.borrow().fstat()) {
+        .Ok(v) => v
+        .Err(_) => fail run_refuse_db_dir(path)
+    }
+    if !run_db_dir_stat_ok(st, uid) { fail run_refuse_db_dir(path) }
+}
+
+/// Walk `leaves` (reversed, shallowest last) handle-relatively from `cur` on POSIX, creating
+/// missing segments with mode `0o755` adjusted to `(raw & 0o755) | 0o700` and verifying
+/// [[run_db_dir_stat_ok]] at every step.
+priv fn run_walk_or_create_db_leaves(
+    move cur: std.os.DirFd,
+    anchor: str,
+    leaves: [str],
+    uid: u32,
+) -> std.os.DirFd needs { std.os.Libc } fails { HostRefusal } {
+    let flavor = std.path.host_flavor()
     {
         errdefer std.os.DirFd.close_quiet(move cur)
-        let cur_path = anchor
+        let cur_path = anchor.clone()
         let i = leaves.len()
         while i > 0 {
             i -= 1
@@ -256,6 +278,92 @@ priv fn qv2_ensure_child_dir(
     move next
 }
 
+/// Exclusive advisory lock lane inside a target's cache root.
+@derive(Copy)
+priv enum BuildLockLane {
+    Build
+    Image
+}
+
+/// Map a [[k2_resolve_store_dir_plan]] or pinned-anchor errno to a [[HostRefusal]], matching
+/// [[open_store_base]] so dangling symlinks (`ENOENT`) and symlink loops (`ELOOP`) report a
+/// symlink refusal and `ENOTDIR` reports a non-directory refusal.
+priv fn qv2_store_plan_refusal(path: str, code: i32, fallback_path: str) -> HostRefusal {
+    let kind: blood.host.FsError.Kind = if code == std.os.ENOENT || code == std.os.ELOOP {
+        .Symlink
+    } else if code == std.os.ENOTDIR {
+        .NotDirectory
+    } else {
+        .Io(std.sys.io_of(code, "").kind)
+    }
+    let err = blood.host.FsError { kind, path: path.clone() }
+    HostRefusal { text: store_dir_error_text(err, fallback_path) }
+}
+
+/// Open (creating missing tail segments) an already-accepted host `<db>` root and `<db>/k2-cache`
+/// with safe POSIX modes (`0o755` when created), returning the pinned `k2-cache` descriptor.
+/// Resolves accepted symlinked roots (such as external `--db` links and
+/// `.blood/store -> store-main`) and skips interior `.` segments in uncreated suffixes via
+/// [[k2_resolve_store_dir_plan]], then pins the canonical existing anchor with `O_NOFOLLOW` before
+/// creating any missing tail segment so dangling symlinks fail closed without creating targets.
+priv fn qv2_open_host_db_and_cache(
+    db: str,
+    euid: u32,
+) -> std.os.DirFd needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    let flavor = std.path.host_flavor()
+    let trimmed = std.path.trim_dir_in(flavor, db)
+    let effective_db = if flavor is .Windows {
+        // Fold ordinary Win32 `.`/`..` lexically against the logical cwd before following reparse
+        // points, matching Win32 store opens and `k2_acquire_test_store_lock`.
+        let .Some(eff) = k2_win_lock_effective_path(blood.drive_core.call_cwd(), trimmed) else {
+            fail qv2_store_plan_refusal(trimmed, std.os.EINVAL, db)
+        }
+        eff
+    } else {
+        trimmed
+    }
+    let (canon_cur, missing, canon_db) = try { k2_resolve_store_dir_plan(effective_db)? } catch {
+        blood.drive_core.IoFailed { path, code } => fail qv2_store_plan_refusal(path, code, db)
+    }
+    // `std.sys.Fs.resolve` returns a dangling symlink's nonexistent target instead of failing
+    // `NotFound`, so open the resolved anchor existing-only before creating any missing leaves.
+    let anchor = match move (try std.os.DirFd.open_dir_nofollow(canon_cur)) {
+        .Ok(d) => d
+        .Err(std.os.Errno { code }) => {
+            let shown = if code == std.os.ENOENT { db } else { canon_cur }
+            fail qv2_store_plan_refusal(shown, code, db)
+        }
+    }
+    let db_fd: std.os.DirFd = if std.os.target() is .Windows {
+        let cur = move anchor
+        {
+            errdefer std.os.DirFd.close_quiet(move cur)
+            let cur_path = canon_cur.clone()
+            let i = missing.len()
+            while i > 0 {
+                i -= 1
+                let leaf = missing[i]
+                cur_path = std.path.join_in(flavor, cur_path, leaf)
+                let next = qv2_ensure_child_dir(cur, leaf, cur_path, euid)?
+                std.os.DirFd.close_quiet(move cur)
+                cur = move next
+            }
+        }
+        move cur
+    } else if missing.is_empty() {
+        {
+            errdefer std.os.DirFd.close_quiet(move anchor)
+            run_check_db_dir_fd(anchor, canon_cur, euid)?
+        }
+        move anchor
+    } else {
+        run_walk_or_create_db_leaves(move anchor, canon_cur, missing.view_of(), euid)?
+    }
+    defer std.os.DirFd.close_quiet(move db_fd)
+    let cache_path = std.path.join_in(flavor, canon_db, K2_CACHE_LEAF)
+    qv2_ensure_child_dir(db_fd, K2_CACHE_LEAF, cache_path, euid)?
+}
+
 /// Ensure `<db>` and `<db>/k2-cache` exist with safe POSIX modes (`0o755` when created, matching
 /// [[run_open_or_create_db_dir]] and [[qv2_check_target_dir_fd]]) before opening the store for a
 /// `.BranchGreen` cross-target build.
@@ -270,6 +378,50 @@ priv fn qv2_ensure_db_and_cache(
     let cache_path = std.path.join_in(flavor, clean_db, K2_CACHE_LEAF)
     let cache_fd = qv2_ensure_child_dir(db_fd, K2_CACHE_LEAF, cache_path, euid)?
     std.os.DirFd.close_quiet(move cache_fd)
+}
+
+/// Acquire the exclusive advisory lock for `lane` inside the target cache root (`<db>/k2-cache`
+/// for the host target, or `<db>/k2-cache/targets/<digest_hex>` for cross targets), creating
+/// missing parent directories with safe POSIX modes without creating `build/` or `image/`.
+/// Reuses [[acquire_dir_lock]] (`O_NOFOLLOW`, `O_CLOEXEC`, `0o600`, single-link owner-private,
+/// `std.sys.Fs.lock`, post-lock `FileId` check, never unlinked). Closing the fd releases the lane.
+priv fn qv2_lock_build_lane(
+    db: str,
+    target_digest: Option<str>,
+    target_root: str,
+    lane: BuildLockLane,
+) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    let euid = blood.drive_core.dir_cache_euid()
+    let dir_fd: std.os.DirFd = match target_digest {
+        .Some(hex) => match move qv2_open_target_cache_dir_for(db, hex, "", .EnsureCreated, euid)? {
+            .Some(pin) => {
+                let Qv2TargetDirPin { dir, cursor, .. } = move pin
+                if move cursor is .Some(c) { std.os.DirFd.close_quiet(move c) }
+                move dir
+            }
+            .None => fail HostRefusal { text: "cannot open target cache directory '$target_root'" }
+        }
+        .None => qv2_open_host_db_and_cache(db, euid)?
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let leaf = match lane { .Build => "build.lock", .Image => "image.lock" }
+    match move acquire_dir_lock(dir_fd, leaf, .ReadWriteCreate, .OwnerPrivate, .Exclusive) {
+        .Acquired(fd) => {
+            if !k2_std_same_dir(target_root, k2_std_fd_id(dir_fd)) {
+                std.os.close_quiet(move fd)
+                fail HostRefusal {
+                    text: "target cache directory '$target_root' changed while waiting for lock",
+                }
+            }
+            move fd
+        }
+        .Busy | .Missing | .Unavailable => {
+            let shown = std.path.join_in(std.path.host_flavor(), target_root, leaf)
+            let msg = "refusing build cursor lock at $shown: "
+                .concat("it must be a single-link regular file only you can write")
+            fail HostRefusal { text: msg }
+        }
+    }
 }
 
 /// Traverse (and under `EnsureCreated`, create) `k2-cache/targets/<digest_hex>/<leaf>` inside

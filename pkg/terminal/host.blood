@@ -54,6 +54,8 @@ pub struct Host {
     priv inline_rows: u16 = 0u16,
     priv entered: bool = false,
     priv owns_cleanup: bool = false,
+    priv last_size: Winsize = Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 },
+    priv size_probed: bool = false,
     priv win: WinConsoleState = win_console_empty(),
 }
 
@@ -174,7 +176,11 @@ priv fn host_frame_deadline(h: Host) -> u64 {
 priv fn host_has_committed_frame(h: Host) -> bool {
     let obs: u64 = std.num.min<u64>(h.frame_stream.observed, h.frame_buf.len())
     !(h.frame_stream.cursor.mode is InputMode.Key)
-        || (obs > 0u64 && ti_has_promotable_str(h.frame_stream.cursor, h.frame_buf.view_of()[0u64..obs]))
+        || (obs > 0 && ti_has_promotable_str(
+            h.frame_stream.cursor,
+            h.frame_buf.view_of()[0..obs],
+            h.frame_stream.deadline,
+        ))
 }
 
 /// Drains all ready events (including queued Kitty associated text) from `h.frame_stream` at
@@ -232,8 +238,9 @@ priv fn host_paste_cap_ns(h: Host) -> u64 {
 
 /// Returns the saturating wait cap for a deferred resize or resume across paste and non-paste
 /// framing states (`0` = none). Non-paste frames return `host_frame_deadline(h)` directly with no
-/// extra slack so incomplete key/UTF-8 prefixes resolve at `ESC_TIMEOUT_NS` (25 ms) and pending or
-/// open strings/drains match the decoder's deadline.
+/// extra slack so short incomplete escape prefixes resolve at `ESC_TIMEOUT_NS` (25 ms), incomplete
+/// valid UTF-8, 3+ byte parameterized CSI, and recovered `[<` prefixes resolve by
+/// `REPLY_TIMEOUT_NS` (250 ms), and pending or open strings/drains match the decoder's deadline.
 priv fn host_defer_cap_ns(h: Host) -> u64 {
     if host_in_paste(h) {
         host_paste_cap_ns(h)
@@ -268,6 +275,7 @@ priv fn host_note_input_bytes_at(mut h: Host, bytes: [u8], now: u64, use_clock: 
         && h.frame_stream.cursor.text_i >= h.frame_stream.cursor.text_n
         && h.frame_stream.cursor.mode is InputMode.Key
         && h.frame_stream.deadline == 0u64
+        && h.frame_stream.cursor.esc_recover_until == 0
         && std.bytes.find_byte(bytes, 0u64, bytes.len, 27u8) == bytes.len
         && bytes[bytes.len - 1u64] < 0x80u8
     {
@@ -301,10 +309,13 @@ priv fn host_note_input_bytes(mut h: Host, bytes: [u8]) {
 }
 
 /// Scans `bytes` for input framing only when they came from terminal input, never from a
-/// host-synthesized resize or resume report.
+/// host-synthesized resize or resume report. A synthetic report clears any armed post-timeout
+/// `ESC` recovery window to stay in sync with [[decode_host_report]].
 priv fn host_note_read_bytes(mut h: Host, bytes: [u8], is_report: bool) {
     if !is_report {
         host_note_input_bytes(mut h, bytes)
+    } else {
+        clear_escape_recovery(mut h.frame_stream.cursor)
     }
 }
 
@@ -342,6 +353,9 @@ pub fn Host.sync_input_deadline(mut h: Host, due: u64) {
         h.frame_stream.deadline = std.num.max<u64>(h.frame_stream.deadline, due)
     }
     let d: Decoder = h.frame_stream.cursor
+    if d.mode is .Key && d.key_deferred && d.key_hold_due != 0 {
+        d.key_hold_due = std.num.max(d.key_hold_due, due)
+    }
     d.mode = match d.mode {
         InputMode.Key => InputMode.Key,
         InputMode.Paste { body, deadline, seen } => InputMode.Paste {
@@ -401,7 +415,10 @@ pub fn host_open_fds(input: i32, output: i32, opts: HostOptions) -> Host needs {
             host_abort(mut h, err)
         } else {
             host_ask(mut h)
-            if h.active && opts.inline > 0 { host_inline_reserve(mut h, h.size().ws_row) }
+            if h.active {
+                refresh_posix_size(mut h)
+                if opts.inline > 0 { host_inline_reserve(mut h, h.size().ws_row) }
+            }
         }
     }
     h
@@ -628,23 +645,74 @@ priv fn host_normalize_cells(cols: u16, rows: u16) -> Winsize {
     winsize_cells(if cols == 0u16 { 80u16 } else { cols }, if rows == 0u16 { 24u16 } else { rows })
 }
 
-/// Current terminal size in cells (defaulting zero axes to 80x24) and pixels (zero where unknown).
+priv fn query_winsize(fd: i32) -> Option<std.sys.Winsize> needs { std.os.Libc } {
+    if fd < 0 { return .None }
+    try {
+        .Some(std.os.term_winsize(fd)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// Resolves a live size from `out_ws` then `in_ws`, filling any zero cell axis from `in_ws` and
+/// then `cached` (whose axes are always non-zero) while keeping the winning descriptor's pixels.
+/// Returns `.None` when neither descriptor reports a non-zero cell axis.
+priv fn resolve_winsize(
+    out_ws: Option<std.sys.Winsize>,
+    in_ws: Option<std.sys.Winsize>,
+    cached: Winsize,
+) -> Option<Winsize> {
+    let in_col: u16 = if in_ws is .Some(r) { r.cols } else { 0 }
+    let in_row: u16 = if in_ws is .Some(r) { r.rows } else { 0 }
+    if out_ws is .Some(raw) && (raw.cols > 0 || raw.rows > 0) {
+        let ws_col: u16 = if raw.cols > 0 {
+            raw.cols
+        } else if in_col > 0 { in_col } else { cached.ws_col }
+        let ws_row: u16 = if raw.rows > 0 {
+            raw.rows
+        } else if in_row > 0 { in_row } else { cached.ws_row }
+        return .Some(Winsize { ws_row, ws_col, ws_xpixel: raw.x_pixels, ws_ypixel: raw.y_pixels })
+    }
+    if in_ws is .Some(raw) && (raw.cols > 0 || raw.rows > 0) {
+        return .Some(Winsize {
+            ws_row: if raw.rows > 0 { raw.rows } else { cached.ws_row },
+            ws_col: if raw.cols > 0 { raw.cols } else { cached.ws_col },
+            ws_xpixel: raw.x_pixels,
+            ws_ypixel: raw.y_pixels,
+        })
+    }
+    .None
+}
+
+priv fn query_posix_size(h: Host) -> Option<Winsize> needs { std.os.Libc } {
+    let out_ws: Option<std.sys.Winsize> = query_winsize(h.out_fd)
+    let complete: bool = out_ws is .Some(r) && r.cols > 0 && r.rows > 0
+    let in_ws: Option<std.sys.Winsize> = if !complete && h.in_fd != h.out_fd {
+        query_winsize(h.in_fd)
+    } else {
+        .None
+    }
+    resolve_winsize(out_ws, in_ws, h.last_size)
+}
+
+/// Refreshes `h.last_size` on an active POSIX host when either `out_fd` or `in_fd` reports a
+/// non-zero cell axis. Marks `h.size_probed` even on failure so pipe-backed hosts do not repeat
+/// failing ioctls on every `read_from` or `wait_host`; otherwise `h.last_size` is preserved.
+priv fn refresh_posix_size(mut h: Host) needs { std.os.Libc } {
+    if !h.active || std.os.target_os() >= 2u8 { return }
+    h.size_probed = true
+    if query_posix_size(h) is .Some(ws) { h.last_size = ws }
+}
+
+/// Current terminal size in cells (defaulting zero axes to the cached size, initially 80x24) and
+/// pixels (zero where unknown). On POSIX, queries `out_fd`, falls back to `in_fd` when `out_fd`
+/// fails or has a zero axis, and falls back to the last cached size (refreshed at entry, on resize
+/// or resume delivery, and on the first `read_from` or `WakeChannel.wait_host` for borrowed hosts).
 pub fn Host.size(h: Host) -> Winsize needs { HostSys, std.os.Libc } {
     if std.os.target_os() == 2u8 {
         win_host_size(h.win.out_handle)
     } else if std.os.target_os() < 2u8 {
-        try {
-            let raw: std.sys.Winsize = std.os.term_winsize(h.out_fd)?
-            let ws: Winsize = host_normalize_cells(raw.cols, raw.rows)
-            Winsize {
-                ws_row: ws.ws_row,
-                ws_col: ws.ws_col,
-                ws_xpixel: raw.x_pixels,
-                ws_ypixel: raw.y_pixels,
-            }
-        } catch {
-            std.os.Errno { .. } => winsize_cells(80u16, 24u16),
-        }
+        query_posix_size(h) ?? h.last_size
     } else {
         winsize_cells(80u16, 24u16)
     }
@@ -775,20 +843,25 @@ priv fn host_format_size_report(code: u8, ws: Winsize, pixels: u32, mut dest: [u
     (end + 1).to_i64()
 }
 
-/// The size the terminal has now, as `CSI = 48 ; rows ; cols ; height ; width t` (`code = '8'`)
-/// or the resume-forcing variant `CSI = 49 ; ... t` (`code = '9'`).
+/// Formats the terminal size as `CSI = 48 ; rows ; cols ; height ; width t` (`code = '8'`) or the
+/// resume-forcing variant `CSI = 49 ; ... t` (`code = '9'`). On POSIX, reuses `h.last_size` once
+/// probed so `host_emit_pending_resize` (which refreshes first) matches the cached size.
 priv fn host_size_report_code(h: Host, code: u8, mut dest: [u8]) -> i64 needs { HostSys, std.os.Libc } {
-    let ws: Winsize = h.size();
+    let ws: Winsize = if std.os.target_os() < 2u8 && h.size_probed { h.last_size } else { h.size() }
     let pixels: u32 = (ws.ws_xpixel.to_u32() << 16) | ws.ws_ypixel.to_u32();
     host_format_size_report(code, ws, pixels, mut dest)
 }
 
 priv fn host_emit_pending_resize(mut h: Host, mut dest: [u8]) -> i64 needs { HostSys, std.os.Libc } {
+    refresh_posix_size(mut h)
     let code: u8 = if h.pending_resume { 57u8 } else { 56u8 };
     h.pending_resize = false;
     h.pending_resume = false;
     let n: i64 = host_size_report_code(h, code, mut dest);
-    if n > 0i64 { h.last_read_synthetic = true; };
+    if n > 0 {
+        h.last_read_synthetic = true
+        clear_escape_recovery(mut h.frame_stream.cursor)
+    }
     n
 }
 
@@ -958,6 +1031,7 @@ pub fn Host.read_from(mut h: Host, fd: i32, deadline: u64, mut dest: [u8]) -> i6
         host_stop(mut h, std.os.ENOSYS);
         -1
     } else {
+        if !h.size_probed { refresh_posix_size(mut h) }
         loop {
             if h.entered || h.owns_cleanup {
                 let rerr: i32 = std.os.term_exit_resume_err_for(h.out_fd);

@@ -2018,7 +2018,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     return NSNotFound;
 }
 
-// --- Standard Edit menu actions (keyboard Cmd chords skip g_edit_menu in menu_bar_perform_key) ---
+// --- Standard Edit menu actions (their chords skip g_edit_menu in menu_bar_perform_key) ---
 - (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
     SEL action = item ? item.action : NULL;
     if (!action) return NO;
@@ -2521,19 +2521,95 @@ static bool event_is_close_key(NSEvent *e) {
     return e.keyCode == 13; // kVK_ANSI_W: covers non-Latin layouts where AppKit falls back to ANSI keyCode.
 }
 
-// Dispatches a Cmd key equivalent through the main menu bar, skipping the Edit submenu when a
-// Blood view (or an active Blood overlay) owns the key so Cmd+Z/X/C/V/A stay routed to Blood
-// fields rather than being swallowed by AppKit or an obscured hosted sibling view. When
-// `skip_close_key` is true (a Cmd chord addressed to a non-key tabbed window), skips the Window
-// submenu on W/keyCode 13 without mutating `g_close_menu_item` or closing the key window.
+static unichar ascii_lower(unichar c) {
+    return (c >= 'A' && c <= 'Z') ? (unichar)(c + 32u) : c;
+}
+
+static bool is_ascii_lower(unichar c) {
+    return c >= 'a' && c <= 'z';
+}
+
+static bool event_matches_edit_char(NSEvent *e, unichar lower, bool has_cmd) {
+    if (!e || e.type != NSEventTypeKeyDown) return false;
+    // Use the Command layer for Cmd chords (handles non-Latin layouts such as Russian and
+    // Tifinagh-AZERTY without misfiring on non-ASCII letters like Turkish o-umlaut) and the
+    // unshifted layer otherwise.
+    NSString *tr = [e charactersByApplyingModifiers:has_cmd ? NSEventModifierFlagCommand : 0];
+    if (tr.length > 0) {
+        if (tr.length == 1) {
+            unichar tc = ascii_lower([tr characterAtIndex:0]);
+            if (tc == lower) return true;
+            // Keep ASCII letters on Command chords bound to the Command layer so layouts like
+            // Dvorak-QWERTY Cmd do not cross-match base-layer letters or punctuation.
+            if (has_cmd && (is_ascii_lower(lower) || is_ascii_lower(tc))) return false;
+        } else if (has_cmd && is_ascii_lower(lower)) {
+            return false;
+        }
+    }
+    // Also check charactersIgnoringModifiers for shifted punctuation (e.g. "!" vs "1"),
+    // 0xF700..0xF8FF function/nav keys (where UCKeyTranslate yields control codes), and empty tr.
+    NSString *ign = e.charactersIgnoringModifiers;
+    return ign.length == 1 && ascii_lower([ign characterAtIndex:0]) == lower;
+}
+
+// Matches one of the six nil-target Edit items Blood handles itself (ui_edit_action_key) and writes
+// its canonical (mods, ch) chord so remapped equivalents and non-Latin layouts deliver the chord
+// edit_core.blood expects while other Edit items (Emoji & Symbols, Dictation, custom) still run.
+static bool match_blood_edit_key(NSEvent *e, uint32_t *mods_out, int32_t *ch_out) {
+    NSMenu *bar = [NSApp mainMenu];
+    if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
+    if (!g_edit_menu || g_edit_menu.supermenu != bar) return false;
+    const NSEventModifierFlags mask =
+        NSEventModifierFlagCommand | NSEventModifierFlagShift |
+        NSEventModifierFlagOption | NSEventModifierFlagControl |
+        NSEventModifierFlagFunction;
+    NSEventModifierFlags ev_mods = e.modifierFlags & mask;
+    bool has_cmd = (ev_mods & NSEventModifierFlagCommand) != 0;
+    bool auto_en = g_edit_menu.autoenablesItems;
+    for (NSMenuItem *it in g_edit_menu.itemArray) {
+        uint32_t def_mods = 0u;
+        int32_t def_ch = 0;
+        if (it.target != nil
+            || (it.isHiddenOrHasHiddenAncestor && !it.allowsKeyEquivalentWhenHidden)) continue;
+        if (!auto_en && !it.isEnabled) continue;
+        if (!ui_edit_action_key(it.action, &def_mods, &def_ch, NULL)) continue;
+        NSString *eq = it.keyEquivalent;
+        if (eq.length != 1) continue;
+        unichar ec = [eq characterAtIndex:0];
+        NSEventModifierFlags want_mods = it.keyEquivalentModifierMask & mask;
+        if (ec >= 'A' && ec <= 'Z') {
+            ec = (unichar)(ec + 32u);
+            want_mods |= NSEventModifierFlagShift;
+        }
+        // AppKit sets Function on 0xF700..0xF8FF events even when menu items omit it; keep
+        // Function for ordinary keys so Fn+Cmd+C stays distinct from Cmd+C.
+        NSEventModifierFlags cmp_mask = mask;
+        if (ec >= 0xF700u && ec <= 0xF8FFu) cmp_mask &= ~NSEventModifierFlagFunction;
+        if ((ev_mods & cmp_mask) != (want_mods & cmp_mask)) continue;
+        if (event_matches_edit_char(e, ec, has_cmd)) {
+            if (mods_out) *mods_out = def_mods;
+            if (ch_out) *ch_out = def_ch;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Dispatches a Cmd or Globe key equivalent through the main menu bar. Stops before the Edit submenu
+// on Blood-owned Edit items (Cmd+Z/Shift+Z/X/C/V/A, or their remapped equivalents) so the caller
+// delivers their canonical chord to Blood instead of AppKit or an obscured hosted sibling view.
+// When `skip_close_key` is true (a Cmd chord addressed to a non-key tabbed window), skips the
+// Window submenu on W/keyCode 13 without mutating `g_close_menu_item` or closing the key window.
 static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
     NSMenu *bar = [NSApp mainMenu];
     if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
-    NSMenu *skip_menu = (skip_close_key && g_close_menu_item && event_is_close_key(e))
+    bool has_cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0;
+    NSMenu *skip_menu = (skip_close_key && has_cmd && g_close_menu_item && event_is_close_key(e))
         ? g_close_menu_item.menu : nil;
     for (NSMenuItem *top in bar.itemArray) {
         NSMenu *sub = top.submenu;
-        if (!sub || sub == g_edit_menu || sub == skip_menu) continue;
+        if (!sub || sub == skip_menu) continue;
+        if (sub == g_edit_menu && match_blood_edit_key(e, NULL, NULL)) return false;
         if ([sub performKeyEquivalent:e]) return true;
     }
     return false;
@@ -2996,6 +3072,27 @@ static uint32_t first_scalar(NSString *str) {
     }
     if (hi >= 0xD800 && hi <= 0xDFFF) return 0;
     return hi;
+}
+
+static bool is_printable_key_scalar(uint32_t ch) {
+    return ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu);
+}
+
+// Cmd chords and printable non-named Globe/Fn chords (e.g. Globe+F, Globe+E) try the menu bar.
+// AppKit also sets NSEventModifierFlagFunction on arrows, F1-F35, and nav/edit keys (Home, End,
+// PageUp, PageDown, ForwardDelete, Help, Clear), so named and 0xF700..0xF8FF keys stay excluded.
+static bool key_tries_menu(NSEventModifierFlags flags, int32_t named, uint32_t ign_scalar) {
+    if ((flags & NSEventModifierFlagCommand) != 0) return true;
+    return (flags & NSEventModifierFlagFunction) != 0
+        && named == 0
+        && is_printable_key_scalar(ign_scalar);
+}
+
+// Non-Cmd keys go to IME when a cursor is active and either a composition is in progress
+// (including Ctrl chords and named keys) or the key is a non-Ctrl, non-named key.
+static bool key_tries_ime(uint32_t mods, int32_t named, bool ime_active, bool ime_composing) {
+    if ((mods & UI_MOD_CMD) != 0u || !ime_active) return false;
+    return ime_composing || ((mods & UI_MOD_CTRL) == 0u && named == 0);
 }
 
 // Opt-in headless smoke script (enabled only when BLOOD_UI_HEADLESS_SCRIPT=1 without
@@ -3497,15 +3594,20 @@ static uint64_t blood_ui_poll_impl(
                             tl_live_poll.in_appkit_send = false;
                         }
                     } else if (t == NSEventTypeKeyDown) {
-                        uint32_t mods = translate_mods(e.modifierFlags);
+                        NSEventModifierFlags flags = e.modifierFlags;
+                        uint32_t mods = translate_mods(flags);
                         uint32_t key_mods = mods | (e.isARepeat ? UI_MOD_REPEAT : 0u);
                         int32_t named = named_key_code(e.keyCode);
                         int32_t hw_kc = (int32_t)e.keyCode;
-                        // A Cmd chord the menu bar owns (Quit, Enter Full Screen, Minimize, Close) runs there
-                        // and nowhere else; Edit chords stay with Blood fields when no hosted sibling owns focus.
-                        // Release borrow before menu dispatch and re-borrow afterward in case the window closed.
+                        uint32_t ign_scalar = first_scalar(e.charactersIgnoringModifiers);
+                        // Cmd and Globe chords owned by the menu bar run there and nowhere else;
+                        // Blood-owned Edit chords stay with Blood fields when no sibling has focus.
+                        // Release borrow before menu dispatch and re-borrow in case it closed.
                         bool by_menu = false;
-                        if ((mods & 1u) != 0) {
+                        bool is_edit = false;
+                        uint32_t edit_mods = 0u;
+                        int32_t edit_ch = 0;
+                        if (key_tries_menu(flags, named, ign_scalar)) {
                             bool pass_close = dst->tabbed;
                             bool is_key = (e.window == [NSApp keyWindow]);
                             end_shell_borrow(dst);
@@ -3514,13 +3616,17 @@ static uint64_t blood_ui_poll_impl(
                             tl_live_poll.in_appkit_send = true;
                             by_menu = menu_bar_perform_key(e, !is_key && pass_close);
                             tl_live_poll.in_appkit_send = false;
-                            if (!by_menu) dst = borrow_shell(dst_handle);
+                            if (!by_menu) {
+                                is_edit = match_blood_edit_key(e, &edit_mods, &edit_ch);
+                                dst = borrow_shell(dst_handle);
+                            }
                         }
                         bool by_ime = false;
-                        if (dst && !by_menu && (mods & (1u | 8u)) == 0 && dst->metal_view) {
+                        if (dst && !by_menu && !is_edit && dst->metal_view) {
                             pthread_mutex_lock(&dst->mu);
-                            bool ime_on = dst->ime_cursor.active != 0u &&
-                                (named == 0 || dst->ime_preedit.len > 0u);
+                            bool ime_on = key_tries_ime(
+                                mods, named, dst->ime_cursor.active != 0u,
+                                dst->ime_preedit.len > 0u);
                             // Default to true so candidate-panel navigation keys consumed silently by
                             // the IME without calling insertText:/setMarkedText:/doCommandBySelector:
                             // never leak through to the app; doCommandBySelector: clears it to false.
@@ -3551,6 +3657,11 @@ static uint64_t blood_ui_poll_impl(
                         }
                         if (!dst || by_menu || by_ime) {
                             // closed during dispatch, or handled by its menu item or NSTextInputClient IME
+                        } else if (is_edit) {
+                            uint32_t em = edit_mods | (e.isARepeat ? UI_MOD_REPEAT : 0u);
+                            inbox_push(dst, (HostEvent){
+                                .kind = 7u, .mods = em, .a = edit_ch, .b = hw_kc, .t_ns = ts,
+                            });
                         } else if (named != 0) {
                             inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = named, .b = hw_kc, .t_ns = ts });
                         } else if ((mods & (1u | 4u | 8u)) != 0) {
@@ -3564,7 +3675,7 @@ static uint64_t blood_ui_poll_impl(
                             // Typed text: the character with Shift and Option applied; AppKit's private-use
                             // function keys (F1, Home, ...) are not text.
                             uint32_t ch = first_scalar(e.characters);
-                            if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) {
+                            if (is_printable_key_scalar(ch)) {
                                 inbox_push(dst, (HostEvent){ .kind = 8u, .mods = key_mods, .b = (int32_t)ch, .t_ns = ts });
                             }
                         }
@@ -3584,7 +3695,7 @@ static uint64_t blood_ui_poll_impl(
                                 NSString *base = [e charactersByApplyingModifiers:0];
                                 uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
                                 if (ch >= 'A' && ch <= 'Z') ch += 32u;
-                                if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) a = (int32_t)ch;
+                                if (is_printable_key_scalar(ch)) a = (int32_t)ch;
                             }
                             inbox_push(dst, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = mods, .a = a, .b = hw_kc, .t_ns = ts });
                         }
@@ -4230,7 +4341,8 @@ uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t 
 
 uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
     BORROW_SHELL(s, host);
-    if (!s || s->headless || !s->is_panel || !ui_shell_core_is_visible(&s->core) || s->changing_policy) return 1u;
+    if (!s) return 0u;
+    if (s->headless || !s->is_panel || !ui_shell_core_is_visible(&s->core) || s->changing_policy) return 1u;
     bool focused = true;
     @autoreleasepool {
         if (s->window && s->window.isVisible) {
