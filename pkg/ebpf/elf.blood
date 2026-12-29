@@ -24,7 +24,16 @@ pub struct GlobalDef {
     pub value: u64
 }
 
-/// Complete decoded or assembled eBPF object file (programs, maps, globals, license, optional BTF).
+/// Arbitrary-size global data section (`.data`, `.bss`, or structured `.rodata`)
+/// backed by an internal single-entry `BPF_MAP_TYPE_ARRAY` (`BPF_PSEUDO_MAP_VALUE`).
+@derive(Eq, Show)
+pub struct DataSection {
+    pub name: str
+    pub data: Vec<u8>
+    pub readonly: bool
+}
+
+/// Complete decoded or assembled eBPF object file (programs, maps, globals, data sections, license, optional BTF).
 @derive(Eq, Show)
 pub struct Object {
     pub endian: Endian = .Little
@@ -34,6 +43,7 @@ pub struct Object {
     pub globals: Vec<GlobalDef>
     pub btf: Vec<u8>
     pub btf_ext: Vec<u8> = []
+    pub data_sections: Vec<DataSection> = []
 }
 
 /// Builder for an `EM_BPF` ELF64 relocatable object (`.bpf.o`).
@@ -42,8 +52,10 @@ pub struct ObjectBuilder {
     priv programs: Vec<CompiledProgram>
     priv maps: Vec<MapDef>
     priv globals: Vec<GlobalDef>
+    priv data_sections: Vec<DataSection>
     priv btf: Vec<u8>
     priv btf_ext: Vec<u8>
+    priv use_btf_maps: bool
 }
 
 pub fn ObjectBuilder.new() -> ObjectBuilder {
@@ -52,8 +64,10 @@ pub fn ObjectBuilder.new() -> ObjectBuilder {
         programs: [],
         maps: [],
         globals: [],
+        data_sections: [],
         btf: [],
         btf_ext: [],
+        use_btf_maps: false,
     }
 }
 
@@ -71,6 +85,15 @@ pub fn ObjectBuilder.add_map(mut o: ObjectBuilder, move map_def: MapDef) {
 
 pub fn ObjectBuilder.add_global_u64(mut o: ObjectBuilder, name: str, value: u64) {
     o.globals.push(GlobalDef { name: name.clone(), value })
+}
+
+pub fn ObjectBuilder.add_data_section(mut o: ObjectBuilder, move sec: DataSection) {
+    o.data_sections.push(move sec)
+}
+
+/// Forces emission of standard libbpf-compatible BTF-defined `.maps` instead of legacy 20-byte `maps`.
+pub fn ObjectBuilder.set_use_btf_maps(mut o: ObjectBuilder, enabled: bool) {
+    o.use_btf_maps = enabled
 }
 
 pub fn ObjectBuilder.set_btf(mut o: ObjectBuilder, move btf_bytes: Vec<u8>) {
@@ -152,33 +175,112 @@ priv fn build_rel_object(move o: ObjectBuilder, endian: Endian) -> Vec<u8> fails
         })?
     }
 
-    // `maps` section (each MapDef encoded as 20-byte bpf_map_def)
+    // Map definitions: emit standard BTF-defined `.maps` when requested or required (e.g. local-storage maps),
+    // otherwise emit 20-byte legacy `maps` section.
+    let needs_btf_maps = o.use_btf_maps || for m in o.maps {
+        if m.map_type.requires_btf() { break true }
+    } else { false }
+    let btf_bytes_for_elf: Vec<u8> = move o.btf
     if o.maps.len() > 0u64 {
-        let msink = Vec.with_capacity<u8>(o.maps.len() * MAP_DEF_BYTES)
-        for m in o.maps {
-            push_u32_endian(mut msink, endian, m.map_type.id())
-            push_u32_endian(mut msink, endian, m.key_size)
-            push_u32_endian(mut msink, endian, m.value_size)
-            push_u32_endian(mut msink, endian, m.max_entries)
-            push_u32_endian(mut msink, endian, m.flags)
-        }
-        let maps_shndx = elf.add_section(binfmt.Elf64Section {
-            name: "maps",
-            sh_type: binfmt.SHT_PROGBITS,
-            sh_flags: binfmt.SHF_ALLOC | binfmt.SHF_WRITE,
-            sh_addralign: 4u64,
-            data: msink,
-        })?
-        for i in 0u64..o.maps.len() {
-            let _ = elf.add_symbol(binfmt.Elf64Sym {
-                name: o.maps[i].name.clone(),
-                binding: binfmt.STB_GLOBAL,
-                sym_type: binfmt.STT_OBJECT,
-                shndx: maps_shndx.to_u16(),
-                value: i * MAP_DEF_BYTES,
-                size: MAP_DEF_BYTES,
+        if needs_btf_maps {
+            let btf_maps_parsed = if btf_bytes_for_elf.len() > 0u64 {
+                parse_btf_maps(btf_bytes_for_elf.view_of())?
+            } else { [] }
+            let sec_size = 0u32
+            let offsets: Vec<(u32, u32)> = []
+            if btf_maps_parsed.len() == o.maps.len() {
+                // Caller already populated `.maps` DATASEC in `.BTF`; compute matching symbol spans.
+                let off = 0u32
+                for m in o.maps {
+                    let fields = 1u32
+                        + (if m.max_entries > 0u32 { 1u32 } else { 0u32 })
+                        + (if m.key_size > 0u32 { 1u32 } else { 0u32 })
+                        + (if m.value_size > 0u32 { 1u32 } else { 0u32 })
+                        + (if m.flags != 0u32 { 1u32 } else { 0u32 })
+                    let sz = fields * 8u32
+                    offsets.push((off, sz))
+                    off += sz
+                }
+                sec_size = off
+            } else {
+                // Append `.maps` definitions to `.BTF` (if `.BTF` is empty, construct a fresh BTF section).
+                let mb = BtfBuilder.new()
+                let (_, total_sz, moffs) = mb.add_btf_maps_datasec(o.maps)
+                sec_size = total_sz
+                offsets = moffs
+                if btf_bytes_for_elf.len() == 0u64 {
+                    btf_bytes_for_elf = mb.finish()
+                } else {
+                    let base_btf = btf_bytes_for_elf
+                    let extra_btf = mb.finish()
+                    btf_bytes_for_elf = append_btf_tables(base_btf.view_of(), extra_btf.view_of())?
+                }
+            }
+            let maps_shndx = elf.add_section(binfmt.Elf64Section {
+                name: ".maps",
+                sh_type: binfmt.SHT_PROGBITS,
+                sh_flags: binfmt.SHF_ALLOC | binfmt.SHF_WRITE,
+                sh_addralign: 8u64,
+                data: Vec.filled<u8>(sec_size.to_u64(), 0u8),
             })?
+            for i in 0u64..o.maps.len() {
+                let _ = elf.add_symbol(binfmt.Elf64Sym {
+                    name: o.maps[i].name.clone(),
+                    binding: binfmt.STB_GLOBAL,
+                    sym_type: binfmt.STT_OBJECT,
+                    shndx: maps_shndx.to_u16(),
+                    value: offsets[i].0.to_u64(),
+                    size: offsets[i].1.to_u64(),
+                })?
+            }
+        } else {
+            let msink = Vec.with_capacity<u8>(o.maps.len() * MAP_DEF_BYTES)
+            for m in o.maps {
+                push_u32_endian(mut msink, endian, m.map_type.id())
+                push_u32_endian(mut msink, endian, m.key_size)
+                push_u32_endian(mut msink, endian, m.value_size)
+                push_u32_endian(mut msink, endian, m.max_entries)
+                push_u32_endian(mut msink, endian, m.flags)
+            }
+            let maps_shndx = elf.add_section(binfmt.Elf64Section {
+                name: "maps",
+                sh_type: binfmt.SHT_PROGBITS,
+                sh_flags: binfmt.SHF_ALLOC | binfmt.SHF_WRITE,
+                sh_addralign: 4u64,
+                data: msink,
+            })?
+            for i in 0u64..o.maps.len() {
+                let _ = elf.add_symbol(binfmt.Elf64Sym {
+                    name: o.maps[i].name.clone(),
+                    binding: binfmt.STB_GLOBAL,
+                    sym_type: binfmt.STT_OBJECT,
+                    shndx: maps_shndx.to_u16(),
+                    value: i * MAP_DEF_BYTES,
+                    size: MAP_DEF_BYTES,
+                })?
+            }
         }
+    }
+
+    // Optional arbitrary-size global data sections (`.data`, `.bss`, structured `.rodata`).
+    for ds in o.data_sections {
+        let flags: u64 = if ds.readonly { binfmt.SHF_ALLOC } else { binfmt.SHF_ALLOC | binfmt.SHF_WRITE }
+        let ds_sz = ds.data.len()
+        let ds_shndx = elf.add_section(binfmt.Elf64Section {
+            name: ds.name.clone(),
+            sh_type: binfmt.SHT_PROGBITS,
+            sh_flags: flags,
+            sh_addralign: 8u64,
+            data: ds.data.clone(),
+        })?
+        let _ = elf.add_symbol(binfmt.Elf64Sym {
+            name: ds.name.clone(),
+            binding: binfmt.STB_GLOBAL,
+            sym_type: binfmt.STT_OBJECT,
+            shndx: ds_shndx.to_u16(),
+            value: 0u64,
+            size: ds_sz,
+        })?
     }
 
     // `.rodata` section for patchable 64-bit globals
@@ -219,8 +321,8 @@ priv fn build_rel_object(move o: ObjectBuilder, endian: Endian) -> Vec<u8> fails
     })?
 
     // Optional `.BTF` and `.BTF.ext` sections
-    if o.btf.len() > 0u64 {
-        let btf_bytes = if endian.is_big() { encode_bpfeb_btf(o.btf.view_of(), false)? } else { move o.btf }
+    if btf_bytes_for_elf.len() > 0u64 {
+        let btf_bytes = if endian.is_big() { encode_bpfeb_btf(btf_bytes_for_elf.view_of(), false)? } else { move btf_bytes_for_elf }
         let _ = elf.add_section(binfmt.Elf64Section {
             name: ".BTF",
             sh_type: binfmt.SHT_PROGBITS,
@@ -353,8 +455,11 @@ priv fn parse_normalized(bytes: [u8], target: [u8], endian: Endian, mut modules:
     let has_btf = false
     let maps: Vec<MapDef> = []
     let globals: Vec<GlobalDef> = []
+    let data_sections: Vec<DataSection> = []
     let map_sec_idx: Option<u16> = .None
+    let btf_map_sec_idx: Option<u16> = .None
     let rodata_sec_idx: Option<u16> = .None
+    let data_sec_indices: Map<u16, str> = Map.new()
 
     for i in 0u64..elf.shdrs.len() {
         let name = sec_names[i]
@@ -371,6 +476,8 @@ priv fn parse_normalized(bytes: [u8], target: [u8], endian: Endian, mut modules:
         } else if name == ".BTF.ext" {
             if ext_index is .Some(_) { fail Error.MalformedElf { reason: "duplicate .BTF.ext" } }
             ext_index = .Some(i)
+        } else if name == ".maps" {
+            btf_map_sec_idx = .Some(i.to_u16())
         } else if name == "maps" {
             map_sec_idx = .Some(i.to_u16())
             let .Some(mbytes) = binfmt.section_bytes(bytes, elf, i) else {
@@ -403,6 +510,33 @@ priv fn parse_normalized(bytes: [u8], target: [u8], endian: Endian, mut modules:
                     globals.push(GlobalDef { name: sym.name.clone(), value: val })
                 }
             }
+        } else if name == ".data" || name == ".bss" || name.starts_with(".rodata.") {
+            let sh = elf.shdrs[i]
+            let sdata: Vec<u8> = if sh.sh_type == binfmt.SHT_NOBITS {
+                Vec.filled<u8>(sh.sh_size, 0u8)
+            } else if binfmt.section_bytes(bytes, elf, i) is .Some(db) {
+                db.to_vec()
+            } else {
+                fail Error.MalformedElf { reason: "invalid data section $name" }
+            }
+            if sdata.len() > 0u64 {
+                data_sec_indices.insert(i.to_u16(), name.clone())
+                data_sections.push(DataSection {
+                    name: name.clone(),
+                    data: move sdata,
+                    readonly: (sh.sh_flags & binfmt.SHF_WRITE) == 0u64,
+                })
+            }
+        }
+    }
+
+    // Prefer standard BTF-defined `.maps` when present.
+    if btf_map_sec_idx is .Some(_) && btf.len() > 0u64 {
+        for bm in parse_btf_maps(btf.view_of())? {
+            let exists = for existing in maps {
+                if existing.name == bm.name { break true }
+            } else { false }
+            if !exists { maps.push(bm.clone()) }
         }
     }
 
@@ -450,20 +584,35 @@ priv fn parse_normalized(bytes: [u8], target: [u8], endian: Endian, mut modules:
                     fail Error.MalformedElf { reason: "relocation symbol index out of bounds" }
                 }
                 let target_sym = syms[sym_idx]
+                let insn_idx = r_offset / 8u64
                 let kind: RelocKind = if r_type == R_BPF_64_32 {
                     .SubprogCall
-                } else if map_sec_idx is .Some(msh) && target_sym.shndx == msh {
+                } else if (map_sec_idx is .Some(msh) && target_sym.shndx == msh)
+                    || (btf_map_sec_idx is .Some(bmsh) && target_sym.shndx == bmsh) {
                     .MapFd
+                } else if data_sec_indices.get_view(target_sym.shndx) is .Some(_) {
+                    .MapValue
                 } else if rodata_sec_idx is .Some(rsh_i) && target_sym.shndx == rsh_i {
                     .RodataConst
                 } else {
                     .MapValue
                 }
+                let rel_sym_name: str = if kind is .MapValue && data_sec_indices.get_cloned(target_sym.shndx) is .Some(ds_name) {
+                    ds_name
+                } else {
+                    target_sym.name.clone()
+                }
+                let addend: i32 = if kind is .MapValue {
+                    let extra: i32 = if insn_idx + 1u64 < insns.len() { insns[insn_idx + 1u64].imm } else { 0i32 }
+                    target_sym.value.to_i32() + extra
+                } else {
+                    0i32
+                }
                 relocs.push(Reloc {
-                    insn_index: r_offset / 8u64,
-                    symbol: target_sym.name.clone(),
+                    insn_index: insn_idx,
+                    symbol: rel_sym_name,
                     kind,
-                    addend: 0i32,
+                    addend,
                 })
                 at += 16u64
             }
@@ -497,5 +646,5 @@ priv fn parse_normalized(bytes: [u8], target: [u8], endian: Endian, mut modules:
             raw.license,
         )?)
     }
-    Object { license, programs, maps, globals, btf, btf_ext, endian }
+    Object { license, programs, maps, globals, btf, btf_ext, endian, data_sections }
 }
