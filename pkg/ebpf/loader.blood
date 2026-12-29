@@ -337,10 +337,11 @@ pub layer Kernel.VmWith(config: VmConfig): Kernel, Kernel.VmControl {
 // Aya-style `Loader` and `Ebpf` runtime handle
 // ---------------------------------------------------------------------------
 
-/// Aya-style loader: configures dynamic global overrides, creates kernel maps, patches map-FD and
-/// global constant relocations, and loads every program in an `Object` or `.bpf.o` ELF image.
+/// Aya-style loader: configures dynamic global overrides and kfunc BTF IDs, creates kernel maps,
+/// patches map-FD / global / kfunc relocations, and loads every program in an `Object` or `.bpf.o`.
 pub struct Loader {
     priv global_overrides: Map<str, u64>
+    priv kfunc_ids: Map<str, (u32, i16)> = Map.new()
 }
 
 pub fn Loader.new() -> Loader {
@@ -350,6 +351,11 @@ pub fn Loader.new() -> Loader {
 /// Overrides a named 64-bit global constant (`ld_const_u64`) before loading programs.
 pub fn Loader.set_global_u64(mut l: Loader, name: str, value: u64) {
     l.global_overrides.insert(name.clone(), value)
+}
+
+/// Binds a resolved kernel kfunc BTF function ID and optional `fd_array` module offset (`0` = vmlinux).
+pub fn Loader.set_kfunc_btf_id(mut l: Loader, symbol: str, btf_id: u32, module_off: i16 = 0i16) {
+    l.kfunc_ids.insert(symbol.clone(), (btf_id, module_off))
 }
 
 priv fn Loader.effective_globals(l: Loader, obj: Object) -> Map<str, u64> {
@@ -466,7 +472,13 @@ priv fn link_subprogs(orig: CompiledProgram, subprogs: Map<str, CompiledProgram>
 }
 
 @overflow(wrap)
-priv fn relocate_program(orig: CompiledProgram, subprogs: Map<str, CompiledProgram>, map_fds: Map<str, i32>, globals: Map<str, u64>) -> CompiledProgram fails { Error } {
+priv fn relocate_program(
+    orig: CompiledProgram,
+    subprogs: Map<str, CompiledProgram>,
+    map_fds: Map<str, i32>,
+    globals: Map<str, u64>,
+    kfunc_ids: Map<str, (u32, i16)> = Map.new(),
+) -> CompiledProgram fails { Error } {
     let linked = link_subprogs(orig, subprogs)?
     let relocs_view = linked.relocs_view()
     let insns: Vec<Insn> = [insn for insn in linked.insns_view()]
@@ -523,6 +535,22 @@ priv fn relocate_program(orig: CompiledProgram, subprogs: Map<str, CompiledProgr
                     let hi: i32 = ((val >> 32u32) & 0xFFFF_FFFFu64).to_u32().to_i32()
                     insns[r.insn_index] = Insn { code: first.code, dst: first.dst, src: 0u8, off: 0i16, imm: lo }
                     insns[r.insn_index + 1u64] = Insn { code: 0u8, dst: 0u8, src: 0u8, off: 0i16, imm: hi }
+                }
+            }
+            .KfuncCall => {
+                let .Some((btf_id, mod_off)) = kfunc_ids.get_cloned(r.symbol) else {
+                    fail Error.MissingSymbol { name: r.symbol.clone() }
+                }
+                let call = insns[r.insn_index]
+                if call.code != (BPF_JMP | JmpOp.Call.code()) || call.src != BPF_PSEUDO_KFUNC_CALL || call.dst != 0u8 {
+                    fail Error.VerifyFailed { at: r.insn_index, reason: "kfunc relocation must target BPF_PSEUDO_KFUNC_CALL" }
+                }
+                insns[r.insn_index] = Insn {
+                    code: call.code,
+                    dst: 0u8,
+                    src: BPF_PSEUDO_KFUNC_CALL,
+                    off: mod_off,
+                    imm: btf_id.to_i32(),
                 }
             }
             .SubprogCall => fail Error.VerifyFailed { at: r.insn_index, reason: "unsupported relocation" },
@@ -611,7 +639,7 @@ pub fn Loader.load_object(l: Loader, obj: Object) -> Ebpf needs { Kernel } fails
         if prog_fds.get_cloned(orig_name) is .Some {
             fail Error.MalformedElf { reason: "duplicate program name: ${orig_name}" }
         }
-        let prog = relocate_program(orig, subprogs, map_fds, globals)?
+        let prog = relocate_program(orig, subprogs, map_fds, globals, l.kfunc_ids)?
         let pfd = Kernel.prog_load(prog, obj.endian)?
         loaded_progs.push(pfd)
         prog_fds.insert(prog.name(), pfd)
@@ -959,13 +987,27 @@ pub fn Loader.load_object_vm(l: Loader, mut k: VmKernel, obj: Object) -> Ebpf fa
     let prog_types = Map.new<str, ProgType>()
     let loaded_progs: Vec<i32> = []
     errdefer close_vm_progs(mut k, loaded_progs)
+    let effective_kfuncs = l.kfunc_ids.clone()
+    let next_synth_kfunc: u32 = 100_000u32
+    for orig in obj.programs {
+        for r in orig.relocs_view() {
+            if r.kind is .KfuncCall && effective_kfuncs.get_view(r.symbol) is .None {
+                if k.cfg.kfunc_name_stubs.get_cloned(r.symbol) is .Some(ret) {
+                    let kid = next_synth_kfunc
+                    next_synth_kfunc += 1u32
+                    effective_kfuncs.insert(r.symbol.clone(), (kid, 0i16))
+                    k.cfg.kfunc_stubs.insert(kid.to_i32(), ret)
+                }
+            }
+        }
+    }
     for orig in obj.programs {
         if orig.section() == ".text" && orig.prog_type() is .Unspec && obj.programs.len() > 1u64 { continue }
         let orig_name = orig.name()
         if prog_fds.get_cloned(orig_name) is .Some {
             fail Error.MalformedElf { reason: "duplicate program name: ${orig_name}" }
         }
-        let prog = relocate_program(orig, subprogs, map_fds, globals)?
+        let prog = relocate_program(orig, subprogs, map_fds, globals, effective_kfuncs)?
         let pfd = k.prog_load(prog, obj.endian)?
         loaded_progs.push(pfd)
         prog_fds.insert(prog.name(), pfd)
@@ -1080,7 +1122,7 @@ pub fn Loader.specialize(l: Loader, obj: Object, fds: Map<str, i32>) -> Compiled
         fail Error.MalformedElf { reason: "expected exactly one program" }
     }
     l.check_global_overrides(obj)?
-    relocate_program(entries[0], subprogs, fds, l.effective_globals(obj))?
+    relocate_program(entries[0], subprogs, fds, l.effective_globals(obj), l.kfunc_ids)?
 }
 
 /// Bind every non-`.text` program in a multi-hook ELF object to shared map descriptors and globals.
@@ -1098,7 +1140,7 @@ pub fn Loader.specialize_all(l: Loader, obj: Object, fds: Map<str, i32>) -> Vec<
     let globals = l.effective_globals(obj)
     let out: Vec<CompiledProgram> = Vec.with_capacity<CompiledProgram>(entries.len())
     for e in entries {
-        out.push(relocate_program(e, subprogs, fds, globals)?)
+        out.push(relocate_program(e, subprogs, fds, globals, l.kfunc_ids)?)
     }
     out
 }

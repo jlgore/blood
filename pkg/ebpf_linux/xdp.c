@@ -461,3 +461,31 @@ int32_t blood_xdp_attach_perf(int32_t prog_fd, uint32_t pmu_type, uint64_t confi
     }
     return perf_fd;
 }
+
+int32_t blood_xdp_btf_fd_by_name(const uint8_t *name, uint64_t len) {
+    if (!name || !len || len >= 128 || memchr(name, 0, len)) return -EINVAL;
+    uint32_t id = 0;
+    for (;;) {
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.start_id = id;
+        if (bpf_call(BPF_BTF_GET_NEXT_ID, &attr) < 0) return -ENOENT;
+        id = attr.next_id;
+        memset(&attr, 0, sizeof(attr));
+        attr.btf_id = id;
+        int32_t fd = bpf_call(BPF_BTF_GET_FD_BY_ID, &attr);
+        if (fd < 0) continue;
+        struct bpf_btf_info info;
+        char bname[128] = {0};
+        memset(&info, 0, sizeof(info));
+        info.name = (uintptr_t)bname;
+        info.name_len = sizeof(bname) - 1;
+        memset(&attr, 0, sizeof(attr));
+        attr.info.bpf_fd = (uint32_t)fd;
+        attr.info.info_len = sizeof(info);
+        attr.info.info = (uintptr_t)&info;
+        if (bpf_call(BPF_OBJ_GET_INFO_BY_FD, &attr) == 0 &&
+            strlen(bname) == len && memcmp(bname, name, len) == 0) return fd;
+        close(fd);
+    }
+}

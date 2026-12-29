@@ -122,15 +122,80 @@ priv fn read_tracepoint_id(category: str, name: str) -> u64 needs { std.sys.Fs }
     }
 }
 
+priv fn close_raw_fds(fds: Vec<i32>) needs { Sys } {
+    for fd in fds {
+        if fd > 0i32 { Sys.close_fd(fd) }
+    }
+}
+
+/// Resolves all `RelocKind.KfuncCall` symbols in `obj` against vmlinux BTF (offset `0`)
+/// and split module BTFs (`fd_array[1..]`), recording each `(btf_id, module_off)` on `loader`.
+/// Caller must close all positive FDs in the returned `fd_array` after `BPF_PROG_LOAD`.
+priv fn resolve_kfunc_relocs(
+    obj: ebpf.Object,
+    mut loader: ebpf.Loader,
+    mut cached_btf: Option<Vec<u8>>,
+) -> Vec<i32> needs { Sys, BtfSource } fails { ebpf.Error, std.sys.IoError } {
+    let needed: Vec<str> = []
+    let seen = Set.new<str>()
+    for p in obj.programs {
+        for r in p.relocs_view() {
+            if r.kind is .KfuncCall && !seen.contains(r.symbol) {
+                let _ = seen.insert(r.symbol.clone())
+                needed.push(r.symbol.clone())
+            }
+        }
+    }
+    if needed.len() == 0u64 { return [] }
+    if cached_btf is .None { cached_btf = .Some(BtfSource.vmlinux()?) }
+    let .Some(vmlinux) = cached_btf else { fail ebpf.Error.MissingTargetBtf }
+    let fd_array: Vec<i32> = []
+    let mod_slot = Map.new<str, i16>()
+    errdefer close_raw_fds(fd_array)
+    for sym in needed {
+        if ebpf.find_btf_func_id(vmlinux.view_of(), sym)? is .Some(id) {
+            loader.set_kfunc_btf_id(sym, id, 0i16)
+            continue
+        }
+        let resolved = for mod_name in BtfSource.list_modules()? {
+            if mod_name == "vmlinux" { continue }
+            let .Some(split) = BtfSource.module(mod_name)? else { continue }
+            let joined = ebpf.join_split_btf(vmlinux.view_of(), split.view_of())?
+            if ebpf.find_btf_func_id(joined.view_of(), sym)? is .Some(id) {
+                let off: i16 = match mod_slot.get_cloned(mod_name) {
+                    .Some(existing) => existing
+                    .None => {
+                        let mfd = Sys.btf_fd_by_name(mod_name)
+                        if mfd < 0i32 { fail kernel_error("BPF_BTF_GET_FD_BY_ID ($mod_name)", mfd, "") }
+                        if fd_array.len() == 0u64 { fd_array.push(0i32) }
+                        let slot = fd_array.len().to_i16()
+                        fd_array.push(mfd)
+                        mod_slot.insert(mod_name.clone(), slot)
+                        slot
+                    }
+                }
+                loader.set_kfunc_btf_id(sym, id, off)
+                break true
+            }
+        } else { false }
+        if !resolved { fail ebpf.Error.MissingSymbol { name: sym.clone() } }
+    }
+    fd_array
+}
+
 /// Load a parsed tracing, LSM, iterator, or cgroup eBPF object into the Linux kernel.
-/// Automatically resolves `attach_btf_id` from `BtfSource` and sets `BPF_F_SLEEPABLE` for `.s/` sections.
+/// Automatically resolves `attach_btf_id` and kfunc BTF IDs from `BtfSource` and sets `BPF_F_SLEEPABLE` for `.s/` sections.
 pub fn load_tracing(obj: ebpf.Object, loader: ebpf.Loader = ebpf.Loader.new(), pins: Option<str> = .None)
     -> Tracing needs { Sys, BtfSource } fails { ebpf.Error, std.sys.IoError } {
     validate_object(obj, .Tracing(ProgLoadAttach {}), native_endian())?
     let section = entry_program(obj)?.section()
     let target = parse_trace_section(section)?
-    let attach = resolve_prog_attach(section)?
-    let program = load_maps(obj, loader, pins, .Tracing(attach))?
+    let cached_btf: Option<Vec<u8>> = .None
+    let attach = resolve_prog_attach_cached(section, mut cached_btf)?
+    let eff_loader = loader.clone()
+    let fd_array = resolve_kfunc_relocs(obj, mut eff_loader, mut cached_btf)?
+    defer close_raw_fds(fd_array)
+    let program = load_maps(obj, eff_loader, pins, .Tracing(attach), fd_array)?
     Tracing { program: move program, section, target }
 }
 
@@ -369,7 +434,11 @@ pub fn load_tracing_multi(obj: ebpf.Object, loader: ebpf.Loader = ebpf.Loader.ne
         maps.push_linear(OwnedMap { fd: move map_fd, def: ddef, ring: .None })
         fds.insert(ds.name.clone(), raw)
     }
-    let progs = loader.specialize_all(obj, fds)?
+    let eff_loader = loader.clone()
+    let fd_array = resolve_kfunc_relocs(obj, mut eff_loader, mut cached_btf)?
+    defer close_raw_fds(fd_array)
+    let fd_bytes = pack_fd_array(fd_array.view_of())
+    let progs = eff_loader.specialize_all(obj, fds)?
     let endian = native_endian()
     let empty: Vec<u8> = []
     for i in 0u64..progs.len() {
@@ -380,7 +449,9 @@ pub fn load_tracing_multi(obj: ebpf.Object, loader: ebpf.Loader = ebpf.Loader.ne
                 shared_btf_fd = load_btf_fd(obj.btf.view_of())?
             }
             let fi_bytes = ebpf.encode_btf_func_info(fis.view_of(), endian)
-            std.os.from_raw(load_code_with_btf_fd(prog, attaches[i], shared_btf_fd, fi_bytes.view_of(), empty.view_of())?)
+            std.os.from_raw(load_code_with_btf_fd(prog, attaches[i], shared_btf_fd, fi_bytes.view_of(), fd_bytes.view_of())?)
+        } else if fd_bytes.len() > 0u64 {
+            std.os.from_raw(load_code_with_btf_fd(prog, attaches[i], -1i32, empty.view_of(), fd_bytes.view_of())?)
         } else {
             load_code(prog, attaches[i])?
         }
