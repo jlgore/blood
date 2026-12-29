@@ -733,3 +733,38 @@ Relocation can change the load width, offset and shifts. Both layouts must
 fit within their enclosing structs and a single aligned load of at most
 eight bytes. A signedness change fails relocation. The projection describes
 BTF access and does not change the native Blood struct representation.
+
+## Benchmark the VM, loader and policy reconciliation
+
+Run from the repository root. All inputs are built in memory. The suite needs
+no kernel privileges, network interface, external ELF files or kernel BTF.
+
+```sh
+blood bench --samples 15 --save target/ebpf-baseline.jsonl pkg/ebpf/bench_tests.blood apps/bxdp/bench_tests.blood
+blood bench --samples 15 --compare target/ebpf-baseline.jsonl pkg/ebpf/bench_tests.blood apps/bxdp/bench_tests.blood
+```
+
+Use the first command before a change and the second after it, on the same
+idle host with the same toolchain. Keep the baseline local. On a hybrid CPU,
+pin both runs to the same core type if hardware counters are inconsistent.
+For a quick check of one family, run `blood bench -k ebpf_vm pkg/ebpf/bench_tests.blood`.
+For a correctness check without timing thresholds, run
+`blood test pkg/ebpf/bench_tests.blood apps/bxdp/bench_tests.blood`.
+
+| Case | One timed iteration |
+| --- | --- |
+| `elf_parse` | Parse the port filter ELF with two maps, a global and BTF. |
+| `elf_load_close` | Parse that ELF, override the port, relocate, load and close the program and maps in a reused VM. |
+| `core_field` | Parse the ELF and target BTF and relocate one field from byte 4 to byte 8. |
+| `vm_pass` | Run the loaded filter by descriptor on one allowed packet metadata record. |
+| `vm_drop_poll` | Run the blocked path with an existing counter and drain and decode one ring event. |
+| `hash_lookup_256`, `hash_update_256` | Read or overwrite one existing VM hash entry, cycling through 256 four-byte keys with eight-byte values. |
+| `reconcile_swap_64`, `reconcile_swap_1024` | Exchange one address at full capacity and republish every limit. |
+| `reconcile_replace_1024` | Alternate between two disjoint full policies of 1,024 addresses each. |
+
+Fixture construction happens before timing. Reconciliation includes the
+simulator's operation log and clears it on each iteration. It excludes file
+I/O and policy parsing. Compare median time, allocations, heap bytes and buffer
+copies per iteration. Divide one billion by nanoseconds per iteration for
+operations per second. Byte throughput uses the input size, including both
+ELF and BTF for CO-RE and only the metadata record for VM execution.
