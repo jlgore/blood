@@ -43,6 +43,7 @@ cp "$out/bxdp" "$R/bin/bxdp"
 cp -L "$interp" "$R$interp"
 cp -L "$libdir/libc.so.6" "$R$libdir/libc.so.6"
 cp "$out/allow.o" "$out/deny.o" "$out/scoped.o" "$out/ancestor.o" "$out/writeflags.o" "$out/writeaddr.o" "$out/bypath.o" "$out/bypathbyte.o" "$out/fsmatch.o" "$out/sockconn.o" "$out/bprm.o" "$out/pathunlink.o" "$out/pathmkdir.o" "$out/pathchmod.o" "$out/pathrename.o" "$out/fsaudit.o" "$out/bee_lsm.o" "$out/setsockopt.o" "$out/cg_connect4.o" "$out/sleepable_loop.o" "$out/kfunc_task.o" "$R/"
+if [[ -f "$out/clang_interop.o" ]]; then cp "$out/clang_interop.o" "$R/"; fi
 # Optional Rust bee oracle (unmodified bee-lsm + bee-shadow-oracle) for live shadow-mode differential (Gate 18).
 if [[ -n ${BEE_RUST_LSM:-} && -f ${BEE_RUST_LSM:-} && -n ${BEE_SHADOW_ORACLE:-} && -x ${BEE_SHADOW_ORACLE:-} ]]; then
     cp "$BEE_RUST_LSM" "$R/bee-rust-lsm"
@@ -1108,12 +1109,13 @@ exec 5>/hold23a
 sleep 1
 kill -0 "$pid23a" 2>/dev/null || { cat /g23a.out; fail "gate23a setsockopt.o load/attach failed"; }
 grep -q "^attached lsm/socket_setsockopt" /g23a.out || { cat /g23a.out; fail "gate23a did not report attach"; }
-busybox ping -I lo -c 1 -W 1 127.0.0.1 >/dev/null 2>/g23a_out.err || true
+g23a_out_rc=0
+busybox ping -I lo -c 1 -W 1 127.0.0.1 >/dev/null 2>/g23a_out.err || g23a_out_rc=$?
 sh -c 'echo $$ > /sys/fs/cgroup/g23_univ/cgroup.procs; busybox ping -I lo -c 1 -W 1 127.0.0.1 >/dev/null 2>/g23a_in.err || true'
-if grep -qi "Operation not permitted" /g23a_out.err; then g23a_out=DENY; else g23a_out=ALLOW; fi
-if grep -qi "Operation not permitted" /g23a_in.err; then g23a_in=DENY; else g23a_in=ALLOW; fi
+if [ "$g23a_out_rc" -eq 0 ] && ! grep -qi "Operation not permitted" /g23a_out.err; then g23a_out=ALLOW; else g23a_out="FAIL(rc=$g23a_out_rc)"; fi
+if grep -qi "can't bind to interface lo: Operation not permitted" /g23a_in.err; then g23a_in=DENY; else g23a_in=ALLOW; fi
 echo "gate23a: lsm/socket_setsockopt SO_BINDTODEVICE outside=$g23a_out inside=$g23a_in ($(cat /g23a_in.err))"
-[ "$g23a_out" = ALLOW ] || fail "gate23a expected SO_BINDTODEVICE ALLOW outside cgroup (got $g23a_out)"
+[ "$g23a_out" = ALLOW ] || fail "gate23a expected SO_BINDTODEVICE ALLOW (exit 0) outside cgroup (got $g23a_out)"
 [ "$g23a_in" = DENY ] || fail "gate23a expected SO_BINDTODEVICE DENY inside cgroup (got $g23a_in)"
 echo x >&5; exec 5>&-
 wait "$pid23a" 2>/dev/null || true
@@ -1161,7 +1163,13 @@ echo x >&6; exec 6>&-
 wait "$pid23d" 2>/dev/null || true
 cat /g23d.out
 grep -qE "^RING UNIV_RB [1-9][0-9]* 1$" /g23d.out || fail "gate23d missing kfunc+InodeStorage ringbuf execution proof"
-echo "gate23d: kfunc bpf_task_from_pid + void bpf_task_release + InodeStorage BTF_FUNC_EXTERN sanitization PASS"
+echo "gate23d: kfunc bpf_task_from_pid + void bpf_task_release + InodeStorage + CgroupArray (no-BTF) PASS"
+
+if [ -f /clang_interop.o ]; then
+  bxdp test /clang_interop.o >/g23e_clang.out 2>&1 || { cat /g23e_clang.out; fail "gate23e Clang 21 BTF .maps + named .rodata interop failed"; }
+  cat /g23e_clang.out
+  echo "gate23e: Clang 21 BTF .maps DATASEC fixup + named .rodata MapValue live BPF_PROG_TEST_RUN PASS"
+fi
 
 # 23e. Pure-Blood BTF bindgen against live /sys/kernel/btf/vmlinux (expects >= 150 LSM hooks + struct file + kfuncs).
 bxdp bindgen /sys/kernel/btf/vmlinux --struct-name file --lsm-hooks --kfunc bpf_task_ --output /g23_vmlinux.blood >/g23e.out || fail "gate23e bindgen failed"
