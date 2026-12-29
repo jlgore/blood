@@ -343,7 +343,7 @@ VM **and** passing Linux 6.18.71's 1,000,000-instruction BPF verifier budget liv
 
 - `pkg/ebpf_linux/maps.blood` + `tracing.blood` — `Xdp.map_insert_raw` and `Tracing.map_insert_raw`
   for seeding pre-encoded `ByteMap` values larger than 512 bytes (the 1,160-byte `DenyList`).
-- `apps/bxdp/lsm_matcher.blood` — shared wire constants, unified 24-byte CO-RE `struct file` layout
+- `apps/bxdp/lsm/matcher.blood` — shared wire constants, unified 24-byte CO-RE `struct file` layout
   (`FileMode` + `FilePathForMatch`), `FsDeny` (`hash`, 1,160B), `MatchState` (`percpu_array`, 16B),
   `WriteDefaultDeny` global, all four `@inline(never) @overflow(wrap)` matcher subprograms +
   `lsm_rule_matches` + `lsm_fs_match_mode` + `file_open_match_fs`, and userspace `--fs-rule`
@@ -412,7 +412,7 @@ The first non-`file_open` LSM hook: egress IPv4/IPv6 allowlist enforcement mirro
 - `pkg/ebpf/packet.blood` + `compiler/asm/bpf/{lower,inline,opt}.blood` — multi-argument tracing/LSM
   context intrinsics `ctx_arg1()`..`ctx_arg4()` (`ldxdw dst, [r9 + n*8]`, forbidden in packet
   sections, preserved by the inliner/optimizer).
-- `apps/bxdp/lsm_net.blood` — 32-byte zero-padding `@repr(C)` `NetKey` (exact mirror of
+- `apps/bxdp/lsm/net.blood` — 32-byte zero-padding `@repr(C)` `NetKey` (exact mirror of
   `bee_common::layout::NetKey`), `NetAllow` (`hash` `ByteMap`, 4096 entries, 1B value),
   `socket_connect_filter` (`lsm/socket_connect`, 1,816 bytes / 227 BPF insns), userspace
   `--net-allow IP:PORT` / `[IPV6]:PORT` encoder, and `bxdp connect-probe` distinguishing `EPERM`
@@ -445,7 +445,7 @@ matching — exact mirror of bee's `bprm_check_security` + `file_identity` + `al
 `matches_any`, landed with **zero compiler changes** and **real CO-RE BTF relocations** (no
 hardcoded per-kernel struct offsets):
 
-- `apps/bxdp/lsm_exec.blood`:
+- `apps/bxdp/lsm/exec.blood`:
   - Direct BTF CO-RE load `BinprmFile` (`linux_binprm.file`, `pointer: true`, `probe: false`) so the
     BPF verifier preserves `PTR_TO_BTF_ID_OR_NULL` (`struct file *`) and accepts `&file->f_path` as
     a trusted `struct path *` in `bpf_d_path`.
@@ -491,7 +491,7 @@ Completes the final Rung 2 helper (`bpf_probe_read_kernel_str`, id `115`) and la
   lowers to a single inline null-checked + unsigned `Jge` bounds-checked `bpf_probe_read_kernel_str(ptr + off, min(256, value_bytes), src)`
   under the centralized tracing-only + GPL-only gate (writes `dentry->d_name.name` directly into
   `PATHBUF + pos` with a constant size `256`, avoiding a separate `NAMEBUF` copy).
-- `apps/bxdp/lsm_path.blood` — CO-RE `DentryNamePtr` (`dentry.d_name.name`, `pointer: true, probe: true`),
+- `apps/bxdp/lsm/path.blood` — CO-RE `DentryNamePtr` (`dentry.d_name.name`, `pointer: true, probe: true`),
   `@inline(never)` `lsm_append_dentry_name` (keeps the `dir == "/"` branch single-state before
   `lsm_fs_match_mode`), and `path_unlink_match_fs` (11,936 B, `.BTF` + `.BTF.ext`).
 - `compiler/check/ebpf_tests.blood` — shifted-BTF CO-RE VM parity test (`23/23` pass) covering
@@ -539,7 +539,7 @@ callers:
 - `pkg/ebpf_linux/{xdp.c,xdp.blood,maps.blood}` — `blood_xdp_load_prog_btf` calls `BPF_BTF_LOAD`,
   attaches `prog_btf_fd` + `func_info` (`func_info_rec_size = 8`) to `BPF_PROG_LOAD`, and closes the
   temporary BTF fd cleanly.
-- `apps/bxdp/lsm_path.blood` — marks `lsm_mediate_pathbuf_write(cgid: u64, plen: u64) -> i32` with
+- `apps/bxdp/lsm/path.blood` — marks `lsm_mediate_pathbuf_write(cgid: u64, plen: u64) -> i32` with
   `ebpf.global_subprog()`, adds `path_only_match_fs` (`lsm/path_chmod` / `path_truncate` /
   `path_chown`) and `path_rename_match_fs` (`lsm/path_rename` via `ctx_arg0..3`), and clamps the
   caller return (`if lsm_mediate_pathbuf_write(...) != 0i32 { -13i32 } else { 0i32 }`) so Linux sees
@@ -582,7 +582,7 @@ stack usage:
 - `pkg/ebpf/loader.blood` + `pkg/ebpf_linux/{maps,tracing}.blood` — `Ebpf.ringbuf_poll_raw_vm`,
   `Xdp.ringbuf_drain_raw`, and `Tracing.ringbuf_drain_raw` for draining fixed-width raw records
   (such as 304-byte `AuditRecord`s) from the mmapped ring buffer.
-- `apps/bxdp/lsm_audit.blood`:
+- `apps/bxdp/lsm/audit.blood`:
   - `Scopes` (`scopes` hash map, 8B `ScopeMeta` = `{ mode, flags, _pad[6] }`), `AuditBuf`
     (`audit_buf` percpu_array, 304B), and `AuditRing` (`audit_rb` ringbuf, 256 KiB, 304B records).
   - Global subprograms (`ebpf.global_subprog()`): `lsm_resolve_scope` (direct + 16-level ancestor
@@ -636,7 +636,7 @@ single invocation:
   `attach_all`, `detach_all`, `map_insert_raw`, `ringbuf_drain_raw`), reading `/sys/kernel/btf/vmlinux`
   once, creating shared maps once, and loading/attaching every hook with its own `attach_btf_id`
   and section `func_info`.
-- `apps/bxdp/lsm_bundle.blood` — unified non-overlapping 32-byte local `struct file` CO-RE layout
+- `apps/bxdp/lsm/bundle.blood` — unified non-overlapping 32-byte local `struct file` CO-RE layout
   (`BundleFileMode`, `BundleFilePath`, `BundleFileInode` with strictly ascending `bits_offset`
   `0, 64, 192` so Linux `BPF_BTF_LOAD` accepts the merged struct), global audit helpers
   (`lsm_emit_audit_net`, `lsm_mediate_pathbuf_write_audit`, `lsm_mediate_exec_audit`,
@@ -754,8 +754,8 @@ Expands the single unified ELF `bee_lsm.o` (197 KiB) from 7 hooks to **all 15/15
   14. `lsm/path_rename` (`OP_PATH_RENAME = 14`, dual endpoint)
   15. `lsm/path_link` (`OP_PATH_LINK = 15`, dual endpoint: destination `new_dir+new_dentry` + source `old_dentry->d_parent` walk)
 - **8× verifier speedup via single-rule global subprograms:** lifting the single-rule 4-kind matcher
-  into `lsm_fs_rule_matches_cgid` (`apps/bxdp/lsm_audit.blood`) and `lsm_exfil_rule_matches_cgid`
-  (`apps/bxdp/lsm_bundle.blood`) makes Linux verify the 4-kind matcher **once** per map (~65k insns
+  into `lsm_fs_rule_matches_cgid` (`apps/bxdp/lsm/audit.blood`) and `lsm_exfil_rule_matches_cgid`
+  (`apps/bxdp/lsm/bundle.blood`) makes Linux verify the 4-kind matcher **once** per map (~65k insns
   instead of 8 × 65k ≈ 520k), allowing `lsm/file_open` to run both `FsDeny` and `ExfilSensitive`
   matching well within the 1M-instruction verifier budget and speeding up verification of all 11
   FS/path hooks.
