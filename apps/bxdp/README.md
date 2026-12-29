@@ -226,6 +226,12 @@ and ring overflow can leave gaps. Use these events for diagnostics only.
 
 ## Differential checks
 
+The `sim-firewall`, `sim-tcp` and `sim-reconcile` test drivers read UTF-8 commands
+one line at a time (up to 1 MiB). Boolean fields accept only `0` and `1`.
+In `sim-reconcile` reload replies, each `stateRules` and `limits` entry has
+separate numeric `rate` and `burst` fields. The `attempts` and `buckets` maps
+use decimal strings so JavaScript clients can read every u64 value exactly.
+
 Run the compiler tests without kernel privileges. They generate 512 arithmetic
 programs and 512 switches across signed and unsigned 8, 16, 32 and 64-bit
 integers. Each seed selects the same program on every run.
