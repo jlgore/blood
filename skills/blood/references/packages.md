@@ -184,6 +184,8 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 |---|---|---|
 | `abi` | C, Metal, WGSL and HLSL headers from Blood structs | pure |
 | `binfmt` | ELF, Mach-O, PE, archives and DWARF line tables | pure |
+| `ebpf` (early) | assembly, ELF, BTF, CO-RE and a VM | pure |
+| `ebpf_linux` (early) | Linux eBPF loader and maps | `ffi` |
 | `blood_core` | shared types for assets, snapshots and caches | pure |
 | `git` (early) | reads a local Git repository: index, objects, refs, history, diffs and status | `Env`, `Fs` |
 | `git.config` (early) | lexes Git config bytes | pure |
