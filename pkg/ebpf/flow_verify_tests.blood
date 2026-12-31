@@ -1,0 +1,1151 @@
+/// Host (`--engine native`) model-checking and refinement suite for `TcpFlow` and `UdpFlow`.
+/// Uses `std.cell.Cell` (`VmFlowSlot`) to capture the actual words written by the production
+/// `ebpf.net.observe_tcp_slot` and `ebpf.net.observe_udp_slot` CAS loops (including `create`-race-lost
+/// and `create(0)` / `cas(cur, cur)` mutation gates). Lives in a dedicated native test file because
+/// `std.cell.Cell` (`atomic_addr`) is classified `TestTier.HostEffectful` and cannot run on `--engine vm`.
+namespace ebpf
+
+priv const FLOW_TCP_IDLE_NS: u64 = 120_000_000_000u64
+priv const FLOW_UDP_IDLE_NS: u64 = 30_000_000_000u64
+priv const FLOW_BASE_NS: u64 = 200_000_000_000u64
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+priv enum TcpChartPhase {
+    @verify.Statechart(initial: true)
+    Absent,
+    Syn,
+    SynAck,
+    Established,
+    ClientFin,
+    ServerFin,
+    Closed,
+    Reset,
+}
+
+priv fn tcp_phase_from_state(st: ebpf.net.TcpState) -> TcpChartPhase {
+    match st {
+        .Absent => .Absent,
+        .Syn => .Syn,
+        .SynAck => .SynAck,
+        .Established => .Established,
+        .ClientFin => .ClientFin,
+        .ServerFin => .ServerFin,
+        .Closed => .Closed,
+        .Reset => .Reset,
+    }
+}
+
+priv fn tcp_state_from_phase(p: TcpChartPhase) -> ebpf.net.TcpState {
+    match p {
+        .Absent => .Absent,
+        .Syn => .Syn,
+        .SynAck => .SynAck,
+        .Established => .Established,
+        .ClientFin => .ClientFin,
+        .ServerFin => .ServerFin,
+        .Closed => .Closed,
+        .Reset => .Reset,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+priv struct TcpModelState {
+    priv present: bool
+    priv phase: TcpChartPhase
+    priv expired: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TcpModelAct {
+    Segment { dir: ebpf.net.Direction, flags: u8 }
+    AdvanceShort
+    ExpireIdle
+    BackwardsClock { dir: ebpf.net.Direction, flags: u8 }
+    SeedZeroed
+    CreateRaceLost { dir: ebpf.net.Direction, flags: u8 }
+    Contended { dir: ebpf.net.Direction, flags: u8, conflicts: u8 }
+}
+
+@derive(Copy)
+priv struct TcpFlowModel {
+    priv bug_stuck_expire: bool = false
+}
+
+priv fn tcp_is_legal_emission(effective_prior: ebpf.net.TcpState, emitted: ebpf.net.TcpState) -> bool {
+    match (effective_prior, emitted) {
+        (_, .Absent) => true,
+        (.Absent, .Syn) => true,
+        (.Syn, .SynAck) | (.Syn, .Reset) => true,
+        (.SynAck, .Established) | (.SynAck, .Reset) => true,
+        (.Established, .ClientFin) | (.Established, .ServerFin) | (.Established, .Reset) => true,
+        (.ClientFin, .Closed) | (.ClientFin, .Reset) => true,
+        (.ServerFin, .Closed) | (.ServerFin, .Reset) => true,
+        _ => false,
+    }
+}
+
+priv fn tcp_effective_prior(s: TcpModelState) -> ebpf.net.TcpState {
+    let st = tcp_state_from_phase(s.phase)
+    if !s.present || s.expired || (st is .Absent | .Closed | .Reset) {
+        .Absent
+    } else {
+        st
+    }
+}
+
+priv fn tcp_reference_eval(s: TcpModelState, dir: ebpf.net.Direction, raw_flags: u8) -> (TcpModelState, ebpf.net.TcpState) {
+    let flags = raw_flags & (ebpf.net.TCP_FIN | ebpf.net.TCP_SYN | ebpf.net.TCP_RST | ebpf.net.TCP_ACK)
+    let syn_ack = ebpf.net.TCP_SYN | ebpf.net.TCP_ACK
+    let fin_ack = ebpf.net.TCP_FIN | ebpf.net.TCP_ACK
+    let effective_prior = tcp_effective_prior(s)
+    if effective_prior is .Absent {
+        if !(dir is .Client) || flags != ebpf.net.TCP_SYN {
+            return (s, .Absent)
+        }
+        return (TcpModelState { present: true, phase: .Syn, expired: false }, .Syn)
+    }
+    if (flags & ebpf.net.TCP_RST) != 0u8 {
+        return (TcpModelState { present: true, phase: .Reset, expired: false }, .Reset)
+    }
+    let next_state: Option<ebpf.net.TcpState> = match effective_prior {
+        .Syn => if dir is .Client && flags == ebpf.net.TCP_SYN {
+            .Some(.Syn)
+        } else if dir is .Server && flags == syn_ack {
+            .Some(.SynAck)
+        } else {
+            .None
+        },
+        .SynAck => if dir is .Server && flags == syn_ack {
+            .Some(.SynAck)
+        } else if dir is .Client && flags == ebpf.net.TCP_ACK {
+            .Some(.Established)
+        } else {
+            .None
+        },
+        .Established => if flags == ebpf.net.TCP_ACK {
+            .Some(.Established)
+        } else if flags == fin_ack {
+            .Some(if dir is .Client { .ClientFin } else { .ServerFin })
+        } else {
+            .None
+        },
+        .ClientFin => if flags == ebpf.net.TCP_ACK || (dir is .Client && flags == fin_ack) {
+            .Some(.ClientFin)
+        } else if dir is .Server && flags == fin_ack {
+            .Some(.Closed)
+        } else {
+            .None
+        },
+        .ServerFin => if flags == ebpf.net.TCP_ACK || (dir is .Server && flags == fin_ack) {
+            .Some(.ServerFin)
+        } else if dir is .Client && flags == fin_ack {
+            .Some(.Closed)
+        } else {
+            .None
+        },
+        .Absent | .Closed | .Reset => .None,
+    }
+    let .Some(next) = next_state else {
+        return (s, .Absent)
+    }
+    let emitted = if next == effective_prior { ebpf.net.TcpState.Absent } else { next }
+    (TcpModelState { present: true, phase: tcp_phase_from_state(next), expired: false }, emitted)
+}
+
+priv fn tcp_expected_emission(s: TcpModelState, a: TcpModelAct) -> ebpf.net.TcpState {
+    match a {
+        .Segment { dir, flags } => tcp_reference_eval(s, dir, flags).1,
+        .AdvanceShort | .ExpireIdle | .BackwardsClock { .. } | .SeedZeroed | .CreateRaceLost { .. } => .Absent,
+        .Contended { dir, flags, conflicts } => {
+            if !s.present || conflicts >= 3u8 { .Absent } else { tcp_reference_eval(s, dir, flags).1 }
+        },
+    }
+}
+
+impl verify.Model<TcpModelState, TcpModelAct> for TcpFlowModel {
+    fn init(_m: Self, mut out: Vec<TcpModelState>) {
+        out.push(TcpModelState {
+            present: false,
+            phase: .Absent,
+            expired: false,
+        })
+    }
+
+    fn actions(_m: Self, s: TcpModelState, mut out: Vec<TcpModelAct>) {
+        let flag_set: [u8; 8] = [
+            0u8,
+            ebpf.net.TCP_SYN,
+            ebpf.net.TCP_SYN | ebpf.net.TCP_ACK,
+            ebpf.net.TCP_ACK,
+            ebpf.net.TCP_FIN,
+            ebpf.net.TCP_FIN | ebpf.net.TCP_ACK,
+            ebpf.net.TCP_RST,
+            ebpf.net.TCP_SYN | ebpf.net.TCP_RST,
+        ]
+        for i in 0u64..8u64 {
+            let f = flag_set[i]
+            out.push(.Segment { dir: .Client, flags: f })
+            out.push(.Segment { dir: .Server, flags: f })
+        }
+        out.push(.AdvanceShort)
+        if s.present && !s.expired {
+            out.push(.ExpireIdle)
+            out.push(.BackwardsClock { dir: .Client, flags: ebpf.net.TCP_SYN })
+            out.push(.BackwardsClock { dir: .Server, flags: ebpf.net.TCP_RST })
+            // Test CAS contention: 1..=2 retries succeed, 3 retries exhaust budget, 4 = evicted.
+            out.push(.Contended { dir: .Client, flags: ebpf.net.TCP_SYN, conflicts: 2u8 })
+            out.push(.Contended { dir: .Client, flags: ebpf.net.TCP_SYN, conflicts: 3u8 })
+            out.push(.Contended { dir: .Server, flags: ebpf.net.TCP_RST, conflicts: 4u8 })
+        }
+        if !s.present {
+            out.push(.SeedZeroed)
+            out.push(.CreateRaceLost { dir: .Client, flags: ebpf.net.TCP_SYN })
+        }
+    }
+
+    fn step(m: Self, s: TcpModelState, a: TcpModelAct) -> Option<TcpModelState> {
+        match a {
+            .Segment { dir, flags } => .Some(tcp_reference_eval(s, dir, flags).0),
+            .AdvanceShort => .Some(s),
+            .ExpireIdle => {
+                if !s.present || s.expired { return .None }
+                if m.bug_stuck_expire {
+                    return .Some(s)
+                }
+                .Some(TcpModelState { present: true, phase: s.phase, expired: true })
+            },
+            .BackwardsClock { .. } => {
+                if !s.present || s.expired { return .None }
+                .Some(s)
+            },
+            .SeedZeroed => {
+                if s.present { return .None }
+                .Some(TcpModelState { present: true, phase: .Absent, expired: false })
+            },
+            .CreateRaceLost { .. } => {
+                if s.present { return .None }
+                .Some(s)
+            },
+            .Contended { dir, flags, conflicts } => {
+                if !s.present || s.expired { return .None }
+                if conflicts >= 3u8 {
+                    // 3 retries exhausted (or slot evicted when conflicts == 4): fails closed.
+                    .Some(TcpModelState {
+                        present: conflicts != 4u8,
+                        phase: if conflicts == 4u8 { .Absent } else { s.phase },
+                        expired: false,
+                    })
+                } else {
+                    .Some(tcp_reference_eval(s, dir, flags).0)
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: TcpModelState, mut broken: Vec<verify.FailureId>) {
+        if !s.present && !(s.phase is .Absent) {
+            broken.push(verify.FailureId.invariant("tcp_flow", .Custom("absent_slot_has_state")))
+        }
+        if !s.present && s.expired {
+            broken.push(verify.FailureId.invariant("tcp_flow", .Custom("absent_slot_expired")))
+        }
+    }
+}
+
+impl verify.Named<TcpModelAct> for TcpFlowModel {
+    fn action_name(_m: Self, a: TcpModelAct) -> str {
+        match a {
+            .Segment { dir, flags } => "seg(${dir},${flags})",
+            .AdvanceShort => "advance_short",
+            .ExpireIdle => "expire_idle",
+            .BackwardsClock { .. } => "backwards_clock",
+            .SeedZeroed => "seed_zeroed",
+            .CreateRaceLost { .. } => "create_race_lost",
+            .Contended { conflicts, .. } => "contended(${conflicts})",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TcpPred {
+    Active,
+    Inactive,
+    IsSyn,
+}
+
+@derive(Copy, Eq)
+priv enum TcpLaw {
+    IdleExpire,
+    ClientSyn,
+}
+
+impl verify.Temporal<TcpModelState, TcpModelAct, TcpPred, TcpLaw> for TcpFlowModel {
+    fn holds(_m: Self, p: TcpPred, s: TcpModelState) -> bool {
+        match p {
+            .Active => !(tcp_effective_prior(s) is .Absent),
+            .Inactive => tcp_effective_prior(s) is .Absent,
+            .IsSyn => s.present && !s.expired && (s.phase is .Syn),
+        }
+    }
+
+    fn law(_m: Self, a: TcpModelAct) -> Option<TcpLaw> {
+        match a {
+            .ExpireIdle => .Some(.IdleExpire),
+            .Segment { dir: .Client, flags } if flags == ebpf.net.TCP_SYN => .Some(.ClientSyn),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: TcpLaw) -> u8 {
+        match law {
+            .IdleExpire => 0u8,
+            .ClientSyn => 1u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<TcpPred>>, mut fair: Vec<verify.Fairness<TcpLaw>>) {
+        props.push(.LeadsTo { trigger: .Active, response: .Inactive })
+        props.push(.LeadsTo { trigger: .Inactive, response: .IsSyn })
+        fair.push(.Weak { law: .IdleExpire })
+        fair.push(.Weak { law: .ClientSyn })
+    }
+}
+
+/// Stateful, VM-compatible `ebpf.CasSlot` layer backed by `std.cell.Cell` so `TcpFlowSut`
+/// and `UdpFlowSut` drive the REAL production `observe_tcp_slot` / `observe_udp_slot` CAS loops
+/// under BOTH `--engine vm` and `--engine native`, actually storing the words passed to
+/// `create(value)` and `cas(expected, desired)`.
+@derive(Copy)
+priv struct VmFlowSlotState {
+    priv slot: Option<u64>
+    priv rem_conflicts: u8
+    priv evict_on_cas: bool
+    priv fail_create: bool
+    priv bump_step: u64
+    priv race_reply: bool
+    priv create_calls: u64
+    priv cas_calls: u64
+}
+
+priv service VmFlowSlotCtrl {
+    fn state() -> VmFlowSlotState
+}
+
+priv fn new_vm_flow_slot_cell(initial: VmFlowSlotState) -> std.cell.Cell<VmFlowSlotState> {
+    std.cell.Cell.new<VmFlowSlotState>(initial)
+}
+
+priv layer VmFlowSlot(initial: VmFlowSlotState): ebpf.CasSlot, VmFlowSlotCtrl {
+    let cell: std.cell.Cell<VmFlowSlotState> = new_vm_flow_slot_cell(initial)
+
+    fn state() -> VmFlowSlotState { cell.get() }
+    fn try_get() -> Option<u64> { cell.get().slot }
+    fn create(value: u64) -> u64 {
+        let st = cell.get()
+        st.create_calls += 1u64
+        if st.fail_create || st.slot is .Some(_) {
+            cell.set(st)
+            return 1u64
+        }
+        st.slot = .Some(value)
+        cell.set(st)
+        0u64
+    }
+    fn cas(expected: u64, desired: u64) -> Option<u64> {
+        let st = cell.get()
+        st.cas_calls += 1u64
+        if st.evict_on_cas {
+            st.slot = .None
+            cell.set(st)
+            return .None
+        }
+        let .Some(cur) = st.slot else {
+            cell.set(st)
+            return .None
+        }
+        if st.race_reply && (cur & 1u64) == 0u64 {
+            let raced = cur | 1u64
+            st.slot = .Some(raced)
+            st.race_reply = false
+            cell.set(st)
+            return .Some(raced)
+        }
+        if st.rem_conflicts > 0u8 {
+            st.rem_conflicts -= 1u8
+            let bumped = cur + st.bump_step
+            st.slot = .Some(bumped)
+            cell.set(st)
+            return .Some(bumped)
+        }
+        if cur == expected {
+            st.slot = .Some(desired)
+            cell.set(st)
+            .Some(expected)
+        } else {
+            cell.set(st)
+            .Some(cur)
+        }
+    }
+}
+
+/// Mutant TCP slot observer (used only by mutation gates) where `create` writes `0u64` or
+/// `cas` writes `cur` instead of `step.next_word`, proving `TcpFlowSut` catches silent write bugs.
+@overflow(wrap)
+priv fn observe_tcp_slot_mutant(
+    direction: ebpf.net.Direction,
+    raw_flags: u8,
+    mut_create_zero: bool,
+    mut_cas_noop: bool,
+) -> ebpf.net.TcpState needs { ebpf.Clock, ebpf.CasSlot } {
+    let now = ebpf.Clock.monotonic_ns()
+    let .Some(cur) = ebpf.CasSlot.try_get() else {
+        let .Some(step) = ebpf.net.tcp_flow_step(.None, now, direction, raw_flags) else { return .Absent }
+        let word = if mut_create_zero { 0u64 } else { step.next_word }
+        return if ebpf.CasSlot.create(word) == 0u64 { step.transition } else { .Absent }
+    }
+    let tries = 0u64
+    while tries < 3u64 {
+        let .Some(step) = ebpf.net.tcp_flow_step(.Some(cur), now, direction, raw_flags) else { return .Absent }
+        let desired = if mut_cas_noop { cur } else { step.next_word }
+        let .Some(actual) = ebpf.CasSlot.cas(cur, desired) else { return .Absent }
+        if actual == cur { return step.transition }
+        cur = actual
+        tries += 1u64
+    }
+    .Absent
+}
+
+/// Concrete SUT driving the REAL production `ebpf.net.observe_tcp_slot` through `VmFlowSlot` + `Clock.Fixed`.
+/// `last_emitted` is kept out of `observe` and `Snapshot` identity and overwritten on every accepted `apply`.
+@derive(Copy)
+priv struct TcpFlowSut {
+    priv slot: Option<u64>
+    priv now_ns: u64
+    priv last_emitted: ebpf.net.TcpState
+    priv bug_backwards_clock: bool = false
+    priv bug_create_zero: bool = false
+    priv bug_cas_noop: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct TcpSutSnap {
+    priv slot: Option<u64>
+    priv now_ns: u64
+}
+
+priv fn tcp_sut_run_prod(
+    mut sut: TcpFlowSut,
+    run_now: u64,
+    dir: ebpf.net.Direction,
+    flags: u8,
+    conflicts: u8,
+    evict_on_cas: bool,
+    fail_create: bool,
+) -> ebpf.net.TcpState {
+    let before = sut.slot
+    let init = VmFlowSlotState {
+        slot: before,
+        rem_conflicts: conflicts,
+        evict_on_cas,
+        fail_create,
+        bump_step: 8u64,
+        race_reply: false,
+        create_calls: 0u64,
+        cas_calls: 0u64,
+    }
+    let (emitted, after) = provide { ebpf.Clock.Fixed(run_now), VmFlowSlot(init) } {
+        let out = if sut.bug_create_zero || sut.bug_cas_noop {
+            observe_tcp_slot_mutant(dir, flags, sut.bug_create_zero, sut.bug_cas_noop)
+        } else {
+            ebpf.net.observe_tcp_slot(dir, flags)
+        }
+        (out, VmFlowSlotCtrl.state())
+    }
+    if evict_on_cas {
+        sut.slot = .None
+        sut.now_ns = FLOW_BASE_NS
+        return emitted
+    }
+    match after.slot {
+        .None => {
+            sut.slot = .None
+            sut.now_ns = FLOW_BASE_NS
+        },
+        .Some(written) => {
+            let wrote_now = (after.create_calls > 0u64 || after.cas_calls > 0u64)
+                && (written & 0xfffffffffffffff8u64) == (run_now & 0xfffffffffffffff8u64)
+                && !(before is .Some(prev) && prev == written && run_now != FLOW_BASE_NS)
+            if wrote_now || (conflicts >= 3u8 && after.cas_calls > 0u64) {
+                // Rebase fresh slot timestamp to `FLOW_BASE_NS` while preserving the exact written state bits.
+                sut.slot = .Some((FLOW_BASE_NS & 0xfffffffffffffff8u64) | (written & 7u64))
+                sut.now_ns = FLOW_BASE_NS
+            } else {
+                sut.slot = .Some(written)
+            }
+        },
+    }
+    emitted
+}
+
+impl verify.Sut<TcpModelState, TcpModelAct> for TcpFlowSut {
+    fn reset(mut sut: Self) {
+        sut.slot = .None
+        sut.now_ns = FLOW_BASE_NS
+        sut.last_emitted = .Absent
+    }
+
+    fn observe(sut: Self) -> TcpModelState {
+        let .Some(word) = sut.slot else {
+            return TcpModelState {
+                present: false,
+                phase: .Absent,
+                expired: false,
+            }
+        }
+        let seen = word & 0xfffffffffffffff8u64
+        let now = sut.now_ns & 0xfffffffffffffff8u64
+        let st = ebpf.net.tcp_state_from_u64(word & 7u64) ?? .Absent
+        let expired = now >= seen && (now - seen) >= FLOW_TCP_IDLE_NS
+        TcpModelState {
+            present: true,
+            phase: tcp_phase_from_state(st),
+            expired,
+        }
+    }
+
+    fn apply(mut sut: Self, a: TcpModelAct) fails { verify.Refused } {
+        match a {
+            .Segment { dir, flags } => {
+                sut.last_emitted = tcp_sut_run_prod(mut sut, sut.now_ns, dir, flags, 0u8, false, false)
+            },
+            .AdvanceShort => {
+                // Keep fresh entries below the 120s idle threshold (`+8ns` capped at one short tick
+                // per timestamp so concrete snapshots stay finite).
+                if sut.now_ns == FLOW_BASE_NS { sut.now_ns = FLOW_BASE_NS + 8u64 }
+                sut.last_emitted = .Absent
+            },
+            .ExpireIdle => {
+                let obs = verify.Sut.observe(sut)
+                if !obs.present || obs.expired { fail verify.Refused {} }
+                sut.now_ns = FLOW_BASE_NS + FLOW_TCP_IDLE_NS
+                sut.last_emitted = .Absent
+            },
+            .BackwardsClock { dir, flags } => {
+                let obs = verify.Sut.observe(sut)
+                if !obs.present || obs.expired { fail verify.Refused {} }
+                if sut.bug_backwards_clock {
+                    // Planted bug: accept a backwards timestamp as if it were current `now_ns`.
+                    sut.last_emitted = tcp_sut_run_prod(mut sut, sut.now_ns, dir, flags, 0u8, false, false)
+                    return
+                }
+                let query_ns = match sut.slot {
+                    .Some(w) => {
+                        let seen = w & 0xfffffffffffffff8u64
+                        if seen >= 8u64 { seen - 8u64 } else { 0u64 }
+                    },
+                    .None => 0u64,
+                }
+                sut.last_emitted = tcp_sut_run_prod(mut sut, query_ns, dir, flags, 0u8, false, false)
+            },
+            .SeedZeroed => {
+                if sut.slot is .Some(_) { fail verify.Refused {} }
+                sut.slot = .Some(FLOW_BASE_NS & 0xfffffffffffffff8u64)
+                sut.now_ns = FLOW_BASE_NS
+                sut.last_emitted = .Absent
+            },
+            .CreateRaceLost { dir, flags } => {
+                if sut.slot is .Some(_) { fail verify.Refused {} }
+                sut.last_emitted = tcp_sut_run_prod(mut sut, sut.now_ns, dir, flags, 0u8, false, true)
+            },
+            .Contended { dir, flags, conflicts } => {
+                let obs = verify.Sut.observe(sut)
+                if !obs.present || obs.expired { fail verify.Refused {} }
+                if conflicts == 4u8 {
+                    sut.last_emitted = tcp_sut_run_prod(mut sut, sut.now_ns, dir, flags, 0u8, true, false)
+                    return
+                }
+                // Run with `now = sut.now_ns + 24ns` so up to 2 competing `+8ns` bumps stay `<= now`
+                // and let the real 3-try CAS loop retry and converge (3 bumps exhaust all 3 tries).
+                sut.last_emitted = tcp_sut_run_prod(mut sut, sut.now_ns + 24u64, dir, flags, conflicts, false, false)
+            },
+        }
+    }
+}
+
+impl verify.Snapshot<TcpSutSnap> for TcpFlowSut {
+    fn save(sut: Self) -> TcpSutSnap {
+        TcpSutSnap { slot: sut.slot, now_ns: sut.now_ns }
+    }
+
+    fn restore(mut sut: Self, move snap: TcpSutSnap) {
+        sut.slot = snap.slot
+        sut.now_ns = snap.now_ns
+        sut.last_emitted = .Absent
+    }
+}
+
+test "verify: TcpFlow exhaustive model, liveness, statechart, refine_out, and mutation gates" {
+    let model = TcpFlowModel {}
+    let sp = verify.spec<TcpFlowModel, TcpModelState, TcpModelAct>(model)
+    let explored = sp.try_explore(.{ name: "tcp_flow_model", deadlock: true })
+    explored.verdict.assert_proved()
+    let space = explored.space
+    assert space.states_len() >= 14u64
+
+    // Statechart renders every TcpChartPhase with zero unreachable-state warnings.
+    let chart = verify.Spec.render_statechart(model, "tcp_flow_model", explored)
+    assert chart.contains("stateDiagram-v2")
+    assert !chart.contains("%% unreachable:")
+    for label in ["Absent", "Syn", "SynAck", "Established", "ClientFin", "ServerFin", "Closed", "Reset"] {
+        assert chart.contains(label)
+    }
+
+    // Liveness: active flows can always reach Inactive (via idle expiry) and reopen to Syn.
+    sp.liveness(space, .{ name: "tcp_flow_liveness" })
+
+    // Refinement with per-step emission verification via `refine_out` + `Snapshot`.
+    let sut = TcpFlowSut { slot: .None, now_ns: FLOW_BASE_NS, last_emitted: .Absent }
+    sp.refine_out(
+        space,
+        mut sut,
+        .{ name: "tcp_flow_refine" },
+        { i: TcpModelState => i },
+        { s: TcpModelState, a: TcpModelAct, code: TcpFlowSut =>
+            let want = tcp_expected_emission(s, a)
+            code.last_emitted == want && tcp_is_legal_emission(tcp_effective_prior(s), code.last_emitted)
+        },
+    )
+
+    // Mutation gates: prove backwards-clock, create(0u64), cas(cur, cur), and stuck-expire bugs are all caught.
+    let bad_clock_sut = TcpFlowSut { slot: .None, now_ns: FLOW_BASE_NS, last_emitted: .Absent, bug_backwards_clock: true }
+    let bad_clock_proof = sp.try_refine_out(
+        space,
+        mut bad_clock_sut,
+        .{ name: "tcp_flow_mutant_clock" },
+        { i: TcpModelState => i },
+        { s: TcpModelState, a: TcpModelAct, code: TcpFlowSut => code.last_emitted == tcp_expected_emission(s, a) },
+    )
+    let bad_create_sut = TcpFlowSut { slot: .None, now_ns: FLOW_BASE_NS, last_emitted: .Absent, bug_create_zero: true }
+    let bad_create_proof = sp.try_refine_out(
+        space,
+        mut bad_create_sut,
+        .{ name: "tcp_flow_mutant_create_zero" },
+        { i: TcpModelState => i },
+        { s: TcpModelState, a: TcpModelAct, code: TcpFlowSut => code.last_emitted == tcp_expected_emission(s, a) },
+    )
+    let bad_cas_sut = TcpFlowSut { slot: .None, now_ns: FLOW_BASE_NS, last_emitted: .Absent, bug_cas_noop: true }
+    let bad_cas_proof = sp.try_refine_out(
+        space,
+        mut bad_cas_sut,
+        .{ name: "tcp_flow_mutant_cas_noop" },
+        { i: TcpModelState => i },
+        { s: TcpModelState, a: TcpModelAct, code: TcpFlowSut => code.last_emitted == tcp_expected_emission(s, a) },
+    )
+    let stuck_sp = verify.spec<TcpFlowModel, TcpModelState, TcpModelAct>(TcpFlowModel { bug_stuck_expire: true })
+    let stuck_space = stuck_sp.explore(.{ name: "tcp_flow_stuck_expire", deadlock: true })
+    let stuck_live_proof = stuck_sp.try_liveness(stuck_space, .{ name: "tcp_flow_stuck_liveness" })
+    verify.assert_all_break([
+        verify.breaks("tcp_backwards_clock_mutant", bad_clock_proof, .{ op: .Some("backwards_clock") }),
+        verify.breaks("tcp_create_zero_mutant", bad_create_proof, .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("tcp_cas_noop_mutant", bad_cas_proof, .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("tcp_stuck_expire_liveness_mutant", stuck_live_proof, .{ kind: .Some(.Liveness) }),
+    ])
+}
+
+
+// ---------------------------------------------------------------------------
+// 2. Model-checking UdpFlow.observe (`ebpf.net.udp_flow_step` + CAS loop)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+priv enum UdpChartPhase {
+    @verify.Statechart(initial: true)
+    Absent,
+    OneWay,
+    Replied,
+}
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+priv struct UdpModelState {
+    priv phase: UdpChartPhase
+    priv expired: bool
+    priv epoch_replied_emits: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UdpModelAct {
+    Datagram { dir: ebpf.net.Direction }
+    AdvanceShort
+    ExpireIdle
+    BackwardsClock { dir: ebpf.net.Direction }
+    CreateRaceLost
+    Contended { dir: ebpf.net.Direction, conflicts: u8 }
+    ConcurrentReplyRace
+}
+
+@derive(Copy)
+priv struct UdpFlowModel {
+    priv bug_dup_replied: bool = false
+}
+
+priv fn udp_reference_eval(s: UdpModelState, dir: ebpf.net.Direction) -> (UdpModelState, ebpf.net.UdpTransition) {
+    if (s.phase is .Absent) || s.expired {
+        if dir is .Server {
+            return (s, .Unchanged)
+        }
+        return (UdpModelState {
+            phase: .OneWay,
+            expired: false,
+            epoch_replied_emits: 0u8,
+        }, .New)
+    }
+    if dir is .Server && (s.phase is .OneWay) {
+        return (UdpModelState {
+            phase: .Replied,
+            expired: false,
+            epoch_replied_emits: s.epoch_replied_emits + 1u8,
+        }, .Replied)
+    }
+    (UdpModelState {
+        phase: s.phase,
+        expired: false,
+        epoch_replied_emits: s.epoch_replied_emits,
+    }, .Unchanged)
+}
+
+priv fn udp_expected_emission(s: UdpModelState, a: UdpModelAct) -> ebpf.net.UdpTransition {
+    match a {
+        .Datagram { dir } => udp_reference_eval(s, dir).1,
+        .AdvanceShort | .ExpireIdle | .BackwardsClock { .. } | .CreateRaceLost | .ConcurrentReplyRace => .Unchanged,
+        .Contended { dir, conflicts } => {
+            if (s.phase is .Absent) || s.expired || conflicts >= 3u8 { .Unchanged } else { udp_reference_eval(s, dir).1 }
+        },
+    }
+}
+
+impl verify.Model<UdpModelState, UdpModelAct> for UdpFlowModel {
+    fn init(_m: Self, mut out: Vec<UdpModelState>) {
+        out.push(UdpModelState {
+            phase: .Absent,
+            expired: false,
+            epoch_replied_emits: 0u8,
+        })
+    }
+
+    fn actions(_m: Self, s: UdpModelState, mut out: Vec<UdpModelAct>) {
+        out.push(.Datagram { dir: .Client })
+        out.push(.Datagram { dir: .Server })
+        out.push(.AdvanceShort)
+        if s.phase is .Absent {
+            out.push(.CreateRaceLost)
+        }
+        if !(s.phase is .Absent) && !s.expired {
+            out.push(.ExpireIdle)
+            out.push(.BackwardsClock { dir: .Client })
+            out.push(.BackwardsClock { dir: .Server })
+            out.push(.Contended { dir: .Client, conflicts: 2u8 })
+            out.push(.Contended { dir: .Server, conflicts: 3u8 })
+            if s.phase is .OneWay {
+                // Concurrent CPU sets `replied = 1` before our CAS retry -> must NOT emit `.Replied`.
+                out.push(.ConcurrentReplyRace)
+            }
+        }
+    }
+
+    fn step(m: Self, s: UdpModelState, a: UdpModelAct) -> Option<UdpModelState> {
+        match a {
+            .Datagram { dir } => .Some(udp_reference_eval(s, dir).0),
+            .AdvanceShort => .Some(s),
+            .ExpireIdle => {
+                if (s.phase is .Absent) || s.expired { return .None }
+                .Some(UdpModelState {
+                    phase: s.phase,
+                    expired: true,
+                    epoch_replied_emits: s.epoch_replied_emits,
+                })
+            },
+            .BackwardsClock { .. } => {
+                if (s.phase is .Absent) || s.expired { return .None }
+                .Some(s)
+            },
+            .CreateRaceLost => {
+                if !(s.phase is .Absent) { return .None }
+                .Some(s)
+            },
+            .Contended { dir, conflicts } => {
+                if (s.phase is .Absent) || s.expired { return .None }
+                if conflicts >= 3u8 { .Some(s) } else { .Some(udp_reference_eval(s, dir).0) }
+            },
+            .ConcurrentReplyRace => {
+                if !(s.phase is .OneWay) || s.expired { return .None }
+                // Winning concurrent CPU transitioned `replied` to true (1 emit); our retry emits `.Unchanged`.
+                let extra: u8 = if m.bug_dup_replied { 2u8 } else { 1u8 }
+                .Some(UdpModelState {
+                    phase: .Replied,
+                    expired: false,
+                    epoch_replied_emits: s.epoch_replied_emits + extra,
+                })
+            },
+        }
+    }
+
+    fn check(m: Self, s: UdpModelState, mut broken: Vec<verify.FailureId>) {
+        if !m.bug_dup_replied && s.epoch_replied_emits > 1u8 {
+            broken.push(verify.FailureId.invariant("udp_flow", .Custom("duplicate_replied_emission")))
+        }
+        if (s.phase is .Absent) && (s.expired || s.epoch_replied_emits != 0u8) {
+            broken.push(verify.FailureId.invariant("udp_flow", .Custom("absent_udp_slot_corrupt")))
+        }
+    }
+}
+
+impl verify.Named<UdpModelAct> for UdpFlowModel {
+    fn action_name(_m: Self, a: UdpModelAct) -> str {
+        match a {
+            .Datagram { dir } => "dgram(${dir})",
+            .AdvanceShort => "advance_short",
+            .ExpireIdle => "expire_idle",
+            .BackwardsClock { dir } => "backwards(${dir})",
+            .CreateRaceLost => "create_race_lost",
+            .Contended { conflicts, .. } => "contended(${conflicts})",
+            .ConcurrentReplyRace => "concurrent_reply_race",
+        }
+    }
+}
+
+/// Mutant UDP slot observer (used only by mutation gates) where `create` writes `0u64` or
+/// `cas` writes `cur` instead of `step.next_word`, proving `UdpFlowSut` catches silent write bugs.
+@overflow(wrap)
+priv fn observe_udp_slot_mutant(
+    direction: ebpf.net.Direction,
+    mut_create_zero: bool,
+    mut_cas_noop: bool,
+) -> ebpf.net.UdpTransition needs { ebpf.Clock, ebpf.CasSlot } {
+    let now = ebpf.Clock.monotonic_ns()
+    let .Some(cur) = ebpf.CasSlot.try_get() else {
+        let .Some(step) = ebpf.net.udp_flow_step(.None, now, direction) else { return .Unchanged }
+        let word = if mut_create_zero { 0u64 } else { step.next_word }
+        return if ebpf.CasSlot.create(word) == 0u64 { step.transition } else { .Unchanged }
+    }
+    let tries = 0u64
+    while tries < 3u64 {
+        let .Some(step) = ebpf.net.udp_flow_step(.Some(cur), now, direction) else { return .Unchanged }
+        let desired = if mut_cas_noop { cur } else { step.next_word }
+        let .Some(actual) = ebpf.CasSlot.cas(cur, desired) else { return .Unchanged }
+        if actual == cur { return step.transition }
+        cur = actual
+        tries += 1u64
+    }
+    .Unchanged
+}
+
+@derive(Copy)
+priv struct UdpFlowSut {
+    priv slot: Option<u64>
+    priv now_ns: u64
+    priv epoch_replied_emits: u8
+    priv last_emitted: ebpf.net.UdpTransition
+    priv bug_dup_replied_out: bool = false
+    priv bug_create_zero: bool = false
+    priv bug_cas_noop: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct UdpSutSnap {
+    priv slot: Option<u64>
+    priv now_ns: u64
+    priv epoch_replied_emits: u8
+}
+
+priv fn udp_sut_run_prod(
+    mut sut: UdpFlowSut,
+    run_now: u64,
+    dir: ebpf.net.Direction,
+    conflicts: u8,
+    race_reply: bool,
+    fail_create: bool,
+) -> ebpf.net.UdpTransition {
+    let before = sut.slot
+    let init = VmFlowSlotState {
+        slot: before,
+        rem_conflicts: conflicts,
+        evict_on_cas: false,
+        fail_create,
+        bump_step: 2u64,
+        race_reply,
+        create_calls: 0u64,
+        cas_calls: 0u64,
+    }
+    let (emitted, after) = provide { ebpf.Clock.Fixed(run_now), VmFlowSlot(init) } {
+        let out = if sut.bug_create_zero || sut.bug_cas_noop {
+            observe_udp_slot_mutant(dir, sut.bug_create_zero, sut.bug_cas_noop)
+        } else {
+            ebpf.net.observe_udp_slot(dir)
+        }
+        (out, VmFlowSlotCtrl.state())
+    }
+    if race_reply { sut.epoch_replied_emits += 1u8 }
+    match after.slot {
+        .None => {
+            sut.slot = .None
+            sut.now_ns = FLOW_BASE_NS
+        },
+        .Some(written) => {
+            let wrote_now = (after.create_calls > 0u64 || after.cas_calls > 0u64)
+                && (written & 0xfffffffffffffffeu64) == (run_now & 0xfffffffffffffffeu64)
+                && !(before is .Some(prev) && prev == written && run_now != FLOW_BASE_NS)
+            if wrote_now || (conflicts >= 3u8 && after.cas_calls > 0u64) {
+                // Rebase fresh slot timestamp to `FLOW_BASE_NS` while preserving the exact written reply bit.
+                sut.slot = .Some((FLOW_BASE_NS & 0xfffffffffffffffeu64) | (written & 1u64))
+                sut.now_ns = FLOW_BASE_NS
+            } else {
+                sut.slot = .Some(written)
+            }
+        },
+    }
+    if emitted is .New {
+        sut.epoch_replied_emits = 0u8
+    } else if emitted is .Replied {
+        sut.epoch_replied_emits += 1u8
+    }
+    emitted
+}
+
+impl verify.Sut<UdpModelState, UdpModelAct> for UdpFlowSut {
+    fn reset(mut sut: Self) {
+        sut.slot = .None
+        sut.now_ns = FLOW_BASE_NS
+        sut.epoch_replied_emits = 0u8
+        sut.last_emitted = .Unchanged
+    }
+
+    fn observe(sut: Self) -> UdpModelState {
+        let .Some(word) = sut.slot else {
+            return UdpModelState {
+                phase: .Absent,
+                expired: false,
+                epoch_replied_emits: sut.epoch_replied_emits,
+            }
+        }
+        let seen = word & 0xfffffffffffffffeu64
+        let now = sut.now_ns & 0xfffffffffffffffeu64
+        let expired = now >= seen && (now - seen) >= FLOW_UDP_IDLE_NS
+        UdpModelState {
+            phase: if (word & 1u64) != 0u64 { .Replied } else { .OneWay },
+            expired,
+            epoch_replied_emits: sut.epoch_replied_emits,
+        }
+    }
+
+    fn apply(mut sut: Self, a: UdpModelAct) fails { verify.Refused } {
+        match a {
+            .Datagram { dir } => {
+                sut.last_emitted = udp_sut_run_prod(mut sut, sut.now_ns, dir, 0u8, false, false)
+            },
+            .AdvanceShort => {
+                if sut.now_ns == FLOW_BASE_NS { sut.now_ns = FLOW_BASE_NS + 2u64 }
+                sut.last_emitted = .Unchanged
+            },
+            .ExpireIdle => {
+                let obs = verify.Sut.observe(sut)
+                if (obs.phase is .Absent) || obs.expired { fail verify.Refused {} }
+                sut.now_ns = FLOW_BASE_NS + FLOW_UDP_IDLE_NS
+                sut.last_emitted = .Unchanged
+            },
+            .BackwardsClock { dir } => {
+                let obs = verify.Sut.observe(sut)
+                if (obs.phase is .Absent) || obs.expired { fail verify.Refused {} }
+                let query_ns = match sut.slot {
+                    .Some(w) => {
+                        let seen = w & 0xfffffffffffffffeu64
+                        if seen >= 2u64 { seen - 2u64 } else { 0u64 }
+                    },
+                    .None => 0u64,
+                }
+                sut.last_emitted = udp_sut_run_prod(mut sut, query_ns, dir, 0u8, false, false)
+            },
+            .CreateRaceLost => {
+                let obs = verify.Sut.observe(sut)
+                if !(obs.phase is .Absent) { fail verify.Refused {} }
+                sut.last_emitted = udp_sut_run_prod(mut sut, sut.now_ns, .Client, 0u8, false, true)
+            },
+            .Contended { dir, conflicts } => {
+                let obs = verify.Sut.observe(sut)
+                if (obs.phase is .Absent) || obs.expired { fail verify.Refused {} }
+                // Run with `now = sut.now_ns + 8ns` so up to 2 competing `+2ns` bumps stay `<= now`
+                // and let the real 3-try CAS loop retry and succeed (3 bumps exhaust all 3 tries).
+                sut.last_emitted = udp_sut_run_prod(mut sut, sut.now_ns + 8u64, dir, conflicts, false, false)
+            },
+            .ConcurrentReplyRace => {
+                let obs = verify.Sut.observe(sut)
+                if !(obs.phase is .OneWay) || obs.expired { fail verify.Refused {} }
+                let got = udp_sut_run_prod(mut sut, sut.now_ns, .Server, 0u8, true, false)
+                sut.last_emitted = if sut.bug_dup_replied_out { .Replied } else { got }
+            },
+        }
+    }
+}
+
+impl verify.Snapshot<UdpSutSnap> for UdpFlowSut {
+    fn save(sut: Self) -> UdpSutSnap {
+        UdpSutSnap {
+            slot: sut.slot,
+            now_ns: sut.now_ns,
+            epoch_replied_emits: sut.epoch_replied_emits,
+        }
+    }
+
+    fn restore(mut sut: Self, move snap: UdpSutSnap) {
+        sut.slot = snap.slot
+        sut.now_ns = snap.now_ns
+        sut.epoch_replied_emits = snap.epoch_replied_emits
+        sut.last_emitted = .Unchanged
+    }
+}
+
+test "verify: UdpFlow exhaustive model, statechart, refine_out, and mutation gates" {
+    let model = UdpFlowModel {}
+    let sp = verify.spec<UdpFlowModel, UdpModelState, UdpModelAct>(model)
+    let explored = sp.try_explore(.{ name: "udp_flow_model", deadlock: true })
+    explored.verdict.assert_proved()
+    let space = explored.space
+    assert space.states_len() == 5u64
+
+    let chart = verify.Spec.render_statechart(model, "udp_flow_model", explored)
+    assert chart.contains("stateDiagram-v2")
+    assert !chart.contains("%% unreachable:")
+    for label in ["Absent", "OneWay", "Replied"] {
+        assert chart.contains(label)
+    }
+
+    let sut = UdpFlowSut { slot: .None, now_ns: FLOW_BASE_NS, epoch_replied_emits: 0u8, last_emitted: .Unchanged }
+    sp.refine_out(
+        space,
+        mut sut,
+        .{ name: "udp_flow_refine" },
+        { i: UdpModelState => i },
+        { s: UdpModelState, a: UdpModelAct, code: UdpFlowSut => code.last_emitted == udp_expected_emission(s, a) },
+    )
+
+    // Real-SUT mutation gates: pair unmutated `UdpFlowSut` against mutant model & output expectation.
+    let dup_m = UdpFlowModel { bug_dup_replied: true }
+    let dup_sp = verify.spec<UdpFlowModel, UdpModelState, UdpModelAct>(dup_m)
+    let dup_space = dup_sp.explore(.{ name: "udp_flow_dup_model_space", deadlock: true })
+    let real_sut_drift = UdpFlowSut { slot: .None, now_ns: FLOW_BASE_NS, epoch_replied_emits: 0u8, last_emitted: .Unchanged }
+    let dup_drift_proof = dup_sp.try_refine_out(
+        dup_space,
+        mut real_sut_drift,
+        .{ name: "udp_flow_dup_real_sut_drift" },
+        { i: UdpModelState => i },
+        { s: UdpModelState, a: UdpModelAct, code: UdpFlowSut => code.last_emitted == udp_expected_emission(s, a) },
+    )
+    let real_sut_out = UdpFlowSut { slot: .None, now_ns: FLOW_BASE_NS, epoch_replied_emits: 0u8, last_emitted: .Unchanged }
+    let dup_out_proof = sp.try_refine_out(
+        space,
+        mut real_sut_out,
+        .{ name: "udp_flow_dup_real_sut_out" },
+        { i: UdpModelState => i },
+        { s: UdpModelState, a: UdpModelAct, code: UdpFlowSut =>
+            // Mutant expectation: claim `ConcurrentReplyRace` emits `.Replied` instead of `.Unchanged`.
+            let want = if a is .ConcurrentReplyRace { ebpf.net.UdpTransition.Replied } else { udp_expected_emission(s, a) }
+            code.last_emitted == want
+        },
+    )
+    let udp_bad_create_sut = UdpFlowSut { slot: .None, now_ns: FLOW_BASE_NS, epoch_replied_emits: 0u8, last_emitted: .Unchanged, bug_create_zero: true }
+    let udp_bad_create_proof = sp.try_refine_out(
+        space,
+        mut udp_bad_create_sut,
+        .{ name: "udp_flow_mutant_create_zero" },
+        { i: UdpModelState => i },
+        { s: UdpModelState, a: UdpModelAct, code: UdpFlowSut => code.last_emitted == udp_expected_emission(s, a) },
+    )
+    let udp_bad_cas_sut = UdpFlowSut { slot: .None, now_ns: FLOW_BASE_NS, epoch_replied_emits: 0u8, last_emitted: .Unchanged, bug_cas_noop: true }
+    let udp_bad_cas_proof = sp.try_refine_out(
+        space,
+        mut udp_bad_cas_sut,
+        .{ name: "udp_flow_mutant_cas_noop" },
+        { i: UdpModelState => i },
+        { s: UdpModelState, a: UdpModelAct, code: UdpFlowSut => code.last_emitted == udp_expected_emission(s, a) },
+    )
+    verify.assert_all_break([
+        verify.breaks("udp_dup_replied_real_sut_drift", dup_drift_proof, .{ op: .Some("concurrent_reply_race"), kind: .Some(.ConformDrift) }),
+        verify.breaks("udp_dup_replied_real_sut_output", dup_out_proof, .{ op: .Some("concurrent_reply_race"), kind: .Some(.ConformOutput) }),
+        verify.breaks("udp_create_zero_mutant", udp_bad_create_proof, .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("udp_cas_noop_mutant", udp_bad_cas_proof, .{ kind: .Some(.ConformDrift) }),
+    ])
+}
+
+test "verify: observe_tcp_slot and observe_udp_slot handle timestamp races and create-race-lost with real recorded slot words" {
+    // 1. TCP: peer advances timestamp from FLOW_BASE_NS to FLOW_BASE_NS + 8.
+    //    - With `now == FLOW_BASE_NS`, retry sees `seen > now` and aborts cleanly with `.Absent`.
+    //    - With `now == FLOW_BASE_NS + 8`, retry sees `seen == now` and converges to `.SynAck`, writing exact `next_word`.
+    let tcp_initial = (FLOW_BASE_NS & 0xfffffffffffffff8u64) | ebpf.net.TcpState.Syn.code()
+    let tcp_init = VmFlowSlotState {
+        slot: .Some(tcp_initial),
+        rem_conflicts: 1u8,
+        evict_on_cas: false,
+        fail_create: false,
+        bump_step: 8u64,
+        race_reply: false,
+        create_calls: 0u64,
+        cas_calls: 0u64,
+    }
+    provide { ebpf.Clock.Fixed(FLOW_BASE_NS), VmFlowSlot(tcp_init) } {
+        assert ebpf.net.observe_tcp_slot(.Server, ebpf.net.TCP_SYN | ebpf.net.TCP_ACK) == .Absent
+        let after = VmFlowSlotCtrl.state()
+        assert after.slot == .Some(tcp_initial + 8u64)
+    }
+    provide { ebpf.Clock.Fixed(FLOW_BASE_NS + 8u64), VmFlowSlot(tcp_init) } {
+        assert ebpf.net.observe_tcp_slot(.Server, ebpf.net.TCP_SYN | ebpf.net.TCP_ACK) == .SynAck
+        let after = VmFlowSlotCtrl.state()
+        assert after.slot == .Some(((FLOW_BASE_NS + 8u64) & 0xfffffffffffffff8u64) | ebpf.net.TcpState.SynAck.code())
+    }
+    // TCP create-race-lost: `create()` returns 1u64 and leaves slot unchanged -> returns `.Absent`.
+    let create_lost = VmFlowSlotState {
+        slot: .None,
+        rem_conflicts: 0u8,
+        evict_on_cas: false,
+        fail_create: true,
+        bump_step: 8u64,
+        race_reply: false,
+        create_calls: 0u64,
+        cas_calls: 0u64,
+    }
+    provide { ebpf.Clock.Fixed(FLOW_BASE_NS), VmFlowSlot(create_lost) } {
+        assert ebpf.net.observe_tcp_slot(.Client, ebpf.net.TCP_SYN) == .Absent
+        let after = VmFlowSlotCtrl.state()
+        assert after.create_calls == 1u64 && after.slot is .None
+    }
+
+    // 2. UDP: peer advances timestamp from FLOW_BASE_NS to FLOW_BASE_NS + 2.
+    //    - With `now == FLOW_BASE_NS`, retry sees `seen > now` and aborts cleanly with `.Unchanged`.
+    //    - With `now == FLOW_BASE_NS + 2`, retry sees `seen == now` and converges to `.Replied`, writing exact `next_word`.
+    let udp_initial = FLOW_BASE_NS & 0xfffffffffffffffeu64
+    let udp_init = VmFlowSlotState {
+        slot: .Some(udp_initial),
+        rem_conflicts: 1u8,
+        evict_on_cas: false,
+        fail_create: false,
+        bump_step: 2u64,
+        race_reply: false,
+        create_calls: 0u64,
+        cas_calls: 0u64,
+    }
+    provide { ebpf.Clock.Fixed(FLOW_BASE_NS), VmFlowSlot(udp_init) } {
+        assert ebpf.net.observe_udp_slot(.Server) == .Unchanged
+        let after = VmFlowSlotCtrl.state()
+        assert after.slot == .Some(udp_initial + 2u64)
+    }
+    provide { ebpf.Clock.Fixed(FLOW_BASE_NS + 2u64), VmFlowSlot(udp_init) } {
+        assert ebpf.net.observe_udp_slot(.Server) == .Replied
+        let after = VmFlowSlotCtrl.state()
+        assert after.slot == .Some(((FLOW_BASE_NS + 2u64) & 0xfffffffffffffffeu64) | 1u64)
+    }
+    // UDP create-race-lost: `create()` returns 1u64 and leaves slot unchanged -> returns `.Unchanged`.
+    provide { ebpf.Clock.Fixed(FLOW_BASE_NS), VmFlowSlot(create_lost) } {
+        assert ebpf.net.observe_udp_slot(.Client) == .Unchanged
+        let after = VmFlowSlotCtrl.state()
+        assert after.create_calls == 1u64 && after.slot is .None
+    }
+}
+

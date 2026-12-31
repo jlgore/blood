@@ -80,7 +80,7 @@ The demo also checks the [UDP flow tracker](flow.blood). The
 `ebpf.net.UdpFlow` key is a 12-byte C-layout tuple in host order.
 `key.observe(direction)` records an admitted request (`ebpf.net.Direction.Client`)
 or a reverse packet (`.Server`) in the separate `udp_flows` LRU map. It returns
-`ebpf.net.UdpTransition` (`.New`, `.Replied`, or `.None`, whose `.code()` values
+`ebpf.net.UdpTransition` (`.New`, `.Replied`, or `.Unchanged`, whose `.code()` values
 are `1`, `2`, and `0`). The value stores the last monotonic
 timestamp in nanoseconds with the low bit reserved for reply state.
 Updates use a bounded compare-and-exchange loop. See the
@@ -263,7 +263,7 @@ Conflicting definitions, duplicate program names and embedded NULs are errors.
 
 ```blood
 @derive(Copy, ebpf.KernelMap)
-@ebpf.KernelMap(name: "counts", kind: "array", entries: 1)
+@ebpf.KernelMap(name: "counts", kind: .Array, entries: 1)
 pub struct Counts { pub key: u32, pub value: u64 }
 
 @derive(Copy, ebpf.Global)
@@ -281,7 +281,7 @@ pub fn sample_filter() -> u32 {
 }
 ```
 
-- `KernelMap` supports `array`, `hash`, and `lru_hash` maps with `u64` or
+- `KernelMap` supports `.Array`, `.Hash`, and `.LruHash` maps with `u64` or
   `@repr(C)` `Copy` struct values (`u32` keys for arrays; `u32`, `u64`, or
   `@repr(C)` struct keys for hash and LRU hash maps, with struct padding zeroed
   before kernel helper calls). For `u64` values, `get(key)` returns zero for a

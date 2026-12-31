@@ -117,6 +117,178 @@ pub fn bad_payload() -> PayloadAction { .Pass }
     }
 }
 
+priv fn bpf_copy_pkg_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    for e in entries {
+        let name = e.name
+        let s = "$src/$name"
+        let d = "$dst/$name"
+        let kind = match e.kind {
+            std.sys.FileKind.Other => std.sys.Fs.stat(s)?.kind
+            k => k
+        }
+        match kind {
+            std.sys.FileKind.Dir => bpf_copy_pkg_tree(s, d)?
+            std.sys.FileKind.File => {
+                if !name.ends_with("_tests.blood") {
+                    let _ = std.sys.Fs.copy_file_with(s, d, std.sys.CopyOptions {})?
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn bpf_bundle_test_hook_open() -> i32 { 0i32 }
+priv fn bpf_bundle_test_hook_connect() -> i32 { -1i32 }
+
+@derive(ebpf.Bundle)
+@ebpf.Bundle(license: "GPL")
+priv service BpfBundleTestSpec {
+    @ebpf.hook(section: "lsm/file_open", entry: bpf_bundle_test_hook_open)
+    fn open() -> i32
+
+    @ebpf.hook(section: "lsm/socket_connect", entry: bpf_bundle_test_hook_connect)
+    fn connect() -> i32
+}
+
+test "bpfel auto-discovers section manifest and license from a @derive(ebpf.Bundle) anchor without --bpf-section" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-bpf-bundle")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ws = "$dir/ws"
+        let base = blood.Hash { a: 31, b: 32, c: 33, d: 34 }
+        let (std_lib, id) = match tgt_std_store(".", base) {
+            Option.Some((lib, run_id)) => {
+                tgt_write("$ws/workspace.blood", "Workspace { members: [\"binfmt\", \"ebpf\", \"app\"] }\n")?
+                (lib, run_id)
+            }
+            Option.None => {
+                bpf_copy_pkg_tree("std", "$ws/std")?
+                tgt_write("$ws/workspace.blood", "Workspace { members: [\"std\", \"binfmt\", \"ebpf\", \"app\"] }\n")?
+                (QueryStd {}, blood.emit.BinaryIdentity.from_hash(base, "")?)
+            }
+        }
+        bpf_copy_pkg_tree("pkg/binfmt", "$ws/binfmt")?
+        bpf_copy_pkg_tree("pkg/ebpf", "$ws/ebpf")?
+        let root = "$ws/app"
+        tgt_write(
+            "$root/package.blood",
+            "Package { name: \"app\", version: \"0.1.0\", src: \".\", deps: [Dep { name: \"ebpf\" }] }\n",
+        )?
+        tgt_write(
+            "$root/hooks.blood",
+            """
+namespace app
+@derive(ebpf.CoreView)
+@ebpf.CoreView(name: "file")
+pub service TestFileView {
+    @ebpf.core_field(field: "f_path.mnt", pointer: true, addr: true)
+    fn f_path(file: u64) -> u64
+}
+
+@derive(Copy, ebpf.KernelMap, ebpf.CasSlotMap)
+@ebpf.KernelMap(name: "slot_counts", kind: .Hash, entries: 16)
+pub struct TestSlotMap { pub key: u32, pub value: u64 }
+
+@overflow(wrap)
+priv fn slot_bump(delta: u64) -> u64 needs { ebpf.CasSlot } {
+    let .Some(cur) = ebpf.CasSlot.try_get() else {
+        return if ebpf.CasSlot.create(delta) == 0u64 { delta } else { 0u64 }
+    }
+    let .Some(actual) = ebpf.CasSlot.cas(cur, cur + delta) else { return 0u64 }
+    if actual == cur { cur + delta } else { 0u64 }
+}
+
+pub fn cas_slot_entry() -> u64 {
+    provide { TestSlotMap.Slot(3u32) } { slot_bump(7u64) }
+}
+
+pub fn bpf_bundle_test_hook_open() -> i32 {
+    if TestFileView.Core.f_path_exists() == 1u64 && TestFileView.Core.f_path_size() == 8u64 { 0i32 } else { -13i32 }
+}
+pub fn bpf_bundle_test_hook_connect() -> i32 { -1i32 }
+
+@derive(ebpf.Bundle)
+@ebpf.Bundle(license: "GPL")
+pub service TestBundle {
+    @ebpf.hook(section: "lsm/file_open", entry: bpf_bundle_test_hook_open)
+    fn open() -> i32
+
+    @ebpf.hook(section: "lsm/socket_connect", entry: bpf_bundle_test_hook_connect)
+    fn connect() -> i32
+}
+""",
+        )?
+        let db = "$dir/db"
+        let out = "$dir/out/bundle.bpf.o"
+        // Build with NO --bpf-section and NO --bpf-license: auto-discovered from @derive(ebpf.Bundle)!
+        let inv = parse_args(["build", "app.TestBundle.anchor", "--target=bpfel", "-o", out.clone(), "--json"], db, .Compact)?
+        let built = tgt_run_with_std(inv, ws, mut std_lib, id)?
+        if built.code != 0u8 { std.os.eprint(built.text)? }
+        assert built.code == 0u8
+        assert built.text.contains("lsm/file_open=app.bpf_bundle_test_hook_open,lsm/socket_connect=app.bpf_bundle_test_hook_connect")
+
+        let bytes = std.sys.Fs.read(out)?
+        let target_btf = ebpf.BtfBuilder.new()
+        let path_id = target_btf.add_struct(ebpf.StructLayout {
+            name: "path", size: 16u32, align: 8u32,
+            fields: [ebpf.FieldMeta { name: "mnt", offset: 8u32, size: 8u32, signed: false, kind: .Pointer }],
+        })
+        let emb = Map.new<str, u32>()
+        emb.insert("f_path", path_id)
+        let _ = target_btf.add_struct(ebpf.StructLayout {
+            name: "file", size: 24u32, align: 8u32,
+            fields: [ebpf.FieldMeta { name: "f_path", offset: 8u32, size: 16u32, signed: false }],
+        }, emb)
+        let target_btf_bytes = target_btf.finish()
+        let obj = ebpf.parse_core_object(bytes.view_of(), target_btf_bytes.view_of())?
+        assert obj.license == "GPL"
+        assert obj.programs.len() == 2u64
+        BpfBundleTestSpec.validate(obj)?
+
+        let k = ebpf.VmKernel.new()
+        let app = ebpf.Loader.new().load_object_vm(mut k, obj)?
+        defer ebpf.Ebpf.close_vm(move app, mut k)
+        assert app.test_run_vm(mut k, "bpf_bundle_test_hook_open", [], [])?.r0 == 0u64
+        assert (app.test_run_vm(mut k, "bpf_bundle_test_hook_connect", [], [])?.r0 & 0xffff_ffffu64) == 0xffff_ffffu64
+
+        // Explicit --bpf-license overrides the bundle default.
+        let out_mit = "$dir/out/bundle-mit.bpf.o"
+        let inv_mit = parse_args(["build", "app.TestBundle.anchor", "--target=bpfel", "--bpf-license", "Dual BSD/GPL", "-o", out_mit.clone()], db, .Compact)?
+        let mit = tgt_run_with_std(inv_mit, ws, mut std_lib, id)?
+        if mit.code != 0u8 { std.os.eprint(mit.text)? }
+        assert mit.code == 0u8
+        let obj_mit = ebpf.parse_core_object(std.sys.Fs.read(out_mit)?.view_of(), target_btf_bytes.view_of())?
+        assert obj_mit.license == "Dual BSD/GPL"
+        assert (try BpfBundleTestSpec.validate(obj_mit)) is .Err(.MalformedElf { .. })
+
+        // Single-program --bpf-section on a bundle anchor fails clearly.
+        let inv_bad = parse_args(["build", "app.TestBundle.anchor", "--target=bpfel", "--bpf-section", "xdp", "-o", "$dir/out/bad.bpf.o"], db, .Compact)?
+        let bad = tgt_run_with_std(inv_bad, ws, mut std_lib, id)?
+        assert bad.code != 0u8 && bad.text.contains("@derive(ebpf.Bundle) anchor")
+
+        // Real `@derive(ebpf.KernelMap, ebpf.CasSlotMap)` + `provide { T.Slot(key) }` lowers to one program with zero subprograms and runs in VmKernel.
+        let out_slot = "$dir/out/cas_slot.bpf.o"
+        let inv_slot = parse_args(["build", "app.cas_slot_entry", "--target=bpfel", "--bpf-section", "xdp", "-o", out_slot.clone()], db, .Compact)?
+        let built_slot = tgt_run_with_std(inv_slot, ws, mut std_lib, id)?
+        if built_slot.code != 0u8 { std.os.eprint(built_slot.text)? }
+        assert built_slot.code == 0u8
+        let slot_obj = ebpf.parse_object(std.sys.Fs.read(out_slot)?.view_of())?
+        assert slot_obj.programs.len() == 1u64
+        for insn in slot_obj.programs[0u64].insns_view() {
+            let is_subprog_call = insn.code == (ebpf.BPF_JMP | ebpf.JmpOp.Call.code()) && insn.src == ebpf.BPF_PSEUDO_CALL
+            assert !is_subprog_call
+        }
+        let ks = ebpf.VmKernel.new()
+        let app_s = ebpf.Loader.new().load_object_vm(mut ks, slot_obj)?
+        defer ebpf.Ebpf.close_vm(move app_s, mut ks)
+        assert app_s.test_run_vm(mut ks, "cas_slot_entry", [], [])?.r0 == 7u64
+        assert app_s.test_run_vm(mut ks, "cas_slot_entry", [], [])?.r0 == 14u64
+    }
+}
+
 test "BPF section requests preserve report text and reject malformed or colliding entries" {
     for target in ["bpfel", "bpfeb"] {
         for raw in ["xdp=pkg.", "xdp=.", "xdp=a,xdp=b", "xdp=a,", "=a", "xdp=", "xdp=a,tc", "xdp=a,tc=a", "xdp,tc"] {
