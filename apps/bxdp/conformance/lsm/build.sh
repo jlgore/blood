@@ -54,6 +54,12 @@ blood build --dev bxdp.main -o "$out/bxdp"
 # Rung 5b/6/7 (multi-hook unified ELF): all 17/17 bee LSM hooks via declarative `@derive(ebpf.Bundle)`.
 "$out/blood-bpf" build bxdp.BeeLsm.anchor --target "$target" -o "$out/bee_lsm.o"
 
+# Universal eBPF Proof-of-Architecture fixtures (Phases 1–6: zero compiler/loader changes).
+"$out/blood-bpf" build bxdp.socket_setsockopt_filter --target "$target" --bpf-section lsm/socket_setsockopt --bpf-license GPL -o "$out/setsockopt.o"
+"$out/blood-bpf" build bxdp.cgroup_connect4_filter   --target "$target" --bpf-section cgroup/connect4 --bpf-license GPL -o "$out/cg_connect4.o"
+"$out/blood-bpf" build bxdp.sleepable_inode_loop_prog --target "$target" --bpf-section lsm.s/file_open --bpf-license GPL -o "$out/sleepable_loop.o"
+"$out/blood-bpf" build bxdp.kfunc_task_from_pid_prog --target "$target" --bpf-section lsm/file_open --bpf-license GPL -o "$out/kfunc_task.o"
+
 cp "$here/guest.sh" "$out/"
-echo "built: $out/{blood-bpf,bxdp,allow.o,deny.o,scoped.o,ancestor.o,writeflags.o,writeaddr.o,bypath.o,bypathbyte.o,fsmatch.o,sockconn.o,bprm.o,pathunlink.o,pathmkdir.o,pathchmod.o,pathrename.o,fsaudit.o,bee_lsm.o,guest.sh}  (target=$target)"
+echo "built: $out/{blood-bpf,bxdp,allow.o..bee_lsm.o,setsockopt.o,cg_connect4.o,sleepable_loop.o,kfunc_task.o,guest.sh}  (target=$target)"
 echo "next: ./run-local-vm.sh $out   (boots a qemu guest), or copy $out into a BPF-LSM guest and run ./guest.sh"

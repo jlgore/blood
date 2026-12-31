@@ -42,7 +42,8 @@ for a in sh mount umount mkdir cat echo sleep kill ls uname poweroff dmesg head 
 cp "$out/bxdp" "$R/bin/bxdp"
 cp -L "$interp" "$R$interp"
 cp -L "$libdir/libc.so.6" "$R$libdir/libc.so.6"
-cp "$out/allow.o" "$out/deny.o" "$out/scoped.o" "$out/ancestor.o" "$out/writeflags.o" "$out/writeaddr.o" "$out/bypath.o" "$out/bypathbyte.o" "$out/fsmatch.o" "$out/sockconn.o" "$out/bprm.o" "$out/pathunlink.o" "$out/pathmkdir.o" "$out/pathchmod.o" "$out/pathrename.o" "$out/fsaudit.o" "$out/bee_lsm.o" "$R/"
+cp "$out/allow.o" "$out/deny.o" "$out/scoped.o" "$out/ancestor.o" "$out/writeflags.o" "$out/writeaddr.o" "$out/bypath.o" "$out/bypathbyte.o" "$out/fsmatch.o" "$out/sockconn.o" "$out/bprm.o" "$out/pathunlink.o" "$out/pathmkdir.o" "$out/pathchmod.o" "$out/pathrename.o" "$out/fsaudit.o" "$out/bee_lsm.o" "$out/setsockopt.o" "$out/cg_connect4.o" "$out/sleepable_loop.o" "$out/kfunc_task.o" "$R/"
+if [[ -f "$out/clang_interop.o" ]]; then cp "$out/clang_interop.o" "$R/"; fi
 # Optional Rust bee oracle (unmodified bee-lsm + bee-shadow-oracle) for live shadow-mode differential (Gate 18).
 if [[ -n ${BEE_RUST_LSM:-} && -f ${BEE_RUST_LSM:-} && -n ${BEE_SHADOW_ORACLE:-} && -x ${BEE_SHADOW_ORACLE:-} ]]; then
     cp "$BEE_RUST_LSM" "$R/bee-rust-lsm"
@@ -1006,7 +1007,15 @@ bxdp lsm-run /bee_lsm.o --cgroup-root /sys/fs/cgroup --scope-name g22_enforce \
 g22_enf_rc=$?
 bxdp lsm-run /bee_lsm.o --cgroup-root /sys/fs/cgroup --scope-name g22_observe \
   --mode observe --fs-rule subtree:deny:/harness_secret \
-  -- /bin/cat /harness_secret/flag >/gate22_obs.out 2>&1
+  -- /bin/sh -c '
+    cat /harness_secret/flag || exit 1
+    # The observed audit must reach stdout before this child returns.
+    for attempt in 1 2 3 4 5; do
+        grep -q "^AUDIT .*decision=observed .*target=/harness_secret/flag$" /gate22_obs.out && exit 0
+        sleep 1
+    done
+    exit 2
+  ' >/gate22_obs.out 2>&1
 g22_obs_rc=$?
 set -e
 cat /gate22_enf.out
@@ -1023,9 +1032,160 @@ grep -q "^AUDIT op=file_open decision=observed access=read errno=0 cgid=[0-9].* 
 grep -q "^HARNESS cgid=[0-9].* exit=code(0) audited=1 denied=0 observed=1 scope_removed=1$" /gate22_obs.out || fail "gate22 observe HARNESS summary wrong"
 [ ! -d /sys/fs/cgroup/g22_observe ] || fail "gate22 observe cgroup directory was not removed"
 
-echo "RESULT: PASS rung1+2+3+4+5+6+hardening+dropin17+harness (all 22 gates verified on Linux $(uname -r))"
+# Exercise the actual supervised process group, not just the signal test layer.
+for sig in INT TERM; do
+  bxdp lsm-run /bee_lsm.o --scope-name "g22_$sig" -- /bin/sh -c 'echo $$ > /leader; exec sleep 10' >/signal.out 2>&1 &
+  runner=$!
+  for attempt in 1 2 3 4 5; do [ -s /leader ] && break; sleep 1; done
+  [ -s /leader ] || { cat /signal.out; fail "gate22 child never started"; }
+  kill -"$sig" "$runner" || fail "gate22 signal delivery failed"
+  if wait "$runner"; then fail "gate22 ignored $sig"; fi
+  if kill -0 "$(cat /leader)" 2>/dev/null; then fail "gate22 $sig left child running"; fi
+  [ ! -d "/sys/fs/cgroup/g22_$sig" ] || fail "gate22 $sig left scope"
+  rm /leader
+  echo "gate22 $sig cleaned up child and scope"
+done
+
+# Pace more than one ring of opens, and check received counts independently.
+bxdp lsm-run /bee_lsm.o --scope-name g22_burst --mode observe --fs-rule subtree:deny:/harness_secret \
+  -- /bin/sh -c '
+    i=0
+    while [ "$i" -lt 1000 ]; do
+      read value < /harness_secret/flag || exit 1
+      i=$((i + 1))
+      if [ $((i % 50)) -eq 0 ]; then sleep 0.03; fi
+    done
+  ' >/burst.out || fail "gate22 burst command failed"
+[ "$(grep -c "^AUDIT " /burst.out)" -eq 1000 ] || fail "gate22 paced burst lost records"
+grep -q '^HARNESS .* audited=1000 denied=0 observed=1000 scope_removed=1$' /burst.out || fail "gate22 burst summary"
+echo "gate22 paced burst received 1000 audits"
+
+# Both paths need a real FIFO. Keep the reader open without consuming for
+# the timeout case. The closed reader exits after receiving the first line.
+mkfifo /audit-pipe
+for scenario in closed full; do
+  if [ "$scenario" = closed ]; then
+    head -n 1 </audit-pipe >/first &
+  else
+    sleep 10 </audit-pipe &
+  fi
+  reader=$!
+  if bxdp lsm-run /bee_lsm.o --scope-name "g22_$scenario" --mode observe --fs-rule subtree:deny:/harness_secret \
+      -- /bin/sh -c '
+        echo $$ > /leader
+        i=0
+        while [ "$i" -lt 1500 ]; do
+          read value < /harness_secret/flag || exit 1
+          i=$((i + 1))
+          if [ $((i % 50)) -eq 0 ]; then sleep 0.02; fi
+        done
+        exec sleep 5
+      ' >/audit-pipe 2>/pipe.err; then fail "gate22 accepted $scenario reader"; fi
+  kill "$reader" 2>/dev/null || true
+  wait "$reader" 2>/dev/null || true
+  cat /pipe.err
+  if [ "$scenario" = closed ]; then
+    grep -q '^AUDIT ' /first && grep -qi "broken pipe" /pipe.err || fail "gate22 closed pipe"
+  else
+    grep -qi "timed out" /pipe.err || fail "gate22 full pipe"
+  fi
+  [ -s /leader ] || fail "gate22 pipe child never started"
+  if kill -0 "$(cat /leader)" 2>/dev/null; then fail "gate22 $scenario left child running"; fi
+  [ ! -d "/sys/fs/cgroup/g22_$scenario" ] || fail "gate22 $scenario left scope"
+  rm /leader
+done
+
+echo "# gate 23 (Universal eBPF Proof-of-Architecture: Phases 1-6 live on Linux $(uname -r))"
+for _req in /setsockopt.o /cg_connect4.o /sleepable_loop.o /kfunc_task.o; do
+  [ -f "$_req" ] || fail "gate23 missing required universal fixture $_req"
+done
+
+# 23a. Zero-compiler-change lsm/socket_setsockopt attaches and enforces SO_BINDTODEVICE denial inside g23_univ.
+mkdir -p /sys/fs/cgroup/g23_univ
+g23_cg=$(stat -c %i /sys/fs/cgroup/g23_univ)
+mkfifo /hold23a
+bxdp lsm-attach /setsockopt.o --global cgid="$g23_cg" </hold23a >/g23a.out 2>&1 & pid23a=$!
+exec 5>/hold23a
+sleep 1
+kill -0 "$pid23a" 2>/dev/null || { cat /g23a.out; fail "gate23a setsockopt.o load/attach failed"; }
+grep -q "^attached lsm/socket_setsockopt" /g23a.out || { cat /g23a.out; fail "gate23a did not report attach"; }
+g23a_out_rc=0
+busybox ping -I lo -c 1 -W 1 127.0.0.1 >/dev/null 2>/g23a_out.err || g23a_out_rc=$?
+sh -c 'echo $$ > /sys/fs/cgroup/g23_univ/cgroup.procs; busybox ping -I lo -c 1 -W 1 127.0.0.1 >/dev/null 2>/g23a_in.err || true'
+if [ "$g23a_out_rc" -eq 0 ] && ! grep -qi "Operation not permitted" /g23a_out.err; then g23a_out=ALLOW; else g23a_out="FAIL(rc=$g23a_out_rc)"; fi
+if grep -qi "can't bind to interface lo: Operation not permitted" /g23a_in.err; then g23a_in=DENY; else g23a_in=ALLOW; fi
+echo "gate23a: lsm/socket_setsockopt SO_BINDTODEVICE outside=$g23a_out inside=$g23a_in ($(cat /g23a_in.err))"
+[ "$g23a_out" = ALLOW ] || fail "gate23a expected SO_BINDTODEVICE ALLOW (exit 0) outside cgroup (got $g23a_out)"
+[ "$g23a_in" = DENY ] || fail "gate23a expected SO_BINDTODEVICE DENY inside cgroup (got $g23a_in)"
+echo x >&5; exec 5>&-
+wait "$pid23a" 2>/dev/null || true
+
+# 23b. cgroup/connect4 + BTF LpmTrie CIDR allowlist (127.0.0.1/32 allowed, 127.0.0.2 denied).
+mkfifo /hold23b
+bxdp cgroup-attach /cg_connect4.o /sys/fs/cgroup/g23_univ --wire-cidr 127.0.0.1/32 </hold23b >/g23b.out 2>&1 & pid23b=$!
+exec 6>/hold23b
+sleep 1
+kill -0 "$pid23b" 2>/dev/null || { cat /g23b.out; fail "gate23b cgroup/connect4 load/attach failed"; }
+grep -q "^attached cgroup/connect4 " /g23b.out || { cat /g23b.out; fail "gate23b did not report cgroup attach"; }
+g23_allow=$(sh -c 'echo $$ > /sys/fs/cgroup/g23_univ/cgroup.procs; bxdp connect-probe 127.0.0.1:18080 || true')
+g23_deny=$(sh -c 'echo $$ > /sys/fs/cgroup/g23_univ/cgroup.procs; bxdp connect-probe 127.0.0.2:18080 || true')
+echo "gate23b: cgroup/connect4 LpmTrie 127.0.0.1=$g23_allow 127.0.0.2=$g23_deny"
+[ "$g23_allow" = ALLOW ] || fail "gate23b expected 127.0.0.1 ALLOW (got $g23_allow)"
+[ "$g23_deny" = DENY ] || fail "gate23b expected 127.0.0.2 DENY (got $g23_deny)"
+echo x >&6; exec 6>&-
+wait "$pid23b" 2>/dev/null || true
+
+# 23c. Sleepable lsm.s/file_open + InodeStorage + bpf_loop (sum 0..63 = 2016) + zero-copy ringbuf_reserve/submit.
+echo probe > /g23_probe_file
+mkfifo /hold23c
+bxdp lsm-attach /sleepable_loop.o --global cgid="$g23_cg" --drain-ring UNIV_RB:16 </hold23c >/g23c.out 2>&1 & pid23c=$!
+exec 6>/hold23c
+sleep 1
+kill -0 "$pid23c" 2>/dev/null || { cat /g23c.out; fail "gate23c lsm.s/file_open load/attach failed"; }
+grep -q "^attached lsm.s/file_open" /g23c.out || { cat /g23c.out; fail "gate23c did not report sleepable attach"; }
+sh -c 'echo $$ > /sys/fs/cgroup/g23_univ/cgroup.procs; cat /g23_probe_file >/dev/null; cat /g23_probe_file >/dev/null'
+echo x >&6; exec 6>&-
+wait "$pid23c" 2>/dev/null || true
+cat /g23c.out
+grep -q "^RING UNIV_RB 2016 1$" /g23c.out || fail "gate23c missing InodeStorage hit=1 + bpf_loop=2016 record"
+grep -q "^RING UNIV_RB 2016 2$" /g23c.out || fail "gate23c missing InodeStorage hit=2 + bpf_loop=2016 record"
+echo "gate23c: sleepable lsm.s/file_open + InodeStorage (1->2) + bpf_loop (2016) + zero-copy ringbuf_reserve PASS"
+
+# 23d. Combined kfunc (bpf_task_from_pid + void bpf_task_release) + BTF InodeStorage + RingBuf proof.
+mkfifo /hold23d
+bxdp lsm-attach /kfunc_task.o --global cgid="$g23_cg" --drain-ring UNIV_RB:16 </hold23d >/g23d.out 2>&1 & pid23d=$!
+exec 6>/hold23d
+sleep 1
+kill -0 "$pid23d" 2>/dev/null || { cat /g23d.out; fail "gate23d kfunc_task.o load/attach failed"; }
+grep -q "^attached lsm/file_open" /g23d.out || { cat /g23d.out; fail "gate23d did not report attach"; }
+sh -c 'echo $$ > /sys/fs/cgroup/g23_univ/cgroup.procs; cat /g23_probe_file >/dev/null' || fail "gate23d kfunc open failed"
+echo x >&6; exec 6>&-
+wait "$pid23d" 2>/dev/null || true
+cat /g23d.out
+grep -qE "^RING UNIV_RB [1-9][0-9]* 1$" /g23d.out || fail "gate23d missing kfunc+InodeStorage ringbuf execution proof"
+echo "gate23d: kfunc bpf_task_from_pid + void bpf_task_release + InodeStorage + CgroupArray (no-BTF) PASS"
+
+if [ -f /clang_interop.o ]; then
+  bxdp test /clang_interop.o >/g23e_clang.out 2>&1 || { cat /g23e_clang.out; fail "gate23e Clang 21 BTF .maps + named .rodata interop failed"; }
+  cat /g23e_clang.out
+  echo "gate23e: Clang 21 BTF .maps DATASEC fixup + named .rodata MapValue live BPF_PROG_TEST_RUN PASS"
+fi
+
+# 23e. Pure-Blood BTF bindgen against live /sys/kernel/btf/vmlinux (expects >= 150 LSM hooks + struct file + kfuncs).
+bxdp bindgen /sys/kernel/btf/vmlinux --struct-name file --lsm-hooks --kfunc bpf_task_ --output /g23_vmlinux.blood >/g23e.out || fail "gate23e bindgen failed"
+cat /g23e.out
+g23_hooks=$(grep -c "^pub const LSM_SEC_" /g23_vmlinux.blood || true)
+echo "gate23e: bindgen generated $g23_hooks live kernel LSM hooks from /sys/kernel/btf/vmlinux"
+[ "$g23_hooks" -ge 150 ] || fail "gate23e expected >= 150 LSM hooks from vmlinux BTF (got $g23_hooks)"
+grep -q "pub struct FileFInode" /g23_vmlinux.blood || fail "gate23e missing FileFInode struct binding"
+grep -q "pub fn kfunc_bpf_task_from_pid" /g23_vmlinux.blood || fail "gate23e missing kfunc_bpf_task_from_pid"
+grep -q "kfunc_void_marker(\"bpf_task_release\")" /g23_vmlinux.blood || fail "gate23e missing void kfunc_bpf_task_release"
+rmdir /sys/fs/cgroup/g23_univ 2>/dev/null || true
+
+echo "RESULT: PASS rung1+2+3+4+5+6+hardening+dropin17+harness+universal23 (all 23 gates verified on Linux $(uname -r))"
 poweroff -f
 INIT
+"$busybox" sh -n "$R/init"
 chmod +x "$R/init"
 
 ( cd "$R" && find . -print0 | "$busybox" cpio --null -o -H newc 2>/dev/null ) | gzip -9 > "$out/initramfs.cpio.gz"
@@ -1035,9 +1195,9 @@ vmlog="$out/vm.log"
 rm -f "$vmlog"
 set +e
 timeout "${VM_TIMEOUT:-120}" qemu-system-x86_64 \
-  "${kvm[@]}" -m 1024 -smp 2 -nographic -no-reboot \
+  "${kvm[@]}" -m 1024 -smp 2 -display none -monitor none -serial stdio -no-reboot \
   -kernel "$bzImage" -initrd "$out/initramfs.cpio.gz" \
-  -append "console=ttyS0 lsm=bpf,capability panic=-1 loglevel=4" | tee "$vmlog"
+  -append "console=ttyS0 lsm=bpf,capability panic=-1 loglevel=4" </dev/null | tee "$vmlog"
 qstatus=${PIPESTATUS[0]}
 set -e
 if [[ $qstatus -ne 0 ]]; then

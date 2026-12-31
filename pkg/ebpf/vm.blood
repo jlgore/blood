@@ -11,6 +11,9 @@ pub const VM_STACK_TOP: u64 = 0x0001_0000_0000_0200u64
 pub const VM_CTX_BASE: u64 = 0x0002_0000_0000_0000u64
 pub const VM_PKT_BASE: u64 = 0x0003_0000_0000_0000u64
 pub const VM_MAPVAL_BASE: u64 = 0x0004_0000_0000_0000u64
+pub const VM_RINGBUF_BASE: u64 = 0x0006_0000_0000_0000u64
+pub const VM_FUNC_BASE: u64 = 0x0007_0000_0000_0000u64
+pub const VM_MAPKEY_BASE: u64 = 0x0008_0000_0000_0000u64
 priv const VM_REGION_MASK: u64 = 0xFFFF_0000_0000_0000u64
 priv const VM_MAPFD_TAG: u64 = 0x0005_0000_0000_0000u64
 
@@ -32,8 +35,10 @@ pub struct VmMap {
     /// Change keys through update and delete so the lookup index stays in sync.
     pub keys: Vec<Vec<u8>>
     pub values: Vec<Vec<u8>>
-    /// RingBuf / PerfEvent output records captured by `bpf_ringbuf_output`.
+    /// RingBuf / PerfEvent output records captured by `bpf_ringbuf_output` or `bpf_ringbuf_submit`.
     pub events: Vec<Vec<u8>>
+    priv ring_reserved: Vec<Vec<u8>> = []
+    priv ring_reserved_live: Vec<bool> = []
     // The VM exposes stable slot numbers, independent of the Map's dense indices.
     // Allocated capacity marks promotion even when every live entry was deleted.
     priv slots: Map<Vec<u8>, u64> = Map.new()
@@ -71,8 +76,42 @@ pub fn VmMap.new(fd: i32, def: MapDef, endian: Endian = .Little) -> VmMap {
     VmMap { id: fd, endian, def: def.clone(), keys, values, events: [], alive, live_count }
 }
 
-/// Finds the entry index matching `key`, or `None`.
-pub fn VmMap.find_entry(m: VmMap, key: [u8]) -> Option<u64> {
+priv fn lpm_canonicalize_key(key: [u8], endian: Endian) -> Option<Vec<u8>> {
+    if key.len() < 5u64 { return .None }
+    let data_bytes = key.len() - 4u64
+    let plen = if endian.is_big() { std.bytes.load_u32_be(key, 0u64) } else { std.bytes.load_u32_le(key, 0u64) }
+    if plen.to_u64() > data_bytes * 8u64 { return .None }
+    let out = key.to_vec()
+    let full = (plen / 8u32).to_u64()
+    let rem = plen % 8u32
+    let start_zero = full
+    if rem > 0u32 {
+        let mask: u8 = (0xFFu32 << (8u32 - rem)).to_u8()
+        out[4u64 + full] = out[4u64 + full] & mask
+        start_zero = full + 1u64
+    }
+    for i in start_zero..data_bytes {
+        out[4u64 + i] = 0u8
+    }
+    .Some(move out)
+}
+
+priv fn lpm_prefix_matches(entry_key: [u8], query_key: [u8], prefixlen: u32) -> bool {
+    let data_bytes = entry_key.len() - 4u64
+    if prefixlen.to_u64() > data_bytes * 8u64 { return false }
+    let full = (prefixlen / 8u32).to_u64()
+    let rem = prefixlen % 8u32
+    for i in 0u64..full {
+        if entry_key[4u64 + i] != query_key[4u64 + i] { return false }
+    }
+    if rem > 0u32 {
+        let mask: u8 = (0xFFu32 << (8u32 - rem)).to_u8()
+        if (entry_key[4u64 + full] & mask) != (query_key[4u64 + full] & mask) { return false }
+    }
+    true
+}
+
+priv fn VmMap.find_entry_exact(m: VmMap, key: [u8]) -> Option<u64> {
     if m.def.map_type is .Array || m.def.map_type is .PerCpuArray {
         if key.len() != 4u64 { return .None }
         let idx: u64 = (if m.endian.is_big() { std.bytes.load_u32_be(key, 0) } else { std.bytes.load_u32_le(key, 0) }).to_u64()
@@ -87,6 +126,29 @@ pub fn VmMap.find_entry(m: VmMap, key: [u8]) -> Option<u64> {
         if m.alive[i] && m.keys[i].view_of() == key { return .Some(i) }
     }
     .None
+}
+
+/// Finds the entry index matching `key` (longest-prefix match for `LpmTrie`), or `None`.
+pub fn VmMap.find_entry(m: VmMap, key: [u8]) -> Option<u64> {
+    if m.def.map_type is .LpmTrie {
+        if key.len() < 5u64 || key.len() != m.def.key_size.to_u64() { return .None }
+        let qlen = if m.endian.is_big() { std.bytes.load_u32_be(key, 0u64) } else { std.bytes.load_u32_le(key, 0u64) }
+        let best_idx: Option<u64> = .None
+        let best_plen: u32 = 0u32
+        for i in 0u64..m.keys.len() {
+            if !m.alive[i] || m.keys[i].len() != key.len() { continue }
+            let eplen = if m.endian.is_big() { std.bytes.load_u32_be(m.keys[i].view_of(), 0u64) } else { std.bytes.load_u32_le(m.keys[i].view_of(), 0u64) }
+            if eplen > qlen { continue }
+            if lpm_prefix_matches(m.keys[i].view_of(), key, eplen) {
+                if best_idx is .None || eplen >= best_plen {
+                    best_idx = .Some(i)
+                    best_plen = eplen
+                }
+            }
+        }
+        return best_idx
+    }
+    m.find_entry_exact(key)
 }
 
 /// Looks up a copy of the value bytes for `key`.
@@ -201,7 +263,13 @@ pub fn VmMap.ringbuf_drain(mut m: VmMap, expected_width: Option<u32> = .None) ->
         }
     }
     let drained = std.mem.take(mut m.events)
-    m.ring_used_bytes = 0u64
+    let live_reserved = 0u64
+    for i in 0u64..m.ring_reserved_live.len() {
+        if m.ring_reserved_live[i] {
+            live_reserved += ((m.ring_reserved[i].len() + 8u64 + 7u64) / 8u64) * 8u64
+        }
+    }
+    m.ring_used_bytes = live_reserved
     drained
 }
 
@@ -235,6 +303,11 @@ pub fn VmMap.update(mut m: VmMap, key: [u8], value: [u8], flags: u64) -> i64 {
     if key.len() != m.def.key_size.to_u64() || value.len() != m.def.value_size.to_u64() {
         return -22i64 // -EINVAL
     }
+    let canon_buf: Vec<u8> = if m.def.map_type is .LpmTrie {
+        let .Some(c) = lpm_canonicalize_key(key, m.endian) else { return -22i64 }
+        c
+    } else { [] }
+    let eff_key: [u8] = if m.def.map_type is .LpmTrie { canon_buf.view_of() } else { key }
     let full = m.live_count >= m.def.max_entries.to_u64()
     let can_evict = full && m.live_count != 0 && m.def.map_type is .LruHash && !(mode is .ExistOnly)
     let found: Option<u64> = if can_evict && m.slots.capacity() != 0 {
@@ -242,13 +315,13 @@ pub fn VmMap.update(mut m: VmMap, key: [u8], value: [u8], flags: u64) -> i64 {
         // finish moving the victim's buffers before returning to the caller.
         let dest = if m.tombstone_mode { m.keys.len() } else { m.oldest }
         let entry = m.recency[m.oldest].entry
-        let .Some(hit) = (try m.slots.replace_missing_bytes_at(entry, key, dest)).ok() else { return -22i64 }
+        let .Some(hit) = (try m.slots.replace_missing_bytes_at(entry, eff_key, dest)).ok() else { return -22i64 }
         let .Some(pos) = hit else {
-            m.evict(key, value)
+            m.evict(eff_key, value)
             return 0i64
         }
         .Some(m.slots.values_view()[pos])
-    } else { m.find_entry(key) }
+    } else { m.find_entry_exact(eff_key) }
     match found {
         .Some(idx) => {
             if mode is .CreateOnly { return -17i64 } // -EEXIST
@@ -262,10 +335,10 @@ pub fn VmMap.update(mut m: VmMap, key: [u8], value: [u8], flags: u64) -> i64 {
             if mode is .ExistOnly { return -2i64 } // -ENOENT
             if full {
                 if !can_evict { return -7i64 }
-                m.evict(key, value)
+                m.evict(eff_key, value)
                 return 0i64
             }
-            let kcopy: Vec<u8> = key.to_vec()
+            let kcopy: Vec<u8> = eff_key.to_vec()
             let vcopy: Vec<u8> = value.to_vec()
             if m.def.map_type is .LruHash {
                 let idx = m.keys.len()
@@ -285,7 +358,12 @@ pub fn VmMap.update(mut m: VmMap, key: [u8], value: [u8], flags: u64) -> i64 {
 /// Deletes `key` from a hash map; returns `0` on success, `-2` (`-ENOENT`) if absent.
 pub fn VmMap.delete(mut m: VmMap, key: [u8]) -> i64 {
     if m.def.map_type is .Array || m.def.map_type is .PerCpuArray { return -22i64 }
-    let .Some(idx) = m.find_entry(key) else { return -2i64 }
+    let canon_buf: Vec<u8> = if m.def.map_type is .LpmTrie {
+        let .Some(c) = lpm_canonicalize_key(key, m.endian) else { return -22i64 }
+        c
+    } else { [] }
+    let eff_key: [u8] = if m.def.map_type is .LpmTrie { canon_buf.view_of() } else { key }
+    let .Some(idx) = m.find_entry_exact(eff_key) else { return -2i64 }
     let _ = m.slots.remove(m.keys[idx])
     if m.def.map_type is .LruHash {
         // Map.remove fills the hole with its last dense entry. Repair that
@@ -337,6 +415,12 @@ pub struct VmConfig {
     pub ancestor_cgroup_id: u64 = 0u64
     pub dpath: Vec<u8> = []
     pub dpath_fault: bool = false
+    /// Optional mock return values for any BPF helper ID (`bpf_func_id -> r0`) not natively modeled.
+    pub helper_stubs: Map<i32, u64> = Map.new()
+    /// Optional mock return values for resolved kfunc BTF IDs (`btf_id -> r0`) in VM execution.
+    pub kfunc_stubs: Map<i32, u64> = Map.new()
+    /// Optional mock return values for kfunc symbol names (`"bpf_..." -> r0`) auto-bound by `Loader.load_object_vm`.
+    pub kfunc_name_stubs: Map<str, u64> = Map.new()
 }
 
 priv fn reverse_words_context(mut bytes: Vec<u8>, width: u64) {
@@ -449,6 +533,15 @@ priv fn vm_read_mem(
     if seg == VM_PKT_BASE {
         return vm_load(pkt.view_of(), off, size, pc, big)?
     }
+    if seg == VM_MAPKEY_BASE {
+        let map_idx: u64 = (off >> 32u32) & 0xFFFFu64
+        let entry_idx: u64 = (off >> 16u32) & 0xFFFFu64
+        let byte_off: u64 = off & 0xFFFFu64
+        if map_idx >= maps.len() || entry_idx >= maps[map_idx].keys.len() || !maps[map_idx].alive[entry_idx] {
+            fail Error.VmFault { pc, reason: "map key pointer out of bounds or dangling" }
+        }
+        return vm_load(maps[map_idx].keys[entry_idx].view_of(), byte_off, size, pc, big)?
+    }
     if seg == VM_MAPVAL_BASE {
         let map_idx: u64 = (off >> 32u32) & 0xFFFFu64
         let entry_idx: u64 = (off >> 16u32) & 0xFFFFu64
@@ -457,6 +550,15 @@ priv fn vm_read_mem(
             fail Error.VmFault { pc, reason: "map value pointer out of bounds or dangling" }
         }
         return vm_load(maps[map_idx].values[entry_idx].view_of(), byte_off, size, pc, big)?
+    }
+    if seg == VM_RINGBUF_BASE {
+        let map_idx: u64 = (off >> 32u32) & 0xFFFFu64
+        let slot_idx: u64 = (off >> 16u32) & 0xFFFFu64
+        let byte_off: u64 = off & 0xFFFFu64
+        if map_idx >= maps.len() || slot_idx >= maps[map_idx].ring_reserved.len() || !maps[map_idx].ring_reserved_live[slot_idx] {
+            fail Error.VmFault { pc, reason: "ringbuf pointer out of bounds or already released" }
+        }
+        return vm_load(maps[map_idx].ring_reserved[slot_idx].view_of(), byte_off, size, pc, big)?
     }
     fail Error.VmFault { pc, reason: "invalid memory read address" }
 }
@@ -496,6 +598,9 @@ priv fn vm_write_mem(
         vm_store(mut pkt, off, size, val, pc, big)?
         return
     }
+    if seg == VM_MAPKEY_BASE {
+        fail Error.VmFault { pc, reason: "map key pointer is read-only" }
+    }
     if seg == VM_MAPVAL_BASE {
         let map_idx: u64 = (off >> 32u32) & 0xFFFFu64
         let entry_idx: u64 = (off >> 16u32) & 0xFFFFu64
@@ -504,6 +609,16 @@ priv fn vm_write_mem(
             fail Error.VmFault { pc, reason: "map value write pointer out of bounds or dangling" }
         }
         vm_store(mut maps[map_idx].values[entry_idx], byte_off, size, val, pc, big)?
+        return
+    }
+    if seg == VM_RINGBUF_BASE {
+        let map_idx: u64 = (off >> 32u32) & 0xFFFFu64
+        let slot_idx: u64 = (off >> 16u32) & 0xFFFFu64
+        let byte_off: u64 = off & 0xFFFFu64
+        if map_idx >= maps.len() || slot_idx >= maps[map_idx].ring_reserved.len() || !maps[map_idx].ring_reserved_live[slot_idx] {
+            fail Error.VmFault { pc, reason: "ringbuf write pointer out of bounds or already released" }
+        }
+        vm_store(mut maps[map_idx].ring_reserved[slot_idx], byte_off, size, val, pc, big)?
         return
     }
     fail Error.VmFault { pc, reason: "invalid memory write address" }
@@ -578,6 +693,59 @@ priv fn bswap_bits(v: u64, bits: i32) -> u64 {
         return out
     }
     v
+}
+
+priv fn vm_sign_extend(val: u64, bits: i16) -> u64 {
+    if bits == 8i16 { return val.to_u8().to_i8().to_i64().to_u64() }
+    if bits == 16i16 { return val.to_u16().to_i16().to_i64().to_u64() }
+    if bits == 32i16 { return val.to_u32().to_i32().to_i64().to_u64() }
+    val
+}
+
+priv fn vm_sdiv64(dst: u64, src: u64) -> u64 {
+    let b = src.to_i64()
+    if b == 0i64 { return 0u64 }
+    let a = dst.to_i64()
+    if a == std.i64.MIN && b == -1i64 { return std.i64.MIN.to_u64() }
+    (a / b).to_u64()
+}
+
+priv fn vm_smod64(dst: u64, src: u64) -> u64 {
+    let b = src.to_i64()
+    if b == 0i64 { return dst }
+    let a = dst.to_i64()
+    if a == std.i64.MIN && b == -1i64 { return 0u64 }
+    (a % b).to_u64()
+}
+
+priv fn vm_sdiv32(dst: u64, src: u64) -> u64 {
+    let b = (src & 0xFFFF_FFFFu64).to_u32().to_i32()
+    if b == 0i32 { return 0u64 }
+    let a = (dst & 0xFFFF_FFFFu64).to_u32().to_i32()
+    if a == std.i32.MIN && b == -1i32 { return std.i32.MIN.to_u32().to_u64() }
+    (a / b).to_u32().to_u64()
+}
+
+priv fn vm_smod32(dst: u64, src: u64) -> u64 {
+    let b = (src & 0xFFFF_FFFFu64).to_u32().to_i32()
+    if b == 0i32 { return dst & 0xFFFF_FFFFu64 }
+    let a = (dst & 0xFFFF_FFFFu64).to_u32().to_i32()
+    if a == std.i32.MIN && b == -1i32 { return 0u64 }
+    (a % b).to_u32().to_u64()
+}
+
+@derive(Copy)
+priv struct VmLoopFrame {
+    priv frame_depth: u32
+    priv cb_pc: u32
+    priv iter: u64
+    priv limit: u64
+    priv ctx: u64
+    priv map_fd: u64 = 0u64
+    priv map_idx: u32 = 0u32
+    priv map_entry: u32 = 0u32
+    priv map_visited: u32 = 0u32
+    priv is_map_iter: bool = false
 }
 
 @overflow(wrap)
@@ -670,6 +838,14 @@ priv fn vm_finish_maps(mut maps: Vec<VmMap>) {
     for m in mut maps {
         m.tombstone_mode = false
         m.compact()
+        // Reclaim completed ringbuf reservations between runs so slot indices never exhaust.
+        let any_live = for live in m.ring_reserved_live {
+            if live { break true }
+        } else { false }
+        if !any_live {
+            m.ring_reserved.clear()
+            m.ring_reserved_live.clear()
+        }
     }
 }
 
@@ -719,6 +895,7 @@ priv fn vm_exec_verified(
 
     let stacks: Vec<Vec<u8>> = []
     let frames: Vec<VmCallFrame> = []
+    let loop_frames: Vec<VmLoopFrame> = []
     let ctx: Vec<u8> = ctx_in.to_vec()
     let pkt: Vec<u8> = pkt_in.to_vec()
 
@@ -744,6 +921,21 @@ priv fn vm_exec_verified(
             let next = insns[pc + 1u64]
             if insn.src == BPF_PSEUDO_MAP_FD {
                 regs[d] = VM_MAPFD_TAG | insn.imm.to_u32().to_u64()
+            } else if insn.src == BPF_PSEUDO_MAP_VALUE {
+                let .Some(mi) = vm_find_map_index(maps, insn.imm) else {
+                    fail Error.VmFault { pc, reason: "unknown map fd ${insn.imm} in BPF_PSEUDO_MAP_VALUE" }
+                }
+                let off = next.imm.to_u32().to_u64()
+                if mi > 0xFFFFu64 || maps[mi].values.len() == 0u64 || off > 0xFFFFu64 || off >= maps[mi].values[0u64].len() {
+                    fail Error.VmFault { pc, reason: "BPF_PSEUDO_MAP_VALUE offset ${off} out of bounds" }
+                }
+                regs[d] = VM_MAPVAL_BASE | (mi << 32u32) | off
+            } else if insn.src == BPF_PSEUDO_FUNC {
+                let target: i64 = pc.to_i64() + 1i64 + insn.imm.to_i64()
+                if target < 0i64 || target >= n.to_i64() {
+                    fail Error.VmFault { pc, reason: "BPF_PSEUDO_FUNC target out of bounds" }
+                }
+                regs[d] = VM_FUNC_BASE | target.to_u64()
             } else if insn.src == 0u8 {
                 let lo: u64 = insn.imm.to_u32().to_u64()
                 let hi: u64 = next.imm.to_u32().to_u64()
@@ -760,26 +952,33 @@ priv fn vm_exec_verified(
             if op == 0xD0u8 {
                 fail Error.VmFault { pc, reason: "unsupported ALU64 endian op" }
             }
-            if insn.off != 0i16 {
-                fail Error.VmFault { pc, reason: "unsupported ALU64 offset encoding" }
-            }
             if op == 0x80u8 && is_reg {
                 fail Error.VmFault { pc, reason: "invalid ALU64 NEG source modifier" }
             }
             if op != 0xB0u8 { vm_check_reg_read(callee_init, d, pc)? }
             if is_reg { vm_check_reg_read(callee_init, s, pc)? }
             let rhs: u64 = if is_reg { regs[s] } else { insn.imm.to_i64().to_u64() }
-            regs[d] = vm_eval_alu64(op, regs[d], rhs, pc)?
+            if insn.off == 1i16 && op == 0x30u8 {
+                regs[d] = vm_sdiv64(regs[d], rhs)
+            } else if insn.off == 1i16 && op == 0x90u8 {
+                regs[d] = vm_smod64(regs[d], rhs)
+            } else if op == 0xB0u8 && is_reg && (insn.off == 8i16 || insn.off == 16i16 || insn.off == 32i16) {
+                regs[d] = vm_sign_extend(rhs, insn.off)
+            } else if insn.off == 0i16 {
+                regs[d] = vm_eval_alu64(op, regs[d], rhs, pc)?
+            } else {
+                fail Error.VmFault { pc, reason: "unsupported ALU64 offset encoding" }
+            }
             callee_init = vm_mark_reg_write(callee_init, d)
             pc += 1u64
             continue
         }
 
         if cls == BPF_ALU {
-            if insn.off != 0i16 {
-                fail Error.VmFault { pc, reason: "unsupported ALU32 offset encoding" }
-            }
             if op == 0xD0u8 {
+                if insn.off != 0i16 {
+                    fail Error.VmFault { pc, reason: "unsupported ALU32 offset encoding" }
+                }
                 if insn.imm != 16i32 && insn.imm != 32i32 && insn.imm != 64i32 {
                     fail Error.VmFault { pc, reason: "invalid ALU endian bit width" }
                 }
@@ -799,7 +998,17 @@ priv fn vm_exec_verified(
                 if op != 0xB0u8 { vm_check_reg_read(callee_init, d, pc)? }
                 if is_reg { vm_check_reg_read(callee_init, s, pc)? }
                 let rhs: u64 = if is_reg { regs[s] } else { insn.imm.to_i64().to_u64() }
-                regs[d] = vm_eval_alu32(op, regs[d], rhs, pc)?
+                if insn.off == 1i16 && op == 0x30u8 {
+                    regs[d] = vm_sdiv32(regs[d], rhs)
+                } else if insn.off == 1i16 && op == 0x90u8 {
+                    regs[d] = vm_smod32(regs[d], rhs)
+                } else if op == 0xB0u8 && is_reg && (insn.off == 8i16 || insn.off == 16i16) {
+                    regs[d] = vm_sign_extend(rhs, insn.off) & 0xFFFF_FFFFu64
+                } else if insn.off == 0i16 {
+                    regs[d] = vm_eval_alu32(op, regs[d], rhs, pc)?
+                } else {
+                    fail Error.VmFault { pc, reason: "unsupported ALU32 offset encoding" }
+                }
                 callee_init = vm_mark_reg_write(callee_init, d)
             }
             pc += 1u64
@@ -807,13 +1016,15 @@ priv fn vm_exec_verified(
         }
 
         if cls == BPF_LDX {
-            if (insn.code & 0xE0u8) != BPF_MEM {
+            let mode = insn.code & 0xE0u8
+            if mode != BPF_MEM && mode != BPF_MEMSX {
                 fail Error.VmFault { pc, reason: "unsupported LDX memory mode" }
             }
             vm_check_reg_read(callee_init, s, pc)?
             let sz: u64 = vm_size_bytes(insn.code & 0x18u8)
             let addr: u64 = (regs[s].to_i64() + insn.off.to_i64()).to_u64()
-            regs[d] = vm_read_mem(mut stacks, ctx, pkt, maps, addr, sz, pc, config.endian.is_big())?
+            let raw = vm_read_mem(mut stacks, ctx, pkt, maps, addr, sz, pc, config.endian.is_big())?
+            regs[d] = if mode == BPF_MEMSX { vm_sign_extend(raw, (sz * 8u64).to_i16()) } else { raw }
             callee_init = vm_mark_reg_write(callee_init, d)
             pc += 1u64
             continue
@@ -879,6 +1090,53 @@ priv fn vm_exec_verified(
             if op == 0x90u8 {
                 if cls == BPF_JMP32 || is_reg { fail Error.VmFault { pc, reason: "invalid BPF_JMP exit" } }
                 if frames.len() > 0u64 {
+                    if loop_frames.len() > 0u64 && loop_frames[loop_frames.len() - 1u64].frame_depth.to_u64() == frames.len() {
+                        let li = loop_frames.len() - 1u64
+                        if loop_frames[li].is_map_iter {
+                            let visited = loop_frames[li].map_visited.to_u64() + 1u64
+                            let mi = loop_frames[li].map_idx.to_u64()
+                            let next_entry = loop_frames[li].map_entry.to_u64() + 1u64
+                            while next_entry < maps[mi].alive.len() && !maps[mi].alive[next_entry] {
+                                next_entry += 1u64
+                            }
+                            if regs[0u64] == 0u64 && next_entry < maps[mi].alive.len() {
+                                if mi > 0xFFFFu64 || next_entry > 0xFFFFu64 {
+                                    fail Error.VmFault { pc, reason: "for_each_map_elem index exceeds VM pointer encoding" }
+                                }
+                                loop_frames[li].map_visited = visited.to_u32()
+                                loop_frames[li].map_entry = next_entry.to_u32()
+                                let top = stacks.len() - 1u64
+                                for bi in 0u64..stacks[top].len() { stacks[top][bi] = 0u8 }
+                                regs[1u64] = loop_frames[li].map_fd
+                                regs[2u64] = VM_MAPKEY_BASE | (mi << 32u32) | (next_entry << 16u32)
+                                regs[3u64] = VM_MAPVAL_BASE | (mi << 32u32) | (next_entry << 16u32)
+                                regs[4u64] = loop_frames[li].ctx
+                                regs[5u64] = 0u64
+                                regs[6u64] = 0u64; regs[7u64] = 0u64; regs[8u64] = 0u64; regs[9u64] = 0u64
+                                callee_init = 0u8
+                                pc = loop_frames[li].cb_pc.to_u64()
+                                continue
+                            }
+                            loop_frames.truncate(li)
+                            regs[0u64] = visited
+                        } else {
+                            let ran = loop_frames[li].iter + 1u64
+                            if regs[0u64] == 0u64 && ran < loop_frames[li].limit {
+                                loop_frames[li].iter = ran
+                                let top = stacks.len() - 1u64
+                                for bi in 0u64..stacks[top].len() { stacks[top][bi] = 0u8 }
+                                regs[1u64] = ran
+                                regs[2u64] = loop_frames[li].ctx
+                                regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
+                                regs[6u64] = 0u64; regs[7u64] = 0u64; regs[8u64] = 0u64; regs[9u64] = 0u64
+                                callee_init = 0u8
+                                pc = loop_frames[li].cb_pc.to_u64()
+                                continue
+                            }
+                            loop_frames.truncate(li)
+                            regs[0u64] = ran
+                        }
+                    }
                     let frame = frames[frames.len() - 1u64]
                     frames.truncate(frames.len() - 1u64)
                     stacks.truncate(stacks.len() - 1u64)
@@ -934,8 +1192,148 @@ priv fn vm_exec_verified(
                     pc = target.to_u64()
                     continue
                 }
+                if insn.src == BPF_PSEUDO_KFUNC_CALL {
+                    let .Some(ret) = config.kfunc_stubs.get_cloned(insn.imm) else {
+                        fail Error.VmFault { pc, reason: "unsupported BPF kfunc #${insn.imm} (register in VmConfig.kfunc_stubs)" }
+                    }
+                    regs[0u64] = ret
+                    regs[1u64] = 0u64; regs[2u64] = 0u64; regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
+                    pc += 1u64
+                    continue
+                }
                 if insn.src != 0u8 { fail Error.VmFault { pc, reason: "unsupported BPF_CALL src register" } }
                 if insn.imm == CORE_BAD_RELO { fail Error.VmFault { pc, reason: "executed unresolved CO-RE relocation" } }
+                if insn.imm == 164i32 {
+                    // bpf_for_each_map_elem(map_fd, callback_fn, callback_ctx, flags)
+                    let map_fd_raw = regs[1u64]
+                    let fd: i32 = (map_fd_raw & 0xFFFF_FFFFu64).to_u32().to_i32()
+                    let cb_addr = regs[2u64]
+                    let cb_ctx = regs[3u64]
+                    let flags = regs[4u64]
+                    if flags != 0u64 {
+                        regs[0u64] = (-22i64).to_u64()
+                        regs[1u64] = 0u64; regs[2u64] = 0u64; regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
+                        pc += 1u64
+                        continue
+                    }
+                    if (cb_addr & VM_REGION_MASK) != VM_FUNC_BASE {
+                        fail Error.VmFault { pc, reason: "for_each_map_elem callback must be a BPF_PSEUDO_FUNC pointer" }
+                    }
+                    let cb_pc = cb_addr & 0x0000_FFFF_FFFF_FFFFu64
+                    if cb_pc >= n { fail Error.VmFault { pc, reason: "for_each_map_elem callback PC out of bounds" } }
+                    let .Some(mi) = vm_find_map_index(maps, fd) else {
+                        regs[0u64] = (-22i64).to_u64()
+                        regs[1u64] = 0u64; regs[2u64] = 0u64; regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
+                        pc += 1u64
+                        continue
+                    }
+                    let first = 0u64
+                    while first < maps[mi].alive.len() && !maps[mi].alive[first] { first += 1u64 }
+                    if first >= maps[mi].alive.len() {
+                        regs[0u64] = 0u64
+                        regs[1u64] = 0u64; regs[2u64] = 0u64; regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
+                        pc += 1u64
+                        continue
+                    }
+                    if stacks.len() >= MAX_BPF_CALL_DEPTH {
+                        fail Error.VmFault { pc, reason: "for_each_map_elem callback exceeds call depth" }
+                    }
+                    if mi > 0xFFFFu64 || first > 0xFFFFu64 {
+                        fail Error.VmFault { pc, reason: "for_each_map_elem index exceeds VM pointer encoding" }
+                    }
+                    frames.push(VmCallFrame {
+                        ret_pc: pc + 1u64,
+                        r6: regs[6u64],
+                        r7: regs[7u64],
+                        r8: regs[8u64],
+                        r9: regs[9u64],
+                        callee_init,
+                        caller_r10: regs[10u64],
+                    })
+                    loop_frames.push(VmLoopFrame {
+                        frame_depth: frames.len().to_u32(),
+                        cb_pc: cb_pc.to_u32(),
+                        iter: 0u64,
+                        limit: 0u64,
+                        ctx: cb_ctx,
+                        map_fd: map_fd_raw,
+                        map_idx: mi.to_u32(),
+                        map_entry: first.to_u32(),
+                        map_visited: 0u32,
+                        is_map_iter: true,
+                    })
+                    stacks.push(Vec.filled<u8>(512u64, 0u8))
+                    let depth = stacks.len() - 1u64
+                    regs[10u64] = VM_STACK_BASE | (depth << 16u32) | 512u64
+                    regs[1u64] = map_fd_raw
+                    regs[2u64] = VM_MAPKEY_BASE | (mi << 32u32) | (first << 16u32)
+                    regs[3u64] = VM_MAPVAL_BASE | (mi << 32u32) | (first << 16u32)
+                    regs[4u64] = cb_ctx
+                    regs[5u64] = 0u64
+                    regs[6u64] = 0u64; regs[7u64] = 0u64; regs[8u64] = 0u64; regs[9u64] = 0u64
+                    callee_init = 0u8
+                    pc = cb_pc
+                    continue
+                }
+                if insn.imm == 181i32 {
+                    // bpf_loop(nr_loops, callback_fn, callback_ctx, flags)
+                    let nr_loops = regs[1u64] & 0xFFFF_FFFFu64
+                    let cb_addr = regs[2u64]
+                    let cb_ctx = regs[3u64]
+                    let flags = regs[4u64]
+                    if flags != 0u64 {
+                        regs[0u64] = (-22i64).to_u64()
+                        regs[1u64] = 0u64; regs[2u64] = 0u64; regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
+                        pc += 1u64
+                        continue
+                    }
+                    if nr_loops > 8_388_608u64 {
+                        regs[0u64] = (-7i64).to_u64() // -E2BIG
+                        regs[1u64] = 0u64; regs[2u64] = 0u64; regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
+                        pc += 1u64
+                        continue
+                    }
+                    if (cb_addr & VM_REGION_MASK) != VM_FUNC_BASE {
+                        fail Error.VmFault { pc, reason: "bpf_loop callback must be a BPF_PSEUDO_FUNC pointer" }
+                    }
+                    let cb_pc = cb_addr & 0x0000_FFFF_FFFF_FFFFu64
+                    if cb_pc >= n { fail Error.VmFault { pc, reason: "bpf_loop callback PC out of bounds" } }
+                    if nr_loops == 0u64 {
+                        regs[0u64] = 0u64
+                        regs[1u64] = 0u64; regs[2u64] = 0u64; regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
+                        pc += 1u64
+                        continue
+                    }
+                    if stacks.len() >= MAX_BPF_CALL_DEPTH {
+                        fail Error.VmFault { pc, reason: "bpf_loop callback exceeds call depth" }
+                    }
+                    frames.push(VmCallFrame {
+                        ret_pc: pc + 1u64,
+                        r6: regs[6u64],
+                        r7: regs[7u64],
+                        r8: regs[8u64],
+                        r9: regs[9u64],
+                        callee_init,
+                        caller_r10: regs[10u64],
+                    })
+                    loop_frames.push(VmLoopFrame {
+                        frame_depth: frames.len().to_u32(),
+                        cb_pc: cb_pc.to_u32(),
+                        iter: 0u64,
+                        limit: nr_loops,
+                        ctx: cb_ctx,
+                    })
+                    stacks.push(Vec.filled<u8>(512u64, 0u8))
+                    let depth = stacks.len() - 1u64
+                    regs[10u64] = VM_STACK_BASE | (depth << 16u32) | 512u64
+                    regs[1u64] = 0u64
+                    regs[2u64] = cb_ctx
+                    regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
+                    regs[6u64] = 0u64; regs[7u64] = 0u64; regs[8u64] = 0u64; regs[9u64] = 0u64
+                    callee_init = 0u8
+                    pc = cb_pc
+                    continue
+                }
                 regs[0u64] = vm_call_helper(insn.imm, regs, mut stacks, ctx, pkt, mut maps, config, mut rng, pc)?
                 // Caller-saved r1..r5 are clobbered by BPF calling convention.
                 regs[1u64] = 0u64; regs[2u64] = 0u64; regs[3u64] = 0u64; regs[4u64] = 0u64; regs[5u64] = 0u64
@@ -1016,7 +1414,7 @@ priv fn vm_call_helper(
         let key = vm_read_bytes(mut stacks, ctx, pkt, maps, regs[2u64], ksz, pc)?
         return maps[mi].delete(key.view_of()).to_u64()
     }
-    if id == 5i32 { return cfg.ktime_ns }
+    if id == 5i32 || id == 125i32 || id == 160i32 || id == 208i32 { return cfg.ktime_ns }
     if id == 7i32 {
         // Deterministic xorshift32 for reproducible VM tests.
         let x: u32 = if rng == 0u32 { 0x9E37_79B9u32 } else { rng }
@@ -1029,12 +1427,12 @@ priv fn vm_call_helper(
     if id == 8i32 { return cfg.cpu_id.to_u64() }
     if id == 14i32 { return cfg.pid_tgid }
     if id == 15i32 { return cfg.uid_gid }
-    if id == 35i32 { return cfg.current_task }
+    if id == 35i32 || id == 158i32 { return cfg.current_task }
     if id == 80i32 { return cfg.current_cgroup_id }
     if id == 123i32 {
         return if regs[1u64] == cfg.ancestor_level { cfg.ancestor_cgroup_id } else { 0u64 }
     }
-    if id == 115i32 {
+    if id == 45i32 || id == 114i32 || id == 115i32 {
         // bpf_probe_read_kernel_str(dst, size, unsafe_ptr) -> len_incl_nul | -EFAULT
         let dst_addr: u64 = regs[1u64]
         let cap: u64 = regs[2u64] & 0xFFFF_FFFFu64
@@ -1123,7 +1521,7 @@ priv fn vm_call_helper(
         }
         fail Error.VmFault { pc, reason: "d_path destination must be stack or map value" }
     }
-    if id == 4i32 || id == 113i32 {
+    if id == 4i32 || id == 112i32 || id == 113i32 || id == 148i32 {
         // bpf_probe_read / bpf_probe_read_kernel(dst, size, unsafe_ptr) -> 0 | -EFAULT
         let dst_addr: u64 = regs[1u64]
         let size: u64 = regs[2u64] & 0xFFFF_FFFFu64
@@ -1170,6 +1568,104 @@ priv fn vm_call_helper(
         maps[mi].ring_used_bytes += record_bytes
         maps[mi].events.push(move data)
         return 0u64
+    }
+    if id == 131i32 {
+        // bpf_ringbuf_reserve(map_fd, size, flags) -> data_ptr | 0
+        let fd: i32 = (regs[1u64] & 0xFFFF_FFFFu64).to_u32().to_i32()
+        let .Some(mi) = vm_find_map_index(maps, fd) else { return 0u64 }
+        if !(maps[mi].def.map_type is .RingBuf) { return 0u64 }
+        let size: u64 = regs[2u64]
+        let max_cap: u64 = maps[mi].def.max_entries.to_u64()
+        if size == 0u64 || max_cap == 0u64 || size > max_cap || size > VM_MAX_RINGBUF_RECORD || size > 0xFFFFu64 {
+            return 0u64
+        }
+        let record_bytes: u64 = ((size + 8u64 + 7u64) / 8u64) * 8u64
+        if maps[mi].ring_used_bytes > max_cap || record_bytes > max_cap - maps[mi].ring_used_bytes {
+            return 0u64
+        }
+        let slot = maps[mi].ring_reserved.len()
+        if mi > 0xFFFFu64 || slot > 0xFFFFu64 {
+            fail Error.VmFault { pc, reason: "ringbuf reservation index exceeds VM pointer encoding" }
+        }
+        maps[mi].ring_used_bytes += record_bytes
+        maps[mi].ring_reserved.push(Vec.filled<u8>(size, 0u8))
+        maps[mi].ring_reserved_live.push(true)
+        return VM_RINGBUF_BASE | (mi << 32u32) | (slot << 16u32)
+    }
+    if id == 132i32 || id == 133i32 {
+        // bpf_ringbuf_submit(data, flags) / bpf_ringbuf_discard(data, flags)
+        let addr: u64 = regs[1u64]
+        if (addr & VM_REGION_MASK) != VM_RINGBUF_BASE {
+            fail Error.VmFault { pc, reason: "ringbuf submit/discard expects a reserved ringbuf pointer" }
+        }
+        let raw_off = addr & 0x0000_FFFF_FFFF_FFFFu64
+        let mi = (raw_off >> 32u32) & 0xFFFFu64
+        let slot = (raw_off >> 16u32) & 0xFFFFu64
+        if (raw_off & 0xFFFFu64) != 0u64 || mi >= maps.len() || slot >= maps[mi].ring_reserved.len() || !maps[mi].ring_reserved_live[slot] {
+            fail Error.VmFault { pc, reason: "invalid or already released ringbuf reservation" }
+        }
+        maps[mi].ring_reserved_live[slot] = false
+        let rec = maps[mi].ring_reserved[slot].clone()
+        maps[mi].ring_reserved[slot] = []
+        if id == 132i32 {
+            maps[mi].events.push(move rec)
+        } else {
+            let rec_bytes: u64 = ((rec.len() + 8u64 + 7u64) / 8u64) * 8u64
+            if maps[mi].ring_used_bytes >= rec_bytes { maps[mi].ring_used_bytes -= rec_bytes }
+        }
+        return 0u64
+    }
+    if id == 107i32 || id == 145i32 || id == 156i32 || id == 210i32 {
+        // bpf_{sk,inode,task,cgrp}_storage_get(map_fd, obj_ptr, value_ptr, flags) -> value_ptr | 0
+        let fd: i32 = (regs[1u64] & 0xFFFF_FFFFu64).to_u32().to_i32()
+        let .Some(mi) = vm_find_map_index(maps, fd) else { return 0u64 }
+        let obj_ptr: u64 = regs[2u64]
+        if obj_ptr == 0u64 { return 0u64 }
+        let key_bytes = Vec.with_capacity<u8>(8u64)
+        key_bytes.push_u64_le(obj_ptr)
+        let entry_idx: Option<u64> = for i in 0u64..maps[mi].keys.len() {
+            if maps[mi].alive[i] && maps[mi].keys[i].view_of() == key_bytes.view_of() { break .Some(i) }
+        } else { .None }
+        let idx: u64 = match entry_idx {
+            .Some(existing) => existing
+            .None => {
+                if (regs[4u64] & 1u64) == 0u64 { return 0u64 }
+                let vsz = maps[mi].def.value_size.to_u64()
+                let init_val: Vec<u8> = if regs[3u64] != 0u64 {
+                    vm_read_bytes(mut stacks, ctx, pkt, maps, regs[3u64], vsz, pc)?
+                } else {
+                    Vec.filled<u8>(vsz, 0u8)
+                }
+                let slot = maps[mi].keys.len()
+                maps[mi].keys.push(move key_bytes)
+                maps[mi].values.push(move init_val)
+                maps[mi].alive.push(true)
+                maps[mi].live_count += 1u64
+                slot
+            }
+        }
+        if mi > 0xFFFFu64 || idx > 0xFFFFu64 {
+            fail Error.VmFault { pc, reason: "local storage map index exceeds VM pointer encoding" }
+        }
+        return VM_MAPVAL_BASE | (mi << 32u32) | (idx << 16u32)
+    }
+    if id == 108i32 || id == 146i32 || id == 157i32 || id == 211i32 {
+        // bpf_{sk,inode,task,cgrp}_storage_delete(map_fd, obj_ptr) -> 0 | -ENOENT
+        let fd: i32 = (regs[1u64] & 0xFFFF_FFFFu64).to_u32().to_i32()
+        let .Some(mi) = vm_find_map_index(maps, fd) else { return (-2i64).to_u64() }
+        let key_bytes = Vec.with_capacity<u8>(8u64)
+        key_bytes.push_u64_le(regs[2u64])
+        for i in 0u64..maps[mi].keys.len() {
+            if maps[mi].alive[i] && maps[mi].keys[i].view_of() == key_bytes.view_of() {
+                maps[mi].alive[i] = false
+                maps[mi].live_count -= 1u64
+                return 0u64
+            }
+        }
+        return (-2i64).to_u64()
+    }
+    if cfg.helper_stubs.get_cloned(id) is .Some(stub_ret) {
+        return stub_ret
     }
     fail Error.VmFault { pc, reason: "unsupported BPF helper #${id}" }
 }
